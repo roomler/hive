@@ -1,0 +1,96 @@
+# Optimizer
+
+> The part of the analyser that examines what every session carries from its first request (instruction files, memory, tool and skill lists) and proposes how to make it smaller and more current.
+
+Cluster: seeing and steering · Related: [Analyser](analyser.md), [Prompt](prompt.md), [Knowledge base, navigator and memory](knowledge-base.md), [Skill](skill.md), [MCP and connector](mcp-and-connector.md), [Cache](cache.md), [Cost](cost.md), [Template](template.md)
+
+*Not on the original concept list. It was asked for in the first review of this design, as an optimizer for `CLAUDE.md` and memory.*
+
+## What it is
+
+Every session opens with text it did not ask for: the harness's base prompt, the tool definitions, the list of skills, the instruction files (`CLAUDE.md`, `AGENTS.md`), memory. That **opening block** is sent again with every request of the session.
+
+On one measured day each worker session opened with about 62,000 tokens. Sent with each of 2,385 requests, the block added up to 148 million tokens, a third of everything the workers sent. See [the content production example](../examples/content-production.md).
+
+Instruction files and memory grow by accretion. Every incident adds a paragraph, and nothing removes one. The optimizer does three things about it: it measures, it finds, and it proposes.
+
+It is one of the [templates](template.md) that ship with Hive, and it follows the same order: code first. Measuring needs no model. Of the ten kinds of finding below, five need none either, and those are looked for first.
+
+## Measure: the opening block, layer by layer
+
+The first output is a table nobody has today.
+
+| Layer | Owner | Tokens | Sent with | Shown as |
+|---|---|---|---|---|
+| base prompt and built-in tools | the harness | fixed | every request | a number that cannot be changed |
+| tool definitions of each MCP server | the connector | per server | every request of sessions that have it | a cost per server |
+| skill list | the skills assigned | one line each | every request | a cost per skill |
+| personal instruction file | the person | measured | every request, in every project | a cost per day. No file is sent more often |
+| project instruction files | the project and its ancestors | measured | every request in the project | a cost per day |
+| memory | the person, the project, the node | measured | every request it applies to | a cost per day |
+| brief | the run | measured | every request of one agent | a cost per agent |
+
+Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hive counts the files and definitions it knows were loaded.
+
+## Find
+
+| Finding | How it is found | Needs a model? |
+|---|---|---|
+| **stale reference**: a path, command, flag or function that no longer exists | checked against the repository | no |
+| **duplicate**: the same rule in two layers, or in memory and in an instruction file | text comparison | no |
+| **cache breaker**: a date, a counter or an id in an early layer | pattern | no |
+| **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events | no |
+| **wrong owner**: the same fact in the memory of five projects, or a fact about a machine in a project's memory | comparison along the [project tree](project.md#the-project-tree) | no |
+| **contradiction** between two layers | both are read together | yes |
+| **procedure in the wrong place**: steps for one kind of task, loaded for every task | read and classify | yes |
+| **rule for a few paths, loaded everywhere** | the paths it mentions | partly |
+| **history told as instruction**: "in March we tried X" | read and classify | yes |
+| **dated wording**: emphasis and repetition written for older models | a vendor's audit guide, where one exists | yes |
+
+## Propose
+
+A proposal is a diff with a saving attached: tokens per request, times requests per day, times the price. It prefers moving to deleting.
+
+```mermaid
+flowchart LR
+    L["a line in an<br/>instruction file"] --> Q{"what is it?"}
+    Q -- "applies to nearly every task" --> K["keep, tighten the wording"]
+    Q -- "a procedure for one kind of task" --> S["move to a skill:<br/>loaded on demand"]
+    Q -- "applies to a few paths" --> P["move to a rule scoped<br/>to those paths"]
+    Q -- "a fact or a piece of history" --> B["move to the knowledge base:<br/>found by search"]
+    Q -- "true for several projects, or of a machine" --> U["move to the right owner:<br/>a parent project, or the node"]
+    Q -- "refers to something gone" --> D["propose deletion,<br/>with the evidence"]
+```
+
+Memory gets the same treatment within its size limit: merge near-duplicates, drop entries about things that no longer exist, promote an entry every session needs into the project prompt, demote a rarely relevant one to the knowledge base.
+
+## Guard rails
+
+Shortening an instruction file is the riskiest edit in a project. A line that looks redundant may record an incident. Without the history, deleting it looks like tidying.
+
+- **Nothing is applied automatically.** Every change is a [proposal](analyser.md), accepted by a person and committed as a diff.
+- **Pinned text.** A person can mark a line or a section as load-bearing. The optimizer never proposes to remove, shorten or move pinned text. It may still report what the text costs.
+- **Moves before deletions.** Text that moves to a skill or a path-scoped rule is still there when it is needed.
+- **Small batches.** One file, a few changes, so that an effect can be traced to its cause.
+- **Watched afterwards.** Sessions record the version of each layer. After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file, and proposes the revert when they rise.
+- **The personal file belongs to the person.** Proposals for it never come from a project's agents and are never visible to anyone else.
+
+## The largest lever is not the file
+
+The base prompt and the built-in tools cannot be edited. Which MCP servers, skills and tools a role is given can. A reviewer that never publishes does not need the publishing connector's tool definitions in every request. Sets per [role](agent.md) usually save more than any rewording, and they carry no risk of deleting a rule.
+
+The evidence is on every card of the execution graph: what an agent was given, and what it used. A server whose tools were never called shows there with the price of carrying it. See [Run](run.md#inside-a-card).
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| harness commands that show context use, list memory or generate an instruction file | the same numbers over time, per layer and across projects |
+| a vendor's guide for auditing instruction files, shipped as a skill in at least one harness | that guide run on a schedule, with its output filed as findings |
+| instruction files, path-scoped rules, skills and memory, in each harness's own format | nothing in the formats. Proposals are diffs to those same files |
+
+## Open questions
+
+- Is a local token estimate good enough to rank layers, or must counts come from the provider?
+- How is "this rule mattered" ever proven? A rule that prevents a rare failure shows no use in the events. This is why pinning exists, and why deletion needs evidence that the thing referred to is gone.
+- Should a session ever start with a trimmed set of layers as a trial, with the full set as a fallback? It would measure the effect directly, and it changes behaviour without the person seeing it. The proposal is no.

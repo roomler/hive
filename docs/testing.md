@@ -1,0 +1,407 @@
+# Testing
+
+How Hive is tested: what each kind of test asks, what stands in for a harness and a model, how the three operating systems and real nodes take part, and what no test can show.
+
+This page belongs to the [build plan](plan.md). Every block of the plan names its tests by the layers below. Decisions D23 and D24 of the [architecture](architecture.md#13-decisions) are spelled out here. Nothing is built yet.
+
+- [The idea](#the-idea)
+- [The layers](#the-layers)
+- [The test kit](#the-test-kit)
+- [Integration and end to end](#integration-and-end-to-end)
+- [The three systems](#the-three-systems)
+- [Real machines](#real-machines)
+- [What runs when](#what-runs-when)
+- [The coverage ledger](#the-coverage-ledger)
+- [No model in a test](#no-model-in-a-test)
+- [What no test covers](#what-no-test-covers)
+- [Acceptance](#acceptance)
+
+## The idea
+
+Hive is a control plane. It computes little of its own and stands between many things it does not own: harnesses, models, operating systems, a tracker, networks. Three properties of the design decide how it is tested.
+
+**Events are the spine, so a recorded run is a test.** Every view is computed from the [event](concepts/event.md) log. A log that was recorded once can be fed to any projection again, and the result compared with a stored one. A twelve-hour run with thirty-odd workers replays in under a minute and costs nothing.
+
+**A harness is reached through one contract, so a harness can be played.** The test kit holds a program that behaves as a [harness](concepts/harness.md) does: it calls hooks, writes a transcript, reports usage and obeys a stop. What a model would have decided is written in a scenario file. A swarm with a coordinator and four workers then runs in seconds, calls no model, and gives the same result twice.
+
+**The machines that matter cannot be reached from a development machine.** A laptop under endpoint protection, a VPN that carries all traffic, a server nobody is logged into: this is where "it works" is decided. They are reached as real nodes, through a carrier that already reaches them, from phase 1 on.
+
+| Kind of code | Examples | Tested by |
+|---|---|---|
+| a pure core | the router's matcher, cost arithmetic, the state of a workflow, the sanitizer's matcher | properties, replay, mutation testing |
+| an edge to another program | a harness adapter, the tracker, a carrier, the updater | one contract suite against a fake that answers like the real program, and a canary against the real one |
+| a surface | the command line, the terminal cockpit, the web UI | snapshots, components, and flows against a real daemon |
+| the whole | a run from its trigger to a merged change | end-to-end scenarios on the three systems, the selftest on real nodes, and daily use |
+
+## The layers
+
+A block names each of its tests by one of these layers.
+
+| Layer | Asks | Uses | Runs |
+|---|---|---|---|
+| `static` | is a generated or checked file what its source says | linters, the OpenAPI document, the ownership map, the ledger | on every change |
+| `unit` | does one type or one function keep its rules | nothing outside the crate | on every change |
+| `property` | does a rule hold for every input | generated inputs | on every change |
+| `contract` | does every implementation of an interface behave the same | one suite per interface, run against each implementation | on every change |
+| `replay` | does a recorded run still give the same views | golden logs | on every change |
+| `snapshot` | is what a person sees unchanged | stored output of the command line, the terminal cockpit and the API | on every change |
+| `component` | does one part of the web UI show its data | fixtures | on every change |
+| `integration` | do real parts of Hive work together | a real daemon and a real database, with fakes only where Hive ends | on every change, on the three systems |
+| `end to end` | does the binary, as shipped, do what a person asked | the scenario runner and the fake harness | on every change for the parts it touches, all of them before a merge |
+| `node` | does it hold on a machine that no runner resembles | `hive-selftest` across the test landscape | for a release candidate, for a block with the label `nodes`, at every acceptance |
+| `live` | does it hold against a real harness and a real model | one small session a night under a cap, and the acceptance run of each phase | nightly, and once per phase |
+| `soak` | does it hold for a week | a simulated week through a real daemon | nightly |
+| `fuzz` | does a parser survive what another program wrote | every parser of input that Hive did not write | nightly |
+| `mutation` | would a test notice if the code were wrong | the pure cores | nightly |
+
+How many of each the blocks of the plan name. Each stands for a suite, not for a single case.
+
+<!-- generated:tests -->
+| Phase | static | unit | property | contract | replay | snapshot | component | integration | end to end | node | live | soak | fuzz | mutation | all |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 2 | 1 |  | 1 |  |  |  | 15 |
+| **1 · See** | 2 | 7 | 9 | 2 | 3 | 3 | 2 | 16 | 9 | 3 | 2 | 2 | 2 | 2 | 64 |
+| **2 · Steer** |  | 10 | 11 | 1 | 1 | 1 | 1 | 12 | 9 | 1 | 2 |  |  | 3 | 52 |
+| **3 · Launch** | 1 | 6 | 6 | 1 | 2 | 1 | 1 | 9 | 10 | 1 | 1 |  |  | 1 | 40 |
+| **4 · Spread** |  | 3 | 4 | 2 | 1 | 1 | 1 | 8 | 5 | 6 | 3 |  |  |  | 34 |
+| **5 · Know** |  | 4 | 4 |  |  | 1 | 1 | 4 | 4 | 1 | 1 |  |  | 1 | 21 |
+| **All** | **7** | **32** | **37** | **8** | **7** | **7** | **6** | **51** | **38** | **12** | **10** | **2** | **2** | **7** | **226** |
+<!-- /generated:tests -->
+
+## The test kit
+
+`hive-testkit` is a crate for tests only. It is never linked into the release binary. Its first version is block B06, built before the contract freeze, because every later block is tested with it.
+
+| Part | Stands in for | Block |
+|---|---|---|
+| **the fake harness** | a harness and its model. It plays a scenario file: hooks of both types, the status line, the JSON stream, a transcript, telemetry, launch flags, a follow-up prompt, an interrupt, a stop and a resume | B06 |
+| **golden logs** | a day of real work. A text format for a recorded sequence of events. The first ones are the sample runs of the reviewed cockpit mock | B06 |
+| **the scenario runner** | a person at a terminal. It starts a daemon on a temporary home and a free port, starts fake sessions, drives the command line and the API, and cleans up | B06 |
+| **the simulated clock** | waiting. The expiry of a cache, a limit window, a wait of fourteen days and a week of schedules pass in milliseconds | B04 |
+| **the in-memory store** | the database, where a test is about something else | B04 |
+| **the mock API server** | the daemon, so that the three surfaces are built before it exists | B05 |
+| **the fault proxy** | a bad connection between two processes. It delays, drops, repeats and reorders, and never invents a message | B06 |
+| **the scrubber** | the names in a real recording. It keeps the structure and replaces every text, path and name | B06 |
+| **the conformance suite** | the question "does this adapter keep the contract". Every adapter has to pass it | B06 |
+| **fakes of other products** | a tracker's API, a carrier's command line, an ACP agent, a release list, a VPN and a tunnel that can be switched off | B25, B48, B54, B56, B58, B60 |
+| **the node runner and `hive-selftest`** | a hosted runner, where it resembles no real machine | B25 |
+
+Three rules hold for everything built on it.
+
+- No test calls a model or needs a network. The two exceptions are named in [No model in a test](#no-model-in-a-test).
+- No fixture holds a real name, path or value. A recording of a real session enters the repository only through the scrubber, and a check fails on a fixture that still holds a home path or a known name.
+- No test waits for real time. A test that has to wait uses the simulated clock.
+
+### A scenario
+
+A scenario is a file. The fake harness plays the sessions, the runner drives Hive from outside, and the end is compared with stored output.
+
+```yaml
+# crates/hive-testkit/scenarios/permission.yaml   (syntax not final)
+name: a worker asks for a permission and the person answers from the command line
+clock: simulated
+sessions:
+  - id: coordinator
+    plays:
+      - prompt: "Deliver the ticket."
+      - spawn: developer                       # the harness's own way of starting a worker
+      - usage: { input: 1200, cache_read: 48000, output: 900 }
+      - stop: { after: developer }
+  - id: developer
+    parent: coordinator
+    plays:
+      - tool: { name: Bash, input: "cargo test", takes: 40s }
+      - permission: { tool: Bash, input: "git push" }     # waits for an answer
+      - stop
+drive:
+  - when: developer.permission
+    run: hive answer 1 yes
+expect:
+  tree: permission.tree         # what `hive tree` prints at the end
+  events: permission.log        # the golden log
+  inbox: empty
+```
+
+### Planted values
+
+The test for a leak is a search. A scenario plants known values at every door of the [sanitizer](concepts/sanitizer.md): a tool result, a typed prompt, a handoff, a file read. Afterwards the store, the logs, the telemetry export, every API route and every page of the web UI are searched for them. One hit fails the test. The same search runs over everything Hive wrote during the week of real work that accepts phase 2.
+
+## Integration and end to end
+
+Two layers carry most of the weight, and the plan's own check refuses a block of phase 1 or later that names neither.
+
+An **integration** test joins real parts of Hive: the handler with the daemon, the daemon with the database, the home with a node agent. Only what lies outside Hive is a fake. Most of them also run with the other side down, slow and restarted, because that is where a control plane fails.
+
+An **end-to-end** test uses the binary as it is shipped. It is installed or started as a person would start it, driven from outside through the command line, the API or a browser, and judged by what a person would see. The harness is the fake one. These are the end-to-end tests the blocks name:
+
+<!-- generated:endToEnd -->
+| Phase | Block | End-to-end test |
+|---|---|---|
+| 0 | [B07](https://github.com/roomler/hive/issues/7) · Walking skeleton and the contract freeze | The fake harness, the shim, the daemon and the command line in one scenario on the three systems. |
+| 1 | [B12](https://github.com/roomler/hive/issues/12) · Claude Code adapter: hooks and status line | Setup, a scenario with sub-agents and a permission request, the tree on the command line, undo. |
+| 1 | [B14](https://github.com/roomler/hive/issues/14) · Daemon and API server | A scenario through the command line against a daemon started at logon, on the three systems. |
+| 1 | [B15](https://github.com/roomler/hive/issues/15) · Command line | A script that reads `hive status --json` and `hive cost --json` during a scenario and checks the totals. |
+| 1 | [B16](https://github.com/roomler/hive/issues/16) · Terminal cockpit | A scenario runs while the cockpit is open. The final frame equals the snapshot. |
+| 1 | [B17](https://github.com/roomler/hive/issues/17) · Web shell and the Cockpit tab | Browser flows against a real daemon on golden logs, in three engines, on the three systems for one engine. |
+| 1 | [B18](https://github.com/roomler/hive/issues/18) · Execution graph tab | Browser flows on golden logs and on a live scenario. |
+| 1 | [B22](https://github.com/roomler/hive/issues/22) · Release v0: builds, per-user install, `hive doctor` | Install, doctor, scenario and undo on clean runners of the three systems, for every release candidate. |
+| 1 | [B25](https://github.com/roomler/hive/issues/25) · Test landscape and `hive-selftest` on real nodes | The selftest on hosted runners of the three systems. |
+| 1 | [B26](https://github.com/roomler/hive/issues/26) · Accept phase 1 · See | The recount against Hive on the acceptance run and on every sample log. |
+| 2 | [B28](https://github.com/roomler/hive/issues/28) · Interceptor: one handler, one ordered rule list (hive-rules) | A scenario in which a scheduled prompt meets a cold large session and is held. |
+| 2 | [B30](https://github.com/roomler/hive/issues/30) · Sanitizer at the doors Hive owns | A scenario that plants a value in a tool result, a typed prompt, a handoff and a file read, and then searches the store, the logs and the telemetry export for it. |
+| 2 | [B32](https://github.com/roomler/hive/issues/32) · Claude Code adapter: launch, steer, carry over | A scenario: launch with a role, a permission answered from outside, a follow-up, a stop. |
+| 2 | [B33](https://github.com/roomler/hive/issues/33) · Inbox: needs-you items, ranking, answers, standing rules | A scenario with a permission, a rule that answers it, and a second that waits for the command line. |
+| 2 | [B35](https://github.com/roomler/hive/issues/35) · Rotation: handoffs, packs and policy | The scenario of the worker that rotates nine times. |
+| 2 | [B36](https://github.com/roomler/hive/issues/36) · Router: enforcement for workers, budgets, escalation | A swarm-shaped scenario under a budget. |
+| 2 | [B37](https://github.com/roomler/hive/issues/37) · Optimizer and proposals | Measure, find, propose, accept and commit on the fixture repository, from the command line. |
+| 2 | [B38](https://github.com/roomler/hive/issues/38) · Cockpit for steering | Browser, terminal and command-line flows against a real daemon with fake sessions, on the three systems for the terminal and the command line. |
+| 2 | [B40](https://github.com/roomler/hive/issues/40) · Accept phase 2 · Steer | The search for canary values across everything Hive wrote. |
+| 3 | [B41](https://github.com/roomler/hive/issues/41) · Toolbelt over MCP (hive-mcp) | A scenario coordinator starts a developer through `agent_start`, sends it a message, and asks the person a question. |
+| 3 | [B43](https://github.com/roomler/hive/issues/43) · Orchestrator: runs, swarms, worktrees (hive-orch) | The feature-delivery scenario with the fake harness, and its crash variants. |
+| 3 | [B44](https://github.com/roomler/hive/issues/44) · Workflow engine | The phase workflow as a scenario, with a gate answered by a default and a wait of fourteen simulated days. |
+| 3 | [B45](https://github.com/roomler/hive/issues/45) · Planner | `hive run` on a request with a gap: questions, plan, approval, first session. |
+| 3 | [B46](https://github.com/roomler/hive/issues/46) · Templates and the verifier | The second-opinion sketch: a failing script stops the review, a passing one starts the reviewer. |
+| 3 | [B47](https://github.com/roomler/hive/issues/47) · Schedules and loops | A schedule starts a workflow through the planner, on the simulated clock. |
+| 3 | [B48](https://github.com/roomler/hive/issues/48) · Tracker: tickets as triggers, publishing to a ticket (GitHub first) | The real tracker's sandbox repository, nightly: label, run, comment, close. |
+| 3 | [B49](https://github.com/roomler/hive/issues/49) · Analyser: diagnosis and proposals | A failing scenario run, the diagnosis, a proposal, its acceptance, and the next run on the changed definition. |
+| 3 | [B50](https://github.com/roomler/hive/issues/50) · Cockpit for launching | Browser, terminal and command-line flows against a real daemon with fake sessions. |
+| 3 | [B51](https://github.com/roomler/hive/issues/51) · Hive's own definitions: Hive builds Hive | The dry run of `block` in the sandbox repository, with the fake harness, nightly. |
+| 4 | [B53](https://github.com/roomler/hive/issues/53) · Node agent: dial out, queue, forward | A scenario run with workers on two nodes. |
+| 4 | [B55](https://github.com/roomler/hive/issues/55) · Connectors: tools that run where the system is reachable | A scenario agent on one node calls a tool that runs on a second node and reaches a fake system only that node can reach. The same with the route switched off in the middle. |
+| 4 | [B59](https://github.com/roomler/hive/issues/59) · Landscape tab and `hive nodes` | Browser flows against a home with two nodes on one runner. |
+| 4 | [B60](https://github.com/roomler/hive/issues/60) · Packages, service modes, signing and self-update | Install, doctor, upgrade and uninstall for every package on clean hosted runners. |
+| 4 | [B61](https://github.com/roomler/hive/issues/61) · Placement across nodes and harnesses | A scenario run with two nodes and two harness families: a developer and its reviewer land on different families, and a node at its cap gets no further session. |
+| 5 | [B63](https://github.com/roomler/hive/issues/63) · Knowledge base: entries, index and the navigator (hive-kb) | A scenario agent in a fresh session finds a decision through `kb_search` and reads it with `kb_get`. |
+| 5 | [B65](https://github.com/roomler/hive/issues/65) · Memory: bounded, frozen, proposed and accepted | Propose, accept, and a fresh session that has the entry. |
+| 5 | [B66](https://github.com/roomler/hive/issues/66) · Brokered connections and the tool gateway | A scenario agent queries a fake database through a brokered connection, followed by the search for the planted values across everything Hive wrote. |
+| 5 | [B67](https://github.com/roomler/hive/issues/67) · Knowledge tab and the secrets view | Browser flows on a seeded daemon, and the no-value search over every route and page. |
+<!-- /generated:endToEnd -->
+
+## The three systems
+
+Hive runs on Windows, macOS and Linux from the first release (decision D23). The patch-work ran on one system, with one machine's paths inside it. That is not repeated.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| **Built for** | x86_64 and aarch64, against glibc | x86_64 | arm64 |
+| **Every change** | built and tested | built and tested | built and tested |
+| **Install for one user, no admin rights** (phase 1) | an archive and a systemd user unit | an archive and a scheduled task at logon | an archive and a LaunchAgent |
+| **Packages** (phase 4) | `.deb`, `.rpm`, an archive | an installer for one user and one for the whole machine | a signed and notarised package |
+| **A node nobody is logged into** (phase 4) | a systemd system unit | a service | a LaunchDaemon |
+| **Secrets at rest** | the secret service, or an encrypted file on a server without a desktop | the credential store | the keychain |
+| **Signed** | checksums and a build attestation | a code signature | a signature and notarisation |
+
+Packages, service modes and updates follow what Roomler's daemon already does on the three systems. The paths differ, the shape does not.
+
+The rules that keep a change from working on one system only:
+
+- **Every change is built and tested on all three** before it merges. A test that is skipped on a system says why, in the ledger.
+- **Every integration and end-to-end test runs on all three**, unless its block says otherwise. Starting and stopping processes, paths, the loopback port and file locking are where the systems differ, and those are the tests that touch them.
+- **One process layer.** Starting a session, ending a tree of processes and attaching to a session that outlived its parent are written once per system behind one interface, and tested on each.
+- **Paths are values, not strings.** Drive letters, UNC paths, WSL paths, file systems without case and `/private` prefixes are test cases of the ingest, not surprises.
+- **No shell by default.** A script step runs its command without a shell unless the definition asks for one. The default shell differs on the three systems.
+- **Install checks on clean runners.** For every release candidate: install, `hive doctor`, a scenario, undo, and a list of files before and after.
+- **Each phase is accepted on all three.** The person uses one of them every day. The other two are used through the test landscape.
+
+What differs per system, by block:
+
+<!-- generated:systems -->
+| Block | What differs |
+|---|---|
+| [B02](https://github.com/roomler/hive/issues/2) · CI on three systems | Windows: the default shell differs between runner images, so each step names its shell.<br/>macOS: arm64 runners. Intel is not a target, as for Roomler's daemon.<br/>Linux: x86_64 and aarch64 on hosted runners, built against glibc. |
+| [B06](https://github.com/roomler/hive/issues/6) · Test kit: fake harness, golden logs, scenario runner (hive-testkit) | Windows: starting and stopping a child process and its children differs from the other two. The runner uses one process layer for all three and tests it on each.<br/>All: a temporary home per test, and a port the system hands out. |
+| [B08](https://github.com/roomler/hive/issues/8) · Event store on SQLite (hive-store) | Windows: a file another process holds open cannot be replaced, so backup and migration copy and swap with retries. Endpoint protection scans the journal file, and the ingest rate is measured with it on a real node (B25).<br/>macOS and Linux: durable writes differ per file system. The kill test runs on the default file system of each hosted image.<br/>All: a home directory on a network share is detected and refused. |
+| [B09](https://github.com/roomler/hive/issues/9) · Ingest and the run tree | Windows: paths without case, drive letters, UNC and `\\wsl$` forms. A path inside WSL and its Windows form are one place only when they are the same files.<br/>macOS: a file system without case by default, and `/private` prefixes.<br/>Linux: symbolic links and bind mounts in containers. |
+| [B12](https://github.com/roomler/hive/issues/12) · Claude Code adapter: hooks and status line | Windows: starting a process per hook is slow under endpoint protection, which is why the HTTP type comes first. Settings paths with spaces and non-ASCII characters. No dependence on an execution policy.<br/>macOS: an unsigned binary started by another program is stopped by the system's quarantine. The release is signed (B22).<br/>Linux: servers with no desktop session. Nothing here may need one.<br/>WSL: a harness inside WSL has a Hive of its own until phase 4. Then it is a node. |
+| [B13](https://github.com/roomler/hive/issues/13) · Claude Code adapter: telemetry receiver and transcript importer | Windows: a file the harness holds open is read with sharing flags that never block its writes. Change notices can be late, so the follower also polls.<br/>macOS and Linux: change notices behave differently per file system. The follower is tested on the default of each hosted image. |
+| [B14](https://github.com/roomler/hive/issues/14) · Daemon and API server | Windows: binding to loopback avoids the firewall prompt. A scheduled task at logon needs no elevation.<br/>macOS: a LaunchAgent runs in the person's session. Nothing here needs a LaunchDaemon.<br/>Linux: a systemd user unit ends at logout unless lingering is on. `hive doctor` says so. |
+| [B16](https://github.com/roomler/hive/issues/16) · Terminal cockpit | Windows: the old console has no true colour and other key codes. The pseudo-terminal smoke runs under ConPTY.<br/>macOS: the default terminal has 256 colours.<br/>Linux: a multiplexer and a remote shell change what a key sends. |
+| [B22](https://github.com/roomler/hive/issues/22) · Release v0: builds, per-user install, `hive doctor` | Windows: an unsigned program that another program starts on every tool call is what endpoint protection stops first. Long paths are off by default, and `hive doctor` says so.<br/>macOS: a download is quarantined until it is notarised. Apple silicon only.<br/>Linux: built against an old enough glibc to run on the oldest supported distribution, on x86_64 and aarch64. |
+| [B25](https://github.com/roomler/hive/issues/25) · Test landscape and `hive-selftest` on real nodes | Windows: a command passed through the carrier is one quoted argument, and its shell is PowerShell. A locked-down laptop may forbid scripts, so the selftest is the binary and nothing else.<br/>macOS: a node under device management may ask for approval the first time a program runs.<br/>Linux: nodes with no session and no desktop.<br/>WSL: a Windows machine with WSL counts as two nodes. |
+| [B29](https://github.com/roomler/hive/issues/29) · Vault: handles, backends and the matcher for known values (hive-vault) | Windows: the credential store limits the size of an entry.<br/>macOS: the keychain asks the person the first time a new binary reads an entry, and again after an update unless the binary is signed with the same identity.<br/>Linux: a server with no desktop has no secret service. The encrypted file is the backend there. |
+| [B32](https://github.com/roomler/hive/issues/32) · Claude Code adapter: launch, steer, carry over | Windows: a job object ends a process tree. A console program started without a console must not open a window.<br/>macOS and Linux: process groups, and a session that outlives its parent needs a session of its own.<br/>All: the harness's stream is read line by line, and a line may be megabytes long. |
+| [B43](https://github.com/roomler/hive/issues/43) · Orchestrator: runs, swarms, worktrees (hive-orch) | Windows: a worktree cannot be removed while a process holds a file in it, and paths over 260 characters fail unless long paths are on. Cleanup retries and says what holds the file.<br/>macOS: a file system without case can collide two branch names.<br/>Linux: nothing particular. |
+| [B46](https://github.com/roomler/hive/issues/46) · Templates and the verifier | A script's command is run without a shell unless the definition asks for one, since the default shell differs on the three systems. |
+| [B47](https://github.com/roomler/hive/issues/47) · Schedules and loops | Windows and macOS: laptops sleep, and a timer does not fire while asleep. The wall clock is compared on waking.<br/>Linux: servers do not sleep, but a container can be frozen. |
+| [B53](https://github.com/roomler/hive/issues/53) · Node agent: dial out, queue, forward | Windows: a corporate proxy with its own certificate authority is in the system's trust store, not in a bundled one. A locked-down laptop may allow outbound connections only through that proxy.<br/>macOS: a node that sleeps closes its connection. Reconnection is the normal path.<br/>Linux: a node in a cluster has no session and no home directory to speak of. The data directory is given explicitly.<br/>WSL: a Windows machine with WSL is two nodes. |
+| [B56](https://github.com/roomler/hive/issues/56) · Generic ACP adapter (hive-acp) | Agents are started as child processes with pipes. On Windows some of them are scripts behind a launcher, and the adapter starts the launcher the vendor documents. |
+| [B60](https://github.com/roomler/hive/issues/60) · Packages, service modes, signing and self-update | Windows: the installer for one user must not ask for elevation. A service runs as the system account and has no profile of the person.<br/>macOS: notarisation takes minutes and can fail for reasons outside the build. A LaunchDaemon has no access to the person's keychain.<br/>Linux: a system unit and a user unit differ in where the data lives. Lingering is needed for a user unit to outlive a logout. |
+<!-- /generated:systems -->
+
+WSL is treated as a node of its own. A Windows machine with WSL is two nodes.
+
+## Real machines
+
+Hosted runners are clean machines with admin rights and an open network. The machines that decide whether Hive works are not. Decision D24 brings them into the tests: a **test landscape** of real nodes, reached through Roomler, which already reaches them.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart LR
+    J["just nodes-check<br/>at the home, or in a script step"] --> R["node runner<br/>in the test kit"]
+    R -- "the carrier's command line:<br/>list nodes · run one command" --> N1["a laptop of each system"]
+    R --> N2["a locked-down<br/>corporate laptop"]
+    R --> N3["a node nobody<br/>is logged into"]
+    R --> N4["a throwaway<br/>virtual machine"]
+    N1 & N2 & N3 & N4 -- "one JSON report each,<br/>names replaced" --> T["a table of cells<br/>on the ticket"]
+```
+
+### The test landscape
+
+It is a [landscape](concepts/node-and-landscape.md) file under `~/.hive/landscapes/`, kept by the person. It lists test nodes by the names the person gave them, with tags: the system, the kind of session, the network, managed or not. The repository holds an example without names.
+
+Two kinds of nodes take part.
+
+| Kind | Is | Used for |
+|---|---|---|
+| a node in daily use | a machine of the person's own that somebody works on, in an organisation of the person's own | everything that leaves the machine as it was |
+| a throwaway virtual machine | a machine that can be reset, in an organisation kept for that | uninstall, restart, sleep and wake, a full disk, an update that is withdrawn |
+
+### The selftest
+
+`hive-selftest` is a mode of the binary. On a node it sets up a whole Hive under a temporary prefix inside the user's own profile, with a temporary configuration directory for the harness, the fake harness in place of a real one, and no account. It runs setup, `hive doctor`, a scenario session, a hundred hook calls with their timings, a stop and a start of the daemon, and the undo. It prints one JSON report and removes itself, also when it fails.
+
+The node downloads the release archive over its own network path and verifies the checksum. That path is part of the test: a proxy that inspects TLS and a VPN that carries all traffic are met here first.
+
+### The rules
+
+- **Asked for per node.** Running commands on a node stays switched off in the carrier until the person switches it on for that node. The runner also refuses a node that does not carry the tag `hive-test`.
+- **No more rights than the user.** The selftest never asks for elevation. A locked-down laptop may forbid scripts, so the selftest is the binary and nothing else.
+- **Nothing outside its prefix.** No real account, no real profile of a harness, no file outside the temporary prefix.
+- **Short steps.** Every step fits the carrier's time limit for one command.
+- **Names stay at home.** Node names, and anything that identifies an organisation, stay under `~/.hive/`. A report is published with the names replaced by the tags, and the publishing step fails on a report that still holds a hostname. This repository is public.
+
+Until phase 4 the test kit calls the carrier's command line directly. From block B58 on, the same checks run through Hive's own routes and node agents, which is then one more test of them.
+
+### The cells
+
+A cell is a kind of node against a check. Each acceptance block names the cells it needs.
+
+| Kind of node | 1 · See | 2 · Steer | 3 · Launch | 4 · Spread | 5 · Know |
+|---|---|---|---|---|---|
+| **a laptop or desktop of each system**, not managed | install for one user, `hive doctor`, a scenario observed, hook timings, undo | a session launched, steered and stopped | a swarm of scenario sessions. A schedule set for the night fires after the lid is opened | joins the home over its own network path, runs a launched session and forwards it | a search and a brokered connection from the node |
+| **a locked-down corporate laptop**: no admin rights, endpoint protection, a proxy that inspects TLS | observe mode. The hook round trip stays under its budget over a hundred calls | a rotation | | the installer for one user installs without admin rights. The node agent dials out through the proxy | |
+| **a node behind a VPN that carries all traffic** | | | | the node agent stays connected to the home. A route to a target behind the VPN is checked and used | |
+| **a node nobody is logged into** | `hive doctor` on a server with no desktop | | | the service mode of its system runs a launched session after a restart | |
+| **a throwaway virtual machine** | install, upgrade and undo leave nothing behind | | a schedule catches up after sleep and wake | an update of home and node in the middle of a run ends no session | |
+
+A cell that no node of the person can provide is listed as untested, on this page, when its phase is accepted.
+
+What the blocks ask a real node to tick:
+
+<!-- generated:nodeChecks -->
+| Phase | Block | Ticked by a script on a real node |
+|---|---|---|
+| 1 | [B12](https://github.com/roomler/hive/issues/12) · Claude Code adapter: hooks and status line | The hook round trip stays under its budget on a node with endpoint protection, over a hundred calls. |
+| 1 | [B22](https://github.com/roomler/hive/issues/22) · Release v0: builds, per-user install, `hive doctor` | `hive doctor` is green on a node of each system in the test landscape, behind that node's own proxy. |
+| 1 | [B25](https://github.com/roomler/hive/issues/25) · Test landscape and `hive-selftest` on real nodes | `just nodes-check` is green on at least one node of each system, and on one node that is locked down. |
+| 1 | [B26](https://github.com/roomler/hive/issues/26) · Accept phase 1 · See | The cells of phase 1 are green: an unmanaged node of each system, and one locked-down node in observe mode. |
+| 2 | [B32](https://github.com/roomler/hive/issues/32) · Claude Code adapter: launch, steer, carry over | A launched session on a node of each system is steered and stopped through the test landscape. |
+| 2 | [B40](https://github.com/roomler/hive/issues/40) · Accept phase 2 · Steer | The cells of phase 2 are green: steering on a node of each system, and a rotation on a locked-down node. |
+| 3 | [B47](https://github.com/roomler/hive/issues/47) · Schedules and loops | On a laptop of each system, a schedule set for the night fires after the lid is opened in the morning. |
+| 3 | [B52](https://github.com/roomler/hive/issues/52) · Accept phase 3 · Launch | A schedule set for the night fired after a laptop of each sleeping system woke. |
+| 3 | [B52](https://github.com/roomler/hive/issues/52) · Accept phase 3 · Launch | The cells of phase 3 are green: a launched swarm on a node of each system. |
+| 4 | [B53](https://github.com/roomler/hive/issues/53) · Node agent: dial out, queue, forward | A node of each system joins the person's home through its own network path, runs a launched scenario session, and forwards it. |
+| 4 | [B53](https://github.com/roomler/hive/issues/53) · Node agent: dial out, queue, forward | The same on a node behind a proxy that inspects TLS, and on one behind a VPN that carries all traffic. |
+| 4 | [B54](https://github.com/roomler/hive/issues/54) · Landscapes and routes | A route from one of the person's nodes to a target is checked for real and reported usable. |
+| 4 | [B55](https://github.com/roomler/hive/issues/55) · Connectors: tools that run where the system is reachable | A connector on one of the person's nodes reaches a real target through a real route. |
+| 4 | [B58](https://github.com/roomler/hive/issues/58) · Roomler as a landscape provider and a route kind | A node agent on one of the person's nodes dials the home over the overlay, and a launched session runs through it. |
+| 4 | [B60](https://github.com/roomler/hive/issues/60) · Packages, service modes, signing and self-update | A node nobody is logged into runs a launched session after a restart of the machine, on each system that offers the mode. |
+| 4 | [B60](https://github.com/roomler/hive/issues/60) · Packages, service modes, signing and self-update | The installer for one user installs on a locked-down laptop without admin rights. |
+| 4 | [B62](https://github.com/roomler/hive/issues/62) · Accept phase 4 · Spread | Every cell of the table is green, or has a ticket with what failed. |
+| 4 | [B62](https://github.com/roomler/hive/issues/62) · Accept phase 4 · Spread | The update in the middle of a run ended no session. |
+| 5 | [B68](https://github.com/roomler/hive/issues/68) · Accept phase 5 · Know | The cells of phase 5 are green on a node of each system. |
+<!-- /generated:nodeChecks -->
+
+## What runs when
+
+| When | What | Where | Limit |
+|---|---|---|---|
+| **every change** | lint, and the `static`, `unit`, `property`, `contract`, `replay`, `snapshot`, `component` and `integration` tests of the crates the change touches and of those that depend on them. The end-to-end scenarios of the same crates. The docs checks | hosted runners: Linux x86_64 and aarch64, Windows, macOS | fifteen minutes with warm caches |
+| **before a merge**, in the merge queue | the whole workspace, and every end-to-end scenario | the same | |
+| **every night** | soak, budgets, mutation, fuzzing, the ledger, the list of flaky tests. The harness canary and the live smoke. The tracker's sandbox. Browser flows in three engines | hosted runners | two hours |
+| **every week** | the canary on Windows and macOS, and what does not fit the night | hosted runners | |
+| **every release candidate** | install, `hive doctor`, a scenario, upgrade and undo on clean runners. Then `just nodes-check` across the test landscape | hosted runners, then real nodes | |
+| **a block with the label `nodes`** | `just nodes-check` for that block, as a step of its workflow before the merge gate | real nodes | every step under the carrier's limit |
+| **every acceptance** | the cells of the phase, and the phase's own run | real nodes, in daily use | the days of use the phase asks for |
+
+A change that touches only `docs/` skips the heavy jobs and runs the docs checks: every diagram parses, every relative link resolves and, from block B11 on, every definition example loads.
+
+A lane that fails at night opens one ticket and keeps it up to date. It does not open one a night. A test that failed and passed on a retry is marked flaky and listed. One that stays on the list for a week gets a ticket.
+
+**Budgets are tests.** The round trip of a hook, the ingest rate, the latency of the API, the first paint of the cockpit and a frame of the terminal cockpit have budgets. A regression of a fifth fails the night. The hook's budget is also measured on a real node with endpoint protection, because that is where a hook is slow.
+
+## The coverage ledger
+
+Line coverage is measured on each system and merged, with a floor per crate. It says little about a control plane, where the question is whether every thing the design names is exercised.
+
+The ledger asks that question. It is made by code, from the source and from these docs, and it is checked in.
+
+| Every | Has a test, or a written reason | From |
+|---|---|---|
+| event kind | a golden file and a round trip | B03 |
+| command of the command line, and API route | a snapshot, and an end-to-end scenario that calls it | B23 |
+| hook event of a harness | a fixture and a handler test | B23 |
+| kind of definition file | an example that loads, and one that is refused with a useful message | B23 |
+| source of a needs-you item, cause of a rotation, step kind of a workflow | a scenario | phases 2 and 3 |
+| door of the sanitizer | a planted value | phase 2 |
+| capability an adapter declares | a line of the conformance suite | every adapter |
+| cell of an acceptance | a report from a node, or the word "untested" | every acceptance |
+
+A new event kind, command or route with neither a test nor a written reason fails CI. The ledger's first line is written in block B03: the event kinds in the docs equal the event kinds in the code.
+
+Mutation testing adds the other half. On the pure cores it changes the code and expects a test to fail. The mutants that survive are listed, with a floor per crate.
+
+## No model in a test
+
+A test that calls a model costs money, takes minutes and passes on Tuesday and fails on Wednesday. Hive's tests do not call one. The fake harness plays what a session would have done, and the simulated clock plays the waiting.
+
+That is possible because of what Hive is. It never runs an agent loop, so there is no prompt of its own to tune in a test. Where Hive does call a model (the planner's interview, a verifier, the analyser's diagnosis, the agent rung of a template) it starts an ordinary session, and in a test the fake harness plays that session.
+
+Two things are checked against the real harness and a real model, under a cap.
+
+| | What | How often | Costs |
+|---|---|---|---|
+| **the canary** | the newest release of the harness on a clean runner, with one real session. The shapes of hook payloads, status-line input, telemetry and the transcript are compared with the fixtures. A difference opens a ticket with the diff of shapes, which holds key names and types and never values | nightly on Linux, weekly on Windows and macOS | part of the cap |
+| **the live smoke** | one small real session. Hive's totals equal what the provider reports for that key, within 2 % | nightly | a cap of one US dollar a night, to be confirmed by the person |
+
+Both run on an API account whose key is a repository secret with a daily cap. A subscription login is never placed on a runner. The smoke's own cost shows in Hive, under the project `hive`.
+
+A harness version that the canary has not seen is observed and never steered, as the [harness](concepts/harness.md#capabilities) page says. The file with the supported range is raised by a change that a green canary proposes.
+
+<!-- generated:live -->
+| Phase | Block | Live |
+|---|---|---|
+| 0 | [B07](https://github.com/roomler/hive/issues/7) · Walking skeleton and the contract freeze | One hand-started session of the real harness, observed once, on the person's machine. |
+| 1 | [B24](https://github.com/roomler/hive/issues/24) · Harness canary and live smoke | The canary and the smoke, nightly, on Linux. Weekly on Windows and macOS. |
+| 1 | [B26](https://github.com/roomler/hive/issues/26) · Accept phase 1 · See | The acceptance run itself. |
+| 2 | [B32](https://github.com/roomler/hive/issues/32) · Claude Code adapter: launch, steer, carry over | The steering canary, nightly, under the cap. |
+| 2 | [B40](https://github.com/roomler/hive/issues/40) · Accept phase 2 · Steer | The week itself. |
+| 3 | [B52](https://github.com/roomler/hive/issues/52) · Accept phase 3 · Launch | The ticket, the night and the stopped run. |
+| 4 | [B56](https://github.com/roomler/hive/issues/56) · Generic ACP adapter (hive-acp) | A canary per supported agent, under a cap. |
+| 4 | [B57](https://github.com/roomler/hive/issues/57) · oh-my-pi adapter (hive-omp) | A canary, under a cap. |
+| 4 | [B62](https://github.com/roomler/hive/issues/62) · Accept phase 4 · Spread | The run itself. |
+| 5 | [B68](https://github.com/roomler/hive/issues/68) · Accept phase 5 · Know | The ten questions and the rotation. |
+<!-- /generated:live -->
+
+## What no test covers
+
+- **Whether an agent does good work** with a given role, brief or tier. A scenario says what a session does. It cannot say whether a real one would do it well. That is measured in use: the analyser reads real runs, and the optimizer's proposals are judged by cost per completed task.
+- **A harness version released after the last canary.** The adapter observes it and does not steer it, until a canary has passed.
+- **A machine or a network that no node of the test landscape has.** Such a cell is listed as untested. It is not assumed to work.
+- **The vendors' terms.** Whether an account may be used in a given way is read by the person, again, before phase 2.
+- **Months.** The soak simulates a week. What a year of events does to the database is found by use, and by the size and query budgets as they are approached.
+- **Whether the picture is right.** "The run was watched live, and the picture was right" is a line only the person can tick.
+
+## Acceptance
+
+A phase is finished when it is in daily use, not when its tests pass. Its last block is the acceptance, and the checklist of that block is the phase's "Done when".
+
+| Phase | Done when | In use for at least | Cells |
+|---|---|---|---|
+| **1 · See** | a real twelve-hour run with thirty-odd workers is drawn live, and its totals match a recount from the transcripts within 2 %. The recount is a program of its own, in another language, that shares no code with the importer | 3 days | an unmanaged node of each system, and a locked-down node in observe mode |
+| **2 · Steer** | a week of real work ran with rotation through Hive only, including an account change, and the shadow report's predicted saving was checked against the measured one. The building of phase 3 falls into that week | 7 days | steering on a node of each system, and a rotation on a locked-down node |
+| **3 · Launch** | one real ticket went from trigger to merged change through a workflow, a schedule fired overnight and caught up after the laptop slept, and a preflight stopped a run before its first session. The ticket is a block of phase 4 of the plan | 3 days | a launched swarm on a node of each system, and a schedule after sleep |
+| **4 · Spread** | one run had workers on two nodes, used a target through a route, and had its change reviewed by another harness | 4 days | every cell of the table above |
+| **5 · Know** | an agent in a fresh session answered "where did we decide this, and why" from the knowledge base, with the source | 2 days | a node of each system |
+
+After each acceptance the plan is re-based: the measured agent-hours and cost of the blocks so far replace the planning constants, and the tickets still open are rendered again. See [the build plan](plan.md#re-basing).

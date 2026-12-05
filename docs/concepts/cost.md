@@ -1,0 +1,98 @@
+# Cost
+
+> What a step, session, agent or run consumed, stated as API-equivalent money and as a share of an account's limits.
+
+Cluster: seeing and steering · Related: [Router](router.md), [Cache](cache.md), [Model, effort and tier](model-and-effort.md), [Account](account.md), [Observability](observability.md)
+
+## What it is
+
+Cost in Hive has two currencies, because accounts come in two kinds:
+
+| Currency | What it is | Where it comes from |
+|---|---|---|
+| **API-equivalent money** | tokens of each class times a list price | computed, from the price table. Always available, and always an estimate |
+| **limit share** | how much of an account's five-hour or weekly window was used | observed, from the harness. Only for subscriptions |
+
+Money lets a run on a subscription be compared with one on an API key. Limit share is what actually stops work on a subscription. The cockpit shows both.
+
+A **budget** is a cap the person sets. It can sit on a run, an agent, a swarm, a project, a day or an account. A soft budget raises a [needs-you item](needs-you.md). A hard budget stops new spawns and new turns, and lets a running step finish.
+
+## Where money goes: one measured day
+
+A real run on 2026-12-04, measured from its transcripts while it was still going: one coordinator and 34 worker sessions over 12 hours 25 minutes, producing a cartoon episode. Prices are list prices for the API. The work ran on a subscription and was not billed this way.
+
+| | Requests | Output tokens | Cache reads | Cache writes | API-equivalent |
+|---|---|---|---|---|---|
+| coordinator, Opus 5.5 | 664 | 0.94 M | 171 M | 2.2 M | $70 |
+| 18 worker sessions, Opus 5.5 | 1,420 | 1.77 M | 264 M | 5.3 M | $115 |
+| 16 worker sessions, Sonnet 5.5 | 965 | 1.59 M | 175 M | 4.1 M | $44 |
+| **total** | **3,049** | **4.3 M** | **610 M** | **11.6 M** | **$229** |
+
+The coordinator's $70 breaks down as follows:
+
+| Part | Share |
+|---|---|
+| reading its own context from the cache, 664 times | 49 % |
+| output, including thinking | 27 % |
+| writing to the cache | 24 % |
+| fresh input | under 0.1 % |
+
+What a cockpit would have shown that day and no terminal did:
+
+- **Every one of 3,049 requests ran at the highest effort level**, the coordinator's and the workers' alike. A machine-wide setting overrode everything else.
+- **The coordinator's context peaked at 367,000 tokens** and was compacted six times. Half of its cost was re-reading that context.
+- **The 34 worker sessions were 15 agents.** Nineteen were continuations: a fresh worker picking up where an earlier one stopped. One worker took ten sessions.
+- **Every worker's context peaked between 169,000 and 367,000 tokens.** At that size, a worker described as short-lived is a long session.
+- **One pause of 5 minutes 11 seconds cost a rewrite of 256,000 tokens.** The worker's cache had a five-minute lifetime.
+- **The person typed seven prompts.** Before the six follow-ups, the whole tree sat idle for two hours in total, waiting for the next one.
+
+None of this says the day was run badly. It says nobody could see it.
+
+## The levers, in order
+
+The order below follows the model vendor's own guidance. Hive's job is to make each lever measurable.
+
+| # | Lever | Hive's part |
+|---|---|---|
+| 1 | **Keep the cache working** | [cache state](cache.md) everywhere; guards against cold resumes; stable prompt layers and tool sets |
+| 2 | **Keep contexts small** | a lean coordinator; workers that return summaries; rotation before a context is huge; fewer tools offered; short project prompts |
+| 3 | **Lower effort where it does not pay** | [tiers](model-and-effort.md) per role and task kind; effort set in one place |
+| 4 | **Choose the model per task** | the [router](router.md); cheaper tiers for mechanical and bulk work, with a check behind them |
+| 5 | **Do not wake models needlessly** | [loops](loop.md) that poll outside the model; schedules instead of sessions kept open; checks, lookups and routine steps done by code or a script wherever one can decide. See [Template](template.md#the-ladder-code-before-models) |
+
+The first two are free in quality terms. The last three trade something and need measuring.
+
+The [analyser](analyser.md) reads these measurements after every run and turns them into proposals. The [optimizer](optimizer.md) does the same for the largest fixed part of lever 2: what every session carries from its first request.
+
+## What to measure
+
+| Metric | Why |
+|---|---|
+| **cost per completed task** | the only number that settles whether a cheaper tier was cheaper |
+| cache hit ratio, cold starts and what each cost | lever 1 |
+| context size distribution per role | lever 2 |
+| effort and tier mix | levers 3 and 4 |
+| escalation rate per route | whether a cheap rule is too cheap |
+| coordinator share of a run | a coordinator that costs more than its workers is doing their reading |
+| generations per agent | rotations are a cost and a signal |
+| idle time waiting for the person | money is not the only thing wasted |
+| share of template uses that needed a model | lever 5: how much of the routine around a run is done without one |
+| estimate against outcome, per workflow | whether a [plan](planner.md)'s numbers can be trusted before a run starts |
+
+## Prices
+
+Hive ships a price table: one row per model and token class, dated. It can be overridden. Cost is always computed from the table, so the same token counts priced a month apart can be compared. A harness's own cost figure is kept beside it for reference.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| token counts from every harness; a cost estimate from some | one price table and one calculation for all of them |
+| usage tools that total a day or a session | attribution down the tree, and budgets that act |
+| a vendor's limit display per account | limits beside the runs that are using them |
+
+## Open questions
+
+- A "what would this have cost under other rules" replay is the router's shadow mode. How far back should it be able to replay?
+- Budgets in limit share ("this run may use 10 % of the weekly window") as well as in money?
+- Spend outside models. A run can rent GPUs or call paid APIs. Should a connector report that spend into the run's cost?

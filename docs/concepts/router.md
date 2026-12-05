@@ -1,0 +1,131 @@
+# Router
+
+> The policy engine that chooses a **placement** for each session: the harness, tier, account, node and workspace, with the reason they were chosen.
+
+Cluster: seeing and steering · Related: [Model, effort and tier](model-and-effort.md), [Account](account.md), [Cache](cache.md), [Cost](cost.md), [Interceptor](interceptor.md), [Agent](agent.md), [Analyser](analyser.md)
+
+## What it is
+
+Today a session's model and effort come from whatever the machine's settings say, and that is usually the most expensive option for everything. The router replaces that default with a decision that is made **per session**, **before it starts**, **from stated rules**, and is **recorded with its reason**.
+
+The original concept list has a "model/effort router" among the agent roles. In this design the router is not an agent. It is a rules engine in the daemon, for three reasons:
+
+- it has to decide before any agent exists;
+- the same input must give the same decision, so that results can be compared;
+- a model call that decides which model to call costs money on every spawn.
+
+A small model can still help by labelling a free-text prompt as mechanical, standard or hard. That label is one input to the rules. It does not decide.
+
+For a run that Hive launches, the kind and the size of each step come from its [plan](planner.md). The planner names them once, before the run starts. The router decides, at every placement, from rules.
+
+## Inputs and output
+
+```mermaid
+flowchart LR
+    subgraph IN["What the router knows"]
+        A["the request:<br/>role, task kind, size hints,<br/>files it will touch"]
+        B["policy:<br/>project routes, budgets, pins"]
+        C["state:<br/>account limits and headroom,<br/>node load, cache state"]
+        D["capabilities:<br/>what each harness can do"]
+    end
+    IN --> R["Router:<br/>first matching rule,<br/>then constraints"]
+    R --> P["Placement:<br/>harness · tier · account · node · workspace<br/>+ the reason"]
+    P --> E[("event: placement decided")]
+    P --> L["adapter launches or rotates the session"]
+```
+
+## Rules
+
+Rules are ordered. The first match gives the tier. Constraints then pick the account and the node.
+
+```toml
+# .hive/routes.toml   (syntax not final)
+
+# A pin: the requirement, stated once, in a place that enforces it.
+[[route]]
+match = { paths = ["agents/**/net/**", "crates/media/**"] }
+tier  = "max"
+why   = "networking and media: field bugs cost a release cycle"
+
+[[route]]
+match = { role = "coordinator" }
+tier  = "deep"
+
+[[route]]
+match = { role = "reviewer" }
+tier  = "deep"
+harness = "other-family"        # not the harness that wrote the change
+
+[[route]]
+match = { role = "researcher" }
+tier  = "standard"
+
+[[route]]
+match = { kind = "mechanical" }  # renames, formatting, file moves, summaries
+tier  = "fast"
+
+[[route]]
+match = { kind = "bulk-read" }
+tier  = "bulk"
+
+[default]
+tier = "standard"
+
+[accounts]
+allow = ["tag:work"]   # which of the person's accounts this project may use
+```
+
+Which of the allowed accounts comes first is the person's own [order](account.md#the-order). It is kept under `~/.hive/`, because a repository file should not name anyone's accounts.
+
+The first rule deserves a note. A sentence such as "work on this subsystem always runs on the top tier" usually lives in a project's instruction file. There it states the requirement and enforces nothing. As a route it is enforced, and it shows up in the reason on every placement it caused.
+
+## Constraints the rules cannot override
+
+| Constraint | Effect |
+|---|---|
+| **cache affinity** | a warm session is not moved to another model or account unless the gain outweighs the rewrite. The tier binds at start and at [rotation](rotation.md) |
+| **account order** | the first account in the person's [order](account.md#the-order) that has headroom and a profile on the node. A move between two subscription accounts of one provider is [asked first](account.md#between-subscriptions), unless the person set otherwise. If the order is used up, the run waits for a reset or raises a [needs-you item](needs-you.md) |
+| **capabilities** | a role that needs a capability (a blocking hook, a permission callback) is placed only on a harness that has it |
+| **node** | the workspace, the harness, the profile and any [route](node-and-landscape.md) the work needs must exist on the node |
+| **budget** | a placement that would exceed the run's [budget](cost.md) is refused or downgraded, according to policy |
+
+## Escalation
+
+Cheaper first is safe only with a check behind it. A rule can name a ladder:
+
+1. run at the routed tier;
+2. verify: tests, a script, a reviewer;
+3. on failure, retry once at the next tier up, with the failure attached;
+4. on a second failure, raise a needs-you item.
+
+What is judged is the cost per **completed** task. A cheap attempt that fails and is redone at full price costs more than starting at full price. Hive measures the escalation rate per rule so that rules can be corrected. The [analyser](analyser.md) turns that rate into proposals for the routes file.
+
+## Three levels of control
+
+| Level | What Hive does | Needs |
+|---|---|---|
+| **shadow** | computes what it would have chosen for every session it sees, and reports the difference in cost | observing only. This is the first phase |
+| **advise** | shows the placement to the person or the coordinator, who applies it | nothing more |
+| **enforce** | sets the model and effort at launch, generates each worker's definition with its tier, and rewrites a native spawn through an [interceptor](interceptor.md) | an adapter with launch or blocking hooks |
+
+Shadow mode comes first on purpose. It shows whether the rules are right before they change anything.
+
+## Where enforcement actually happens
+
+- **A session Hive launches**: flags and environment at start. Hive sets effort in one place and removes any machine-wide setting that would override it.
+- **An in-session worker**: the worker's definition file is generated from the [role](agent.md) with the routed tier. Where the coordinator names a model itself, a hook rewrites the spawn.
+- **A session the person started by hand**: nothing is changed. The router reports.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| per-session and per-worker model and effort settings in each harness | one policy that sets them, with reasons |
+| a harness's plan-on-a-big-model mode, advisor pairings, vendor guidance | rules that apply them where they fit, and the measurement to check |
+| routing proxies that choose a model per request | routing per session by placement, which keeps the cache |
+| provider-side fallback | drift detection when the answering model differs from the routed one |
+
+## Open questions
+
+- How does the router learn a task's kind and size for a prompt a person typed? Hints in the prompt, the role, the files named, an optional cheap classifier. The proposal: start with role and paths only.
+- Should the router ever lower the tier of a running agent? The proposal: only at rotation, and never without a rule.

@@ -1,0 +1,104 @@
+# Needs you
+
+> A **needs-you item** is a point where an agent cannot go on without the person. The **inbox** is the list of open items across all runs, ordered by what waiting costs.
+
+Cluster: seeing and steering · Related: [Cockpit](cockpit.md), [Cache](cache.md), [Interceptor](interceptor.md), [Agent](agent.md), [Workflow](workflow.md), [Planner](planner.md), [Sanitizer](sanitizer.md)
+
+## What it is
+
+With one session, the person sees the question in front of them. With five runs and twenty agents, questions pile up in terminals nobody is looking at. In the measured day described under [Cost](cost.md), the person typed seven prompts, and a whole tree of agents sat idle for two hours in total waiting for them. On another day, a single open dialog held up everything behind it for forty-four minutes.
+
+A needs-you item gives every such moment the same form and puts it in one list.
+
+| Kind | Raised when |
+|---|---|
+| **permission** | a tool call needs a yes |
+| **question** | an agent asks something only the person can answer |
+| **plan** | the [planner](planner.md) has questions before a run can start, or a plan waits for approval. One item for the whole interview |
+| **gate** | a [workflow](workflow.md) reaches a step that needs a decision |
+| **done, awaiting you** | an agent finished its turn and nobody else is working |
+| **limit** | an [account](account.md) is used up and the next step is the person's: a move to [another subscription account](account.md#between-subscriptions) of the same provider, or an order with nothing left and no rule for it |
+| **budget** | a [budget](cost.md) is reached |
+| **failure** | a session crashed, a loop made no progress, a check failed twice |
+| **review** | a [checklist](task-and-checklist.md) item that only the person may tick |
+| **secret** | the [sanitizer](sanitizer.md) held a prompt it could not rewrite, or a secret reached a model through a door it could not close. The item names the handle to rotate, never the value |
+
+Most kinds stop an agent. Two do not. A plan stops a run from starting, and nothing is spent while it waits. An exposed secret stops nothing, and is in the inbox because every hour it stays valid has a cost.
+
+Each item carries where it came from (run, agent and path in the tree), the question, the options with a recommended one where there is one, what the agent will do on each answer, and the context needed to decide without opening a terminal.
+
+## Ordered by what waiting costs
+
+The inbox is not sorted by time of arrival. It is sorted by the cost of leaving the item open:
+
+| Factor | Why it raises priority |
+|---|---|
+| agents blocked behind it | one answer may unblock ten workers |
+| cache expiry | answering nine minutes late may cost a full rewrite of a large context. See [Cache](cache.md) |
+| a deadline | a publish time, a maintenance window |
+| a limit window about to reset | work that can use the old window should not wait into the new one |
+
+A line in the inbox therefore reads like this: *"Reviewer asks whether to keep the retry. 3 agents blocked. Cache cold in 9 min. Late answer costs about $4."*
+
+## The path of an item
+
+```mermaid
+sequenceDiagram
+    participant W as Worker, any depth
+    participant H as Hive daemon
+    participant P as Person
+    participant C as Coordinator
+    W->>H: ask_person or permission request
+    H->>H: record, rank, check standing rules
+    alt a standing rule answers it
+        H-->>W: answer, logged as decided by rule
+    else needs the person
+        H->>P: inbox item in the cockpit, terminal, phone
+        P->>H: answer
+        H-->>W: answer, to the worker that asked
+        H-->>C: note that worker 3 was unblocked
+    end
+```
+
+Two details matter:
+
+- **The question goes straight up and the answer straight back.** It does not travel through the coordinator's conversation. A relay through the coordinator costs tokens, and an open dialog there blocks everything else the coordinator was doing. The coordinator gets a one-line note.
+- **A message from another agent is never a person's consent.** Approval for a side effect is valid only when it comes from the person, through Hive, to the agent that asked.
+
+## Standing rules
+
+Not everything needs a fresh decision. A person can state rules:
+
+- "Read-only commands in this project: always yes."
+- "Decisions with a recommendation: take the recommendation after 30 minutes, and keep the item open so I can overturn it."
+- "Anything that publishes, merges or deletes: always ask."
+
+An item answered by rule is still recorded, with the rule that answered it. The second example is how long programmes actually run: decisions are taken at the recommendation, and each stays open to being overturned.
+
+## Where items come from, and how answers go back
+
+| Harness surface | In | Out |
+|---|---|---|
+| permission hook, or a permission tool on a launched session | permission | the decision, returned to the harness |
+| idle and waiting signals | done, awaiting you | a prompt sent into the session |
+| the [toolbelt](tool.md)'s `ask_person` | question | the tool's return value |
+| workflow engine | gate | the step's result |
+| the [planner](planner.md) | plan | the answers, one by one, and then the approval that starts the run |
+| the [sanitizer](sanitizer.md) | secret | the prompt sent again with a handle in place of the value, or the handle marked as rotated |
+| a harness with no way to answer from outside | any | "attach to this terminal", with the exact command |
+
+Items are answered from the terminal (`hive inbox`), the terminal UI, the browser, and later from a phone through a push or chat connector.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| a permission prompt in each terminal | one list across terminals, harnesses and nodes |
+| a harness's own list of sessions that wait | priority by cost of delay, and answers from one place |
+| a relay convention that carries a worker's question through the coordinator | a direct path |
+| notifications that say "something needs you" | the question itself, with options, answerable where it is shown |
+
+## Open questions
+
+- How much context should an item carry so it can be decided on a phone? The proposal: the agent writes its question to stand alone. That is already the rule for a brief.
+- Which kinds may ever be answered by rule? The proposal: never anything that publishes, deletes, spends beyond a budget or touches production.

@@ -1,0 +1,103 @@
+# Harness and adapter
+
+> A **harness** is an agent program that owns the agent loop and that Hive drives from outside. An **adapter** is Hive's translator for one harness.
+
+Cluster: what runs the work · Related: [Session](session.md), [Event](event.md), [Interceptor](interceptor.md), [Model, effort and tier](model-and-effort.md), [Account](account.md)
+
+## What it is
+
+Claude Code, Codex, pi, oh-my-pi and OpenCode are harnesses. Each one runs the loop: send the conversation to a model, run the tools it asks for, repeat. Each brings its own tools, permissions, compaction, sessions and sub-agents.
+
+Hive does not contain a loop and never will. Everything Hive knows about a harness is in that harness's **adapter**. An adapter does four things:
+
+| Job | Meaning |
+|---|---|
+| **Observe** | turn what the harness emits into Hive [events](event.md), for sessions Hive started and for sessions the person started by hand |
+| **Launch** | start a session from a placement and a brief, rendering Hive's definitions into the harness's own flags and files |
+| **Steer** | send a follow-up prompt, interrupt, answer a permission or a question, stop |
+| **Carry over** | resume a session, or start a fresh one from a handoff or a pack |
+
+Observe comes first. It is the one job that works without changing how the person works, and it is enough to draw the cockpit.
+
+## Three ways to reach a harness
+
+No two harnesses speak the same wire protocol. An adapter is therefore built on one of three levels, and may use more than one.
+
+```mermaid
+flowchart TB
+    subgraph A["Adapter contract"]
+        direction LR
+        O["observe"] --- L["launch"] --- S["steer"] --- C["carry over"]
+    end
+    A --> T1["Level 1: exec<br/>spawn one process per prompt,<br/>read line-delimited JSON"]
+    A --> T2["Level 2: native control<br/>the harness's own live protocol"]
+    A --> T3["Level 3: ACP<br/>Agent Client Protocol over stdio"]
+    T1 --> H1["every harness below"]
+    T2 --> H2["Claude Code stream-json and hooks<br/>Codex app-server<br/>pi and oh-my-pi RPC mode<br/>OpenCode HTTP server"]
+    T3 --> H3["native: OpenCode, oh-my-pi, Gemini CLI, Goose, Copilot CLI<br/>through an adapter: Claude Code, Codex, pi"]
+```
+
+- **Exec** is the lowest common denominator: a process in a workspace, an environment variable that selects the account's home, one prompt in, JSON lines out, kill to cancel, a session id to resume. Every harness listed supports it.
+- **Native control** is needed for a live session: follow-up prompts, steering in the middle of a turn, permission answers. Each harness has its own.
+- **ACP** is the only cross-harness protocol for live sessions. One generic ACP adapter covers every agent that speaks it. It carries less than the native protocols. Mid-turn steering and cost reporting are missing from its stable version.
+
+## Capabilities
+
+An adapter declares what its harness can do. The router and the cockpit read the declaration instead of assuming. The table is from each project's documentation in December 2026. Nothing in it has been run against a live harness yet, so each cell is to be confirmed when its adapter is built.
+
+| Capability | Claude Code | Codex | pi | oh-my-pi | OpenCode |
+|---|---|---|---|---|---|
+| structured event stream | yes | yes | yes | yes | yes |
+| live follow-up prompts | yes | app-server | RPC | RPC | server |
+| steer in the middle of a turn | to confirm | app-server | RPC | RPC | server |
+| answer a permission from outside | yes | app-server | by extension | yes | yes |
+| hooks that can block or rewrite | yes | yes | extensions | extensions | plugins |
+| a hook can change the result of the harness's own tools | MCP tools only, to confirm | to confirm | to confirm | to confirm | to confirm |
+| sub-agents with their own model | yes | yes | no sub-agents | yes | yes |
+| tells which sub-agent did what | yes | to confirm | n/a | to confirm | to confirm |
+| reports money, not only tokens | estimate | tokens only | yes | yes | yes |
+| reports subscription limits | yes | yes | to confirm | to confirm | to confirm |
+| account home selectable per process | yes | yes | yes | yes | to confirm |
+| reads `AGENTS.md` | to confirm | yes | yes | yes | yes |
+| reads Agent Skills | yes | yes | yes | yes | yes |
+| MCP client | yes | yes | yes | yes | yes |
+
+A missing capability degrades one feature, not the adapter. A harness that reports only tokens still gets a cost, from Hive's price table. A harness with no outside permission answers shows its needs-you items as "attach to the terminal". A harness whose hooks cannot change a tool's result still has the [sanitizer](sanitizer.md) refuse the calls that would read a secret, and has what slips through reported.
+
+## The order of adapters
+
+1. **Claude Code**, natively. It is where the work runs today.
+2. **The generic ACP adapter.** One adapter reaches every agent that speaks the protocol. oh-my-pi documents an ACP server of its own, so it is the first agent this adapter is tested against.
+3. **oh-my-pi**, natively, through its RPC mode. This adds what the stable ACP version does not carry: steering in the middle of a turn, and cost.
+4. Codex, pi and OpenCode follow as they are needed.
+
+oh-my-pi and pi can call several providers. Which [accounts](account.md) they may use is a matter of each provider's terms. Hive places a session only on a profile that exists for that harness.
+
+## What the Claude Code adapter stands on
+
+Claude Code is the first adapter, and it shows the rule Hive follows everywhere: documented surfaces first.
+
+| Surface | Used for | Documented and stable? |
+|---|---|---|
+| headless run with a JSON event stream in and out | sessions Hive launches | yes |
+| hooks, including an HTTP handler type | sessions the person starts by hand: start, stop, tool calls, sub-agent start and stop, permission requests, idle and waiting signals, compaction, model switches | yes |
+| status line input | live cost, context size, limits and cache state per session, at no token cost | yes |
+| OpenTelemetry metrics and events | tokens and cost with session and agent ids, to any backend | yes |
+| the list of background sessions as JSON | which sessions wait, and for what | yes |
+| transcript files | history from before Hive, and details the other surfaces lack | no: internal format, behind a versioned importer |
+
+There is no official SDK for Rust. The adapter spawns the CLI and speaks its documented stream.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| the loop, tools, permissions, compaction, sub-agents, sessions | nothing |
+| each harness's own way to pick a model, an account home, a system prompt, MCP servers | one definition rendered into each harness's form at launch |
+| ACP and its Rust crate | a generic adapter for every ACP agent |
+| hooks and telemetry | one receiver, one event shape |
+
+## Open questions
+
+- Hosted harnesses (a vendor's cloud sessions or managed agents) fit the same contract with a remote node. Are they in scope for the first year?
+- Harness versions move fast. Adapters pin the versions they were tested against and refuse, with a clear message, to enforce anything on a version they do not know. Observing still works.

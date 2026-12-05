@@ -1,0 +1,70 @@
+# Session
+
+> One conversation of one agent in one harness: one context window and one transcript.
+
+Cluster: who does the work · Related: [Agent](agent.md), [Rotation](rotation.md), [Cache](cache.md), [Event](event.md), [Observability](observability.md)
+
+## What it is
+
+A session is the harness's own unit. It has an id the harness gave it, a transcript the harness writes, a context window that fills up, and a prompt cache. Hive adds four facts the harness does not track: which [agent](agent.md) the session belongs to, which **generation** of that agent it is, which [run](run.md) it serves, and the [placement](router.md) it was started with.
+
+Inside a session:
+
+- A **turn** is one prompt and everything the agent does until it stops. The prompt comes from the person, from another agent, from a schedule or from the system (a finished background worker, for example). Hive records which.
+- A **step** is one thing inside a turn: a model request, a tool call, a permission decision, a message, a compaction.
+
+## States
+
+```mermaid
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Running: first prompt in
+    Running --> Idle: turn ended
+    Idle --> Running: next prompt
+    Running --> Waiting: permission or question
+    Waiting --> Running: answered
+    Running --> Compacting: context limit near
+    Compacting --> Running
+    Idle --> Ended: rotated, stopped or closed
+    Running --> Ended: crashed or killed
+    Ended --> [*]
+```
+
+`Idle` has two meanings that the cockpit separates. An agent can be idle because it waits for its own workers, or because it has finished and waits for the person. Only the second is a [needs-you item](needs-you.md).
+
+## What is recorded for a session
+
+| Fact | Why it matters |
+|---|---|
+| placement: harness, model, effort, account, node, workspace | the card on the execution graph; cost attribution |
+| tokens per request by class: input, output, cache read, cache write | [cost](cost.md) and [cache state](cache.md) |
+| context size over time, and each compaction | the main driver of cost in long sessions |
+| tools and skills used | what the agent actually did, and what filled its context |
+| time: wall clock, split into model, tools and waiting | where the hours went |
+| requested model against the model that answered | drift |
+| permission mode and each permission decision | audit |
+
+## The transcript
+
+The transcript belongs to the harness. For Claude Code it is a JSONL file per session, with one more file per in-session worker. Its format is internal and changes between versions.
+
+Hive therefore treats it in a specific way:
+
+- Hive keeps a pointer to the transcript and, if the person wants, a copy as a blob.
+- Hive never treats the transcript as its only source. Documented surfaces (the event stream of a session Hive started, hooks, telemetry) come first. See [Harness](harness.md).
+- A versioned importer reads transcripts for what the other surfaces do not carry, and for sessions that ran before Hive was installed. The importer is pinned to harness versions and tested against recorded fixtures.
+
+What one real transcript already holds, per request: the model and effort, the cache lifetime that was requested, every token class, thinking time, the account fingerprint, and the earlier sessions this one was derived from. The data for the cockpit exists today. What is missing is one place that reads it.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| session ids, transcripts, resume and fork | agent, generation, run and placement on top of the session |
+| auto-compaction | the record of each compaction and what it cost; the choice to [rotate](rotation.md) instead |
+| session titles | titles that follow the agent across rotations |
+
+## Open questions
+
+- Copy transcripts into Hive's blob store by default, or only point at them? Copies survive the harness's retention sweep. They also double the disk use and hold whatever a tool printed.
+- How long is a session kept after it ended? The proposal is to keep events for good and prune transcript copies after a set time.

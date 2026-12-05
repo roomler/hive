@@ -1,0 +1,2 @@
+# One line ending on every system. The generated pages are compared byte for byte by `node plan/render.mjs --check`.
+* text=auto eol=lf

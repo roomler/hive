@@ -1,0 +1,92 @@
+# Interceptor
+
+> A point on an agent's path where Hive can observe, allow, deny or rewrite what passes.
+
+Cluster: seeing and steering · Related: [Harness](harness.md), [Event](event.md), [Router](router.md), [Needs you](needs-you.md), [Cache](cache.md), [Vault](vault.md), [Sanitizer](sanitizer.md), [Template](template.md)
+
+## What it is
+
+Observing is passive. Steering needs a place to stand. There are three such places, and they differ in what they see, what they can change and what they risk.
+
+```mermaid
+flowchart LR
+    P["person or agent"] --> H
+    subgraph H["harness process"]
+        direction TB
+        K["hook interceptor<br/>before and after each lifecycle point"]
+    end
+    H -- "tool calls" --> G["tool gateway<br/>in front of MCP servers"]
+    G --> M["MCP servers"]
+    H -- "model requests" --> X["model gateway<br/>optional"]
+    X --> V["model provider"]
+    K -. "report and ask" .-> D["daemon"]
+    G -. "report and ask" .-> D
+    X -. "report" .-> D
+```
+
+| | Hook interceptor | Tool gateway | Model gateway |
+|---|---|---|---|
+| Sits | inside the harness's lifecycle: prompt submitted, before and after a tool call, sub-agent start and stop, permission request, compaction, stop | between the harness and MCP servers | between the harness and the model provider |
+| Sees | what the harness chooses to tell a hook | every call to the servers behind it | every request and response, in full |
+| Can | block a tool call, rewrite its input, answer a permission, add context, hold a prompt | allow or deny, inject a credential, redact a result | meter, reroute, fail over |
+| Risk | low: documented, and supported by most harnesses | low | high: it carries every prompt, and with subscription logins it comes close to what vendors' terms restrict |
+| Default | **on** | on for [connectors](mcp-and-connector.md) that need a secret or an audit | **off** |
+
+The model gateway is off by default for three reasons. Harnesses already report tokens and cost. A proxy in the request path is one more thing that can break every session at once. And routing by placement, which means picking the model when a session starts, achieves what most routing proxies exist for. Where a gateway is wanted, for API accounts, an existing one can fill the slot.
+
+## What interceptors are for
+
+| Use | Where | Does |
+|---|---|---|
+| capture needs-you | hook | a permission request or an idle signal becomes an item in the [inbox](needs-you.md), and the answer goes back the same way |
+| enforce placement | hook | a spawn of a sub-agent is rewritten to the tier the [router](router.md) chose for that role |
+| enforce limits | hook | a spawn beyond the swarm's bounds or the budget is refused, with a reason the coordinator can read |
+| cache guard | hook | a prompt that nobody typed, about to hit a large cold context, is held. Hive rotates the session and replays the prompt. See [Cache](cache.md) |
+| guard exits | hook | closing or clearing a session waits until a handoff exists. See [Rotation](rotation.md) |
+| inject secrets | tool gateway | see [Vault](vault.md) |
+| keep secrets out | hook and tool gateway | the [sanitizer](sanitizer.md): a prompt with a secret in it is held, a call that would read one is refused, a result is rewritten, and nothing is stored unchecked |
+| deny dangerous actions | hook | a rule on tool class and pattern, per [role](agent.md) |
+| check before accepting | hook | when an agent says it is done, a [template](template.md) such as the verifier runs the checklist's scripts first |
+
+## One interceptor, ordered rules
+
+The existing tooling teaches a lesson here. Several independent hook plugins each act on the same events: one holds prompts on a cold cache, one makes exits wait for a handoff, one starts idle handoffs, one kills orphaned processes. They are chained in an order nobody controls, each fails open on its own, and some cannot see what the others just did.
+
+Hive registers **one** hook handler per harness. That handler asks the daemon, and the daemon evaluates **one ordered list of rules**. A rule states its trigger, its action, and what happens when the daemon cannot be reached.
+
+- **Reporting rules fail open.** If the daemon is down, work continues and the events are recovered later from the transcript.
+- **Enforcing rules say what they do.** A budget stop might fail closed. A cache guard fails open.
+- **The sanitizer's rules come first.** What a later rule reads, records or sends on has already been checked.
+
+## What may stand on a point
+
+A rule's action can be built in, or it can run a [template](template.md): code, a script or an agent. Which of the three a point allows depends on how long the point can wait.
+
+| Point | Can wait | May run |
+|---|---|---|
+| a prompt is submitted · a tool is about to be called · a tool result comes back | milliseconds. Every request of every session passes here | code only |
+| a worker is about to start · a session is about to be rotated or closed | seconds | code, a script |
+| an agent says it is done · a run is about to start · a run has ended | minutes. Nothing runs, or nothing depends on the answer yet | code, a script, an agent |
+
+An agent is never put on the first row. Every session would wait for it and pay for it, on every request. This is the rule "code before models" from the [architecture](../architecture.md#2-principles), applied to the place where breaking it costs the most.
+
+## Thin on the harness side
+
+A hook handler holds no state and makes no decisions. It forwards what it was given and returns the answer. Everything that needs memory (cache clocks, limits, budgets, which handoff is current) lives in the daemon, once.
+
+The handler asks the node agent on its own machine. A rule that needs only what that machine knows is answered there, and the [sanitizer](sanitizer.md) is such a rule: it must work when the home daemon cannot be reached, and its matching must stay on the node where the values are. Everything else is passed on to the home daemon.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| hook systems in the harnesses, some with an HTTP handler type | one handler and one rule list in place of a chain of plugins |
+| hook scripts a project already has | a place in that list, as a [template](template.md) with a time limit and a record of every run |
+| MCP | the gateway as an optional layer |
+| routing proxies and gateways for API traffic | a slot for one of them. No new proxy |
+
+## Open questions
+
+- Latency. A hook that asks the daemon before every tool call adds a round trip. Rules that only report should be sent without waiting for an answer.
+- A harness without blocking hooks can be observed and cannot be steered. Is that acceptable for a second-tier adapter? The proposal is yes, with the missing capability shown in the cockpit.
+- Few harnesses let a hook change the result of their own tools. Where one does not, the sanitizer can refuse the call beforehand and can only report afterwards. Should Hive prefer, for work near secrets, a harness that has this capability? The proposal: the router may take it as a requirement of a role.

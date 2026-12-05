@@ -1,0 +1,96 @@
+# Rotation, handoff and pack
+
+> **Rotation** is ending an agent's session and continuing in a fresh one that starts from a handoff or a pack. The agent keeps its identity, brief, tasks and workspace.
+
+Cluster: who does the work · Related: [Agent](agent.md), [Session](session.md), [Cache](cache.md), [Account](account.md), [Router](router.md)
+
+*Not on the original concept list. It is here because half of the existing tooling exists to do this one thing by hand.*
+
+## What it is
+
+A session is finite and an agent's work is not. Six things end a session before the work ends:
+
+| Cause | What happened |
+|---|---|
+| context | the window is nearly full, and every further request re-reads all of it |
+| cache | the prompt cache went cold, and the next request would rewrite a large context at the write price |
+| account | the account's limit is reached or close |
+| tier | the next part of the work calls for another model or effort |
+| place | the work has to move to another node or workspace. Moving to another node with the workspace is a [teleport](../later.md#teleport) |
+| loss | a crash, a reboot, a closed terminal |
+
+In every case the answer is the same: carry the essentials into a new session, as a new **generation** of the same agent. The run, the tree, the tasks and the cost roll-up continue unbroken.
+
+There are three ways to carry state over:
+
+| | What it is | Costs | Use when |
+|---|---|---|---|
+| **Resume** | reopen the same session | nothing if the cache is warm; a full rewrite of the context if it is cold or the account changed | the cache is warm and the context is still small |
+| **Handoff** | a document the agent writes itself: goal, status, decisions, dead ends, files, verification, next steps, open questions | one turn, cheap while the cache is warm | the agent is alive and its cache is warm |
+| **Pack** | a digest built mechanically from the transcript, with no model call | nothing | the cache is cold, the limit is reached, or the session is gone |
+
+A handoff is better than a pack because the agent knows what mattered. A pack is always possible.
+
+## The decision
+
+```mermaid
+flowchart TD
+    S["A rotation cause fired"] --> A{"Session still alive?"}
+    A -- no --> P["Build a pack from the transcript"]
+    A -- yes --> W{"Cache warm?"}
+    W -- yes --> H["Ask the agent for a handoff"]
+    W -- no --> B{"Context large?"}
+    B -- "small" --> R["Resume in place<br/>the rewrite is cheap"]
+    B -- "large" --> P
+    H --> N["Start generation n+1<br/>from the handoff"]
+    P --> N2["Start generation n+1<br/>from the pack"]
+    N --> X["Router places the new session:<br/>same or another account, tier, node"]
+    N2 --> X
+```
+
+The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
+
+## When it fires
+
+- **By hand**: `hive rotate <agent>`, optionally with a target account, tier or node.
+- **By policy**: the context passes a share of the window. The session has been idle and its cache is about to expire. An account limit passes a threshold. A reboot is planned.
+- **By interception**: a prompt that nobody typed (a schedule, a message from another agent, a finished worker) is about to hit a cold, large context. Hive holds the prompt, rotates, and replays it in the new session.
+
+Idle handoffs have to be written unattended and while the cache is still warm. That makes rotation a job for the daemon's [scheduler](scheduler.md), not for a timer inside each session.
+
+## One handoff format
+
+A handoff has front matter that Hive reads and a body the next generation reads.
+
+```markdown
+---
+agent: media-ep26/finish-1
+run: media-ep26
+generation: 4
+from: { harness: claude-code, tier: standard, account: personal-max, node: laptop }
+cause: context
+---
+# Handoff g4 to g5
+
+## Goal
+## Done
+## In flight
+## Decisions
+## Dead ends
+## Files
+## Verification
+## Next
+## Open questions
+```
+
+The headings are the ones already in use across about eight hundred existing handoffs, so those can be imported without rewriting them.
+
+## What this replaces
+
+One owner for one job. Today the same job is spread across "Pack & Clear", "Handoff & Clear", "Use latest handoff", a guard that makes exits wait for a handoff, an idle timer, account-switch packs and a restore tool for use after a reboot. Each of them works out again what counts as a handoff, whether the cache is warm and which login is active.
+
+## Open questions
+
+- When is the harness's own auto-compaction the better choice? It keeps the session, but it also rewrites the cache. This needs measurement per harness.
+- Where do handoffs live? The proposal is `~/.hive/handoffs/<project>/`, outside the repository, keyed by project and not by folder name, so that worktrees stop fragmenting them.
+- Rotation to another harness (Claude Code to Codex) goes through the same handoff. Does the brief need harness-specific parts?

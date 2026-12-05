@@ -1,0 +1,47 @@
+# Model, effort and tier
+
+> A **model** is one specific language model a harness can call. **Effort** is the reasoning depth requested from it. A **tier** is a named class of capability and price that resolves to a concrete model and effort on each harness.
+
+Cluster: what runs the work · Related: [Router](router.md), [Cost](cost.md), [Cache](cache.md), [Harness](harness.md)
+
+## What it is
+
+Model and effort are the two dials that set what a session costs and how well it reasons. Every harness exposes them, each with its own names and its own precedence rules.
+
+A **tier** puts one harness-independent name on a pair of dial settings. Policies are written against tiers, and each adapter maps a tier to what its harness understands. A rule such as "reviewers run on `deep`" then holds on every harness.
+
+| Tier (proposed names) | Meant for | Resolves to, per harness |
+|---|---|---|
+| `deep` | planning, architecture, hard debugging, review of risky changes | the strongest model at high effort |
+| `standard` | most implementation and scoped research | a mid-priced model at medium effort |
+| `fast` | mechanical edits, formatting, file moves, summaries | a small model at low effort |
+| `bulk` | reading many files or clips, extraction over large inputs | a small model, large context, low effort |
+| `max` | the rare task where correctness matters more than cost | the strongest model at its highest effort |
+
+The five tiers and their names are decided. The mapping is configuration. It changes when a vendor ships a model, and the policies do not.
+
+## What the dials do
+
+- **Effort is the first lever inside one model.** The top levels repay their cost only on hard problems. Vendors now say this in their own guidance: start one or two levels below the maximum and raise only where a gain is measured.
+- **A lower effort on the strongest model can beat a higher effort on a weaker one**, and it keeps one cache. That alternative should be measured before a cascade of several models is built.
+- **A model switch always rewrites the prompt cache.** Caches are scoped to one model. An effort change may or may not, depending on the model.
+- So the tier **binds when a session starts and when it rotates**, not in the middle of a session.
+- **Precedence is a trap.** In at least one harness, an environment-level effort setting overrides the effort written into a worker's own definition. A machine configured for maximum effort then runs every worker at maximum, whatever the worker's definition says. Hive sets effort in exactly one place per session.
+
+## How it fits
+
+- The [router](router.md) picks a tier. The [adapter](harness.md) turns it into flags, environment or a generated agent definition.
+- Each model request is recorded as an [event](event.md) with the model and effort that were requested and the model that answered. A difference between them (a fallback, a silent reroute) is flagged on the session as **drift**.
+- [Cost](cost.md) is computed from a price table: one row per model and token class (input, output, cache read, cache write by lifetime). The table ships with Hive, carries a date, and can be overridden.
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| the harness's model and effort settings, per session and per worker definition | tiers, so one policy covers every harness |
+| token usage reported by the harness per request | a dated price table and cost per request |
+| vendor guidance on effort | the measurement to apply it: cost per completed task, by tier |
+
+## Open questions
+
+- Should a tier also carry a cache lifetime and a context-size limit, or do those belong to the [router](router.md) rule?

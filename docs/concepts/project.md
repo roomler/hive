@@ -1,0 +1,159 @@
+# Project
+
+> A named body of work that Hive manages: its workspaces, its tracker, its prompts, its policies and its knowledge.
+
+Cluster: where the work lives · Related: [Node and landscape](node-and-landscape.md), [Run](run.md), [Prompt](prompt.md), [Router](router.md), [Knowledge base](knowledge-base.md)
+
+## What it is
+
+A project is the unit everything else is filed under. Runs, cost, knowledge and policies all belong to one project. It is deliberately not the same thing as a repository or a folder:
+
+- One project can span several repositories, for example an application, its deploy repository and its docs.
+- One repository can be checked out many times. Each checkout is a **workspace**: `(node, path, branch)`. A git worktree made for one worker is a workspace too.
+- A project can have no repository at all, for example a media production that lives in a folder of assets.
+
+A project has at most one **tracker** (GitHub Issues, Jira, or none). A **ticket** from that tracker can be linked to a run, and a ticket event can trigger one. **Tags** are free labels (`critical`, `lang:rust`) that routing rules, cost reports and cockpit filters match on.
+
+## How it fits
+
+```mermaid
+flowchart LR
+    P["Project"]
+    P --> W1["Workspace<br/>laptop · main checkout"]
+    P --> W2["Workspace<br/>laptop · worktree for worker 3"]
+    P --> W3["Workspace<br/>build box · main checkout"]
+    P --> T["Tracker"] --> K["Ticket"]
+    P --> PP["Project prompt"]
+    P --> PO["Policies<br/>routes · budgets · permissions"]
+    P --> KB["Knowledge base entries"]
+    R["Run"] --> P
+    R -. "linked to" .-> K
+    A["Agent"] --> W2
+```
+
+- The [router](router.md) reads the project's routes and budgets when it places a session.
+- An [agent](agent.md) runs in exactly one workspace. Workers that edit in parallel each get their own worktree, so they cannot collide.
+- A run that is linked to a ticket can publish its progress there, as a single comment that is edited in place.
+
+## The project tree
+
+Projects form a tree. A project has at most one parent. A parent can be a plain grouping with no workspace of its own: a client, a product, "everything personal". Above all roots sits the **installation**: what belongs to the person and to no single project.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    I["INSTALLATION · the person's own<br/>nodes · landscapes · accounts · vault<br/>personal prompt and memory · skill library · price table"]
+    I --> S["studio"]
+    I --> K["clients"]
+    S --> S1["studio/app"]
+    S --> S2["studio/site"]
+    S --> S3["studio/films"]
+    K --> C["clients/acme<br/>SEALED"]
+    C --> C1["clients/acme/shop-backend"]
+    C --> C2["clients/acme/shop-web"]
+    K --> D["clients/borealis<br/>SEALED"]
+```
+
+Two things travel along the tree, in opposite directions.
+
+**Settings go down.** A project starts from what its parent says. There are two kinds of setting, and they behave differently:
+
+| Kind | Examples | A child may |
+|---|---|---|
+| **default** | the swarm to use, a tier per role, the roles and workflows on offer, connectors, skills, most [templates](template.md) | replace it. The nearest definition wins |
+| **limit** | a pin, a budget, the accounts allowed, the landscapes allowed, a permission rule that says "always ask", the [sanitizer](sanitizer.md)'s patterns | only tighten it |
+
+A pin set at the top holds all the way down. A child's budget is spent inside its parent's.
+
+**Numbers go up.** Cost, runs and open needs-you items add up toward the root. `hive cost --project studio` is the sum over everything below `studio`.
+
+The same tree is what a person narrows a view by. Every tab of the cockpit and every command takes one or more projects, and a parent stands for everything below it. See [Cockpit](cockpit.md#narrowing-to-projects).
+
+### Sealed projects
+
+A project can be **sealed**. Then content does not cross its edge, in either direction:
+
+- knowledge and memory inside are not found from outside, and a session inside does not search outside;
+- the [analyser](analyser.md) compares runs only within the seal;
+- the accounts, landscapes and secret handles it may use are listed in its own file. It inherits none from above;
+- nothing inside is promoted upward without the person.
+
+Totals still add up across a seal. Content does not.
+
+Client work is what this is for. What an agent learned in one client's repository must not surface in another client's session. The person's own instruction file and personal memory still apply inside a seal, which is one more reason to keep project facts out of them.
+
+### A child project, or a run?
+
+A project is long-lived and has rules. A run has a goal and ends. An eighteen-phase programme is a run that starts further runs. It is not a project. A new project is warranted when the work has its own budget, its own accounts, its own boundary or its own people.
+
+A run belongs to one project. Work that needs two sibling projects runs in their common parent.
+
+## What is shared across projects
+
+Some things belong to the installation and to no project. A project uses them, within what its own file allows.
+
+| Thing | Defined | A project |
+|---|---|---|
+| [nodes, landscapes and routes](node-and-landscape.md) | once, under `~/.hive/` | names the landscapes it may use |
+| [accounts](account.md) and their order | once, under `~/.hive/` | narrows the list by tag |
+| the [vault](vault.md) and its handles | once per backend | is granted handles by name |
+| [connectors](mcp-and-connector.md) | once per external system | switches on the ones it needs |
+| roles, swarms, workflows, [templates](template.md) and [skills](skill.md) | shipped with Hive, in a personal library, and in each project | uses the nearest definition |
+| the [knowledge base](knowledge-base.md) | one index for the installation | owns its entries, and searches its own tree |
+| the personal [prompt](prompt.md) and memory | once | receives them in every session |
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| git repositories and worktrees; harness flags that create a worktree per session | the workspace registry: which checkouts exist on which node, and which agent holds each |
+| the harness's own project file (`CLAUDE.md`, `AGENTS.md`) | nothing. It stays where it is and remains the project prompt |
+| a harness that finds instruction files by walking up the folders | the same inheritance for projects that are not nested folders, and for settings that are not prompts |
+| the tracker's API, CLI or MCP server | the link between a ticket and a run, a trigger on ticket events, progress published back |
+
+## Sketch
+
+Definitions are files, so they are versioned and reviewable. A project that may not carry Hive files in its repository (client work) keeps the same file under `~/.hive/projects/`. A grouping has no repository, so its file is always there.
+
+```toml
+# .hive/project.toml   (syntax not final)
+name = "shop-backend"
+parent = "clients/acme"
+tags = ["lang:rust"]
+
+[tracker]
+kind = "github"
+repo = "acme/shop-backend"
+trigger_label = "ready-for-agent"
+
+[[workspace]]
+node = "laptop"
+path = "C:/dev/shop-backend"
+
+[defaults]
+swarm = "feature-delivery"
+
+[limits]
+budget_per_run_usd = 40
+```
+
+```toml
+# ~/.hive/projects/clients/acme.toml   (a grouping, and sealed)
+name = "acme"
+parent = "clients"
+sealed = true
+
+[limits]
+accounts = ["tag:acme"]
+landscapes = ["acme"]
+handles = ["vault:acme/*"]
+budget_per_day_usd = 80
+```
+
+## Open questions
+
+- A project with several repositories: one workspace per repository, or a named set that is checked out together?
+- Should worktrees for workers be created by Hive or left to the harness's own worktree flag? The harness flag is less code. Hive's own gives one naming scheme across harnesses.
+- May a project have two parents? The proposal is no. The tree carries inheritance, and tags carry everything that cuts across it.
+- Moving a project to another parent changes what it inherits and what it may search. Should a move need a confirmation that lists both?
+- Should a grouping be able to say "every child of mine is sealed"? It would make the safe case the default for client work.

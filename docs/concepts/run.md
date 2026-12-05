@@ -1,0 +1,154 @@
+# Run
+
+> One execution toward one goal, from its trigger to its outcome. It owns a tree of agents and is the unit the cockpit draws.
+
+Cluster: how work is shaped · Related: [Agent](agent.md), [Swarm](swarm.md), [Workflow](workflow.md), [Planner](planner.md), [Template](template.md), [Task and checklist](task-and-checklist.md), [Cockpit](cockpit.md)
+
+*Not on the original concept list. It is here because "every prompt that is started should create a visual representation" needs a thing to draw.*
+
+## What it is
+
+A run begins when something asks for work and ends when the **goal** is met, given up or stopped. Everything that happens because of that request belongs to the run: the plan, the coordinator, every worker at every depth, every rotation, every tool call, every task and every artifact.
+
+A run has:
+
+- a **goal**, with a definition of done;
+- a **trigger**: a person's prompt, a [schedule](scheduler.md), a [loop](loop.md), a ticket event or another run;
+- a **plan**: what the [planner](planner.md) settled before the first agent started;
+- a **shape**: one agent alone, a [swarm](swarm.md), or a [workflow](workflow.md);
+- one [project](project.md), and optionally one ticket;
+- a root [agent](agent.md) and the tree below it;
+- [tasks](task-and-checklist.md), **artifacts**, a status and totals.
+
+A run outlives its sessions. A coordinator that rotated four times in two days is still one run.
+
+## From the trigger to the first agent
+
+A run that Hive launches starts from a [plan](planner.md). The planner matches the request to a definition, checks what the run will need, and asks the person only where the brief has gaps. For a known workflow with complete inputs that takes under a second and calls no model. The plan stays with the run: what was asked, what was assumed, and what the run was estimated to cost. When the run ends, the [analyser](analyser.md) compares that estimate with the outcome.
+
+## Adopted runs
+
+Most work today starts with a person typing into a harness in a terminal. Hive does not ask them to stop. The first event from a session that Hive has not seen before opens a run for it: trigger "person", shape "one agent". When that session starts workers, the tree grows. When it is rotated with a handoff, the run continues. Nothing about the person's habits changes. They gain the picture.
+
+An adopted run has no planner pass, because it is already running when Hive first sees it. Its plan is whatever the harness reports: a plan-mode result, a task list.
+
+## The execution graph
+
+The graph is the run drawn as a tree of cards. Most cards are agents. The rest are the other things that took time or money in the run: its plan, a script, a gate, the analysis at its end.
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TD
+    R["RUN · add export feature<br/>project shop-backend · ticket #214<br/>3 h 12 m · $18.40 · needs you: 1"]
+    R --> P["PLAN<br/>planner · code only, no model called<br/>matched swarm feature-delivery · preflight green<br/>under 1 s · $0.00"]
+    R --> C["COORDINATOR<br/>claude-code · deep · account A · laptop<br/>g2 · cache warm 38 m · context 41 %<br/>3 h 12 m · 212 requests · $6.10 · tasks 4/6"]
+    P -. "brief" .-> C
+    C --> W1["DEVELOPER 1<br/>own session · worktree w1<br/>claude-code · standard · account A<br/>g1 · done · 47 m · $3.20<br/>skills: tdd · edit 61, execute 40"]
+    C --> W2["DEVELOPER 2<br/>own session · worktree w2<br/>claude-code · standard · account B<br/>g3 · running · 2 h 31 m · $4.75<br/>rotated twice: context, account limit<br/>sanitizer: 1 value replaced by its handle"]
+    C --> W3["RESEARCHER<br/>in-session<br/>claude-code · fast<br/>done · 6 m · $0.35"]
+    C --> W4["REVIEWER<br/>own session<br/>codex · deep · account C<br/>1 h 04 m · WAITING FOR YOU 12 m · $4.00<br/>cache cold in 9 m"]
+    W4 -. "question" .-> I["INBOX"]
+```
+
+What an agent's card shows:
+
+| Line | Content |
+|---|---|
+| identity | role, name, hosting (in-session or own session), workspace |
+| placement | harness, tier (model and effort), account, node, and why |
+| session | generation, cache state and time left, context share, compactions |
+| work | status, tasks and checklist progress |
+| uses | skills loaded, tools by class with their counts, MCP servers, connectors, scripts, and the [templates](template.md) that acted on it |
+| totals | duration, split into model, tools and waiting. Requests, tokens by class, cost |
+
+Edges are "started by", "sent a message to" and, in a workflow, "depends on". A rotation shows as the generation on the card, and the card opens into the timeline of its sessions. Cost and status roll up from each card to its parent and to the run.
+
+The same graph has three renderings: an interactive graph in the browser, a tree in the terminal, and Mermaid text that a run can publish to its ticket.
+
+### Cards that are not agents
+
+| Card | Stands for | Shows |
+|---|---|---|
+| **plan** | the [planner](planner.md)'s pass before the first agent | which rungs ran, what was asked and assumed, the estimate, who approved, duration, cost |
+| **script** | a workflow step that runs a command | the command, the node, the exit status, the duration, the last lines of output |
+| **gate** | a workflow step that waits for a decision or a check | what was asked, who decided, how long it waited |
+| **wait** | a workflow step that waits for an event or a time | what it waited for, and how long |
+| **analysis** | the [analyser](analyser.md)'s pass when the run ends or fails | its findings and proposals, which rungs ran, duration, cost |
+
+These cards have no placement and no session unless an agent was called for them. A plan made by code alone says so, and costs nothing. Findings are also attached to the cards they concern.
+
+A template that stands on an [interceptor](interceptor.md) point has no card. The [sanitizer](sanitizer.md) shows as a count on the cards of the agents it acted on.
+
+### Inside a card
+
+A card opens into two things: the timeline of its sessions, and what the agent was **given** and what it **used**. Each entry can be previewed, without leaving the graph.
+
+| Kind | The card lists | The preview shows |
+|---|---|---|
+| **tools** | each tool, grouped by [class](tool.md), with its calls, its failures and the time they took | the definition as the model saw it, its size in the [opening block](prompt.md), and the last calls with their durations |
+| **MCP servers** | each server attached to the session, with how many of its tools were called | where it runs, its tools, and what its definitions cost in every request |
+| **connectors** | each [connector](mcp-and-connector.md) the agent reached a system through | the system, the node the tool ran on, the route, the handle by name, the calls |
+| **skills** | the skills offered, and those that were loaded | the description, the size when loaded, when it was loaded |
+| **scripts** | hook scripts, checklist scripts and script steps that ran for this card | the command, the exit status, the duration, the last lines of output |
+| **code** | the templates and interceptor rules that acted on it: sanitizer, cache guard, verifier | the rule that matched, what it did, and which rung answered |
+| **prompts** | the layers of the opening block, with sizes and versions | the text of each layer |
+
+"Given" and "used" are kept apart on purpose. A server whose thirty tool definitions travel with every request and whose tools were never called is a cost with no return, and the [optimizer](optimizer.md) reads exactly this list.
+
+Everything a preview shows has passed the [sanitizer](sanitizer.md). Output a tool printed is kept on the node where it ran, up to a size limit.
+
+### Durations
+
+Every card has a duration, and every surface shows it: the graph, the cockpit's rows and the tree in the terminal.
+
+| Card | Its duration is |
+|---|---|
+| run | from the trigger to the outcome, or to now |
+| agent | from the start of its first session to its end, or to now, split into model, tools and waiting |
+| plan, analysis | the time the pass took, including the time it waited for the person |
+| script | the wall time of the process |
+| gate, wait | the time it waited |
+| a tool call, a script run | each one is timed, and a card sums them by tool |
+
+An agent's time has three parts. Model is the time its requests took. Tools is the time inside its tool calls, with the scripts those calls set off. Waiting is the rest: the agent stood still for a worker, for the person or for a limit. A call that waits for a worker or for the person counts as waiting.
+
+Cost adds up along the tree. Time does not. Four workers that ran side by side for an hour each took one hour of the run and four hours of agent time. A parent's duration is its own. The run shows both numbers: the time it took, and its agent time, which is the sum of its agents' durations.
+
+## Sketch
+
+```text
+$ hive tree export-214
+export-214 · shop-backend · #214 · 3h12m · 7h40m of agent time · $18.40 · needs you: 1
+  plan            code only · matched swarm feature-delivery      <1s            $0.00
+  coordinator     claude-code  deep      A  laptop  g2          3h12m  212 req   $6.10
+  |- developer-1  claude-code  standard  A  w1      g1            47m   96 req   $3.20
+  |- developer-2  claude-code  standard  B  w2      g3          2h31m  141 req   $4.75
+  |- researcher   in-session   fast      A                         6m   11 req   $0.35
+  `- reviewer     codex        deep      C  laptop  g1          1h04m   58 req   $4.00
+                  WAITING FOR YOU 12m · cache cold in 9m
+
+$ hive tree export-214 --uses developer-2
+developer-2 · g3 · 2h31m: model 1h12m · tools 22m · waiting 57m
+  tools       read 122 · edit 48 · execute 37 (3 failed, 14m in all) · search 31
+  mcp         hive toolbelt: 9 of 14 tools called · tracker: 2 of 31 called
+  connectors  reports-db, run on corp-laptop over the VPN route · 6 queries · 4.1s
+  skills      tdd, loaded 19:24 · offered and not loaded: 11
+  scripts     pre-commit hook: 4 runs, 38s · checklist "tests pass": 2 runs, 3m10s
+  code        sanitizer: 1 value replaced by its handle · verifier: not yet run
+```
+
+## Reused, and what Hive adds
+
+| Already exists | Hive adds |
+|---|---|
+| session names and titles | an identity that survives rotation and spans processes |
+| per-session cost in each harness | totals over the whole tree, across harnesses and accounts |
+| a harness's own view of its background agents | one tree for everything, including workers on other nodes |
+| a harness's own list of the tools and servers of a session | the same list on every card, with what was called, how long it took and what it cost to carry |
+
+## Open questions
+
+- When does an adopted run end? A person rarely says "done". The proposal: it closes when its root agent has been ended for a set time, and reopens if that agent comes back.
+- Should a follow-up prompt on a finished run reopen it or start a linked run? The proposal is to reopen within a day and link after that.
+- How much of a tool call is kept for the preview? Arguments and results can be large. The proposal: the last calls of each tool, after the sanitizer, up to a size limit, on the node.
+- A harness that does not report which worker made a tool call cannot fill the "uses" of an in-session worker. The card then shows the session's list and says so. See the capabilities in [Harness](harness.md).

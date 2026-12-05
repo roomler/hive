@@ -1,0 +1,420 @@
+# Architecture
+
+Hive is a control plane for coding agents. It sits above existing agent harnesses (Claude Code first, then others through adapters). It decides where each agent runs, on which account and at which model tier. It records everything agents do as one stream of events, and it shows the person a live picture with the few places where they are needed.
+
+This page describes the whole. Each concept has its own page under [`concepts/`](concepts/README.md), and each term has one meaning, fixed in the [glossary](../GLOSSARY.md). Nothing here is built yet. This is the design to agree on before building.
+
+- [1. Two lessons](#1-two-lessons)
+- [2. Principles](#2-principles)
+- [3. The system](#3-the-system)
+- [4. The spine](#4-the-spine)
+- [5. How a session reaches Hive](#5-how-a-session-reaches-hive)
+- [6. Nodes](#6-nodes)
+- [7. Surfaces](#7-surfaces)
+- [8. Code layout](#8-code-layout)
+- [9. Reuse](#9-reuse)
+- [10. What this replaces](#10-what-this-replaces)
+- [11. What Hive will not build](#11-what-hive-will-not-build)
+- [12. Phases](#12-phases)
+- [13. Decisions](#13-decisions)
+- [14. Later](#14-later)
+
+## 1. Two lessons
+
+Two earlier attempts shaped this design. Each failed in its own way.
+
+**The patch-work.** A set of tools grew one at a time around a single economic fact: a long session's prompt cache is expensive to lose. One tool shows the cache countdown and holds prompts that would hit a cold cache. One makes exits wait for a handoff. One builds handoff substitutes when the account changes. One restores sessions after a reboot. One coordinates a hub with its workers. They work, and they share four weaknesses:
+
+- The same fact is worked out in several places. What counts as a handoff is defined four times, cache warmth is computed three ways, the active login is read by three tools, and effort is set in five places.
+- They stand on private interfaces of one harness, pinned to specific builds.
+- They run on one operating system, with one machine's paths inside them.
+- One project's policy is written into the coordinator's skill.
+
+**The bloat.** The first Hive was built inside another product's daemon and server. Before it could show what one session cost, it had taken on a replicated transcript store with leases and promotion, a peer-to-peer viewer, a policy language for secrets, a knowledge graph and operating-system account mapping. Its description reached 438 KB. It was parked and removed.
+
+The design below answers both. It has one place for each fact, it has no ties to any other product, and the order of work makes every phase useful before the next one starts.
+
+## 2. Principles
+
+| # | Principle | Because |
+|---|---|---|
+| 1 | **A control plane, not a harness.** Hive never runs an agent loop | the harnesses are good at it and improve monthly. Competing with them is the fastest way to fall behind |
+| 2 | **See before steering.** The first thing built observes sessions the person already runs | it needs no change of habit, and it shows whether steering is worth building |
+| 3 | **One owner for each fact.** Cache state, limits, the current handoff and effort each live in one place | the patch-work computed them several times and disagreed with itself |
+| 4 | **Thin shims, one daemon.** What runs inside a harness only reports and asks. All state and every decision is in the daemon | chained plugins that each hold state cannot be reasoned about |
+| 5 | **Events are the spine.** Every view is computed from one append-only log | a second source of truth is a second thing to keep right |
+| 6 | **Agents outlive sessions.** A session ends for many reasons. The work continues under the same identity | this turns "continue under another account" from a rescue into a routine operation |
+| 7 | **Every placement is explicit and explained.** Model, effort, account and node are chosen by rule, and the reason is recorded | "everything at the maximum" is what happens when nobody chooses |
+| 8 | **Documented surfaces first.** Undocumented ones sit behind a versioned importer and never drive enforcement | harnesses change their internals without notice |
+| 9 | **Definitions in files, history in the database.** Roles, swarms, workflows and routes are reviewable text | what you would review belongs under version control |
+| 10 | **Secrets by handle. Logins are never copied.** A secret reaches a tool, not a model. A subscription login stays where its vendor put it | transcripts leak, and vendors' terms forbid brokering their logins |
+| 11 | **Local first.** One binary, an embedded database, no service to run | hosted layers in this field keep shutting down |
+| 12 | **Every phase is useful alone** | this is the rule that prevents the bloat |
+| 13 | **Code before models.** What a rule, a script or a query can settle is settled there. A model is called for judgement | a deterministic step costs nothing, gives the same answer twice and can be tested by replay. A model call is priced, varies and has to be checked |
+
+Principle 13 was asked for in the second review, and it names something the design already did in several places. The router is a rules engine. A pack is built with no model call. The analyser's detectors are rules over events. Progress is published to a ticket from events. A loop polls outside the model. The [template](concepts/template.md) page turns it into one rule: a ladder of code, script and agent, tried in that order.
+
+## 3. The system
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 420}}}%%
+flowchart TB
+    P(["person"])
+    SUR["SURFACES<br/>CLI · terminal UI · web UI"]
+
+    subgraph DAE["Hive daemon · one per installation"]
+        DP[("DATA PLANE · records<br/>ingest · event log · projections")]
+        REG["REGISTRY<br/>definitions read from files"]
+        CP["CONTROL PLANE · decides<br/>planner · orchestrator · router · scheduler · inbox<br/>analyser, which only proposes"]
+        SVC["SERVICES FOR AGENTS<br/>toolbelt over MCP · vault broker · knowledge base<br/>interceptor rules, with the sanitizer"]
+    end
+
+    subgraph NOD["Every execution node"]
+        ADP["node agent and adapters<br/>Claude Code · ACP · oh-my-pi · more later"]
+        SHM["thin shims<br/>hook handler · status line"]
+    end
+
+    HAR["HARNESSES · unchanged<br/>Claude Code · Codex · pi · oh-my-pi · OpenCode"]
+    MOD["model providers"]
+    EXT["external systems<br/>trackers · databases · browsers"]
+
+    P --> SUR
+    SUR -- "commands" --> CP
+    DP -- "views" --> SUR
+    DP -- "state" --> CP
+    REG -- "rules" --> CP
+    CP -- "launch · steer · rotate" --> ADP
+    ADP -- "start · prompt · answer" --> HAR
+    ADP -. "event stream" .-> DP
+    HAR -. "hooks · status · telemetry" .-> SHM
+    SHM -. "events" .-> DP
+    SHM -. "ask" .-> SVC
+    HAR -- "MCP" --> SVC
+    SVC --> EXT
+    HAR --> MOD
+    P -. "types into a terminal, as today" .-> HAR
+```
+
+Solid lines are control. Dotted lines are observation. The dotted line that runs from the person straight to the harnesses is the important one. The person can keep typing into a harness exactly as today, and everything else in the picture still fills in.
+
+| Part | Does | Concept page |
+|---|---|---|
+| **Registry** | loads projects, landscapes, accounts, roles, swarms, workflows, templates, routes, connectors and schedules from files | [Project](concepts/project.md), [Storage](concepts/storage.md), [Template](concepts/template.md) |
+| **Planner** | prepares every launched run: matches the request to a definition, runs the preflight, and starts an interview or a draft only when one is needed | [Planner](concepts/planner.md) |
+| **Orchestrator** | owns runs: starts agents, applies swarm bounds, advances workflows and loops, verifies before accepting | [Run](concepts/run.md), [Swarm](concepts/swarm.md), [Workflow](concepts/workflow.md), [Loop](concepts/loop.md) |
+| **Router** | chooses a placement for each session and records why | [Router](concepts/router.md), [Model, effort and tier](concepts/model-and-effort.md), [Account](concepts/account.md) |
+| **Scheduler** | fires schedules and every internal timer | [Scheduler](concepts/scheduler.md) |
+| **Inbox** | collects and ranks needs-you items, applies standing rules, returns answers | [Needs you](concepts/needs-you.md) |
+| **Analyser** | reads finished and failed runs, and what every session carries from its first request. Proposes changes to definitions as diffs | [Analyser](concepts/analyser.md), [Optimizer](concepts/optimizer.md) |
+| **Ingest** | turns every source into events and removes duplicates | [Event](concepts/event.md) |
+| **Event log and projections** | the record, and the views computed from it | [Storage](concepts/storage.md), [Observability](concepts/observability.md), [Cost](concepts/cost.md), [Cache](concepts/cache.md) |
+| **Toolbelt** | Hive's own tools for agents, over MCP | [Tool](concepts/tool.md) |
+| **Vault broker** | resolves handles and opens authenticated connections | [Vault](concepts/vault.md), [MCP and connector](concepts/mcp-and-connector.md) |
+| **Knowledge base** | indexes and searches what was done and decided, and keeps the relations between entries and the things they are about | [Knowledge base](concepts/knowledge-base.md) |
+| **Interceptor rules** | the one ordered list that hook handlers ask | [Interceptor](concepts/interceptor.md) |
+| **Sanitizer** | the first rules in that list: keeps secret values out of prompts and out of the store, at every door Hive can stand at | [Sanitizer](concepts/sanitizer.md) |
+| **Node agent** | starts sessions on its node and forwards events | [Node and landscape](concepts/node-and-landscape.md) |
+| **Adapters** | one per harness: observe, launch, steer, carry over | [Harness and adapter](concepts/harness.md) |
+| **Thin shims** | what Hive installs into a harness: a hook handler and a status-line tap. They hold no state | [Interceptor](concepts/interceptor.md) |
+
+## 4. The spine
+
+Five nested things carry every number in the system.
+
+```mermaid
+flowchart LR
+    R["Run<br/>one goal"] --> A["Agent<br/>coordinator"]
+    A --> A1["Agent<br/>worker"]
+    A --> A2["Agent<br/>worker"]
+    A1 --> S1["Session g1<br/>account A"]
+    S1 -. "rotation" .-> S2["Session g2<br/>account B"]
+    S2 --> T["Turn<br/>one prompt"]
+    T --> ST["Step<br/>model request · tool call"]
+```
+
+- A **run** is what the person asked for.
+- An **agent** is who works on it. Agents form a tree.
+- A **session** is one context window of an agent. When it is used up, a **rotation** starts the next **generation**.
+- A **turn** is one prompt and its consequences. A **step** is one model request or tool call.
+
+Cost, time and status are measured on steps and summed upward. A harness knows sessions, turns and steps. The run, the agent and the generation are what Hive adds, and they are what make the picture continuous across rotations, accounts, harnesses and nodes. See [Run](concepts/run.md), [Agent](concepts/agent.md), [Session](concepts/session.md), [Rotation](concepts/rotation.md).
+
+Two levels sit above the run. A run belongs to a **project**, and projects form a tree. The tree hangs under the **installation**, which holds what is the person's own and shared by every project: nodes, landscapes, accounts, the vault. Settings pass down this tree and numbers add up along it. A sealed project is a hard edge in it. See [Project](concepts/project.md#the-project-tree).
+
+## 5. How a session reaches Hive
+
+### Adopted: the person starts it by hand
+
+Nothing changes for the person. Hive learns of the session through the shims.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Person
+    participant H as Harness in a terminal
+    participant S as Shim on the node
+    participant D as Daemon
+    participant C as Cockpit
+    P->>H: types a prompt, as today
+    H-->>S: hook: session started
+    S-->>D: event
+    D->>D: unknown session, open a run and an agent
+    H-->>S: hook: sub-agent started, with role, model, effort
+    S-->>D: event
+    D->>C: the tree grows by one card
+    H-->>S: status line: cost, context, cache, limits
+    S-->>D: event
+    D->>C: numbers update
+    H-->>S: hook: permission requested
+    S->>D: ask
+    D->>C: inbox item
+    P->>C: answers
+    D-->>S: decision
+    S-->>H: allow
+```
+
+### Launched: Hive starts it
+
+Hive plans the run, and then places every agent before it exists.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor P as Person
+    participant D as Daemon
+    participant R as Router
+    participant N as Node agent
+    participant H as Harness
+    P->>D: hive run "goal"
+    Note over D: planner, in code:<br/>match a definition, preflight, estimate
+    opt the brief has gaps, or no definition fits
+        D-->>P: inbox: the planner's questions, then the plan
+        P->>D: answers and approval
+    end
+    D->>R: place the coordinator
+    R-->>D: placement and reason
+    D->>N: start a session: placement, role, brief, connectors
+    N->>H: render to the harness's flags and files, then spawn
+    H-->>D: event stream
+    H->>D: toolbelt: start a developer with this brief
+    Note over D: depth, concurrency and budget are checked here
+    D->>R: place the worker
+    R-->>D: standard tier, account B, worktree w2
+    D->>N: start the worker's session
+    H->>D: toolbelt: ask the person
+    D-->>P: inbox item
+    P->>D: answer
+    D-->>H: answer, to the agent that asked
+```
+
+### Rotated: Hive continues it
+
+A rotation is a launch whose brief is a handoff or a pack and whose agent already exists. The router places the new session afresh, which is how work moves to another account, tier or node. See [Rotation](concepts/rotation.md).
+
+## 6. Nodes
+
+One node is the **home**: it runs the daemon, the database and the web UI. Every other execution node runs the same binary as a **node agent** that dials out to the home. Target nodes run nothing of Hive. They are reached through routes.
+
+The topology diagram is on the [Node and landscape](concepts/node-and-landscape.md) page. Three properties matter here:
+
+- A node agent needs no inbound port.
+- A node keeps working when the home is unreachable. It queues events and forwards them later.
+- Nothing is replicated and nothing fails over. If the home is off, the cockpit is off. The agents are not.
+
+## 7. Surfaces
+
+All surfaces read and write the same API.
+
+| Surface | For | Examples |
+|---|---|---|
+| **CLI** | scripts, quick looks, other agents | `hive status` · `hive inbox` · `hive answer 2 yes` · `hive tree <run>` · `hive cost --by tier` · `hive plan "<goal>"` · `hive run "<goal>" --swarm feature-delivery` · `hive rotate <agent> --account B` · `hive accounts` · `hive nodes` · `hive secrets` · `hive templates` · `hive search "<question>"` |
+| **Terminal UI** | a pane beside the editor's terminal | the [cockpit](concepts/cockpit.md): inbox, runs as trees, limits, today's spend |
+| **Web UI** | the full picture | the cockpit, the interactive execution graph, the landscape, the knowledge graph with the secrets view, templates, history, cost reports, configuration views |
+| **API** | everything above, and integrations | resources for runs, agents, sessions, events, inbox, placements, accounts, nodes, schedules; one live stream of events |
+| **Toolbelt** | agents, in any harness | [tools over MCP](concepts/tool.md): tasks, messages, questions, search, handles, delegation |
+
+Every surface can be narrowed to one or more projects: `--project a,b` on the command line, a filter that holds across the tabs of the web UI. See [Cockpit](concepts/cockpit.md#narrowing-to-projects).
+
+## 8. Code layout
+
+One Rust workspace and one binary with modes (`hive daemon`, `hive node`, `hive tui`, and the CLI commands).
+
+```text
+hive/
+  crates/
+    hive-core/      domain types: ids, entities, events. No I/O
+    hive-registry/  definition files: loading, the project tree, versions, checks
+    hive-store/     event log, projections, blobs, full-text index
+    hive-adapter/   the adapter contract and capability declarations
+    hive-claude/    Claude Code: launch stream, hooks, status line, transcript importer
+    hive-acp/       one generic adapter for agents that speak ACP
+    hive-omp/       oh-my-pi: its RPC mode, for what ACP does not carry
+    hive-router/    rules, placement, account order, shadow mode
+    hive-orch/      runs, the planner, swarms, the workflow state machine, loops, scheduler, inbox
+    hive-rules/     the interceptor's rule list, the sanitizer
+    hive-analyse/   detectors, findings, proposals
+    hive-vault/     handles, backends, brokered connections, the matcher for known values
+    hive-kb/        indexing, relations and search
+    hive-mcp/       the toolbelt
+    hive-api/       HTTP API and live stream
+    hive-tui/       terminal UI
+    hive-testkit/   tests only: a scripted fake harness, golden logs, the scenario runner
+    hive/           the binary
+  ui/               web UI, built and embedded into the binary
+  plan/             the build plan's source: blocks, estimates, the scripts that render and publish them
+  docs/
+```
+
+`hive-registry` and `hive-testkit` were added with the [build plan](plan.md). Neither changes a decision: definitions need one loader below the router and the orchestrator, and the test kit is never linked into the release binary.
+
+Candidate building blocks, all existing and maintained as of December 2026:
+
+| Need | Candidate | Note |
+|---|---|---|
+| async runtime, HTTP | `tokio`, `axum` | mature |
+| terminal UI | `ratatui` | mature |
+| embedded database | SQLite through `rusqlite` or `sqlx` | mature. Its full-text index covers the first knowledge base |
+| MCP | `rmcp` | the official Rust SDK |
+| ACP | `agent-client-protocol` | the official crate. Protocol v1 is stable, v2 is a preview |
+| telemetry in and out | `opentelemetry` | widely used, not yet 1.0 |
+| secrets | `keyring`, `age` | active |
+| matching patterns in text | `aho-corasick`, `regex` | mature. Many patterns in one pass over a text |
+| pseudo-terminal | `portable-pty` | only for harnesses with no structured interface |
+| git | the `git` command | simpler and safer than a library for worktrees |
+
+## 9. Reuse
+
+The request behind this project was to reuse as much of the existing harnesses as possible. The division:
+
+| Kept in the harness | Hive adds |
+|---|---|
+| the agent loop, built-in tools, compaction, permissions, sandbox | nothing |
+| sessions, resume, fork | the agent identity across sessions; rotation across accounts and harnesses |
+| sub-agents and their definition files | roles rendered into those files; placement per worker; one tree |
+| skills, in the open format | a registry, assignment, distribution to nodes, use statistics |
+| MCP client and configuration | connectors rendered into it; the toolbelt; an optional gateway |
+| hooks | one handler that asks one rule list |
+| telemetry, status line, usage commands | one collector, one event shape, cost across the tree |
+| in-session loops, timers and workflow scripts | durable ones that outlive a session |
+| plan mode inside a session, and skills that interview the person before work starts | a plan before any session exists, with its questions in the inbox |
+| permission rules that deny a path or a command | the sanitizer's deny rules, and a check of everything Hive sends or stores |
+| the vendor's login | selection among profiles the person signed in. Nothing more |
+
+### Prior art
+
+A survey in December 2026 found three open-source projects close to parts of this:
+
+| Project | What it is | The gap it leaves |
+|---|---|---|
+| a Rust session manager for several harnesses, built on terminal multiplexer panes and worktrees, with a terminal UI, a web UI and an API | closest in form | bound to a multiplexer that Windows lacks; one daemon per person and machine; no cost tree, no routing, no accounts |
+| Rust viewers that watch one harness's transcript folder, hooks and status line and draw an agent tree with cost | closest to phase 1 | one harness, one machine, read-only; no identity across rotations; no routing, accounts or scheduling |
+| a role-based multi-agent system with a task graph and telemetry export | closest in ambition | one harness at heart, multiplexer-bound, no cost, one built-in workflow |
+
+Claude Code's own background-session view covers one harness on one machine, and it keeps improving. Hive's distinct ground is everything across: across sessions (rotation), across accounts (placement), across harnesses (adapters), across nodes (landscape), with money attached.
+
+Two more findings shaped decisions:
+
+- **Screen-scraping harness terminals is a dead end.** A well-known project built on it was archived. Structured streams and hooks come first, and a pseudo-terminal is the last resort.
+- **The established durable-workflow engines each need a server or a server database.** A few young Rust libraries run in-process on SQLite. All of them were previews or below 1.0 in December 2026, and all define workflows as code. Hive's workflows are files, and they stand on its own event log. See [the engine](concepts/workflow.md#the-engine).
+
+## 10. What this replaces
+
+| Today | Does | In Hive |
+|---|---|---|
+| a status-line module with buttons | cache countdown, cost of the next message, limits; "Pack & Clear", "Handoff & Clear", "Use latest handoff"; holds prompts on a cold cache | [Cache](concepts/cache.md) as one projection; [Rotation](concepts/rotation.md); the cache guard as an [interceptor](concepts/interceptor.md) rule |
+| a handoff guard | makes exit, clear and resume wait for a current handoff; fires near a usage limit | rotation policy |
+| an idle-handoff timer in the coordinator's guard | asks an idle session for a handoff while its cache is warm | a [scheduler](concepts/scheduler.md) job |
+| an account-switch tool | prices each session across a switch; builds packs with no model call | [Account](concepts/account.md), [Router](concepts/router.md), packs in [Rotation](concepts/rotation.md) |
+| a session-restore tool | reopens sessions after a reboot, from a hook-maintained registry | runs and agents in the [event](concepts/event.md) log; `hive rotate` and resume |
+| a hub skill with its guard and viewer | a coordinator that ticks on a timer, runs workers in worktrees, keeps briefs, mailboxes and a board, tiers its workers | [Swarm](concepts/swarm.md), [Agent](concepts/agent.md), [Task and checklist](concepts/task-and-checklist.md), [Router](concepts/router.md), [Cockpit](concepts/cockpit.md) |
+| a relay convention for questions from sub-agents | carries a worker's question through the main session | [Needs you](concepts/needs-you.md), on a direct path |
+| per-tool journals | each tool's own log format | [events](concepts/event.md) |
+
+Existing data is imported, not thrown away: the handoff archive, coordinator state, the restore registry and old transcripts.
+
+## 11. What Hive will not build
+
+- An agent loop, a tool set or a compaction scheme.
+- A new skill format, a new tool protocol or a new agent protocol. Agent Skills, MCP and ACP exist.
+- A replicated transcript store, leases, promotion or failover.
+- A peer-to-peer viewer, a remote terminal, a remote desktop or any media transport. Carriers that exist are used.
+- A general workflow language. Six step kinds, and a script step for the rest.
+- A policy language for secrets. Scope lists come first.
+- A model in the path of a secret check. The sanitizer is code.
+- A knowledge graph with a store of its own, or relations that a model inferred. The graph is a view over what is already recorded. See [Knowledge base](concepts/knowledge-base.md#relations-and-the-knowledge-graph).
+- A plugin interface for Hive's own code. A script is the extension point. See [Template](concepts/template.md).
+- A model proxy in the default path.
+- A terminal multiplexer.
+- A general telemetry dashboard. The data is exported in a standard format instead.
+- Anything that copies, pools or proxies a subscription login.
+- Multi-tenant or team features, before one person uses the first three phases daily. See [Later](later.md).
+- Anything that changes an instruction file, a memory or a definition without a person accepting the diff.
+
+## 12. Phases
+
+```mermaid
+flowchart LR
+    S1["1 · See<br/>observe what already runs"] --> S2["2 · Steer<br/>placement, rotation, budgets"]
+    S2 --> S3["3 · Launch<br/>runs, swarms, workflows, schedules"]
+    S3 --> S4["4 · Spread<br/>nodes, landscapes, more harnesses"]
+    S4 --> S5["5 · Know<br/>knowledge base, memory, brokered secrets"]
+```
+
+| Phase | Builds | Useful because | Done when |
+|---|---|---|---|
+| **1 · See** | daemon, event log, the Claude Code adapter in observe mode (hooks, status line, telemetry, transcript importer), cockpit in the terminal and the browser, cost, the router in shadow mode, the analyser's detectors | the hierarchy, model, effort, cache, cost and waiting time of every session become visible, with no change of habit | a real twelve-hour run with thirty-odd workers is drawn live, and its totals match a recount from the transcripts within 2 % |
+| **2 · Steer** | interceptor rules with the sanitizer at the doors Hive owns, rotation with handoffs and packs, accounts in the person's order with their limits, the project tree and the project filter, the router enforcing tiers for workers, budgets, the inbox with answers, the optimizer | the patch-work tools can be switched off one by one | a week of real work ran with rotation through Hive only, including an account change, and the shadow report's predicted saving was checked against the measured one |
+| **3 · Launch** | `hive run` with the planner in front of it, roles and swarms, workflows with gates, templates, loops, the scheduler, ticket triggers, the toolbelt, the analyser's diagnosis and proposals | work can start without a person at a terminal | one real ticket went from trigger to merged change through a workflow, a schedule fired overnight and caught up after the laptop slept, and a preflight stopped a run before its first session |
+| **4 · Spread** | node agents, landscapes and routes with the landscape view, connectors that run where a system is reachable, the generic ACP adapter and the oh-my-pi adapter | work runs where it must: the build box, the machine behind the VPN, a second harness for independent review | one run had workers on two nodes, used a target through a route, and had its change reviewed by another harness |
+| **5 · Know** | the knowledge base and navigator, relations and the knowledge graph, curated memory, brokered connections with the sanitizer in the tool gateway, the secrets view | sessions start from what earlier sessions learned | an agent in a fresh session answered "where did we decide this, and why" from the knowledge base, with the source |
+
+A phase is finished when it is in daily use, not when its tests pass. The acceptance cells that matter (a locked-down corporate laptop, a full-tunnel VPN, a machine nobody is logged into) cannot be tested from a development machine. They are reached on real nodes of a test landscape from phase 1 on, and in full in phase 4, when a node agent runs on each. See [Testing](testing.md#real-machines).
+
+The [build plan](plan.md) cuts each phase into blocks of work, with the order they can be built in and an estimate for each.
+
+## 13. Decisions
+
+All twenty-five are decided, on 2026-12-05. Five were settled first, in review. Six followed: the workflow engine (D8), the handling of subscription accounts once the vendors' terms had been read (D11), and the four designs the first review had asked for (D15 to D18). The four designs of the second review (D19 to D22) were confirmed after the extended cockpit mock: the planner, the sanitizer with the stated limit of its promise, templates under that name with the rule "code before models", and the knowledge graph. Two came with the request for a build plan: the three operating systems (D23) and real machines for tests (D24).
+
+The last eight were confirmed once the [build plan](plan.md#8-decisions-and-open-points) had named the first block that depends on each. Seven were taken as recommended: D3, D4, D6, D7, D9, D10 and D12. The eighth is the order of building (D25), decided with the instruction to put parallel work and speed first.
+
+A decided row fixes the direction. The open questions at the end of each concept page still stand.
+
+| # | Decision | Choice | Why | Status |
+|---|---|---|---|---|
+| D1 | Database | embedded SQLite, behind an interface | one person, a few nodes, no service to run. A server database can follow for teams | **decided** |
+| D2 | Web UI | a Vue single-page app, embedded in the binary | mature graph and table libraries. The Rust-native UI frameworks are all between major versions | **decided** |
+| D3 | Binaries | one, with modes | one thing to install, sign and update on every node | **decided** |
+| D4 | Definition formats | TOML for configuration, YAML for swarms and workflows, Markdown with front matter for roles | each matches what its neighbours already use. Role files stay close to the harnesses' own agent files | **decided** |
+| D5 | Adapters after Claude Code | the generic ACP adapter second, then oh-my-pi through its own RPC mode | ACP reaches several harnesses at once, oh-my-pi among them. Its own adapter then adds what ACP does not carry. See [Harness](concepts/harness.md#the-order-of-adapters) | **decided** |
+| D6 | Harness bindings | Hive's own thin parsers, generated from published schemas where they exist | community crates exist, with one maintainer. Evaluate them, and do not depend on them without a fallback | **decided** |
+| D7 | Phase 1: build or adopt | build the ingest in Hive; learn parsing and pricing from the existing usage tools | the event model is the product. A viewer bolted on from outside would be another patch | **decided** |
+| D8 | Workflow engine | Hive's own small state machine on the event log | the mature engines need a server or a server database. The Rust libraries that embed are previews and define workflows as code, where Hive's are files. See [the engine](concepts/workflow.md#the-engine) | **decided** |
+| D9 | Model gateway | none by default; a slot for an existing one on API accounts | placement achieves the routing, and the harness already meters | **decided** |
+| D10 | Use by several people | not built until phases 1 to 3 are in daily use by one person. The seams for it are kept from the first version | it was the first design's largest source of weight. See [Later](later.md#several-people) | **decided** |
+| D11 | Subscription accounts | selection among profiles the person signed in, nothing else. A move from one subscription account to another of the same provider is asked first, unless the person set otherwise. API accounts for unattended runs and wherever Hive is handed to others | vendors' terms forbid sharing or brokering their logins, and they do not say plainly whether one subscription may be used after another. They were read on 2026-12-05 and are read again before phase 2. See [Account](concepts/account.md#between-subscriptions) | **decided** |
+| D12 | Relation to Roomler | a landscape provider and a route kind in phase 4, later a carrier for remote terminals and desktops. Through its command line and API only, with no code dependency in either direction | embedding was the first design's first mistake. See [Later](later.md#roomler-as-a-carrier) | **decided** |
+| D13 | Names | "swarm" for a formation, "Hive" for the system; tier names `deep`, `standard`, `fast`, `bulk`, `max` | one word, one meaning. See the [glossary](../GLOSSARY.md) | **decided** |
+| D14 | Licence | MIT | permissive. Anyone may use, change and embed it | **decided** |
+| D15 | Account order | accounts are used in the person's order. The first with headroom gets new sessions. Running work drains, and long-lived agents rotate before the limit | moving a session has a price, so only new sessions move for free. The two thresholds are still to be measured, and D11 holds one step of the order for an answer. See [Account](concepts/account.md#the-order) | **decided** |
+| D16 | Project hierarchy | a tree. Defaults can be replaced further down, limits can only be tightened, and a sealed project closes its subtree | inheritance without surprises, and a hard edge around client work. See [Project](concepts/project.md#the-project-tree) | **decided** |
+| D17 | Knowledge across projects | one index per installation. Each entry is owned by a project, a node, a landscape or the person | a fact about a machine should not be learned again in every project. See [Knowledge base](concepts/knowledge-base.md#across-projects) | **decided** |
+| D18 | Analyser and optimizer | they propose changes as diffs to definition and instruction files, and a person accepts. Nothing is applied automatically | a system that rewrites its own instructions unreviewed cannot be trusted with them. See [Analyser](concepts/analyser.md) and [Optimizer](concepts/optimizer.md) | **decided** |
+| D19 | Planner | a pass before every launched run. Code matches the request to a definition, runs the preflight and estimates. An agent interviews the person or drafts the steps only when the brief has gaps or no definition fits. What was asked, assumed or drafted is approved by the person or by a standing rule | the cheapest moment to find a missing input is before the first session starts. See [Planner](concepts/planner.md) | **decided** |
+| D20 | Sanitizer | code only, at the doors where text reaches a model or Hive's store. The vault matches known values, which are replaced by their handles. Patterns are masked. What cannot be rewritten is held or refused. The limit of the promise is a harness's own tool result that no hook may change | a model that checks a text for secrets has read them. See [Sanitizer](concepts/sanitizer.md) | **decided** |
+| D21 | Templates, and code before models | planner, sanitizer, analyser and optimizer are definitions of one kind: a contract, a position, and a ladder of code, script and agent, tried in that order. Projects add their own. An agent is never put on a hot path | one list of what acts on a run, and one rule for when a model is called. See [Template](concepts/template.md) | **decided** |
+| D22 | Knowledge graph | a view over relations that definitions, events and entries already record. No store of its own, and nothing inferred by a model | the first design's knowledge graph had to be kept true by hand. A derived one cannot drift from its sources. See [Knowledge base](concepts/knowledge-base.md#relations-and-the-knowledge-graph) | **decided** |
+| D23 | Operating systems | Windows, macOS and Linux from the first release. Every change is built and tested on all three, and each phase is accepted on all three. Packages, service modes and updates follow what Roomler's daemon already does on them | the patch-work ran on one operating system, with one machine's paths inside it. See [Testing](testing.md#the-three-systems) | **decided** |
+| D24 | Real machines for tests | the nodes of a test landscape, reached through Roomler: the person's own machines and throwaway virtual machines, listed and driven with its command line. Their names stay under `~/.hive/` | the machines that matter cannot be reached from a development machine or from a hosted runner. See [Testing](testing.md#real-machines) | **decided** |
+| D25 | Order of building | parallel work and speed come first. Blocks are built in waves along their dependencies, as wide as the accounts' limits and the person's hours for gates allow, and switched on phase by phase. A block may be built once the phase two before its own is in daily use, so building runs one phase ahead of the phase being accepted. Nothing of a phase is switched on before the phase before it is accepted | against one phase at a time this order is worth about a quarter of the plan's calendar. Building further ahead was computed as well and saves nothing: the days each phase has to be in use set the calendar, and those are what the first lesson protects. See [the build plan](plan.md#4-waves-and-phases) | **decided** |
+
+## 14. Later
+
+Use by several people, teleport and remote control are designed for and not built. [Later](later.md) describes each, and lists what has to stay true from the first version so that they stay cheap.
+
+## Examples
+
+Two real pieces of work, mapped onto this architecture:
+
+- [An engineering programme](examples/engineering-program.md): an eighteen-phase rework of a product's media path, tracked in one public ticket.
+- [A content production run](examples/content-production.md): a cartoon episode from script to finished film, with publication and promotion clips to follow, and one day's measured numbers.
