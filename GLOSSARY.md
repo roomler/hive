@@ -146,7 +146,7 @@ _Avoid_: migration, move, handover
 One prompt to an agent and everything it does until it stops.
 
 **Step**:
-One thing that happens inside a turn: a model request, a tool call, a permission decision or a message.
+One thing that happens inside a turn: a model request, a tool call, a permission decision, a message or a compaction.
 
 **Message**:
 A typed note one agent sends another, such as a question, a blocker or a completion.
