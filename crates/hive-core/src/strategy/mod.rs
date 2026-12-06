@@ -38,9 +38,11 @@ use crate::spine::{
 use crate::time::Timestamp;
 
 mod account;
+mod body;
 mod cost;
 
 pub use account::*;
+pub use body::*;
 pub use cost::*;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
