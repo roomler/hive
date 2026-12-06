@@ -1,0 +1,77 @@
+# What runs every night on the main branch, and by hand from the Actions page.
+#
+# Two lanes to begin with: everything that `just ci` checks, built plainly and without coverage on
+# each system, and the advisories against the dependencies. A later block adds its lane as a job of
+# its own: the soak, the budgets, the mutation and fuzz runs, the ledger, the list of flaky tests.
+# docs/testing.md says what the night holds and how a failing lane reports.
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE: "24"
+
+jobs:
+  everything:
+    name: everything (${{ matrix.system }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+          - { system: linux-aarch64, runner: ubuntu-24.04-arm }
+          - { system: windows-x86_64, runner: windows-2025 }
+          - { system: macos-arm64, runner: macos-26 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - name: Check out the branch of the run, the main branch at night or the one chosen by hand
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Install just
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      - name: Everything that is checked before a merge
+        run: just ci
+
+  advisories:
+    name: advisories
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the branch of the run, the main branch at night or the one chosen by hand
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Install just and cargo-deny
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0,cargo-deny@0.22.3
+      - name: The advisories against the dependencies
+        run: just advisories

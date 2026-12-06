@@ -14,16 +14,25 @@ set windows-shell := ["cmd.exe", "/d", "/c"]
 default:
     @just --list --unsorted
 
-# Everything that is checked before a merge, on this machine.
-ci: rust plan ui
+# It needs cargo, Node and npm and no other tool. CI runs the same and more: the recipes at the end
+# of this file.
+[doc("Everything that is checked before a merge, on this machine.")]
+ci: rust plan tools ui
 
 # The tests of one crate, or of every crate: `just test hive-store`.
 test crate="":
     cargo test {{ if crate == "" { "--workspace" } else { "--package " + crate } }}
 
-# The pages under docs/ are up to date with the build plan.
-docs-check:
+[doc("The docs: the pages are up to date with the plan, every relative link resolves, every diagram parses.")]
+docs-check: docs-tools
     node plan/render.mjs --check
+    node tools/docs-check/check.mjs
+
+# A clean install from the lock file, which runs no script.
+[doc("The packages that the docs check loads to parse a diagram.")]
+[working-directory("tools/docs-check")]
+docs-tools:
+    npm ci --ignore-scripts --no-audit --no-fund
 
 # May a block start? `just ready B08`. With `--offline` the tracker is not asked.
 ready block *flags:
@@ -55,3 +64,50 @@ ui:
     npm ci --ignore-scripts --no-audit --no-fund
     node node_modules/vue-tsc/bin/vue-tsc.js --noEmit
     node node_modules/vite/bin/vite.js build
+
+# Node expands the pattern itself, at any depth, and passes over every folder named node_modules.
+# The quotes keep `sh` from expanding it, and Node takes them off where `cmd.exe` hands them over.
+# A folder with packages of its own installs them in a recipe of its block, as docs-tools does.
+[doc("The tests of the scripts under tools/, wherever they lie.")]
+tools: docs-tools
+    node --test "tools/**/*.test.mjs"
+
+# What follows is what CI runs beyond `just ci`. Each recipe names the tool it needs. The workflow
+# .github/workflows/ci.yml names the versions that CI installs.
+
+# The lint of the Rust workspace: formatting, and clippy with warnings as errors.
+lint:
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# The spelling, in every file that git tracks. Needs typos.
+spell:
+    typos --config .config/typos.toml
+
+# The crates from outside: their licences, where they come from, and that none is banned. Needs cargo-deny.
+deny:
+    cargo deny --config .config/deny.toml --locked check bans licenses sources
+
+# CI reads them when a change touches the dependencies, and every night.
+[doc("The advisories against the crates from outside. Needs cargo-deny, and the network.")]
+advisories:
+    cargo deny --config .config/deny.toml --locked check advisories
+
+# actionlint hands every shell step to shellcheck, and leaves that out without a word where
+# shellcheck is not installed. The first line asks for it, so the lint is the same on every machine.
+[doc("The workflows: that they read as workflows, that their shell steps are sound, and what is unsafe in them. Needs actionlint, shellcheck and zizmor.")]
+workflows:
+    shellcheck --version
+    actionlint -config-file .config/actionlint.yaml
+    zizmor --offline .github/workflows
+
+# `just cover` runs all, `just cover 1 2 -p hive-core` the first of two shards of one crate. The
+# report is target/lcov.info. The script runs the tests and then writes the report, and it writes an
+# empty one where the chosen crates hold no code to measure.
+[doc("The tests under nextest, with line coverage, as CI runs them. Needs cargo-nextest and cargo-llvm-cov.")]
+cover shard="1" of="1" *packages="--workspace":
+    node tools/ci/cover.mjs {{ shard }} {{ of }} {{ packages }}
+
+# The examples in the documentation of the crates, which nextest does not run.
+doctest *packages="--workspace":
+    cargo test --locked --doc {{ packages }}

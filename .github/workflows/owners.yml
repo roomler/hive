@@ -1,0 +1,65 @@
+# The ownership check: a change touches the paths of the block it names, and no other.
+#
+# The scripts it runs are taken from the main branch, never from the change: the checkout is the
+# main branch, the commits of the change are fetched as data, and nothing of the change is run,
+# installed or built here.
+#
+# On a pull request it is started by `pull_request_target`, for which GitHub runs this file as the
+# main branch holds it, whatever the pull request holds. So on a pull request a change cannot be
+# checked by its own copy of the check.
+#
+# In the merge queue GitHub runs this file as the commit that is about to land holds it, which is
+# the change's copy. That run holds the landing commit against its first parent, the commit it
+# lands on, and so catches what changed ahead of it in the queue. For a change that edits the check
+# or this workflow it proves nothing. tools/ci/gate.mjs reads the pull request and its ticket and
+# calls plan/owners.mjs.
+#
+# The job `ownership` is required by the merge queue. GitHub knows a required check by the name of
+# its job alone, so a change could bring a job of that name in a workflow of its own. The check of
+# this file refuses such a change, because the workflows belong to a block. Who merges reads the
+# answer that counts from the run of this workflow on `pull_request_target`, which no change can
+# produce: `node tools/ci/genuine.mjs <pull request>`. docs/testing.md says more.
+
+name: owners
+
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] the checkout is the main branch, and the change is data
+    types: [opened, edited, reopened, synchronize]
+  merge_group:
+
+permissions: {}
+
+concurrency:
+  group: owners-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ownership:
+    name: ownership
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # the checkout of the main branch, and the fetch of the commits of the change
+      issues: read # the ticket that the pull request names: its state, its labels and its text
+      # The permission of a ticket's author is read with the right `metadata: read`, which GitHub
+      # gives every token of a workflow. No key of this list names it, and the log of the job lists it.
+      pull-requests: read # the pull request: its two lines, its author and where its branch lies
+    steps:
+      - name: Check out the main branch, whose scripts judge the change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Hold the change against the ownership map
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node tools/ci/gate.mjs
