@@ -21,20 +21,24 @@ Hive is built in blocks. A block is one ticket and one run, and it owns paths in
 | Node, with npm | the scripts under `plan/` and the web UI under `ui/` | 24 or later |
 | git | the ownership check, which has git merge a change without touching the checkout | 2.38 or later |
 | [`just`](https://just.systems) | the commands below | a recent release |
-| `gh`, signed in | `just ready`, which reads the tracker | a recent release |
+| `gh`, signed in | `just ready`, which reads the tracker. Who merges a change needs it for `node tools/ci/genuine.mjs`, and the person for `node tools/ci/settings.mjs` | a recent release |
+
+`just ci` needs no more than these. CI runs further checks, each with a tool of its own: `cargo-nextest`, `cargo-llvm-cov`, `cargo-deny`, `typos`, `actionlint`, `shellcheck` and `zizmor`. [`ci.yml`](.github/workflows/ci.yml) names the version of each, and of `just`, for whoever wants to run those checks on their own machine. `cargo-llvm-cov` also needs the component `llvm-tools-preview` of rustup.
 
 ## The commands
 
-`just` alone lists them. The script steps of a workflow call the same commands, so what passes on your machine is what the workflow checks.
+`just` alone lists them. Most steps of a workflow call a recipe of the same `justfile`, so you can run on your machine what those steps run. The scripts under `tools/ci` that choose what a change needs, judge the coverage and hold the ownership are called by the workflows themselves.
 
 | Command | Does |
 |---|---|
-| `just ci` | everything that is checked before a merge, on this machine: the Rust workspace, the plan and the web UI |
+| `just ci` | what is checked before a merge and needs no further tool, on this machine: the Rust workspace, the plan and the docs, the scripts under `tools/` and the web UI |
 | `just test hive-store` | the tests of one crate. Without a name, the tests of every crate |
-| `just docs-check` | fails when a generated table under `docs/` is out of date with the plan |
+| `just docs-check` | fails when a generated table under `docs/` is out of date with the plan, when a relative link leads nowhere, and when a Mermaid diagram does not parse |
 | `just owners B08` | holds the change in the working tree against the ownership map. Without a block, the name of the branch gives it |
 | `just ready B08` | says whether a block may start: every block it starts after is closed, and no open pull request of another block touches its paths |
-| `just rust`, `just plan`, `just ui` | the three parts of `just ci`, one at a time |
+| `just rust`, `just plan`, `just tools`, `just ui` | the four parts of `just ci`, one at a time |
+| `just lint`, `just cover`, `just doctest` | what CI runs in place of `just rust`: formatting and clippy with the lock file held, the tests under `cargo-nextest` with coverage, and the examples in the documentation |
+| `just spell`, `just deny`, `just advisories`, `just workflows` | what CI runs beside them: spelling, the licences, the bans and the sources of the crates, their advisories, and the lint of the workflows. `just` alone says which tool each needs |
 
 A recipe line is one program with its arguments, so the same line runs under `sh` and under `cmd.exe`. A step that needs more than one line of that kind is a script in the folder of the block that owns it.
 
@@ -57,7 +61,7 @@ Two commands of B15, `accounts` and `inbox`, show more from phase 2 on, and the 
 
 ## One change, one block
 
-A change names its block. The pull request says `Block: B08` on its first line, and the branch is named after the block: `b08-event-store`.
+A change names its block and its ticket. The text of the pull request holds one line `Block: B08` and one line `Ticket: #8`, each on a line of its own and each once, and the branch is named after the block: `b08-event-store`.
 
 A change may touch the paths of its block and the paths that are shared with it. It may touch nothing else. `just owners` checks that. It fails on a path of another block, on a shared path of a crate in which the block has no path, and on a path that belongs to nobody.
 
@@ -123,7 +127,9 @@ The web UI has no shared file of this kind. How the tab of another block reaches
 
 ## A contract change
 
-What several blocks build on changes through a ticket of its own, made with the form "Contract change". The person approves it. The change is then made in a pull request of its own, in the name of the block that owns the path, and the blocks that asked for it go on from there. The pull request names that block and the ticket of the contract change. The ticket of the block itself may be closed by then.
+What several blocks build on changes through a ticket of its own, made with the form "Contract change". The person approves it, and records that by putting the label `approved` on the ticket. The change is then made in a pull request of its own, in the name of the block that owns the path, and the blocks that asked for it go on from there. The pull request names that block and the ticket of the contract change. The ticket of the block itself may be closed by then.
+
+A contract-change ticket counts only where a person who may write to the repository wrote it. Where the ticket fits in every other way, the ownership check asks the forge for the permission that its author has at that time, each time it runs. It refuses a ticket of anyone else and a ticket of a bot, with the label or without it. The reason is that the person approves a ticket as it shows, while the check reads its text, which can differ from what shows and can be changed after the label. A proposal from someone who may not write gets in when someone who may write files it again as a ticket of their own. The ticket names its block once, under the heading that the form writes.
 
 This is the way for
 
@@ -165,9 +171,9 @@ Hive is one program. It is built from `crates/hive/src/main.rs`, and only the te
 
 The lint reads the manifests of the crates and the names of the files, and it has limits.
 
-- It does not read source code. A `#[path]` attribute or an `include!` that names a file of another crate brings code in without a dependency line, and so does a link in the file system. In the web UI a `declare global` or a `declare module` in the file of one block changes the types for the code of all. No script finds these. The reviewer does.
+- It does not read source code. A `#[path]` attribute or an `include!` that names a file of another crate brings code in without a dependency line, and so does a link in the file system. In the web UI a `declare global` or a `declare module` in the file of one block changes the types for the code of all. The lint finds none of these. A test of the scripts of CI finds a `#[path]` attribute and an include that name a file outside `crates/`, a key of a crate's manifest that names a file outside its crate, and a crate that it depends on outside `crates/`, because the scope of a change rests on that. An include or a `#[path]` attribute that names a file of another crate under `crates/`, and the rest, are found by the reviewer.
 - It does not read the workspace manifest. That file is B01's, and it changes through a contract change.
-- It does not read the manifest of the web UI, nor the two lock files. Which packages an install brings in is read by the reviewer.
+- It does not read the manifest of the web UI, nor the two lock files. Which packages an install brings in is read by the reviewer. `just deny` reads `Cargo.lock` and holds the licences, the bans and the sources of the crates against `.config/deny.toml`. A crate under a licence that is not listed there is asked for with a contract-change ticket.
 - It does not read a settings file. A block decides how the tools read its own folders, and the folders of other blocks that lie inside them: a `tsconfig.json` or a `package.json` in the folder of a tab holds for the cards of other blocks in that tab. Such a file in a folder that holds the paths of another block is read by the reviewer.
 - It does not count an example or a build script as a program. Both lie beside the source of a crate, where no block adds new ground, so they arrive in a crate that one block owns as a whole, or through a contract change.
 
@@ -179,7 +185,7 @@ A block is changed in its source file under `plan/blocks/`, never in its ticket.
 
 The plan belongs to B01: its blocks, its constants, its scripts and the ownership map. It changes on a decision of the person, in a pull request of its own that names B01, and never as a part of the work of another block. The checks run the scripts of the plan, which is why no other block may change them. A block writes two things there. It adds new ground to its own list in the map, and changes no other line of that file. And B51 writes `plan/next.mjs`, a script that the checks do not load.
 
-B01 holds the map, so the ownership check holds a change that names B01 against the map as that change wrote it, and passes what that map allows. The check is therefore no guard for such a change. The person is. Once the skeleton is merged, a pull request that names B01 is a contract change or a change to the plan. It names the ticket in which the person approved it, and the person merges it. Block B02 adds the check of the ticket to CI: a pull request names its block, and the open ticket of that block or a contract-change ticket that names it.
+B01 holds the map, so the ownership check holds a change that names B01 against the map as that change wrote it, and passes what that map allows. The check is therefore no guard for such a change. The person is. Once the skeleton is merged, a pull request that names B01 is a contract change or a change to the plan. It names the ticket in which the person approved it, and the person merges it. CI checks the ticket as well: a pull request names its block, and the open ticket of that block or an open contract-change ticket that someone who may write wrote in the name of that block and that carries the label `approved`.
 
 | After a change to | Run |
 |---|---|
@@ -196,7 +202,7 @@ Every block brings the tests that its ticket names. The [testing page](docs/test
 
 - No test calls a model or needs a network. The two exceptions are named on [the testing page](docs/testing.md#no-model-in-a-test).
 - A change that differs between Windows, macOS and Linux is tested on all three.
-- The scripts under `plan/` have tests of their own, run by `just plan`.
+- The scripts under `plan/` and under `tools/` have tests of their own, run by `just plan` and `just tools`.
 
 ## What stays out of the repository
 
@@ -210,6 +216,12 @@ The repository is public.
 
 A change is reviewed in a fresh session, from the diff and the ticket and never from the conversation that wrote it. The merge is the person's decision, until a standing rule decides it for a kind of change. No agent merges a change without one of the two.
 
-A change lands as one merge: as a merge commit, or as one commit that holds the same result. The ownership check answers for that. It does not answer for a change that the forge rebases onto the branch. A rebase leaves out the merge commits of a change, and what such a commit took back lands again. Block B02 brings CI and the merge queue. From then on the check is run once more on the commit that the queue is about to land, against the tip that the commit lands on, and that answer is the one that counts. Until then the check runs on the machine of the author, and the person reads the change.
+A change lands as one merge: as a merge commit, or as one commit that holds the same result. The ownership check answers for that. It does not answer for a change that the forge rebases onto the branch. A rebase leaves out the merge commits of a change, and what such a commit took back lands again. CI runs the ownership check on every pull request, in a workflow and with scripts that are taken from the main branch. The check answers only for a pull request whose branch is in this repository. A change from a fork is taken over by someone who may write to the repository: they push its commits to a branch here and open the pull request from that branch.
+
+The merge queue runs the check once more on the commit that it is about to land, against the commit that it lands on, which catches what changed ahead of it in the queue. The queue knows a check by its name alone, and in the queue the workflow file is that of the change. So who merges a change reads the answer from the run that no change can produce, the run of `owners.yml` on `pull_request_target`: `node tools/ci/genuine.mjs <pull request>`. It says which block and which ticket that run judged, and for which branch that the pull request is to be merged into. Once every required check of the pull request has passed, the same script with `--queue` reads the run again and puts the pull request into the queue at the head that was judged: `node tools/ci/genuine.mjs <pull request> --queue`. Who merges queues that way and no other, so that a push after the answer does not reach the queue. `gh pr merge` is refused on the main branch: with a merge queue it sets a pull request to merge by itself later, and this repository does not allow that. A check that fails in the queue takes the pull request out of the queue, also where the reason lies outside the change, as with a runner that cannot reach the forge. The pull request stays open then, and who merges queues it again in the same way. [The testing page](docs/testing.md#the-workflows) says more.
+
+The queue lands a pull request as one commit and asks nobody for its message. It takes the message from the commits of the pull request. A pull request therefore holds one commit when it goes into the queue, and the message of that commit is the one that lands. The forge puts the number of the pull request after the subject and sets the co-author lines apart at the end. It adds the author of the commit as a co-author where the commit bears another address than the forge writes for the account.
+
+The settings of the repository that the checks stand on are written down in `tools/ci/settings.mjs`. The person sets them with `--apply`, and without an argument the script says whether they still are as written. On a day on which the merge queue holds every change back, `--suspend` switches the queue off and leaves the main branch kept, and `--resume` switches it on again.
 
 By contributing you agree that your work is published under the [MIT licence](LICENSE) of the project.
