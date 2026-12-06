@@ -1,0 +1,24 @@
+# typos, the spelling check: https://github.com/crate-ci/typos
+# `just spell` reads every file that git tracks. Both the British and the American spelling of a
+# word pass. The docs keep to the British one, which this check does not hold them to.
+
+[files]
+# What a tool writes, and what a spelling check cannot read.
+extend-exclude = ["Cargo.lock", "package-lock.json", "plan/tickets.json", "*.svg"]
+
+[default]
+extend-ignore-re = [
+  # A commit of git, in full, and a sum of a package.
+  "\b[0-9a-f]{40}\b",
+  "sha(256|512)-[A-Za-z0-9+/=]+",
+]
+
+[default.extend-words]
+# Words that are right here, each given as its own correction.
+# The short name that Windows gives a folder, as PROJEC~1, and the start of a name in a test.
+projec = "projec"
+buil = "buil"
+# The name of a box in a diagram.
+sur = "sur"
+# A crate for terminal interfaces.
+ratatui = "ratatui"
