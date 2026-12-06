@@ -38,6 +38,7 @@ mod check;
 pub mod clock;
 pub mod cost;
 pub mod decider;
+pub mod event;
 pub mod finding;
 pub mod handle;
 pub mod id;
