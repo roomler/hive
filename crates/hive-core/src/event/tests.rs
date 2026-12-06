@@ -1,0 +1,415 @@
+//! The tests of the envelope, and the helpers that the tests of every family use.
+
+use std::collections::BTreeSet;
+
+use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
+use serde::Deserialize;
+
+use super::*;
+use crate::strategy::{any_event_fields, config, data, event_of};
+
+pub const RUN: &str = "019af463-8f9b-7001-8203-040506070809";
+pub const AGENT: &str = "019af463-8f9b-7002-8203-040506070809";
+pub const SESSION: &str = "019af463-8f9b-7003-8203-040506070809";
+pub const TURN: &str = "019af463-8f9b-7004-8203-040506070809";
+pub const NODE: &str = "019af463-8f9b-7005-8203-040506070809";
+pub const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
+pub const PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7006-8203-040506070809"}"#;
+
+/// The text of an event of this kind, data and actor (`null` for none), in version 1, with its id
+/// and the ids of the tree down to the depth.
+pub fn text(id: &str, kind: &str, data: &str, actor: &str, depth: Depth) -> String {
+    let at = |level: Depth, value: &str| {
+        if depth >= level {
+            format!(r#""{value}""#)
+        } else {
+            "null".to_owned()
+        }
+    };
+    format!(
+        r#"{{"id":"{id}","at":"2026-12-06T15:25:00.000Z","node":"{NODE}","source":"hook","run":{},"agent":{},"session":{},"turn":{},"actor":{actor},"kind":"{kind}","version":1,"data":{data}}}"#,
+        at(Depth::Run, RUN),
+        at(Depth::Agent, AGENT),
+        at(Depth::Session, SESSION),
+        at(Depth::Turn, TURN),
+    )
+}
+
+/// Reads an event, with the rule that kept it unread as the error.
+pub fn read(text: &str) -> Result<Event, EventError> {
+    match text.parse::<ReadEvent>().expect("the text of an event") {
+        ReadEvent::Read(event) => Ok(event),
+        ReadEvent::Unread(unread) => Err(unread.error().clone()),
+    }
+}
+
+/// Reads an event and makes it again, as a node that writes it would: every rule, and the id.
+pub fn made(text: &str) -> Result<Event, EventError> {
+    Event::new(read(text)?.into_fields())
+}
+
+/// Reads an event, and holds that it is written back as the same text.
+pub fn round_trip(text: &str) -> Event {
+    let event = read(text).unwrap();
+    assert_eq!(serde_json::to_string(&event).unwrap(), text);
+    let again = text.parse::<ReadEvent>().unwrap();
+    assert_eq!(again, ReadEvent::Read(event.clone()));
+    event
+}
+
+const ENDED: &str = r#"{"outcome":"stopped"}"#;
+
+#[test]
+fn an_event_is_written_flat_with_its_envelope() {
+    let text = text(EVENT, "run.ended", ENDED, PERSON, Depth::Run);
+    let event = round_trip(&text);
+    assert_eq!(event.depth(), Ok(Depth::Run));
+    let stopped = crate::spine::RunOutcome::Stopped;
+    assert_eq!(event.data, Data::from(run::Ended { outcome: stopped }));
+    let short = text.replace(r#""agent":null,"session":null,"turn":null,"#, "");
+    assert_eq!(read(&short).unwrap(), event);
+    let sources = [
+        Source::LaunchStream,
+        Source::Hook,
+        Source::Telemetry,
+        Source::StatusLine,
+        Source::TranscriptImport,
+        Source::Hive,
+    ];
+    assert_eq!(
+        serde_json::to_string(&sources).unwrap(),
+        r#"["launch_stream","hook","telemetry","status_line","transcript_import","hive"]"#
+    );
+}
+
+/// The text of an event with these fields added at its end.
+fn with_fields(event: &str, fields: &str) -> String {
+    format!("{},{fields}}}", &event[..event.len() - 1])
+}
+
+/// The text of an event of a kind that this build does not know, with this data.
+fn later(data: &str) -> String {
+    text(EVENT, "project.created", data, PERSON, Depth::Installation)
+}
+
+/// Each line: a text that a later build or another node may write, and the part of it that this
+/// build cannot read, or `None` where it reads the event in full.
+fn written_elsewhere() -> Vec<(String, Option<Why>)> {
+    let ended = text(EVENT, "run.ended", ENDED, PERSON, Depth::Run);
+    let closed = r#"{"outcome":"closed"}"#;
+    let gap = text(EVENT, "project.created", "{}", "null", Depth::Agent)
+        .replace(&format!(r#""run":"{RUN}""#), r#""run":null"#);
+    vec![
+        (later(r#"{"b":1,"a":2}"#), Some(Why::Kind)),
+        (later(r#"{"n":18446744073709551616}"#), Some(Why::Kind)),
+        (later(r#"{"n":-9223372036854775809}"#), Some(Why::Kind)),
+        (later(r#"{"x":0.10000000000000000001}"#), Some(Why::Kind)),
+        (later(r#"{"x":1e2}"#), Some(Why::Kind)),
+        (later(r#"{"a":1,"a":2}"#), Some(Why::Kind)),
+        (later("{ \"x\" : [ 1 , 2 ] }"), Some(Why::Kind)),
+        (with_fields(&ended, r#""seq":7"#), None),
+        (
+            ended.replace(r#""source":"hook""#, r#""source":"api""#),
+            None,
+        ),
+        (
+            ended.replace(PERSON, r#"{"kind":"team","team":"reviewers"}"#),
+            Some(Why::Envelope),
+        ),
+        (
+            ended.replace(ENDED, r#"{"outcome":"stopped","outcome":"closed"}"#),
+            Some(Why::Data),
+        ),
+        (
+            ended.replace(ENDED, r#"{"outcome":"met","x":1}"#),
+            Some(Why::Data),
+        ),
+        (
+            ended.replace(r#""version":1"#, r#""version":4294967296"#),
+            Some(Why::Version),
+        ),
+        (
+            ended.replace(r#""version":1"#, r#""version":2"#),
+            Some(Why::Version),
+        ),
+        (
+            ended.replace("run.ended", "project.re-named"),
+            Some(Why::Kind),
+        ),
+        (
+            ended.replace("run.ended", "project.created.v2"),
+            Some(Why::Kind),
+        ),
+        (ended.replace(ENDED, closed), Some(Why::Rule)),
+        (
+            text(EVENT, "run.ended", ENDED, PERSON, Depth::Installation),
+            Some(Why::Rule),
+        ),
+        (gap, Some(Why::Envelope)),
+        (
+            ended.replace(r#","source":"hook""#, ""),
+            Some(Why::Envelope),
+        ),
+        (
+            ended.replace(r#""node":"#, &format!(r#""node":"{NODE}","node":"#)),
+            Some(Why::Envelope),
+        ),
+        (
+            with_fields(&ended, r#""seq":7,"seq":8"#),
+            Some(Why::Envelope),
+        ),
+        (
+            ended.replace(r#""source":"hook","#, r#""source":"hook","\ud800":1,"#),
+            Some(Why::Envelope),
+        ),
+        (with_fields(&ended, r#""\udc00x":1"#), Some(Why::Envelope)),
+    ]
+}
+
+#[test]
+fn an_event_this_build_cannot_read_in_full_is_kept_whole_and_written_back_unchanged() {
+    for (text, why) in written_elsewhere() {
+        let read: ReadEvent = text.parse().unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), text, "{text}");
+        assert_eq!(read.id().to_string(), EVENT, "{text}");
+        match (&read, why) {
+            (ReadEvent::Read(_), None) => {}
+            (ReadEvent::Unread(unread), Some(why)) => {
+                assert_eq!(unread.why(), why, "{text}");
+                assert_eq!(unread.text(), text);
+                assert_eq!(
+                    unread.at(),
+                    Some("2026-12-06T15:25:00.000Z".parse().unwrap())
+                );
+            }
+            _ => panic!("{text} {read:?}"),
+        }
+    }
+}
+
+/// The reason of an unread event names the part it is about once, as `the envelope: source: ...`.
+#[test]
+fn the_reason_of_an_unread_event_names_its_part_once() {
+    let ended = text(EVENT, "run.ended", ENDED, PERSON, Depth::Run);
+    for source in ["API", "launch-stream", &"a".repeat(65)] {
+        let error = read(&ended.replace(r#""source":"hook""#, &format!(r#""source":"{source}""#)))
+            .unwrap_err()
+            .to_string();
+        let start = format!(r#"the envelope: source: "{source}" is no name of a source"#);
+        assert!(error.starts_with(&start), "{error}");
+        assert_eq!(error.matches("the envelope:").count(), 1, "{error}");
+        assert_eq!(error.matches("source: \"").count(), 1, "{error}");
+    }
+    let no_text = ended.replace(r#""source":"hook","#, r#""source":"hook","\ud800":1,"#);
+    assert_eq!(
+        read(&no_text).unwrap_err().to_string(),
+        "the envelope: a name is no text"
+    );
+}
+
+#[test]
+fn a_field_that_a_later_version_adds_to_the_envelope_is_kept_after_the_others() {
+    let ended = text(EVENT, "run.ended", ENDED, PERSON, Depth::Run);
+    let noted = ended.replace(
+        r#""source":"hook","#,
+        r#""source":"hook","seq":7,"origin":{"a":[1,2]},"#,
+    );
+    let event = read(&noted).unwrap();
+    let fields: Vec<(&str, &str)> = event.unknown_fields().collect();
+    assert_eq!(fields, [("seq", "7"), ("origin", r#"{"a":[1,2]}"#)]);
+    let expected = with_fields(&ended, r#""seq":7,"origin":{"a":[1,2]}"#);
+    assert_eq!(serde_json::to_string(&event).unwrap(), expected);
+    let api = read(&ended.replace(r#""source":"hook""#, r#""source":"api""#)).unwrap();
+    assert_eq!(api.source, Source::try_from("api".to_owned()).unwrap());
+}
+
+#[test]
+fn only_a_json_object_with_a_uuid_as_its_id_is_an_event() {
+    let ended = text(EVENT, "run.ended", ENDED, PERSON, Depth::Run);
+    for text in [
+        "[]".to_owned(),
+        "1".to_owned(),
+        "{}".to_owned(),
+        r#"{"id":7}"#.to_owned(),
+        ended.replace(EVENT, "event-1"),
+    ] {
+        assert!(text.parse::<ReadEvent>().is_err(), "{text}");
+    }
+    let other = ended.replace(EVENT, "6ba7b810-9dad-41d1-80b4-00c04fd430c8");
+    let read: ReadEvent = other.parse().unwrap();
+    assert!(matches!(&read, ReadEvent::Unread(unread) if unread.why() == Why::Envelope));
+}
+
+#[test]
+fn a_gap_in_the_tree_keeps_an_event_unread() {
+    for depth in [Depth::Agent, Depth::Session, Depth::Turn] {
+        let gap = text(EVENT, "x.y", "{}", "null", depth)
+            .replace(&format!(r#""run":"{RUN}""#), r#""run":null"#);
+        assert_eq!(read(&gap).unwrap_err(), EventError::TreeGap, "{depth:?}");
+    }
+    let skipped = text(EVENT, "x.y", "{}", "null", Depth::Turn)
+        .replace(&format!(r#""session":"{SESSION}""#), r#""session":null"#);
+    assert_eq!(read(&skipped).unwrap_err(), EventError::TreeGap);
+}
+
+#[test]
+fn a_kind_sits_at_its_depth_and_says_who_caused_it() {
+    let ended = |actor, depth| read(&text(EVENT, "run.ended", ENDED, actor, depth));
+    assert!(ended(PERSON, Depth::Run).is_ok());
+    assert_eq!(ended("null", Depth::Run).unwrap_err(), EventError::NoActor);
+    assert_eq!(
+        ended(PERSON, Depth::Installation).unwrap_err(),
+        EventError::TooShallow
+    );
+    assert_eq!(
+        ended(PERSON, Depth::Agent).unwrap_err(),
+        EventError::TooDeep
+    );
+    let closed = r#"{"outcome":"closed"}"#;
+    let closed = |actor| read(&text(EVENT, "run.ended", closed, actor, Depth::Run));
+    assert!(closed("null").is_ok());
+    assert_eq!(closed(PERSON).unwrap_err(), EventError::Actor);
+}
+
+#[test]
+fn a_known_kind_whose_data_does_not_fit_is_kept_unread_by_its_data() {
+    let extra = r#"{"outcome":"met","reason":"x"}"#;
+    let wrong = r#"{"outcome":"done"}"#;
+    let twice = r#"{"outcome":"met","outcome":"met"}"#;
+    for data in [extra, wrong, twice, "{}", "null", "[]"] {
+        let event = text(EVENT, "run.ended", data, PERSON, Depth::Run);
+        let error = read(&event).unwrap_err();
+        let read_as_its_kind = matches!(
+            error,
+            EventError::Data {
+                kind: "run.ended",
+                ..
+            }
+        );
+        assert!(read_as_its_kind, "{data} {error:?}");
+    }
+}
+
+#[test]
+fn every_kind_is_named_by_the_rule_and_once() {
+    let names: BTreeSet<&str> = Data::KINDS.iter().copied().collect();
+    assert_eq!(names.len(), Data::KINDS.len());
+    for name in Data::KINDS {
+        assert_eq!(
+            KindName::try_from((*name).to_owned()),
+            Ok(KindName::known(name))
+        );
+        assert!(Data::current(name).is_some());
+    }
+    let mut runner = TestRunner::new(config());
+    let made: BTreeSet<&str> = (0..512)
+        .map(|_| data().new_tree(&mut runner).unwrap().current().name())
+        .collect();
+    assert_eq!(made, names);
+}
+
+#[test]
+fn making_holds_the_id_and_reading_takes_it_as_written() {
+    let key = EventKey {
+        session: SESSION.parse().unwrap(),
+        kind: KindName::known("run.ended"),
+        harness_id: ExternalId::try_from("sess-9f86d081".to_owned()).unwrap(),
+    };
+    let derived = EventId::derived(&key).to_string();
+    let ended = r#"{"outcome":"met"}"#;
+    let event = text(&derived, "run.ended", ended, "null", Depth::Run);
+    assert!(read(&event).is_ok());
+    assert_eq!(made(&event).unwrap_err(), EventError::Id);
+}
+
+/// The first version of a kind made for the test.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeV1 {
+    size: u64,
+}
+
+impl Kind for ProbeV1 {
+    const NAME: &'static str = "probe.made";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// The second version: the size is split into what was read and what was written.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Probe {
+    read: u64,
+    written: Option<u64>,
+}
+
+impl Kind for Probe {
+    const NAME: &'static str = "probe.made";
+    const VERSION: Version = match Version::new(2) {
+        Some(version) => version,
+        None => Version::FIRST,
+    };
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: ProbeV1 = read_kind(version, data)?;
+        Ok(Self {
+            read: old.size,
+            written: None,
+        })
+    }
+}
+
+/// The text as the data of an event.
+fn raw(text: &str) -> Box<RawValue> {
+    RawValue::from_string(text.to_owned()).unwrap()
+}
+
+#[test]
+fn an_older_version_is_brought_up_by_its_upcast() {
+    let (v1, v2) = (Version::FIRST, Version::new(2).unwrap());
+    let old: Probe = read_kind(v1, &raw(r#"{"size":7}"#)).unwrap();
+    assert_eq!(
+        old,
+        Probe {
+            read: 7,
+            written: None
+        }
+    );
+    let new: Probe = read_kind(v2, &raw(r#"{"read":7,"written":3}"#)).unwrap();
+    assert_eq!(new.written, Some(3));
+    assert!(read_kind::<Probe>(v1, &raw(r#"{"read":7}"#)).is_err());
+    assert!(read_kind::<Probe>(v1, &raw(r#"{"size":7,"x":1}"#)).is_err());
+    assert!(read_kind::<Probe>(v2, &raw(r#"{"size":7}"#)).is_err());
+    let v3 = Version::new(3).unwrap();
+    assert_eq!(
+        read_kind::<Probe>(v3, &raw("{}")).unwrap_err(),
+        EventError::LaterVersion
+    );
+    assert!(read_kind::<ProbeV1>(v1, &raw(r#"{"size":7,"size":8}"#)).is_err());
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn reading_an_event_keeps_its_rules(fields in any_event_fields()) {
+        let text = serde_json::to_string(&fields).unwrap();
+        match fields.rules() {
+            Ok(()) => prop_assert_eq!(read(&text).unwrap().into_fields(), fields),
+            Err(error) => prop_assert_eq!(read(&text).unwrap_err(), error),
+        }
+    }
+
+    #[test]
+    fn every_event_survives_its_text(event in event_of(data())) {
+        let text = serde_json::to_string(&event).unwrap();
+        prop_assert_eq!(text.parse::<ReadEvent>().unwrap(), ReadEvent::Read(event));
+    }
+}

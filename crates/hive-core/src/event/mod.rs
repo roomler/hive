@@ -1,15 +1,483 @@
 //! Events: the envelope that every event shares, and the kinds of event in their families.
 //!
-//! This part holds what names an event and its kind: the id of an event, made by Hive or derived
-//! from what identifies a reported occurrence, the stored name of a kind and its version.
+//! An event is an immutable record of one thing that happened, in a shape that is the same for
+//! every harness (`docs/concepts/event.md`). Every view of Hive is computed from events and from
+//! nothing else, so the records of the spine are projections of them.
+//!
+//! The envelope says what every event says: its id, when it happened, on which node, how Hive
+//! learned of it, where it belongs in the tree, who caused it, and its kind with the kind's
+//! version. The data says the facts of that kind, and none of the fields that the envelope owns.
+//! An event carries facts about what happened: ids, names, numbers and durations. Text that an
+//! agent or a person wrote is a body, stored apart and referred to.
+//!
+//! Each kind sits at a depth of the tree, from the installation down to a turn, and its envelope
+//! carries every id down to that depth. A kind is a command or an answer, which names its actor,
+//! or an observation that nobody caused, which names none, or either, as its data says. The
+//! envelope checks both for every kind in one place, [`EventFields::check`].
+//!
+//! What is written is strict, and what is read is kept. A node makes an event through
+//! [`Event::new`], which checks every rule and the id. A node that reads an event of another node
+//! or another version never drops it and never refuses it for a rule ([`ReadEvent`]): it reads it
+//! in full where it can, and otherwise keeps the whole text as it came ([`Unread`]), so that it is
+//! stored and forwarded unchanged. A field that a later version adds to the envelope never changes
+//! what the other fields mean, so a read event keeps such a field and writes it back.
+//!
+//! Each kind declares how the id of its event is given ([`Keying`]): made, derived from the key of
+//! its occurrence, or, for a source's report, derived from the event it is about. Two events with
+//! one id say the same, in everything but the source and its time, so a kind that more than one
+//! source can write for one occurrence carries only what every such source reports alike, and what
+//! only some sources know is each source's report.
+//!
+//! A kind's data never changes in place. A change is a new version of the kind, and reading an
+//! older version brings it up to the new one (an upcast, [`Kind::upcast`]).
+//!
+//! Late events are normal, and projections accept events in any order. So the data of a kind is
+//! checked only for what the one event may say: its shape, the rules of its leaf types, and the
+//! rules among the facts that it carries together. A rule between two events is checked before the
+//! event of a command is written, and a record reports it as a contradiction where late events
+//! produce it all the same.
 
 use core::fmt;
 
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
+
+use crate::actor::Actor;
+use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
+use crate::spine::SpineError;
+use crate::time::Timestamp;
+
 mod id;
 mod kind;
+mod read;
+pub mod run;
 
-pub use id::{EventId, EventKey};
-pub use kind::{KindName, Version};
+pub use id::{EventId, EventKey, ReportKey};
+pub use kind::{Depth, Keying, Kind, KindName, Version, Who};
+pub use read::{NotAnEvent, ReadEvent, Unread, Why};
+
+use kind::read_kind;
+
+/// Lists every kind of event that this build reads and writes, and makes [`Data`] from them.
+macro_rules! kinds {
+    ($($(#[$doc:meta])* $variant:ident($kind:ty),)*) => {
+        /// The data of an event of a kind that this build knows, one variant per kind.
+        ///
+        /// Serialised as the data of its kind alone. The envelope writes the kind's stored name and
+        /// version beside it.
+        #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+        #[serde(untagged)]
+        pub enum Data {
+            $($(#[$doc])* $variant($kind),)*
+        }
+
+        impl Data {
+            /// The stored name of every kind, in the order of the list below.
+            pub const KINDS: &'static [&'static str] = &[$(<$kind as Kind>::NAME,)*];
+
+            /// The stored name of the kind.
+            pub fn name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant(_) => <$kind as Kind>::NAME,)*
+                }
+            }
+
+            /// The version of the kind that this build writes.
+            pub fn version(&self) -> Version {
+                match self {
+                    $(Self::$variant(_) => <$kind as Kind>::VERSION,)*
+                }
+            }
+
+            /// The least and the most depth at which the kind sits.
+            pub fn depth(&self) -> (Depth, Depth) {
+                match self {
+                    $(Self::$variant(_) => <$kind as Kind>::DEPTH,)*
+                }
+            }
+
+            /// Whether the kind is caused by someone.
+            pub fn who(&self) -> Who {
+                match self {
+                    $(Self::$variant(_) => <$kind as Kind>::WHO,)*
+                }
+            }
+
+            /// How the id of the kind's event is given.
+            pub fn keying(&self) -> Keying {
+                match self {
+                    $(Self::$variant(_) => <$kind as Kind>::KEYING,)*
+                }
+            }
+
+            /// The harness's own id of the occurrence, where the kind carries one.
+            pub fn key(&self) -> Option<&ExternalId> {
+                match self {
+                    $(Self::$variant(data) => data.key(),)*
+                }
+            }
+
+            /// The id of the event that a source's report is about, for a report.
+            pub fn about(&self) -> Option<EventId> {
+                match self {
+                    $(Self::$variant(data) => data.about(),)*
+                }
+            }
+
+            fn check(&self, event: &EventFields) -> Result<(), EventError> {
+                match self {
+                    $(Self::$variant(data) => data.check(event),)*
+                }
+            }
+
+            fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
+                match self {
+                    $(Self::$variant(data) => data.check_making(event),)*
+                }
+            }
+
+            /// The version that this build writes of the kind with this name, or `None` for a kind
+            /// it does not know.
+            fn current(name: &str) -> Option<Version> {
+                $(if name == <$kind as Kind>::NAME {
+                    return Some(<$kind as Kind>::VERSION);
+                })*
+                None
+            }
+
+            /// Reads the data of a known kind in a version this build knows, from its text.
+            fn read(name: &str, version: Version, data: &RawValue) -> Result<Self, EventError> {
+                $(if name == <$kind as Kind>::NAME {
+                    return read_kind::<$kind>(version, data).map(Self::$variant);
+                })*
+                Err(EventError::KindName)
+            }
+        }
+
+        $(impl From<$kind> for Data {
+            fn from(data: $kind) -> Self {
+                Self::$variant(data)
+            }
+        })*
+    };
+}
+
+kinds! {
+    /// `run.ended`
+    RunEnded(run::Ended),
+}
+
+/// How Hive learned of an event (`docs/concepts/event.md`).
+///
+/// Serialised as `"launch_stream"`, `"hook"`, `"telemetry"`, `"status_line"`,
+/// `"transcript_import"` or `"hive"`. A source is open: a later build may name a new one, such as
+/// a new surface of a harness, and this build keeps any name of the same grammar as it came
+/// ([`Source::Other`]): 1 to 64 of `a` to `z`, `0` to `9` and `_`, with a letter first.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub enum Source {
+    /// The event stream of a session that Hive launched.
+    LaunchStream,
+    /// A hook of the harness, as for a session that the person started by hand.
+    Hook,
+    /// The telemetry that the harness exports.
+    Telemetry,
+    /// The status line that the harness feeds.
+    StatusLine,
+    /// A transcript, read by the importer for history and for gaps.
+    TranscriptImport,
+    /// Hive itself: the router, the scheduler, the inbox, the planner and every command.
+    Hive,
+    /// A source that this build has no name for, by the name it came with.
+    Other(SourceName),
+}
+
+/// The name of a source that this build does not know, kept as it came.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct SourceName(String);
+
+impl SourceName {
+    /// The name as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Source {
+    /// The sources that this build names, with their stored names.
+    const NAMED: [(Self, &'static str); 6] = [
+        (Self::LaunchStream, "launch_stream"),
+        (Self::Hook, "hook"),
+        (Self::Telemetry, "telemetry"),
+        (Self::StatusLine, "status_line"),
+        (Self::TranscriptImport, "transcript_import"),
+        (Self::Hive, "hive"),
+    ];
+
+    /// The stored name of the source.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Other(name) => name.as_str(),
+            known => Self::NAMED
+                .iter()
+                .find(|(source, _)| source == known)
+                .map_or("", |(_, name)| name),
+        }
+    }
+}
+
+/// A text that is no name of a source.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NotSource(String);
+
+impl fmt::Display for NotSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:?} is no name of a source: 1 to 64 of a to z, 0 to 9 and _, with a letter first",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotSource {}
+
+impl TryFrom<String> for Source {
+    type Error = NotSource;
+
+    fn try_from(text: String) -> Result<Self, NotSource> {
+        if let Some((source, _)) = Self::NAMED.iter().find(|(_, name)| *name == text) {
+            return Ok(source.clone());
+        }
+        if kind::is_word(&text) && text.len() <= KindName::MAX_LEN {
+            Ok(Self::Other(SourceName(text)))
+        } else {
+            Err(NotSource(text))
+        }
+    }
+}
+
+impl From<Source> for String {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Other(name) => name.0,
+            known => known.as_str().to_owned(),
+        }
+    }
+}
+
+/// An event that keeps the rules of its envelope and of its kind. [`Event::new`] makes one and
+/// checks every rule, and reading makes one through [`ReadEvent`] where this build can read the
+/// event in full.
+///
+/// Serialised flat, as the envelope's fields and the data of the kind:
+/// `{"id":"<id>","at":"...","node":"<id>","source":"hook","run":"<id>","agent":null,"session":null,"turn":null,"actor":{...},"kind":"run.ended","version":1,"data":{...}}`.
+/// An id or an actor that is `null` may be left out, and reads as `null`. A field of the envelope
+/// that this build does not know, which a later build wrote, is kept as it came and written after
+/// the others, in the order it came.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Event(EventFields, Extra);
+
+/// The fields of the envelope that this build does not know, each as its text, in their order.
+#[derive(Clone, Debug, Default)]
+struct Extra(Vec<(String, Box<RawValue>)>);
+
+impl PartialEq for Extra {
+    fn eq(&self, other: &Self) -> bool {
+        let texts = |extra: &Self| -> Vec<(String, String)> {
+            extra
+                .0
+                .iter()
+                .map(|(name, text)| (name.clone(), text.get().to_owned()))
+                .collect()
+        };
+        texts(self) == texts(other)
+    }
+}
+
+impl Eq for Extra {}
+
+impl Event {
+    /// Makes the event from its fields, or says which rule they break: every rule of the envelope
+    /// and of its kind, and its id, derived from the key where the kind names one and made
+    /// otherwise.
+    pub fn new(fields: EventFields) -> Result<Self, EventError> {
+        fields.check()?;
+        Ok(Self(fields, Extra::default()))
+    }
+
+    /// The fields, to change them and make the event again. A field of the envelope that this
+    /// build does not know is not among them.
+    pub fn into_fields(self) -> EventFields {
+        self.0
+    }
+
+    /// The fields of the envelope that this build does not know, by name and text.
+    pub fn unknown_fields(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.1
+            .0
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.get()))
+    }
+}
+
+impl core::ops::Deref for Event {
+    type Target = EventFields;
+
+    fn deref(&self) -> &EventFields {
+        &self.0
+    }
+}
+
+impl Serialize for Event {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut event = serializer.serialize_map(None)?;
+        self.0.write(&mut event)?;
+        for (name, text) in &self.1.0 {
+            event.serialize_entry(name, text)?;
+        }
+        event.end()
+    }
+}
+
+/// The fields of an event: the envelope and the data. [`Event::new`] checks them.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EventFields {
+    /// The event's id, unique and stable.
+    pub id: EventId,
+    /// When it happened, from the source's clock.
+    pub at: Timestamp,
+    /// The node where it happened.
+    pub node: NodeId,
+    /// How Hive learned of it.
+    pub source: Source,
+    /// The run it belongs to, or `None` for a fact of the installation.
+    pub run: Option<RunId>,
+    /// The agent it belongs to.
+    pub agent: Option<AgentId>,
+    /// The session it belongs to.
+    pub session: Option<SessionId>,
+    /// The turn it belongs to.
+    pub turn: Option<TurnId>,
+    /// Who caused it: a person, an agent, a schedule or a rule, or `None` where nobody did.
+    pub actor: Option<Actor>,
+    /// The kind, by its data, which knows its name and its version.
+    pub data: Data,
+}
+
+/// How deep ids of the tree sit, given which of `run`, `agent`, `session` and `turn` are there:
+/// the deepest of them, once each has the ids above it.
+fn depth_of(ids: [bool; 4]) -> Result<Depth, EventError> {
+    let present = ids.iter().take_while(|present| **present).count();
+    if ids[present..].contains(&true) {
+        return Err(EventError::TreeGap);
+    }
+    Ok([
+        Depth::Installation,
+        Depth::Run,
+        Depth::Agent,
+        Depth::Session,
+        Depth::Turn,
+    ][present])
+}
+
+impl EventFields {
+    /// How deep the envelope sits: the deepest of its ids, once each id has the ids above it.
+    pub fn depth(&self) -> Result<Depth, EventError> {
+        depth_of([
+            self.run.is_some(),
+            self.agent.is_some(),
+            self.session.is_some(),
+            self.turn.is_some(),
+        ])
+    }
+
+    /// The rules of the envelope and of the kind, for every kind in one place: an id implies the
+    /// ids above it, the ids reach the depth of the kind and go no deeper, a command or an answer
+    /// names its actor and an observation names none, and then the kind's own rules. Reading holds
+    /// an event to these, and keeps it unread where it breaks one.
+    pub fn rules(&self) -> Result<(), EventError> {
+        let depth = self.depth()?;
+        let (least, most) = self.data.depth();
+        if depth < least {
+            return Err(EventError::TooShallow);
+        }
+        if depth > most {
+            return Err(EventError::TooDeep);
+        }
+        match (self.data.who(), &self.actor) {
+            (Who::Needed, None) => return Err(EventError::NoActor),
+            (Who::Absent, Some(_)) => return Err(EventError::Actor),
+            _ => {}
+        }
+        self.data.check(self)
+    }
+
+    /// Every rule of [`EventFields::rules`], the id, and the rules that only a writer holds
+    /// ([`Kind::check_making`]). The id follows the kind's [`Keying`]: an event of a kind keyed by
+    /// its occurrence that names the harness's own id of it has the id derived from its key, a
+    /// source's report has the id derived from the event it is about, its kind and its source, and
+    /// every other event a made id. Making an event holds it to these. Reading does not derive an
+    /// id again and holds none of them: an id is what its writer gave it.
+    pub fn check(&self) -> Result<(), EventError> {
+        self.rules()?;
+        let kind = KindName::known(self.data.name());
+        let derived = match self.data.keying() {
+            Keying::Unkeyed => None,
+            Keying::Occurrence => self
+                .data
+                .key()
+                .zip(self.session)
+                .map(|(harness_id, session)| {
+                    EventId::derived(&EventKey {
+                        session,
+                        kind,
+                        harness_id: harness_id.clone(),
+                    })
+                }),
+            Keying::Report => self.data.about().map(|about| {
+                EventId::reported(&ReportKey {
+                    about,
+                    kind,
+                    source: self.source.clone(),
+                })
+            }),
+        };
+        let id_fits = match derived {
+            Some(derived) => derived == self.id,
+            None => !self.id.is_derived(),
+        };
+        if !id_fits {
+            return Err(EventError::Id);
+        }
+        self.data.check_making(self)
+    }
+
+    /// Writes the fields that this build knows into a map, in their order.
+    fn write<M: SerializeMap>(&self, event: &mut M) -> Result<(), M::Error> {
+        event.serialize_entry("id", &self.id)?;
+        event.serialize_entry("at", &self.at)?;
+        event.serialize_entry("node", &self.node)?;
+        event.serialize_entry("source", &self.source)?;
+        event.serialize_entry("run", &self.run)?;
+        event.serialize_entry("agent", &self.agent)?;
+        event.serialize_entry("session", &self.session)?;
+        event.serialize_entry("turn", &self.turn)?;
+        event.serialize_entry("actor", &self.actor)?;
+        event.serialize_entry("kind", self.data.name())?;
+        event.serialize_entry("version", &self.data.version())?;
+        event.serialize_entry("data", &self.data)
+    }
+}
+
+impl Serialize for EventFields {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut event = serializer.serialize_map(None)?;
+        self.write(&mut event)?;
+        event.end()
+    }
+}
 
 /// A rule of an event that its fields break.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -18,6 +486,39 @@ pub enum EventError {
     KindName,
     /// A version of 0. The first version is 1.
     VersionZero,
+    /// A version of a known kind older than the one this build writes, with no way to bring it up.
+    NoUpcast(&'static str),
+    /// Data that does not read as the data of its kind and version.
+    Data {
+        /// The kind.
+        kind: &'static str,
+        /// What the reader said.
+        reason: String,
+    },
+    /// A field of the envelope that is missing, written twice, or of a form this build does not
+    /// read, with the reader's word on it.
+    Envelope(String),
+    /// A kind that this build does not know.
+    UnknownKind,
+    /// A version that is no whole number from 1 that a version holds.
+    NotVersion,
+    /// A version of a known kind later than the one this build writes.
+    LaterVersion,
+    /// An id of the tree without the ids above it, such as a session without its agent.
+    TreeGap,
+    /// An envelope that lacks an id the kind needs.
+    TooShallow,
+    /// An envelope with an id deeper than the kind sits.
+    TooDeep,
+    /// A command or an answer that names no actor.
+    NoActor,
+    /// An actor that the kind does not admit, such as one on an observation that nobody caused.
+    Actor,
+    /// An id that does not fit its kind's [`Keying`]: a derived id where the event has no key, or
+    /// an id other than the one derived from its key or, for a report, from the event it is about.
+    Id,
+    /// Facts of the event that break a rule of the spine.
+    Spine(SpineError),
 }
 
 impl fmt::Display for EventError {
@@ -25,8 +526,32 @@ impl fmt::Display for EventError {
         match self {
             Self::KindName => f.write_str("a kind is named family.kind, in a-z, 0-9 and _"),
             Self::VersionZero => f.write_str("a version is 1 or more"),
+            Self::NoUpcast(kind) => write!(f, "{kind} has no older version to read"),
+            Self::Data { kind, reason } => write!(f, "the data of {kind}: {reason}"),
+            Self::Envelope(reason) => write!(f, "the envelope: {reason}"),
+            Self::UnknownKind => f.write_str("this build does not know the kind"),
+            Self::NotVersion => f.write_str("a version is a whole number from 1"),
+            Self::LaterVersion => f.write_str("the version is later than this build writes"),
+            Self::TreeGap => f.write_str("an id of the tree comes with the ids above it"),
+            Self::TooShallow => f.write_str("the envelope lacks an id that the kind needs"),
+            Self::TooDeep => f.write_str("the envelope holds an id deeper than the kind sits"),
+            Self::NoActor => f.write_str("a command or an answer names its actor"),
+            Self::Actor => f.write_str("the kind does not admit this actor"),
+            Self::Id => f.write_str(
+                "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
+            ),
+            Self::Spine(error) => fmt::Display::fmt(error, f),
         }
     }
 }
 
 impl std::error::Error for EventError {}
+
+impl From<SpineError> for EventError {
+    fn from(error: SpineError) -> Self {
+        Self::Spine(error)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

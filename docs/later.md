@@ -18,7 +18,7 @@ Each row costs little today and would be expensive to add afterwards.
 |---|---|---|
 | **an actor on everything** | every command and every answer records who gave it: a person, an agent, a schedule or a rule | several people, remote control |
 | **the API is the only door** | every surface goes through it with a token, also on the local machine | all three |
-| **ids are unique everywhere** | random and ordered by time, never a counter | merging history, moving the home |
+| **ids are unique everywhere** | never a counter: an id of what Hive originates is random and ordered by time, and an id of what a harness reported is derived from what it reported | merging history, moving the home |
 | **places are named, not assumed** | a workspace is recorded as a node, a path and the repository it came from. A brief holds no machine paths | teleport |
 | **the handoff is complete, and at the home** | handoffs and packs are forwarded when they are written | teleport |
 | **accounts are personal** | account files live under `~/.hive/`, never in a repository | several people |
