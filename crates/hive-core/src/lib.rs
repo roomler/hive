@@ -25,6 +25,7 @@
 //! The modules named below are folders that `plan/owners.toml` gives to blocks. Their lines stay.
 
 pub mod actor;
+mod check;
 pub mod clock;
 pub mod cost;
 pub mod id;

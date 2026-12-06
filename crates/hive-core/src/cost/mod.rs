@@ -27,6 +27,10 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod tokens;
+
+pub use tokens::{CacheLifetime, CacheWrite, TokenClass, TokenCountFields, TokenCounts};
+
 /// The largest amount and the largest count: 2^53 - 1.
 pub const MAX_EXACT: u64 = (1 << 53) - 1;
 
@@ -156,6 +160,10 @@ pub enum CostError {
     TooLarge,
     /// A text that is not a decimal number of dollars.
     NotDecimal,
+    /// A cache lifetime of no time.
+    NoLifetime,
+    /// Cache writes that are not one entry per lifetime, the shortest first, none of zero tokens.
+    CacheWrites,
 }
 
 impl fmt::Display for CostError {
@@ -163,6 +171,10 @@ impl fmt::Display for CostError {
         match self {
             Self::TooLarge => f.write_str("an amount or a count is below 2^53"),
             Self::NotDecimal => f.write_str("an amount of dollars is a decimal number"),
+            Self::NoLifetime => f.write_str("a cache lifetime is longer than no time"),
+            Self::CacheWrites => {
+                f.write_str("cache writes are listed once per lifetime, the shortest first")
+            }
         }
     }
 }
