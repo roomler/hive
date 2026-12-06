@@ -27,6 +27,10 @@ use crate::name::{HarnessName, define_name};
 use crate::placement::{AccountRef, AccountSource, PlacementFields};
 use crate::spine::{Generation, Session};
 
+mod limit;
+
+pub use limit::{Limit, LimitWindow, Share};
+
 define_name! {
     /// The name the person gives an account in their list, such as `personal-max`. It is a label:
     /// the account keeps its id when it is renamed.
@@ -226,6 +230,8 @@ pub enum AccountError {
     DuplicateFingerprint,
     /// A profile of an account that is not in the person's list.
     NotListed,
+    /// A share of more than the whole window.
+    ShareTooLarge,
     /// A session that says it kept the account and runs on another.
     KeptChanged,
 }
@@ -238,6 +244,7 @@ impl fmt::Display for AccountError {
             Self::DuplicateName => "two accounts have one name",
             Self::DuplicateFingerprint => "two accounts have one fingerprint",
             Self::NotListed => "a profile is of an account in the person's list",
+            Self::ShareTooLarge => "a share is at most the whole window, 1000000 parts",
             Self::KeptChanged => "a session that kept its account runs on the account before",
         })
     }
