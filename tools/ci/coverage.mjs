@@ -15,10 +15,11 @@
 //
 // The coverage of a crate is that of the files under its src/ folder. A crate is held to its floor
 // where its own tests and those of every crate that depends on it ran, which crates.txt says: `all`,
-// or the names. Ends with 0, with 1 where a crate is under its floor, with 2 where it could not run.
+// or the names. A crate with fewer lines to measure than coverage.toml asks for is not judged.
+// Ends with 0, with 1 where a crate is under its floor, with 2 where it could not run.
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./main.mjs";
 
 // Reads an lcov report into a map of file to { lines: line to hits, functions: name to { line, hits } }.
 // Branches are not kept: the stable toolchain does not measure them.
@@ -94,10 +95,10 @@ export function byCrate(files) {
   return crates;
 }
 
-// Reads coverage.toml: `default = 80`, and under [floor] one line per crate that has a floor of its
-// own. It is no TOML parser. It reads these lines and comments, and refuses the rest.
+// Reads coverage.toml: `default = 80`, `smallest = 10`, and under [floor] one line per crate that
+// has a floor of its own. It is no TOML parser. It reads these lines and comments, and refuses the rest.
 export function parseFloors(text) {
-  const floors = { default: null, crates: {} };
+  const floors = { default: null, smallest: null, crates: {} };
   let table = null;
   text.split(/\r?\n/).forEach((raw, i) => {
     const line = raw.replace(/#.*$/, "").trim();
@@ -107,18 +108,22 @@ export function parseFloors(text) {
     };
     if (line === "[floor]") return void (table = "floor");
     const m = line.match(/^([A-Za-z0-9_-]+)\s*=\s*(\d{1,3})$/);
-    if (!m) fail("a line is `default = <per cent>`, `[floor]`, or `<crate> = <per cent>` under it");
+    if (!m) fail("a line is `default = <per cent>`, `smallest = <lines>`, `[floor]`, or `<crate> = <per cent>` under it");
     const value = Number(m[2]);
-    if (value > 100) fail("a floor is between 0 and 100 per cent");
-    if (table === null && m[1] === "default") {
-      if (floors.default !== null) fail("default is set twice");
-      floors.default = value;
+    // Outside of [floor] stand the two general values. `smallest` is a number of lines, and every
+    // other value is a floor in per cent. Under [floor] a name is that of a crate, whatever it is.
+    const general = table === null && (m[1] === "default" || m[1] === "smallest");
+    if (!(general && m[1] === "smallest") && value > 100) fail("a floor is between 0 and 100 per cent");
+    if (general) {
+      if (floors[m[1]] !== null) fail(`${m[1]} is set twice`);
+      floors[m[1]] = value;
     } else if (table === "floor") {
       if (Object.hasOwn(floors.crates, m[1])) fail(`${m[1]} is set twice`);
       floors.crates[m[1]] = value;
     } else fail(`${m[1]} stands outside of [floor]`);
   });
   if (floors.default === null) throw new Error("coverage.toml names no default floor");
+  if (floors.smallest === null) throw new Error("coverage.toml names no `smallest`, the number of lines from which a crate is judged");
   return floors;
 }
 
@@ -129,16 +134,18 @@ export function hold(crates, floors, measured) {
   const rows = names.map((name) => {
     const c = crates[name] || { found: 0, hit: 0 };
     const floor = floors.crates[name] ?? floors.default;
-    // A crate with no line to measure, as a skeleton has none, is under no floor.
+    // A crate with fewer lines to measure than `smallest` is not judged: a floor in per cent says
+    // nothing about a handful of lines, as the empty `main` of a skeleton is one.
     const percent = c.found ? (100 * c.hit) / c.found : null;
-    return { name, ...c, percent, floor, under: percent !== null && percent < floor };
+    const judged = c.found > 0 && c.found >= floors.smallest;
+    return { name, ...c, percent, floor, judged, under: judged && percent < floor };
   });
   return { rows, under: rows.filter((r) => r.under) };
 }
 
 const show = (p) => (p === null ? "nothing to measure" : `${(Math.floor(p * 10) / 10).toFixed(1)} %`);
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const [command, ...rest] = process.argv.slice(2);
   const option = (name) => (rest.includes(name) ? rest[rest.indexOf(name) + 1] : undefined);
   const stop = (text) => {
@@ -177,9 +184,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       fs.writeFileSync(out, writeLcov(files));
     }
     const { rows, under } = hold(byCrate(files), floors, measured);
-    const table = ["| Crate | Lines | Covered | Coverage | Floor |", "|---|---:|---:|---:|---:|", ...rows.map((r) => `| \`${r.name}\` | ${r.found} | ${r.hit} | ${r.under ? `**${show(r.percent)}**` : show(r.percent)} | ${r.floor} % |`)];
-    const verdict = under.length ? `${under.length === 1 ? "One crate is" : `${under.length} crates are`} under the floor: ${under.map((r) => `${r.name} at ${show(r.percent)}, floor ${r.floor} %`).join("; ")}.` : rows.length ? "Every measured crate is at or above its floor." : "No crate was measured.";
-    const text = [`Line coverage, merged from ${parts.length} parts. ${verdict}`, "", ...table, ""].join("\n");
+    const table = ["| Crate | Lines | Covered | Coverage | Floor |", "|---|---:|---:|---:|---:|", ...rows.map((r) => `| \`${r.name}\` | ${r.found} | ${r.hit} | ${r.under ? `**${show(r.percent)}**` : show(r.percent)} | ${r.judged ? `${r.floor} %` : "not judged"} |`)];
+    const verdict = under.length ? `${under.length === 1 ? "One crate is" : `${under.length} crates are`} under the floor: ${under.map((r) => `${r.name} at ${show(r.percent)}, floor ${r.floor} %`).join("; ")}.` : !rows.length ? "No crate was measured." : rows.some((r) => r.judged) ? "Every judged crate is at or above its floor." : "No measured crate has enough lines to be judged.";
+    const note = rows.some((r) => !r.judged) ? [`A crate with fewer than ${floors.smallest} lines to measure is not judged: coverage.toml.`, ""] : [];
+    const text = [`Line coverage, merged from ${parts.length} parts. ${verdict}`, "", ...table, "", ...note].join("\n");
     console.log(text);
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Coverage\n\n${text}\n`);
     process.exit(under.length ? 1 : 0);

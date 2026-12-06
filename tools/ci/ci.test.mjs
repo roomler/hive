@@ -29,6 +29,29 @@ const write = (dir, name, text) => {
   fs.writeFileSync(path.join(dir, name), text);
 };
 
+// ---- a script as the program that was started
+
+// The mistake that this guards against is a quiet one: a check that takes itself for a module that
+// another one loaded does nothing, and ends with success.
+test("a script knows that it was started, also where the command line reaches it through a link", (t) => {
+  const dir = scratch(t);
+  const main = pathToFileURL(path.join(here, "main.mjs")).href;
+  write(dir, "real/script.mjs", `import { isMain } from ${JSON.stringify(main)};\nconsole.log(isMain(import.meta.url) ? "started" : "loaded");\n`);
+  write(dir, "real/loader.mjs", 'import "./script.mjs";\n');
+  // A junction on Windows, which needs no right that a runner lacks, and a symbolic link elsewhere.
+  fs.symlinkSync(path.join(dir, "real"), path.join(dir, "link"), "junction");
+  const run = (...file) => execFileSync(process.execPath, [path.join(dir, ...file)], { encoding: "utf8" }).trim();
+  assert.equal(run("real", "script.mjs"), "started");
+  assert.equal(run("link", "script.mjs"), "started");
+  assert.equal(run("real", "loader.mjs"), "loaded");
+  // Every script of this folder asks the same question, and none compares the two paths as text.
+  for (const name of fs.readdirSync(here).filter((n) => n.endsWith(".mjs") && !n.endsWith(".test.mjs") && n !== "main.mjs")) {
+    const text = fs.readFileSync(path.join(here, name), "utf8");
+    assert.match(text, /^if \(isMain\(import\.meta\.url\)\) \{$/m, name);
+    assert.doesNotMatch(text, /process\.argv\[1\]/, name);
+  }
+});
+
 // ---- scope
 
 test("a change to a crate needs that crate, and a change to its manifest has the advisories read", () => {
@@ -156,10 +179,14 @@ test("the reports of the systems are merged line by line, with their paths from 
 });
 
 test("the floors are read from their file, which is refused where a line is not understood", () => {
-  assert.deepEqual(parseFloors("# The floors\ndefault = 80\n\n[floor]\nhive-node = 55 # service code\nhive-core=95\n"), { default: 80, crates: { "hive-node": 55, "hive-core": 95 } });
-  assert.throws(() => parseFloors("[floor]\nhive-core = 90\n"), /names no default floor/);
+  assert.deepEqual(parseFloors("# The floors\ndefault = 80\nsmallest = 250\n\n[floor]\nhive-node = 55 # service code\nhive-core=95\n"), { default: 80, smallest: 250, crates: { "hive-node": 55, "hive-core": 95 } });
+  assert.throws(() => parseFloors("smallest = 10\n[floor]\nhive-core = 90\n"), /names no default floor/);
+  assert.throws(() => parseFloors("default = 80\n"), /names no `smallest`/);
   assert.throws(() => parseFloors("default = 80\ndefault = 70\n"), /line 2: default is set twice/);
+  assert.throws(() => parseFloors("smallest = 5\nsmallest = 6\n"), /line 2: smallest is set twice/);
   assert.throws(() => parseFloors("default = 101\n"), /line 1: a floor is between 0 and 100/);
+  // Under [floor] a name is that of a crate, whatever it is, and its value a floor in per cent.
+  assert.throws(() => parseFloors("default = 80\nsmallest = 10\n[floor]\nsmallest = 250\n"), /line 4: a floor is between 0 and 100/);
   assert.throws(() => parseFloors("default = 80\nhive-core = 90\n"), /line 2: hive-core stands outside of \[floor\]/);
   assert.throws(() => parseFloors("default = 80\n[floor]\nhive-core = 90\nhive-core = 91\n"), /line 4: hive-core is set twice/);
   for (const bad of ["default = \"80\"", "default = 80.5", "[floors]", "default: 80", "default = -1"]) assert.throws(() => parseFloors(`${bad}\n`), /line 1: a line is/, bad);
@@ -167,22 +194,25 @@ test("the floors are read from their file, which is refused where a line is not 
   assert.ok(parseFloors(fs.readFileSync(path.join(root, "coverage.toml"), "utf8")).default >= 0);
 });
 
-test("a measured crate is held to its floor, and a crate with nothing to measure is under none", () => {
-  const floors = { default: 80, crates: { "hive-node": 50 } };
-  const crates = { "hive-core": { found: 10, hit: 8 }, "hive-node": { found: 4, hit: 1 }, "hive-store": { found: 1000, hit: 799 } };
+test("a measured crate is held to its floor, and a crate with too few lines to measure is not judged", () => {
+  const floors = { default: 80, smallest: 4, crates: { "hive-node": 50 } };
+  // `hive` is the skeleton of a program: an empty `main`, which no test runs.
+  const crates = { hive: { found: 3, hit: 0 }, "hive-core": { found: 10, hit: 8 }, "hive-node": { found: 4, hit: 1 }, "hive-store": { found: 1000, hit: 799 } };
   const all = hold(crates, floors, "all");
-  assert.deepEqual(all.rows.map((r) => [r.name, r.percent, r.floor, r.under]), [["hive-core", 80, 80, false], ["hive-node", 25, 50, true], ["hive-store", 79.9, 80, true]]);
+  assert.deepEqual(all.rows.map((r) => [r.name, r.percent, r.floor, r.judged, r.under]), [["hive", 0, 80, false, false], ["hive-core", 80, 80, true, false], ["hive-node", 25, 50, true, true], ["hive-store", 79.9, 80, true, true]]);
   assert.deepEqual(all.under.map((r) => r.name), ["hive-node", "hive-store"]);
   // Only the crates whose tests ran in full are judged. The others have a part of their numbers.
   assert.deepEqual(hold(crates, floors, ["hive-core"]).rows.map((r) => r.name), ["hive-core"]);
-  assert.deepEqual(hold({}, floors, ["hive-cli"]).rows, [{ name: "hive-cli", found: 0, hit: 0, percent: null, floor: 80, under: false }]);
+  assert.deepEqual(hold({}, floors, ["hive-cli"]).rows, [{ name: "hive-cli", found: 0, hit: 0, percent: null, floor: 80, judged: false, under: false }]);
+  // Where the floor file asks for no smallest size, every crate with a line is judged.
+  assert.deepEqual(hold({ hive: { found: 1, hit: 0 } }, { default: 80, smallest: 0, crates: {} }, "all").under.map((r) => r.name), ["hive"]);
 });
 
 test("the merge fails where a crate is under its floor, where a part is missing and where the parts disagree", (t) => {
   const dir = scratch(t);
   const part = (name, report, crates) => (write(dir, `parts/${name}/lcov.info`, report), write(dir, `parts/${name}/crates.txt`, `${crates}\n`));
   const covered = (hits) => ["SF:crates/hive-core/src/lib.rs", ...hits.map((h, i) => `DA:${i + 1},${h}`), "end_of_record", ""].join("\n");
-  write(dir, "coverage.toml", "default = 60\n");
+  write(dir, "coverage.toml", "default = 60\nsmallest = 4\n");
   const run = (...argv) => spawnSync(process.execPath, [path.join(here, "coverage.mjs"), ...argv], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
   part("linux-1", covered([1, 0, 0, 0]), "hive-core");
   part("windows-1", covered([0, 1, 0, 0]), "hive-core");
@@ -190,10 +220,17 @@ test("the merge fails where a crate is under its floor, where a part is missing 
   assert.equal(under.status, 1, under.stdout + under.stderr);
   assert.match(under.stdout, /^Line coverage, merged from 2 parts\. One crate is under the floor: hive-core at 50\.0 %, floor 60 %\.\n/);
   assert.match(under.stdout, /\| `hive-core` \| 4 \| 2 \| \*\*50\.0 %\*\* \| 60 % \|/);
+  // The same crate is not judged where the floor file asks for more lines than the crate has.
+  write(dir, "small.toml", "default = 60\nsmallest = 5\n");
+  const small = run("merge", "parts", "--expect", "2", "--floors", "small.toml");
+  assert.equal(small.status, 0, small.stdout + small.stderr);
+  assert.match(small.stdout, /^Line coverage, merged from 2 parts\. No measured crate has enough lines to be judged\.\n/);
+  assert.match(small.stdout, /\| `hive-core` \| 4 \| 2 \| 50\.0 % \| not judged \|\n\nA crate with fewer than 5 lines to measure is not judged: coverage\.toml\.\n/);
   part("macos-1", covered([0, 0, 1, 0]), "hive-core");
   const fine = run("merge", "parts", "--expect", "3", "--out", "merged/lcov.info");
   assert.equal(fine.status, 0, fine.stdout + fine.stderr);
-  assert.match(fine.stdout, /Every measured crate is at or above its floor\./);
+  assert.match(fine.stdout, /Every judged crate is at or above its floor\./);
+  assert.ok(!fine.stdout.includes("not judged"), fine.stdout);
   assert.match(fs.readFileSync(path.join(dir, "merged", "lcov.info"), "utf8"), /^SF:crates\/hive-core\/src\/lib\.rs\n.*DA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nLF:4\nLH:3\n/s);
   const missing = run("merge", "parts", "--expect", "8");
   assert.equal(missing.status, 2);
@@ -260,8 +297,9 @@ test("a run names its pull request: by the event, and in the merge queue by the 
 });
 
 // The gate from end to end, without the forge: a copy of this repository stands in for the checkout
-// of the main branch, a bare repository for the remote, and a server on this machine for the tracker.
-test("the gate fetches a change as data and holds it against the map, in the name of the block that the pull request names", async (t) => {
+// of the main branch, a bare repository for the remote, and a server on this machine for the
+// tracker. `propose` makes a pull request of a commit and returns what the gate says to it.
+async function forge(t) {
   const dir = scratch(t);
   const trusted = path.join(dir, "trusted");
   execFileSync("git", ["clone", "--quiet", "--no-hardlinks", pathToFileURL(root).href, trusted], { stdio: ["ignore", "pipe", "pipe"] });
@@ -271,68 +309,136 @@ test("the gate fetches a change as data and holds it against the map, in the nam
   git("checkout", "--quiet", "-B", "main");
   git("add", "-A");
   git("commit", "--quiet", "--allow-empty", "-m", "the main branch");
-  git("checkout", "--quiet", "-b", "change");
-  write(trusted, "crates/hive-core/src/extra/mod.rs", "// A module of B03.\n");
-  git("add", "-A");
-  git("commit", "--quiet", "-m", "a change of B03");
-  const head = git("rev-parse", "HEAD");
-  git("checkout", "--quiet", "main");
   const remote = path.join(dir, "srv", "o", "r.git");
   fs.mkdirSync(path.dirname(remote), { recursive: true });
   execFileSync("git", ["clone", "--quiet", "--bare", "--no-hardlinks", pathToFileURL(trusted).href, remote], { stdio: ["ignore", "pipe", "pipe"] });
-  execFileSync("git", ["update-ref", "refs/pull/7/head", head], { cwd: remote });
-
   const tickets = JSON.parse(fs.readFileSync(path.join(trusted, "plan", "tickets.json"), "utf8")).tickets;
-  let body = "";
+  const pulls = new Map();
   const asked = [];
-  const answers = () => ({ "/repos/o/r/pulls/7": { number: 7, body, base: { ref: "main" }, head: { sha: head } }, [`/repos/o/r/issues/${tickets.B03.number}`]: ticket(), [`/repos/o/r/issues/${tickets.B04.number}`]: ticket() });
   const server = http.createServer((req, res) => {
     asked.push(`${req.headers.authorization} ${req.url}`);
-    const answer = answers()[req.url];
+    const pull = req.url.match(/^\/repos\/o\/r\/pulls\/(\d+)$/);
+    const issue = req.url.match(/^\/repos\/o\/r\/issues\/(\d+)$/);
+    const answer = pull ? pulls.get(Number(pull[1])) : issue && Object.values(tickets).some((x) => x.number === Number(issue[1])) ? ticket() : null;
     res.writeHead(answer ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(answer || { message: "Not Found" }));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   t.after(() => server.close());
-  const eventPath = path.join(dir, "event.json");
-  fs.writeFileSync(eventPath, JSON.stringify({ pull_request: { number: 7, head: { sha: head }, base: { ref: "main" } } }));
-  const gate = (text) =>
-    new Promise((done) => {
-      body = text;
+  let next = 7;
+  // The main branch of the remote follows that of the checkout, as it does after a merge.
+  const land = () => git("push", "--quiet", "--force", pathToFileURL(remote).href, "main:main");
+  const propose = (head, body) => {
+    const number = next++;
+    git("push", "--quiet", pathToFileURL(remote).href, `${head}:refs/pull/${number}/head`);
+    pulls.set(number, { number, body, base: { ref: "main" }, head: { sha: head } });
+    const eventPath = path.join(dir, `event-${number}.json`);
+    fs.writeFileSync(eventPath, JSON.stringify({ pull_request: { number, head: { sha: head }, base: { ref: "main" } } }));
+    return new Promise((done) => {
       const env = { ...process.env, GITHUB_EVENT_NAME: "pull_request_target", GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t0ken", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_SERVER_URL: pathToFileURL(path.join(dir, "srv")).href, GITHUB_STEP_SUMMARY: "" };
       const child = spawn(process.execPath, [path.join(trusted, "tools", "ci", "gate.mjs")], { env });
       let out = "";
       child.stdout.on("data", (d) => (out += d));
       child.stderr.on("data", (d) => (out += d));
-      child.on("close", (status) => done({ status, out }));
+      child.on("close", (status) => done({ status, out, number }));
     });
+  };
+  // A commit on a branch of its own, made of files to write and files to remove, and back to main.
+  const commit = (branch, from, files, message = "a change") => {
+    git("checkout", "--quiet", "-B", branch, from);
+    for (const [name, text] of Object.entries(files)) text === null ? fs.rmSync(path.join(trusted, name)) : write(trusted, name, text);
+    git("add", "-A");
+    git("commit", "--quiet", "-m", message);
+    const sha = git("rev-parse", "HEAD");
+    git("checkout", "--quiet", "main");
+    return sha;
+  };
+  const named = (block) => `Block: ${block}\nTicket: #${tickets[block].number}\n`;
+  return { trusted, git, tickets, asked, propose, commit, land, named };
+}
 
-  const own = await gate(`Block: B03\nTicket: #${tickets.B03.number}\n`);
+test("the gate fetches a change as data and holds it against the map, in the name of the block that the pull request names", async (t) => {
+  const f = await forge(t);
+  const head = f.commit("change", "main", { "crates/hive-core/src/extra/mod.rs": "// A module of B03.\n" });
+
+  const own = await f.propose(head, f.named("B03"));
   assert.equal(own.status, 0, own.out);
   assert.match(own.out, /^Pull request #7, to be merged into `main`\.\nIt names block B03 and ticket #\d+, and the ticket stands behind a change of that block\.\n/);
   assert.match(own.out, /1 path\. 1 its own/);
-  assert.ok(asked.every((a) => a.startsWith("Bearer t0ken ")), "the tracker is asked with the token of the run");
+  assert.ok(f.asked.every((a) => a.startsWith("Bearer t0ken ")), "the tracker is asked with the token of the run");
   assert.ok(!own.out.includes("t0ken"), "and the token is not shown");
 
-  const other = await gate(`Block: B04\nTicket: #${tickets.B04.number}\n`);
+  const other = await f.propose(head, f.named("B04"));
   assert.equal(other.status, 1, other.out);
   assert.match(other.out, /crates\/hive-core\/src\/extra\/mod\.rs/);
 
-  const unnamed = await gate("A change without the two lines.\n");
+  const unnamed = await f.propose(head, "A change without the two lines.\n");
   assert.equal(unnamed.status, 1, unnamed.out);
   assert.match(unnamed.out, /The pull request has no line `Block:`/);
 
-  const wrongTicket = await gate(`Block: B03\nTicket: #${tickets.B04.number}\n`);
+  const wrongTicket = await f.propose(head, `Block: B03\nTicket: #${f.tickets.B04.number}\n`);
   assert.equal(wrongTicket.status, 1, wrongTicket.out);
   assert.match(wrongTicket.out, /is not the ticket of B03/);
 
-  const noTicket = await gate("Block: B03\nTicket: #99999\n");
+  const noTicket = await f.propose(head, "Block: B03\nTicket: #99999\n");
   assert.equal(noTicket.status, 1, noTicket.out);
   assert.match(noTicket.out, /Ticket #99999 does not exist in this repository\./);
 
   // The change is data in the trusted checkout: its commit is there, and no file of it is checked out.
-  assert.equal(git("rev-parse", "refs/gate/head"), head);
-  assert.equal(git("rev-parse", "--abbrev-ref", "HEAD"), "main");
-  assert.equal(fs.existsSync(path.join(trusted, "crates", "hive-core", "src", "extra")), false);
+  assert.equal(f.git("rev-parse", "refs/gate/head"), head);
+  assert.equal(f.git("rev-parse", "--abbrev-ref", "HEAD"), "main");
+  assert.equal(fs.existsSync(path.join(f.trusted, "crates", "hive-core", "src", "extra")), false);
+});
+
+// The three seeded changes that the ticket of B02 names. Each is stopped by the check as CI runs it.
+test("a change that edits the ownership check so that it would pass itself is judged by the check of the main branch", async (t) => {
+  const f = await forge(t);
+  const pass = "process.exit(0);\n";
+  const read = (name) => fs.readFileSync(path.join(f.trusted, name), "utf8");
+  // The change makes the check and the gate end at once with success, and then takes a path of B03.
+  const head = f.commit("fox", "main", { "plan/owners.mjs": pass + read("plan/owners.mjs"), "tools/ci/gate.mjs": pass + read("tools/ci/gate.mjs"), "crates/hive-core/src/extra/mod.rs": "// Taken.\n" });
+  const r = await f.propose(head, f.named("B04"));
+  assert.equal(r.status, 1, r.out);
+  for (const taken of ["plan/owners.mjs", "tools/ci/gate.mjs", "crates/hive-core/src/extra/mod.rs"]) assert.ok(r.out.includes(taken), `${taken} is named as a path of another block:\n${r.out}`);
+  // The scripts that judged it are still those of the main branch.
+  assert.ok(!read("plan/owners.mjs").startsWith(pass) && !read("tools/ci/gate.mjs").startsWith(pass));
+});
+
+test("a change that writes the map into the list of its own block is held against the map of the branch", async (t) => {
+  const f = await forge(t);
+  const map = fs.readFileSync(path.join(f.trusted, "plan", "owners.toml"), "utf8");
+  assert.match(map, /^B04 = \[$/m);
+  // B04 gives itself the map and a folder of B03, and writes into both.
+  const grabbed = map.replace(/^B04 = \[$/m, 'B04 = [\n  "plan/owners.toml",\n  "crates/hive-core/src/extra/**",');
+  const head = f.commit("grab", "main", { "plan/owners.toml": grabbed, "crates/hive-core/src/extra/mod.rs": "// Taken.\n" });
+  const r = await f.propose(head, f.named("B04"));
+  assert.equal(r.status, 1, r.out);
+  assert.ok(r.out.includes("plan/owners.toml"), r.out);
+  assert.ok(r.out.includes("crates/hive-core/src/extra/mod.rs"), r.out);
+});
+
+test("a change that takes back the merged change of another block, in a merge commit of its own, is seen to touch those paths", async (t) => {
+  const f = await forge(t);
+  // B04 starts its work. Meanwhile a change of B03 is merged into the main branch.
+  f.commit("b04", "main", { "crates/hive-core/src/clock/extra.rs": "// A file of B04.\n" });
+  f.git("checkout", "--quiet", "main");
+  write(f.trusted, "crates/hive-core/src/merged/mod.rs", "// What B03 merged.\n");
+  f.git("add", "-A");
+  f.git("commit", "--quiet", "-m", "a change of B03, merged");
+  f.land();
+  // B04 merges the main branch into its own, and its merge commit leaves the file of B03 out.
+  f.git("checkout", "--quiet", "b04");
+  f.git("merge", "--quiet", "--no-ff", "--no-commit", "main");
+  f.git("rm", "--quiet", "-f", "crates/hive-core/src/merged/mod.rs");
+  f.git("commit", "--quiet", "-m", "merge the main branch");
+  const head = f.git("rev-parse", "HEAD");
+  f.git("checkout", "--quiet", "main");
+  const r = await f.propose(head, f.named("B04"));
+  assert.equal(r.status, 1, r.out);
+  assert.ok(r.out.includes("crates/hive-core/src/merged/mod.rs"), r.out);
+  // Without that merge commit the same work passes: its own file, on the branch of today.
+  const honest = f.commit("b04-honest", "main", { "crates/hive-core/src/clock/extra.rs": "// A file of B04.\n" });
+  const fine = await f.propose(honest, f.named("B04"));
+  assert.equal(fine.status, 0, fine.out);
 });
 
 // ---- the genuine run, and the settings

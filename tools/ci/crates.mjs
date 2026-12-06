@@ -9,7 +9,7 @@
 // The crates and what they depend on come from cargo itself: `cargo metadata --no-deps`.
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./main.mjs";
 
 // The names of the affected packages, sorted, or null where the whole workspace is meant. A name
 // that the workspace does not have is a crate that the change removed or renamed, and then nobody
@@ -32,7 +32,7 @@ export const flagsOf = (packages) => (packages === null ? "--workspace" : packag
 // examples to run, and passes over it where the whole workspace is asked for.
 export const docFlagsOf = (metadata, packages) => (packages === null ? "--workspace" : flagsOf(packages.filter((n) => metadata.packages.find((p) => p.name === n).targets.some((t) => t.doctest))));
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const asked = process.argv[2];
   if (!asked || !/^(all|none|[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*)$/.test(asked)) {
     console.error("Usage: node tools/ci/crates.mjs <all | none | name,name,...>");
