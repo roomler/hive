@@ -8,7 +8,7 @@ Cluster: how work is shaped · Related: [Agent](agent.md), [Swarm](swarm.md), [W
 
 ## What it is
 
-A run begins when something asks for work and ends when the **goal** is met, given up or stopped. Everything that happens because of that request belongs to the run: the plan, the coordinator, every worker at every depth, every rotation, every tool call, every task and every artifact.
+A run begins when something asks for work and ends when the **goal** is met, given up, failed or stopped, or when the run is closed because nothing happened on it for a set time and nobody said what became of its goal. Everything that happens because of that request belongs to the run: the plan, the coordinator, every worker at every depth, every rotation, every tool call, every task and every artifact.
 
 A run has:
 

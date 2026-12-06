@@ -28,8 +28,10 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 mod project;
+mod run;
 
 pub use project::{Project, ProjectFields, check_projects};
+pub use run::{Run, RunEnd, RunFields, RunOutcome, Shape, Trigger, check_runs};
 
 /// A rule of the spine that a value breaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,8 +44,16 @@ pub enum SpineError {
     Cycle,
     /// The same id twice among the values checked.
     Duplicate,
-    /// Two projects with one name under one parent, so that one address names two things.
+    /// Two projects with one name under one parent, or two runs with one name in one project, so
+    /// that one address names two things.
     DuplicateName,
+    /// A run started by another run that does not name it, or a run that names a parent run
+    /// without having been started by one.
+    RunParent,
+    /// A run whose actor cannot have pulled its trigger, such as a schedule for a person's prompt.
+    StartedBy,
+    /// A run that a ticket event started and that names no ticket.
+    NoTicket,
 }
 
 impl fmt::Display for SpineError {
@@ -54,6 +64,9 @@ impl fmt::Display for SpineError {
             Self::Cycle => "parents lead in a circle",
             Self::Duplicate => "the same id appears twice",
             Self::DuplicateName => "one name appears twice where it is an address",
+            Self::RunParent => "a run names a parent run exactly when another run started it",
+            Self::StartedBy => "the actor does not fit the trigger",
+            Self::NoTicket => "a run that a ticket started names the ticket",
         })
     }
 }
