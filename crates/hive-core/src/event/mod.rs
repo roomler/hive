@@ -47,6 +47,7 @@ use crate::actor::Actor;
 use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use crate::needs::NeedsError;
 use crate::spine::SpineError;
+use crate::task::TaskError;
 use crate::time::Timestamp;
 
 pub mod account;
@@ -63,6 +64,7 @@ pub mod run;
 pub mod schedule;
 pub mod secret;
 pub mod session;
+pub mod task;
 pub mod tool;
 pub mod turn;
 
@@ -255,6 +257,14 @@ kinds! {
     NeedsYouAnswered(needs::Answered),
     /// `needs_you.expired`
     NeedsYouExpired(needs::Expired),
+    /// `task.created`
+    TaskCreated(task::Created),
+    /// `task.updated`
+    TaskUpdated(task::Updated),
+    /// `task.item_checked`
+    TaskItemChecked(task::ItemChecked),
+    /// `task.check_failed`
+    TaskCheckFailed(task::CheckFailed),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -628,6 +638,10 @@ pub enum EventError {
     Match,
     /// Facts of the event that break a rule of a needs-you item or an answer.
     Needs(NeedsError),
+    /// Facts of the event that break a rule of a task or a check.
+    Task(TaskError),
+    /// A script that failed by its event and passed by its end, the exit code 0.
+    Passed,
 }
 
 impl fmt::Display for EventError {
@@ -650,6 +664,10 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Passed => {
+                f.write_str("a failed script ended otherwise than with the exit code 0")
+            }
+            Self::Task(error) => fmt::Display::fmt(error, f),
             Self::Needs(error) => fmt::Display::fmt(error, f),
             Self::Duplicate => f.write_str("a list names each thing once"),
             Self::SessionId => f.write_str(
