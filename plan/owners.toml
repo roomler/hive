@@ -156,7 +156,16 @@ B01 = [
 # The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B25 the check of the
 # nodes and B51 the landing of a block. `.config/` is for the settings of the tools that CI runs: the
 # test runner reads its file there, and the others are told where theirs is.
-B02 = [".github/workflows/ci.yml", ".github/workflows/nightly.yml", "tools/docs-check/**", "coverage.toml", "justfile (the checks that CI runs)", ".config/**"]
+B02 = [
+  ".github/workflows/ci.yml",
+  ".github/workflows/nightly.yml",
+  ".github/workflows/owners.yml",
+  "tools/ci/**",
+  "tools/docs-check/**",
+  "coverage.toml",
+  "justfile (the checks that CI runs)",
+  ".config/**",
+]
 
 B03 = ["crates/hive-core/**"]
 
