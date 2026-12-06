@@ -176,6 +176,7 @@ macro_rules! define_id {
         }
     };
 }
+pub(crate) use define_id;
 
 /// When an id was made.
 pub(crate) fn uuid_made_at(uuid: Uuid) -> Timestamp {

@@ -72,11 +72,22 @@ impl Checker {
             _ => Err(TaskError::Evidence),
         }
     }
+
+    /// Whether evidence is of the kind this checker gives.
+    pub(super) fn gives(&self, evidence: &Evidence) -> bool {
+        matches!(
+            (self, evidence),
+            (Self::Agent {}, Evidence::Agent { .. })
+                | (Self::Script { .. }, Evidence::Script { .. })
+                | (Self::Verifier { .. }, Evidence::Verifier { .. })
+                | (Self::Person {}, Evidence::Person {})
+        )
+    }
 }
 
 checked_by! {
     /// The check of an item: when, by whom, and the evidence. A part of the record: the part of an
-    /// item of a task that the event of an item checked fills in. That event
+    /// item of a [`Task`](super::Task) that the event of an item checked fills in. That event
     /// carries the [`Evidence`], and the check is made from it with the time and the actor of the
     /// event's envelope, so who ticked is said once, by the envelope. An event never carries a
     /// check whole.

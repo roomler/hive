@@ -22,6 +22,13 @@
 //! leaf type needs a new version of every kind of event that carries it. Reading is strict for
 //! both.
 //!
+//! A task, a needs-you item, a plan and a proposal are records in the same way, each built from
+//! a leaf that one event carries and a part that a later event fills in, and each module says
+//! which of its types is which. Events can come late, twice or out of order, so a record refuses
+//! only what no single event may say, and lists in its `contradictions` what its events say
+//! against each other. The checks before a decision, such as `Checker::admits`, stay strict: the
+//! daemon calls them before it writes the event, and refuses what they refuse.
+//!
 //! The modules named below are folders that `plan/owners.toml` gives to blocks. Their lines stay.
 
 pub mod account;
