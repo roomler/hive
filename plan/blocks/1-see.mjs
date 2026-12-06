@@ -54,7 +54,7 @@ export default [
     tasks: [
       [1.5, "Normalise: each source's facts are mapped to the one event shape, with a deduplication key that does not depend on the source."],
       [1.5, "Deduplicate and merge: the same fact from two sources is one event, the richer source fills the fields, and late or repeated arrivals change nothing."],
-      [1.5, "The tree projection: runs, agents, sessions and generations. An unknown session opens an adopted run and an agent. A sub-agent hangs under its parent with role, model, effort and hosting. A session the harness reports as continued is the next generation of the same agent."],
+      [1.5, "The tree projection: runs, agents, sessions and generations. An unknown session opens an adopted run and an agent. A sub-agent hangs under its parent with role, model, effort and hosting. A session that the harness reports as continuing another under an id of its own is the next generation of the same agent, and a session that the harness resumes under its own id is resumed in place."],
       [1, "Workspace identity: node, path and repository. The spellings of one place are one place: case, separators, WSL and UNC forms, symbolic links, the worktrees of one repository."],
       [1, "Project attribution: a session belongs to the project whose `.hive/project.toml` is nearest above its workspace. Otherwise it is filed under a project named `unfiled`."],
       [1, "Session states: starting, running, idle, waiting, compacting, ended, derived from events. A session whose process is gone and which never reported its end is marked lost."],
@@ -95,7 +95,7 @@ export default [
     phase: 1, area: "store", klass: "A", mix: "standard", lanes: 3, person: 30, deps: ["B04"], after: ["B08", "B09"],
     goal: "The numbers on every card, each computed in one place: what it cost, how warm its cache is, how much of a limit is used, and where its time went.",
     tasks: [
-      [1.5, "Cost per model request from tokens by class and the dated price table, in API-equivalent money, with the harness's own estimate kept beside it. Summed along turn, session, agent, run, project, account, node, day and week."],
+      [1.5, "Cost per model request, from its tokens by class and what it was billed under, priced at the time of the request by the one function of `hive-core` that does it from the dated price table, in API-equivalent money, with the harness's own cost figure kept beside it. Summed along turn, session, agent, run, project, account, node, day and week."],
       [1, "Limit share: the share of each account window a request used, where the harness reports its limits."],
       [1.5, "The cache clock, one per session: warm or cold, the time left, the lifetime the harness wrote with, and what the next message costs on a cold cache."],
       [1.5, "Limits: each account's windows, the used share, the burn rate and the reset time, from the status line and from limit events."],
@@ -105,8 +105,9 @@ export default [
     ],
     out: ["Budgets and what they stop (B36).", "The predicted saving of other placements (B19)."],
     constraints: [
-      "Money is a whole number of micro-dollars. Rounding happens once, at display.",
-      "A price is looked up by the date of the request. A new price table never changes an old cost.",
+      "Money is a whole number of micro-dollars. B10 does not price a request itself: `hive-core` does, and B10 sums what it gives. A price is a whole number of micro-dollars per million tokens or per million uses, in a dated row. The cost of one request is summed exactly over its token classes and its uses, in millionths of a micro-dollar, and rounded once to a whole micro-dollar, half up, by the one rule of `hive-core`. A sum along the tree adds those whole amounts and rounds nothing. An amount is rounded again only to be shown.",
+      "A price is looked up by the date of the request: the row in force then prices it, and a row holds until a later row of the same key, so a price that begins on a date changes no request before it. The person's price table laid over the shipped one keeps the shipped price for the time before its first row.",
+      "Of the rows in force that fit a request, by its model, class, conditions and prompt length, the price is that of the row that names every condition of each other fitting row, with a threshold at least as high. Where no row fits a class that has tokens, where no fitting row is that specific, where a use has no row, or where a condition of the request is neither named by its row nor listed as one that changes no price, the cost of the request is unknown. An unknown cost is shown as unknown and never as nothing, and a sum counts the requests that have none apart.",
       "Cost adds up along the tree. Time does not.",
     ],
     done: [

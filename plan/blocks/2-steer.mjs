@@ -306,7 +306,7 @@ export default [
       [1, "The decision as one function: from the cause, whether the session is alive, whether its cache is warm and how large its context is, to a handoff, a pack or a resume in place."],
       [1.5, "The handoff: asked of the agent in one more turn, in one format with front matter Hive reads. It is checked by the sanitizer and kept at the home."],
       [1.5, "The pack: built from the transcript with no model call, for a session that is gone, or cold and large."],
-      [1.5, "The next generation: started from the handoff or the pack, placed by the router as a new session, with the agent's identity and address unchanged."],
+      [1.5, "The next generation: started from the handoff or the pack, placed by the router as a new session, with the agent's identity and address unchanged. The cause, and the handoff or the pack with its body, are recorded on the `session.started` of that generation. A resume in place is `session.resumed`. A rotation has no event of its own."],
       [1, "By hand: `hive rotate <agent>` with an optional account or tier, and the three actions the status-line buttons offer today."],
       [1.5, "By policy: the context passes a share of its window, an idle session's cache is about to expire, an account passes `rotate_at`, a restart is planned. Before a rotation for cause `account`, the wait for the reset is compared with the price of the move."],
       [1, "By interception: the cache guard's held prompt is replayed in the new session after the rotation."],

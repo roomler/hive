@@ -14,9 +14,10 @@ set windows-shell := ["cmd.exe", "/d", "/c"]
 default:
     @just --list --unsorted
 
-# It needs cargo, Node and npm and no other tool. CI runs the same and more: the recipes at the end
-# of this file.
-[doc("Everything that is checked before a merge, on this machine.")]
+# It needs cargo, Node and npm and no other tool. CI runs `plan`, `tools` and `ui` as they stand, the
+# Rust workspace through `lint`, `cover` and `doctest`, and more: the recipes at the end of this
+# file. The nightly workflow runs this recipe itself.
+[doc("The checks before a merge that need cargo, Node and npm and no other tool: the Rust workspace, the plan and the docs, the scripts under tools/ and the web UI. CI runs more, with the recipes at the end of this file.")]
 ci: rust plan tools ui
 
 # The tests of one crate, or of every crate: `just test hive-store`.
@@ -59,6 +60,7 @@ plan: docs-check
 # are called by their files in that install. npm is not asked to find them: it looks for a program of
 # that name in ui/package.json first, and runs what a block wrote there. The packages come from that
 # install alone: the ownership check refuses every path under the name node_modules.
+[doc("The web UI: a clean install from the lock file that runs no script, the type check and the build.")]
 [working-directory("ui")]
 ui:
     npm ci --ignore-scripts --no-audit --no-fund
