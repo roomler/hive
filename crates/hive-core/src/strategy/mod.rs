@@ -24,8 +24,8 @@ use serde::de::{self, DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::actor::Actor;
-use crate::id::{AgentId, ExternalId, PersonId, ProjectId, RANDOM_BYTES, RunId};
-use crate::spine::{ProjectFields, RunEnd, RunFields, Shape};
+use crate::id::{AgentId, ExternalId, PersonId, ProjectId, RANDOM_BYTES, ReportedName, RunId};
+use crate::spine::{AgentEnd, AgentFields, AgentRole, ProjectFields, RunEnd, RunFields, Shape};
 use crate::time::Timestamp;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
@@ -239,6 +239,46 @@ pub fn any_run_fields() -> impl Strategy<Value = RunFields> {
                 started_at,
                 end,
             }
+        },
+    )
+}
+
+/// Any name a harness reports: one to four words, one space between two. A word holds printable
+/// ASCII, Cyrillic, Greek, Arabic and Hiragana letters, the combining acute accent U+0301, and
+/// emoji that need no selector.
+pub fn reported_name() -> impl Strategy<Value = ReportedName> {
+    const WORD: &str =
+        "[!-~а-яё\u{3b1}-\u{3c9}\u{627}-\u{63a}\u{3041}-\u{3096}\u{301}🔍👍🦀]{1,16}";
+    proptest::string::string_regex(&format!("{WORD}( {WORD}){{0,3}}"))
+        .unwrap()
+        .prop_map(|text| ReportedName::try_from(text).unwrap())
+}
+
+/// Any role of an agent.
+pub fn agent_role() -> impl Strategy<Value = AgentRole> {
+    prop_oneof![
+        name().prop_map(|role| AgentRole::Role { role }),
+        reported_name().prop_map(|name| AgentRole::Reported { name }),
+    ]
+}
+
+/// The fields of an agent, which may break its rules.
+pub fn any_agent_fields() -> impl Strategy<Value = AgentFields> {
+    let who = (id_and_parent(AgentId::new), id(RunId::new), name());
+    let step = proptest::option::of(name());
+    let role = proptest::option::of(agent_role());
+    let end = (timestamp(), every()).prop_map(|(at, outcome)| AgentEnd { at, outcome });
+    let rest = (step, role, every(), proptest::option::of(end));
+    (who, rest).prop_map(
+        |(((id, parent), run, name), (step, role, hosting, end))| AgentFields {
+            id,
+            run,
+            parent,
+            step,
+            name,
+            role,
+            hosting,
+            end,
         },
     )
 }

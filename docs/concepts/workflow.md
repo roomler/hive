@@ -19,6 +19,8 @@ Step kinds:
 | `wait` | waits for a time or an event: a soak period, a CI result, a limit reset |
 | `foreach` | fans a step out over a list, with a concurrency cap |
 
+A `swarm` step opens a child [run](run.md) of the shape `swarm`. A rule of the workflow starts it, its root agent is that swarm's coordinator, and the step ends with the outcome of that run.
+
 A step can also name a [template](template.md): `template: { use: rig-check }`. That is not a seventh kind. When the workflow is loaded, the template's ladder is written out as the `script` and `agent` steps it consists of, and the engine sees only those.
 
 A workflow is **durable**. Each finished step is recorded as an [event](event.md) with its outputs. After a crash, a reboot or a week of soak time, the workflow continues from the last finished step. It does not start over, and no session has to stay open in the meantime.

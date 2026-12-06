@@ -6,13 +6,13 @@ Cluster: who does the work · Related: [Session](session.md), [Rotation](rotatio
 
 ## What it is
 
-The agent is the thing a person points at: "the coordinator", "the reviewer", "worker 3". It has a name, a **role**, a **brief**, a parent (none for the root), tasks, and a history of sessions. When its context fills up or its account runs out, the session is replaced. The agent is not. See [Rotation](rotation.md).
+The agent is the thing a person points at: "the coordinator", "the reviewer", "worker 3". It has a name, a **role** where something gave it one, a **brief**, a parent where another agent started it (none where the run or a step of a workflow started it), tasks, and a history of sessions. When its context fills up or its account runs out, the session is replaced. The agent is not. See [Rotation](rotation.md).
 
 Three role words are fixed:
 
-- A **coordinator** is the agent at the root of a run. It plans, delegates and integrates. It should stay small: a coordinator that reads every file its workers read pays for that context on every later request.
+- A **coordinator** is the agent at the root of a run. It plans, delegates and integrates. It should stay small: a coordinator that reads every file its workers read pays for that context on every later request. An agent that a step of a [workflow](workflow.md) started is no coordinator: it has no parent, and its record names the step. It gets no role word of its own and is called by its step, as "the agent of the step `review`".
 - A **worker** is any agent that another agent started.
-- A **role** is the reusable description behind an agent: purpose, prompts, skills, allowed tool classes, default tier. Typical roles are researcher, analyst, developer, tester and reviewer. A project adds its own.
+- A **role** is the reusable description behind an agent: purpose, prompts, skills, allowed tool classes, default tier. Typical roles are researcher, analyst, developer, tester and reviewer. A project adds its own. An agent that nothing gave a role, such as the agent of a session that the person started by hand, has none.
 
 A **brief** is what a worker starts from: goal, scope, constraints, definition of done and references. It should be the worker's whole world. A worker that needs the coordinator's conversation to understand its job was briefed badly.
 
@@ -48,11 +48,15 @@ stateDiagram-v2
     Verifying --> Done: checklist holds
     Verifying --> Running: check failed, retry or escalate
     Running --> Stopped: stopped or budget ended
+    Waiting --> Closed: run closed while idle
     Done --> [*]
     Stopped --> [*]
+    Closed --> [*]
 ```
 
 "Says it is done" and "is done" are different states. The step between them is a check: tests, a script, a reviewer, or a person at a [gate](workflow.md).
+
+An agent ends `done`, `stopped` or `closed`. It is `closed` where its run was closed with the agent idle: nobody said that it was done, and nothing stopped it. That is the usual end of the agent of a session that a person started by hand.
 
 ## Messages
 
