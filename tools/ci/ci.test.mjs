@@ -14,7 +14,7 @@ import { affected, flagsOf, docFlagsOf } from "./crates.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
 import { namesOf, ticketFits, runOf } from "./gate.mjs";
 import { CHECK, WORKFLOW, sort, verdict } from "./genuine.mjs";
-import { REQUIRED, wanted, holds } from "./settings.mjs";
+import { REQUIRED, wanted, holds, waitsFor, settle } from "./settings.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
@@ -482,6 +482,125 @@ test("a setting is as wanted where it holds every wanted value, whatever else th
   const loose = JSON.parse(JSON.stringify(policy.body));
   loose.conditions.workflow_path.include.push(".github/workflows/ci.yml");
   assert.equal(holds(loose, policy.body), false, "the policy allows the event for one workflow more");
+});
+
+// A forge in memory, with the routes that the settings script asks: what is set once, the lists of
+// policies and rulesets, the files of the main branch, and the runs that passed.
+function forgeOf({ files = [], passed = [] } = {}) {
+  const single = new Map([
+    ["actions/permissions", { enabled: true, allowed_actions: "all", sha_pinning_required: false }],
+    ["actions/permissions/workflow", { default_workflow_permissions: "write", can_approve_pull_request_reviews: true }],
+    ["actions/permissions/fork-pr-contributor-approval", { approval_policy: "first_time_contributors" }],
+  ]);
+  const chosen = "actions/permissions/selected-actions";
+  const lists = { "actions/policies": [], rulesets: [] };
+  const calls = [];
+  let next = 100;
+  const refuse = (code) => {
+    throw Object.assign(new Error("refused"), { stderr: `gh: Refused (HTTP ${code})` });
+  };
+  const gh = (method, route, body) => {
+    calls.push(`${method} ${route}`);
+    if (route === "/apps/github-actions") return { id: 15368 };
+    const file = route.match(/^contents\/(.+)$/);
+    if (file) return files.includes(file[1]) ? { path: file[1] } : refuse(404);
+    const runs = route.match(/^actions\/workflows\/([^/]+)\/runs\?event=([a-z_]+)&status=success&per_page=1$/);
+    if (runs) return { total_count: passed.includes(`${runs[1]} ${runs[2]}`) ? 1 : 0, workflow_runs: [] };
+    // The forge has no list of chosen actions while every action is allowed.
+    if (route === chosen && single.get("actions/permissions").allowed_actions !== "selected") refuse(409);
+    if (route === chosen && !single.has(chosen)) single.set(chosen, { github_owned_allowed: false, verified_allowed: false, patterns_allowed: [] });
+    if (single.has(route)) {
+      if (method === "PUT") single.set(route, { ...single.get(route), ...body });
+      return method === "PUT" ? null : single.get(route);
+    }
+    const [, name, id] = route.match(/^(actions\/policies|rulesets)(?:\/(\d+))?$/) || refuse(404);
+    const list = lists[name];
+    if (method === "GET" && !id) return name === "rulesets" ? list.map((x) => ({ id: x.id, name: x.name })) : { policies: list };
+    if (method === "POST") {
+      list.push({ id: next++, ...body });
+      return list.at(-1);
+    }
+    const at = list.findIndex((x) => String(x.id) === id);
+    if (at < 0) refuse(404);
+    if (method === "PUT") list[at] = { ...list[at], ...body };
+    return list[at];
+  };
+  return { gh, calls, lists };
+}
+
+test("the ruleset waits until both required checks have passed on the runners, and it alone waits", () => {
+  assert.deepEqual(waitsFor({ onMain: false, ownership: false, checks: false }), ["the workflows are not on the main branch yet"]);
+  assert.deepEqual(waitsFor({ onMain: true, ownership: false, checks: true }), ["the ownership check has not passed on a pull request yet"]);
+  assert.deepEqual(waitsFor({ onMain: true, ownership: true, checks: false }), ["`checks` has not passed on the main branch yet"]);
+  assert.deepEqual(waitsFor({ onMain: true, ownership: true, checks: true }), []);
+  // The settings before it are what lets the ownership check run at all, so they are set at once.
+  assert.deepEqual(wanted(15368).filter((item) => item.afterProof).map((item) => item.name), ["ruleset"]);
+  assert.equal(wanted(15368).at(-1).name, "ruleset", "and it is set last");
+});
+
+test("the settings are set in two steps, and the ruleset can be switched off and on again", () => {
+  const said = [];
+  const say = (line) => said.push(line);
+  const workflows = [WORKFLOW, ".github/workflows/ci.yml"];
+
+  // Nothing is merged yet. A read sets nothing and lists six differences.
+  const before = forgeOf();
+  assert.equal(settle("", before.gh, say), 1);
+  assert.ok(before.calls.every((c) => c.startsWith("GET ")), "a read asks, and sets nothing");
+  assert.ok(said.includes("ruleset: differs. It is not set. It waits: the workflows are not on the main branch yet."), said.join("\n"));
+  assert.equal(said.at(-1), "6 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
+
+  // The workflows are merged. The first --apply sets all but the ruleset, which waits for its proof.
+  const merged = forgeOf({ files: workflows });
+  said.length = 0;
+  assert.equal(settle("apply", merged.gh, say), 1);
+  assert.deepEqual(said.slice(0, 5), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set."]);
+  assert.match(said[5], /^ruleset: not set\. It waits: the ownership check has not passed on a pull request yet, and `checks` has not passed on the main branch yet\. A required check that cannot pass would stop every merge/);
+  assert.equal(said.at(-1), "1 setting differs from what tools/ci/settings.mjs says.");
+  assert.equal(merged.lists.rulesets.length, 0);
+  assert.equal(merged.lists["actions/policies"].length, 1);
+
+  // Both checks have passed once. Now the ruleset is set, and a read after it agrees.
+  const proven = forgeOf({ files: workflows, passed: ["owners.yml pull_request_target", "ci.yml push"] });
+  said.length = 0;
+  assert.equal(settle("apply", proven.gh, say), 0);
+  assert.equal(said.at(-1), "Every setting is as tools/ci/settings.mjs says.");
+  assert.equal(proven.lists.rulesets.length, 1);
+  said.length = 0;
+  assert.equal(settle("", proven.gh, say), 0);
+  assert.deepEqual(said.slice(0, 6), ["actions: as wanted.", "actions, the list: as wanted.", "token: as wanted.", "forks: as wanted.", "policy: as wanted.", "ruleset: as wanted."]);
+
+  // The way out: --suspend switches the ruleset off and touches nothing else.
+  proven.calls.length = 0;
+  said.length = 0;
+  assert.equal(settle("suspend", proven.gh, say), 0);
+  const [ruleset] = proven.lists.rulesets;
+  assert.equal(proven.lists.rulesets[0].enforcement, "disabled");
+  assert.deepEqual(proven.calls.filter((c) => !c.startsWith("GET ")), [`PUT rulesets/${ruleset.id}`]);
+  assert.match(said[0], /^The ruleset "The main branch" is switched off\./);
+  said.length = 0;
+  assert.equal(settle("", proven.gh, say), 1);
+  assert.ok(said.includes("ruleset: differs. It is switched off."), said.join("\n"));
+  // And --apply switches it on again, as the same ruleset.
+  assert.equal(settle("apply", proven.gh, say), 0);
+  assert.equal(proven.lists.rulesets.length, 1);
+  assert.equal(proven.lists.rulesets[0].enforcement, "active");
+  // Where there is no ruleset, that is said.
+  said.length = 0;
+  assert.equal(settle("suspend", forgeOf().gh, say), 0);
+  assert.match(said[0], /^There is no ruleset named "The main branch"\. Nothing holds the main branch\.$/);
+});
+
+test("what was set before the forge refuses is said, and nothing after it is set", () => {
+  const forge = forgeOf({ files: [WORKFLOW, ".github/workflows/ci.yml"], passed: ["owners.yml pull_request_target", "ci.yml push"] });
+  const gh = (method, route, body) => {
+    if (method === "POST" && route === "actions/policies") throw Object.assign(new Error("refused"), { stderr: "gh: Validation Failed (HTTP 422)" });
+    return forge.gh(method, route, body);
+  };
+  const said = [];
+  assert.throws(() => settle("apply", gh, (line) => said.push(line)), (e) => /HTTP 422/.test(e.stderr));
+  assert.deepEqual(said, ["actions: set.", "actions, the list: set.", "token: set.", "forks: set."]);
+  assert.equal(forge.lists.rulesets.length, 0, "the ruleset is not reached");
 });
 
 test("the checks that the merge queue requires are jobs of the workflows, and the policy names the workflow of the gate", () => {
