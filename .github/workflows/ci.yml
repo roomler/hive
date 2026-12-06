@@ -73,10 +73,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install just, typos, cargo-deny and zizmor
+      - name: Install just, typos, cargo-deny, zizmor and shellcheck
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
-          tool: just@1.59.0,typos@1.53.0,cargo-deny@0.22.3,zizmor@1.33.1
+          tool: just@1.59.0,typos@1.53.0,cargo-deny@0.22.3,zizmor@1.33.1,shellcheck@0.12.0
       - name: Install actionlint
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
@@ -174,17 +174,21 @@ jobs:
         env:
           RUST: ${{ needs.scope.outputs.rust }}
         run: node tools/ci/crates.mjs "$RUST"
-      # The flags are words for cargo, so the shell splits them.
+      # The flags are words for cargo, so they are read into a list of words.
       - name: The tests of this shard, with coverage measured
         env:
           SHARD: ${{ matrix.shard }}
           FLAGS: ${{ steps.crates.outputs.flags }}
-        run: just cover "$SHARD" 2 $FLAGS
+        run: |
+          read -r -a flags <<<"$FLAGS"
+          just cover "$SHARD" 2 "${flags[@]}"
       - name: The examples in the documentation
         if: matrix.shard == 1 && steps.crates.outputs.doc != ''
         env:
           FLAGS: ${{ steps.crates.outputs.doc }}
-        run: just doctest $FLAGS
+        run: |
+          read -r -a flags <<<"$FLAGS"
+          just doctest "${flags[@]}"
       - name: Write the report with its paths from the root of the checkout
         env:
           CRATES: ${{ steps.crates.outputs.crates }}

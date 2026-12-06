@@ -90,8 +90,11 @@ deny:
 advisories:
     cargo deny --config .config/deny.toml --locked check advisories
 
-# The workflows: that they read as workflows, and what is unsafe in them. Needs actionlint and zizmor.
+# actionlint hands every shell step to shellcheck, and leaves that out without a word where
+# shellcheck is not installed. The first line asks for it, so the lint is the same on every machine.
+[doc("The workflows: that they read as workflows, that their shell steps are sound, and what is unsafe in them. Needs actionlint, shellcheck and zizmor.")]
 workflows:
+    shellcheck --version
     actionlint -config-file .config/actionlint.yaml
     zizmor --offline .github/workflows
 

@@ -24,6 +24,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isMain } from "./main.mjs";
 
 // The one line of a kind in the text of a pull request, as `Block: B02` or `Ticket: #2`.
 function lineOf(body, name, value, example) {
@@ -74,7 +75,7 @@ export function runOf(event, payload) {
   return null;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const { GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: repo, GITHUB_TOKEN: token } = process.env;
   const api = process.env.GITHUB_API_URL || "https://api.github.com";

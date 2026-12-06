@@ -18,8 +18,8 @@
 // that nothing reports would stop every merge. It asks the tracker through `gh`, as the person.
 // Ends with 0 where nothing differs, with 1 where something does, with 2 where it could not ask.
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { CHECK, WORKFLOW } from "./genuine.mjs";
+import { isMain } from "./main.mjs";
 
 export const REQUIRED = [CHECK, "checks"];
 const QUEUE = { check_response_timeout_minutes: 60, grouping_strategy: "ALLGREEN", max_entries_to_build: 5, max_entries_to_merge: 5, merge_method: "SQUASH", min_entries_to_merge: 1, min_entries_to_merge_wait_minutes: 0 };
@@ -73,8 +73,12 @@ export function holds(there, want) {
   return there === want;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const apply = process.argv.includes("--apply");
+  if (process.argv.slice(2).some((a) => a !== "--apply")) {
+    console.error("Usage: node tools/ci/settings.mjs [--apply]");
+    process.exit(2);
+  }
   const gh = (method, route, body) => {
     const argv = ["api", "-X", method, route.startsWith("/") ? route.slice(1) : `repos/{owner}/{repo}/${route}`, ...(body ? ["--input", "-"] : [])];
     const out = execFileSync("gh", argv, { input: body ? JSON.stringify(body) : "", encoding: "utf8", maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "pipe"] });

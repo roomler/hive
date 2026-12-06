@@ -2,7 +2,6 @@
 #
 # CI measures coverage on each system, merges the reports, and holds every crate whose tests ran
 # against its floor: `node tools/ci/coverage.mjs`. A line counts as covered where any system ran it.
-# A crate with no line to measure, as a skeleton has none, is under no floor.
 #
 # Every crate is held to the default. A crate with a floor of its own has a line under [floor],
 # with the reason beside it. This file belongs to block B02, so a crate does not set its own floor:
@@ -12,5 +11,9 @@
 # exercised is the question of the coverage ledger: docs/testing.md.
 
 default = 80
+
+# From how many lines to measure on a crate is judged. A floor in per cent says nothing about a
+# handful of lines, as the empty `main` of a skeleton is one.
+smallest = 10
 
 [floor]

@@ -13,7 +13,7 @@
 // It asks the tracker through `gh`. Ends with 0 where the genuine run passed, with 1 where it did
 // not, is not there or has not finished, and with 2 where the question could not be asked.
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./main.mjs";
 
 export const CHECK = "ownership";
 export const WORKFLOW = ".github/workflows/owners.yml";
@@ -44,7 +44,7 @@ export function verdict({ genuine, others }) {
   return { ok, text: [`The ownership check ${ok ? "passed" : `did not pass, it ended as ${check.conclusion}`}: ${run.html_url}`, ...also] };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const number = process.argv[2];
   if (!/^\d+$/.test(number || "")) {
     console.error("Usage: node tools/ci/genuine.mjs <pull request>");

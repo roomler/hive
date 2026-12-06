@@ -15,7 +15,7 @@
 // run at night, checks all. Where the change cannot be read, all is checked as well.
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { isMain } from "./main.mjs";
 
 // What a path needs. The table is read from the top and the first line that fits decides. A path
 // that no line fits needs everything, so a new kind of file is checked in full until a line names it.
@@ -87,7 +87,7 @@ function changed(event, payload) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (isMain(import.meta.url)) {
   const event = process.env.GITHUB_EVENT_NAME || "";
   const payload = process.env.GITHUB_EVENT_PATH ? JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) : {};
   const paths = event === "pull_request" || event === "merge_group" ? changed(event, payload) : null;
