@@ -18,8 +18,8 @@ use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    account, agent, analysis, model_request, needs, permission, placement, plan, route, run,
-    schedule, secret, session, task, template, tool, turn,
+    account, agent, analysis, artifact, model_request, needs, permission, placement, plan, route,
+    run, schedule, secret, session, task, template, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -715,6 +715,43 @@ fn loop_kinds() -> Vec<BoxedStrategy<Data>> {
     vec![kind(finished), kind(iteration), kind(ran)]
 }
 
+/// The generators of the data of a message between agents and of an artifact. An artifact says
+/// where it is or holds a body, and names its tasks once each, in order.
+fn last_kinds() -> Vec<BoxedStrategy<Data>> {
+    let message = (id(AgentId::new), every(), proptest::option::of(body_ref()))
+        .prop_map(|(to, message, body)| agent::MessageSent { to, message, body });
+    let path = "[a-z0-9_]{1,8}(/[a-z0-9_.-]{0,6}[a-z0-9_]){0,3}"
+        .prop_map(|path| artifact::WorkspacePath::try_from(path).unwrap());
+    let artifact_kind = prop_oneof![
+        external_id().prop_map(|at| artifact::ArtifactKind::Commit { at }),
+        external_id().prop_map(|at| artifact::ArtifactKind::PullRequest { at }),
+        proptest::option::of((id(WorkspaceId::new), path)).prop_map(|place| {
+            let (workspace, path) = place.unzip();
+            artifact::ArtifactKind::File { workspace, path }
+        }),
+        (name(), proptest::option::of(external_id()))
+            .prop_map(|(name, at)| artifact::ArtifactKind::Reported { name, at }),
+    ];
+    let tasks = proptest::collection::btree_set(id(TaskId::new), 0..3)
+        .prop_map(|tasks| tasks.into_iter().collect());
+    let produced = (artifact_kind, proptest::option::of(body_ref()), tasks)
+        .prop_map(|(kind, body, tasks)| artifact::Produced { kind, body, tasks })
+        .prop_filter(
+            "an artifact that says not where it is",
+            |produced| match &produced.kind {
+                artifact::ArtifactKind::Commit { .. }
+                | artifact::ArtifactKind::PullRequest { .. } => true,
+                artifact::ArtifactKind::File { path, .. } => {
+                    path.is_some() || produced.body.is_some()
+                }
+                artifact::ArtifactKind::Reported { at, .. } => {
+                    at.is_some() || produced.body.is_some()
+                }
+            },
+        );
+    vec![kind(message), kind(produced)]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
@@ -732,6 +769,7 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.extend(plan_kinds());
     kinds.extend(analysis_kinds());
     kinds.extend(loop_kinds());
+    kinds.extend(last_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 

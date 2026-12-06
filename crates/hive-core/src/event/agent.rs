@@ -114,11 +114,120 @@ impl Kind for Finished {
     }
 }
 
+/// `agent.message_sent`: the envelope's agent sent a typed message to another agent
+/// (`docs/concepts/agent.md`, messages).
+///
+/// Agents talk through typed messages, not free text, so the type is a fact and what the message
+/// says is a body. The sender is the envelope's agent and names no actor. Whether the type fits the
+/// direction, up from a worker or down from its coordinator, needs the tree, which this event does
+/// not hold, and is a finding of the projection. Hive carries the message and writes the kind,
+/// which has no key, and the message is where Hive says who prompted the turn of the agent it
+/// reaches. Serialised as `{"to":"<id>","message":"blocked","body":"sha256:..."}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageSent {
+    /// The agent the message is for.
+    pub to: AgentId,
+    /// The type of the message.
+    pub message: MessageType,
+    /// What it says, as a body, or `None` where the type says it all.
+    pub body: Option<BodyRef>,
+}
+
+impl Kind for MessageSent {
+    const NAME: &'static str = "agent.message_sent";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Agent, Depth::Turn);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// An agent sends its messages to another agent.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        if event.agent == Some(self.to) {
+            return Err(EventError::Message);
+        }
+        Ok(())
+    }
+}
+
+/// The types of a message between agents. A worker sends `started`, `milestone`, `question`,
+/// `blocked` and `done` to its coordinator, and a coordinator sends `answer`, `nudge`, `pause`,
+/// `resume`, `stop` and `rotate` to a worker. Serialised as those words.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageType {
+    /// The worker started.
+    Started,
+    /// The worker reached a milestone.
+    Milestone,
+    /// The worker asks.
+    Question,
+    /// The worker cannot go on.
+    Blocked,
+    /// The worker says it is done.
+    Done,
+    /// The coordinator answers.
+    Answer,
+    /// The coordinator nudges.
+    Nudge,
+    /// The coordinator pauses the worker.
+    Pause,
+    /// The coordinator lets the worker go on.
+    Resume,
+    /// The coordinator stops the worker.
+    Stop,
+    /// The coordinator rotates the worker.
+    Rotate,
+}
+
+impl MessageType {
+    /// Whether a worker sends it to its coordinator, and not the other way.
+    pub const fn is_up(self) -> bool {
+        matches!(
+            self,
+            Self::Started | Self::Milestone | Self::Question | Self::Blocked | Self::Done
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, read, round_trip, text};
     use crate::spine::SpineError;
+
+    #[test]
+    fn a_message_is_typed_and_goes_to_another_agent() {
+        let sent = |to: &str, message: &str, actor: &str| {
+            let data = format!(r#"{{"to":"{to}","message":"{message}","body":null}}"#);
+            read(&text(
+                EVENT,
+                "agent.message_sent",
+                &data,
+                actor,
+                Depth::Turn,
+            ))
+        };
+        for message in [
+            "started",
+            "milestone",
+            "question",
+            "blocked",
+            "done",
+            "answer",
+        ] {
+            round_trip(&serde_json::to_string(&sent(OTHER, message, "null").unwrap()).unwrap());
+        }
+        for message in ["nudge", "pause", "resume", "stop", "rotate"] {
+            assert!(sent(OTHER, message, "null").is_ok());
+        }
+        assert_eq!(
+            sent(AGENT, "done", "null").unwrap_err(),
+            EventError::Message
+        );
+        assert_eq!(sent(OTHER, "done", PERSON).unwrap_err(), EventError::Actor);
+        assert!(sent(OTHER, "hello", "null").is_err());
+    }
 
     const BRIEF: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 
