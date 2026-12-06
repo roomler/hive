@@ -48,10 +48,12 @@ use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use crate::spine::SpineError;
 use crate::time::Timestamp;
 
+pub mod agent;
 mod id;
 mod kind;
 mod read;
 pub mod run;
+pub mod turn;
 
 pub use id::{EventId, EventKey, ReportKey};
 pub use kind::{Depth, Keying, Kind, KindName, Version, Who};
@@ -168,6 +170,16 @@ kinds! {
     RunStarted(run::Started),
     /// `run.ended`
     RunEnded(run::Ended),
+    /// `agent.started`
+    AgentStarted(agent::Started),
+    /// `agent.finished`
+    AgentFinished(agent::Finished),
+    /// `turn.started`
+    TurnStarted(turn::Started),
+    /// `turn.ended`
+    TurnEnded(turn::Ended),
+    /// `turn.reported`
+    TurnReported(turn::Reported),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).

@@ -38,9 +38,9 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 |---|---|---|
 | run | started, ended | the project, the name, the trigger, the parent run, the shape, the ticket, the owner, the outcome. The goal is the plan's. An end is taken back when a session of the run goes on |
 | plan | matched, checked, question asked, question answered, approved, rejected | the definition and its version, what the preflight found, the estimate, what was assumed, who approved |
-| agent | started, finished, message sent | role, brief, parent, hosting |
+| agent | started, finished, message sent | role, brief, parent, hosting, how it ended. An end is taken back when a session of the agent goes on |
 | session | started, ended, compacted, rotated | placement, generation, cause |
-| turn | started, ended | who prompted: person, agent, schedule, system |
+| turn | started, ended, reported | the harness's id of the prompt, why it ended: finished, interrupted, or its session ended under it. Who prompted is said where it is known: by the kind that Hive wrote when it prompted, or by a source's report (person or another agent). Where none says, the harness or Hive prompted |
 | model request | completed, failed, retried, refused, fell back | model asked for and model that answered, effort, tokens by class, time to first token, duration, cache read or written |
 | tool | called, finished | tool, class, duration, result size, failure |
 | permission | requested, decided | what was asked, who decided, how |
