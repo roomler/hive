@@ -7,14 +7,16 @@ use super::{
     name, random_bytes, shape, timestamp,
 };
 use crate::actor::Actor;
+use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    agent, placement, run, session, turn,
+    agent, permission, placement, run, session, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
 use crate::placement::{Placement, PlacementFields};
 use crate::spine::Trigger;
+use crate::time::Duration;
 
 /// The data of any `run.started`, which may name a parent and a ticket that its trigger does not
 /// fit.
@@ -230,10 +232,96 @@ fn spine_kinds() -> Vec<BoxedStrategy<Data>> {
     ]
 }
 
+/// Any tool class.
+pub fn tool_class() -> impl Strategy<Value = ToolClass> {
+    let plain = [
+        ToolClass::Read,
+        ToolClass::Write,
+        ToolClass::Execute,
+        ToolClass::Network,
+        ToolClass::Browser,
+        ToolClass::Delegate,
+    ];
+    prop_oneof![
+        proptest::sample::select(plain.to_vec()),
+        name().prop_map(ToolClass::Connector),
+    ]
+}
+
+/// Any duration up to a day.
+fn duration() -> impl Strategy<Value = Duration> {
+    (0..86_400_000_u64).prop_map(|millis| Duration::from_millis(millis).unwrap())
+}
+
+/// The generators of the data of the families of the work in a turn: tool and permission.
+fn work_kinds() -> Vec<BoxedStrategy<Data>> {
+    let harness_id = || proptest::option::of(external_id());
+    let class = || proptest::option::of(tool_class());
+    let finished =
+        (harness_id(), external_id(), every()).prop_map(|(harness_id, tool, outcome)| {
+            tool::Finished {
+                harness_id,
+                tool,
+                outcome,
+            }
+        });
+    let tool_reported = (
+        event_id(),
+        proptest::option::of(any::<u32>().prop_map(u64::from)),
+        proptest::option::of(duration()),
+    )
+        .prop_map(|(about, result_size, duration)| tool::Reported {
+            about,
+            on: tool::ReportOn::Finished {
+                result_size,
+                duration,
+            },
+        });
+    let permission_on = prop_oneof![
+        proptest::option::of(body_ref())
+            .prop_map(|asked| permission::ReportOn::Requested { asked }),
+        proptest::option::of(external_id())
+            .prop_map(|scope| permission::ReportOn::Decided { scope }),
+    ];
+    let permission_reported =
+        (event_id(), permission_on).prop_map(|(about, on)| permission::Reported { about, on });
+    vec![
+        kind(
+            (harness_id(), external_id(), class()).prop_map(|(harness_id, tool, class)| {
+                tool::Called {
+                    harness_id,
+                    tool,
+                    class,
+                }
+            }),
+        ),
+        kind(finished),
+        kind(tool_reported),
+        kind(
+            (harness_id(), external_id(), class()).prop_map(|(harness_id, tool, class)| {
+                permission::Requested {
+                    harness_id,
+                    tool,
+                    class,
+                }
+            }),
+        ),
+        kind(
+            (harness_id(), every()).prop_map(|(harness_id, verdict)| permission::Decided {
+                harness_id,
+                verdict,
+            }),
+        ),
+        kind(permission_reported),
+        kind(external_id().prop_map(|mode| permission::ModeSet { mode })),
+    ]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
     kinds.extend(spine_kinds());
+    kinds.extend(work_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 
