@@ -6,7 +6,7 @@ Cluster: who does the work · Related: [Agent](agent.md), [Rotation](rotation.md
 
 ## What it is
 
-A session is the harness's own unit. It has an id the harness gave it, a transcript the harness writes, a context window that fills up, and a prompt cache. Hive adds four facts the harness does not track: which [agent](agent.md) the session belongs to, which **generation** of that agent it is, which [run](run.md) it serves, and the [placement](router.md) it was started with.
+A session is the harness's own unit. It has an id the harness gave it, a transcript the harness writes, a context window that fills up, and a prompt cache. Hive adds four facts the harness does not track: which [agent](agent.md) the session belongs to, and through its agent which [run](run.md) it serves; which **generation** of that agent it is; for every generation after the first, the cause of the [rotation](rotation.md) that started it; and the [placement](router.md) it was started with.
 
 Inside a session:
 
@@ -27,8 +27,13 @@ stateDiagram-v2
     Compacting --> Running
     Idle --> Ended: rotated, stopped or closed
     Running --> Ended: crashed or killed
+    Ended --> Idle: resumed
     Ended --> [*]
 ```
+
+A session is **lost** when its node no longer reports it and nothing says how it ended. What the harness reports under the id of a session belongs to that session, whenever it comes. A session that had ended and goes on is live again, and its end is taken back, for every generation of the agent and every kind of end, a presumed loss included. A resume carries the whole context over and is never a new generation, also where the harness gives the resumed conversation a new id of its own: the session then takes the new id. A generation starts only with a fresh context, from a handoff, from a pack or from nothing, and its number is the order in which the sessions of the agent first started (see [Rotation](rotation.md#when-it-fires)). An agent has at most one live session, and that one is its current session. Where none is live, the one that ended last is. Two live sessions of one agent are a finding.
+
+A terminal that the person closes ends the session as `closed` where the harness shut down in order, and as `killed` where its process was killed. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever a watcher of the process saw.
 
 `Idle` has two meanings that the cockpit separates. An agent can be idle because it waits for its own workers, or because it has finished and waits for the person. Only the second is a [needs-you item](needs-you.md).
 
@@ -60,7 +65,7 @@ What one real transcript already holds, per request: the model and effort, the c
 
 | Already exists | Hive adds |
 |---|---|
-| session ids, transcripts, resume and fork | agent, generation, run and placement on top of the session |
+| session ids, transcripts, resume and fork | agent, generation, rotation cause and placement on top of the session, and through the agent its run |
 | auto-compaction | the record of each compaction and what it cost; the choice to [rotate](rotation.md) instead |
 | session titles | titles that follow the agent across rotations |
 

@@ -26,12 +26,15 @@ use serde_json::{Value, json};
 use crate::actor::Actor;
 use crate::id::{
     AccountFingerprint, AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES,
-    ReportedName, RunId, WorkspaceId,
+    ReportedName, RunId, SessionId, WorkspaceId,
 };
 use crate::placement::{
-    AccountRef, AccountSource, DialSetting, PlacementFields, Reason, TierSource,
+    AccountRef, AccountSource, DialSetting, Placement, PlacementFields, Reason, TierSource,
 };
-use crate::spine::{AgentEnd, AgentFields, AgentRole, ProjectFields, RunEnd, RunFields, Shape};
+use crate::spine::{
+    AgentEnd, AgentFields, AgentRole, Generation, ProjectFields, RunEnd, RunFields, SessionEnd,
+    SessionFields, Shape,
+};
 use crate::time::Timestamp;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
@@ -369,4 +372,35 @@ pub fn any_placement_fields() -> impl Strategy<Value = PlacementFields> {
         },
     );
     prop_oneof![chosen, observed]
+}
+
+/// The fields of a session, which may break its rules. Its placement keeps its own.
+pub fn any_session_fields() -> impl Strategy<Value = SessionFields> {
+    let placement = any_placement_fields().prop_filter_map("a placement breaks a rule", |fields| {
+        Placement::new(fields).ok()
+    });
+    let end = (timestamp(), every()).prop_map(|(at, cause)| SessionEnd { at, cause });
+    let who = (id(SessionId::new), id(AgentId::new), 1..4_u32);
+    let rest = (proptest::option::of(external_id()), timestamp());
+    (
+        who,
+        proptest::option::of(every()),
+        placement,
+        rest,
+        proptest::option::of(end),
+    )
+        .prop_map(
+            |((id, agent, ordinal), rotation, placement, (harness_id, started_at), end)| {
+                SessionFields {
+                    id,
+                    agent,
+                    generation: Generation::new(ordinal).unwrap(),
+                    rotation,
+                    placement,
+                    harness_id,
+                    started_at,
+                    end,
+                }
+            },
+        )
 }

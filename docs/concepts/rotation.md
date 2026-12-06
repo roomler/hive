@@ -17,7 +17,7 @@ A session is finite and an agent's work is not. Six things end a session before 
 | account | the account's limit is reached or close |
 | tier | the next part of the work calls for another model or effort |
 | place | the work has to move to another node or workspace. Moving to another node with the workspace is a [teleport](../later.md#teleport) |
-| loss | a crash, a reboot, a closed terminal |
+| loss | a crash, a reboot, a killed process, a node that went away |
 
 In every case the answer is the same: carry the essentials into a new session, as a new **generation** of the same agent. The run, the tree, the tasks and the cost roll-up continue unbroken.
 
@@ -48,12 +48,15 @@ flowchart TD
     N2 --> X
 ```
 
+The chart is about a session that a cause ends, and coming back to a session that was closed or stopped is the third case under [When it fires](#when-it-fires).
+
 The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
 
 ## When it fires
 
 - **By hand**: `hive rotate <agent>`, optionally with a target account, tier or node.
 - **By policy**: the context passes a share of the window. The session has been idle and its cache is about to expire. An account limit passes a threshold. A reboot is planned.
+- **On coming back**: a person continues a session that was closed or stopped. The measure is the tokens that the next request would cost. Where the cache is cold and the context is large, the session is packed and continued as generation n+1, with the cause `cache`. Where the context is small or the cache still warm, it is resumed in place, and that is the same session going on, not a new generation. The same holds where the person picks an older generation of the agent.
 - **By interception**: a prompt that nobody typed (a schedule, a message from another agent, a finished worker) is about to hit a cold, large context. Hive holds the prompt, rotates, and replays it in the new session.
 
 Idle handoffs have to be written unattended and while the cache is still warm. That makes rotation a job for the daemon's [scheduler](scheduler.md), not for a timer inside each session.
