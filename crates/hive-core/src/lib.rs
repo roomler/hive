@@ -11,6 +11,17 @@
 //! cannot read. A kind without fields is written as an empty struct variant, `Stopped {}`, because
 //! serde reads a unit variant of a tagged enum without refusing an unknown field.
 //!
+//! The records of the spine (a run, an agent, a session, a turn and a step) are projections: the
+//! state of a thing as the events so far leave it. The store hands them to the cockpit, and crates
+//! pass them to each other. An event never carries one of them whole. The facts of each kind of
+//! event are built from the leaf types (the placement, the trigger, the shape, an end and its
+//! cause, the generation, the role, the hosting, the prompter, the kind of a step, the ids and the
+//! names), without the fields that the envelope owns, such as the run, the agent, the time and the
+//! actor (`docs/concepts/event.md`). So a record may hold its own end and may be filled in later.
+//! A changed shape of a record is repaired by building it again from the events, while a changed
+//! leaf type needs a new version of every kind of event that carries it. Reading is strict for
+//! both.
+//!
 //! The modules named below are folders that `plan/owners.toml` gives to blocks. Their lines stay.
 
 pub mod actor;
@@ -18,6 +29,7 @@ pub mod clock;
 pub mod id;
 pub mod name;
 pub mod place;
+pub mod spine;
 #[cfg(test)]
 mod strategy;
 pub mod time;
