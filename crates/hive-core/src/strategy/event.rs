@@ -4,11 +4,12 @@ use proptest::prelude::*;
 
 use super::{
     account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
-    any_proposed_plan_fields, any_raised_item_fields, body_ref, checker, dial, every, evidence,
-    exit_status, external_id, handle, id, limit, money, name, random_bytes, secret_ref, shape,
-    shape_source, timestamp, token_counts,
+    any_proposed_change_fields, any_proposed_plan_fields, any_raised_item_fields, body_ref,
+    checker, dial, every, evidence, exit_status, external_id, finding, handle, id, limit, money,
+    name, random_bytes, secret_ref, shape, shape_source, timestamp, token_counts,
 };
 use crate::actor::Actor;
+use crate::finding::{ProposalId, ProposedChange};
 use crate::needs::NeedsYouOption;
 use crate::plan::ProposedPlan;
 use crate::task::{ChecklistItemId, TaskId};
@@ -17,8 +18,8 @@ use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    account, agent, model_request, needs, permission, placement, plan, route, run, schedule,
-    secret, session, task, tool, turn,
+    account, agent, analysis, model_request, needs, permission, placement, plan, route, run,
+    schedule, secret, session, task, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -608,6 +609,27 @@ fn plan_kinds() -> Vec<BoxedStrategy<Data>> {
     ]
 }
 
+/// The generators of the data of the analysis family. A rejection has no commit.
+fn analysis_kinds() -> Vec<BoxedStrategy<Data>> {
+    let made = any_proposed_change_fields().prop_filter_map("a proposal breaks a rule", |fields| {
+        ProposedChange::new(fields).ok()
+    });
+    let decided = (
+        id(ProposalId::new),
+        every(),
+        proptest::option::of(external_id()),
+    )
+        .prop_map(|(proposal, verdict, commit)| analysis::ProposalDecided {
+            proposal,
+            verdict,
+            commit,
+        })
+        .prop_filter("a rejection with a commit", |decided| {
+            decided.verdict != crate::finding::ProposalVerdict::Rejected || decided.commit.is_none()
+        });
+    vec![kind(finding()), kind(made), kind(decided)]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
@@ -623,6 +645,7 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.extend(needs_kinds());
     kinds.extend(task_kinds());
     kinds.extend(plan_kinds());
+    kinds.extend(analysis_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 

@@ -44,6 +44,7 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::actor::Actor;
+use crate::finding::FindingError;
 use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use crate::needs::NeedsError;
 use crate::plan::PlanError;
@@ -53,6 +54,7 @@ use crate::time::Timestamp;
 
 pub mod account;
 pub mod agent;
+pub mod analysis;
 mod id;
 mod kind;
 pub mod model_request;
@@ -279,6 +281,12 @@ kinds! {
     PlanApproved(plan::Approved),
     /// `plan.rejected`
     PlanRejected(plan::Rejected),
+    /// `analysis.finding_recorded`
+    AnalysisFindingRecorded(crate::finding::Finding),
+    /// `analysis.proposal_made`
+    AnalysisProposalMade(crate::finding::ProposedChange),
+    /// `analysis.proposal_decided`
+    AnalysisProposalDecided(analysis::ProposalDecided),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -660,6 +668,8 @@ pub enum EventError {
     Plan(PlanError),
     /// A question of an interview numbered 0, or one that recommends no option it offers.
     Question,
+    /// Facts of the event that break a rule of a proposal or of a decision on it.
+    Finding(FindingError),
 }
 
 impl fmt::Display for EventError {
@@ -682,6 +692,7 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Finding(error) => fmt::Display::fmt(error, f),
             Self::Question => {
                 f.write_str("a question is numbered from 1 and recommends an option it offers")
             }

@@ -50,7 +50,7 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 | placement | decided | the chosen placement and its reason, and whether it was reported (shadow), shown (advise) or applied (enforce). What the router decided may differ from what the session runs with |
 | schedule, loop, workflow | fired, iteration, step started, step finished | when a firing was due and what came of it: started, queued, skipped, deferred, held or missed; the step, its kind, which visit of it, and the place of its item at each level of `foreach`. The inputs are the plan's and the outputs are bodies |
 | artifact | produced | what and where |
-| analysis | finding recorded, proposal made, proposal decided | evidence, the diff, who decided |
+| analysis | finding recorded, proposal made, proposal decided | what a finding is about, the statement and the evidence, the detector, or none for the diagnosis by the envelope's agent; the target, the findings behind it, the diff, the effect expected, the saving per day; the person who decided and the commit |
 | template | ran | which template and version, at which point, the rung that answered, duration, cost |
 | route | checked | from, the landscape and the node it reaches, what each part of the route answered, the verdict |
 | secret | used, denied, caught, exposed | the handle and how it was delivered, or why the vault refused it: outside its scope for the project, the role or the node, or unknown; the handle or the name of the pattern, the door and what was done there: replaced, masked, held or refused; by whom. Never the value |
