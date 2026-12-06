@@ -429,3 +429,5 @@ A phase is finished when it is in daily use, not when its tests pass. Its last b
 After each acceptance the plan is re-based: the measured agent-hours and cost of the blocks so far replace the planning constants, and the tickets still open are rendered again. See [the build plan](plan.md#re-basing).
 
 A seeded line for the checks of block B02. It is never merged.
+
+A seeded line for the checks of block B02. It is never merged.
