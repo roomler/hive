@@ -31,6 +31,7 @@ mod agent;
 mod project;
 mod run;
 mod session;
+mod turn;
 
 pub use agent::{Agent, AgentEnd, AgentFields, AgentOutcome, AgentRole, Hosting, check_agents};
 pub use project::{Project, ProjectFields, check_projects};
@@ -39,6 +40,7 @@ pub use session::{
     EndCause, Generation, RotationCause, Session, SessionEnd, SessionFields, check_generations,
     current_session,
 };
+pub use turn::{Prompter, Step, StepKind, Turn, TurnEnd, TurnEndCause};
 
 /// A rule of the spine that a value breaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
