@@ -2,7 +2,8 @@
 //
 // Says whether the ownership check passed for the head of a pull request, and what it judged. It
 // reads that from the run of .github/workflows/owners.yml on the event `pull_request_target`, for
-// which GitHub starts the workflow file of the main branch, whatever the pull request holds.
+// which GitHub starts the workflow file of the main branch, whatever the pull request holds and
+// whatever branch it is to be merged into.
 //
 // Why this is asked at all: the merge queue knows its required check by the name of a job, and a
 // workflow that runs from a branch of this repository may hold a job of any name. In the queue the
@@ -14,7 +15,9 @@
 // takes the newest. It reads the conclusion of the job `ownership` from the jobs of that run, and
 // what the run judged from the log of that job: the first line `judged:`, which the gate prints
 // before anything that a change could spread over several lines. It prints the block, the ticket,
-// the author and the two commits that the run judged.
+// the author and the two commits that the run judged. The run holds a change against the branch
+// that the pull request is to be merged into, so for another branch than the main branch that is
+// said as well.
 //
 // It asks the tracker through `gh`. Ends with 0 where the run passed and judged this pull request at
 // its head, with 1 where it did not pass, has not finished or is not there, where no line `judged:`
@@ -56,8 +59,9 @@ export function judgedIn(log) {
 }
 
 // The answer: { ok, text }. `run` is the newest run or null, `job` its job `ownership` or null,
-// and `judged` what its log says it judged, or null.
-export function verdict({ number, head, run, job, judged }) {
+// and `judged` what its log says it judged, or null. `into` is the branch that the pull request is
+// to be merged into and `main` the main branch, where they are known.
+export function verdict({ number, head, run, job, judged, into = null, main = null }) {
   if (!run) return { ok: false, text: [`No run of ${WORKFLOW} on ${EVENT} has answered for this commit.`] };
   if (run.status !== "completed") return { ok: false, text: [`The ownership check is still running: ${run.html_url}`] };
   if (!job) return { ok: false, text: [`The run holds no job named \`${CHECK}\`: ${run.html_url}`] };
@@ -75,6 +79,9 @@ export function verdict({ number, head, run, job, judged }) {
     text.push(`That is another head than the pull request has now, ${short(head)}.`);
     ok = false;
   }
+  if (into && main && into !== main) {
+    text.push(`The pull request is to be merged into \`${into}\`, so the run held it against that branch and its map. For the main branch, \`${main}\`, the answer is that of the pull request that goes there.`);
+  }
   if (judged.block === MAP_HOLDER) {
     text.push(`${MAP_HOLDER} holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.`);
   }
@@ -84,7 +91,8 @@ export function verdict({ number, head, run, job, judged }) {
 // Asks the forge. `gh(route)` answers with JSON and `text(route)` with plain text, or null where
 // that text is not there. Returns { head, ok, text }.
 export function genuine(number, gh, text) {
-  const head = gh(`pulls/${number}`).head.sha;
+  const pull = gh(`pulls/${number}`);
+  const head = pull.head.sha;
   const runs = gh(`actions/workflows/${WORKFLOW.split("/").pop()}/runs?event=${EVENT}&head_sha=${head}&per_page=100`).workflow_runs;
   const run = newest(runs, head);
   let job = null;
@@ -93,7 +101,7 @@ export function genuine(number, gh, text) {
     job = gh(`actions/runs/${run.id}/jobs?per_page=100`).jobs.find((j) => j.name === CHECK) || null;
     if (job) judged = judgedIn(text(`actions/jobs/${job.id}/logs`));
   }
-  return { head, ...verdict({ number, head, run, job, judged }) };
+  return { head, ...verdict({ number, head, run, job, judged, into: pull.base?.ref ?? null, main: pull.base?.repo?.default_branch ?? null }) };
 }
 
 if (isMain(import.meta.url)) {

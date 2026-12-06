@@ -12,6 +12,9 @@
 //   policy       `pull_request_target`, which GitHub blocks in a public repository unless a policy
 //                allows it, is allowed for the workflow of the ownership check and for no other
 //   label        `approved`, with which the person approves a contract-change ticket
+//   merges       a pull request may be squashed and may not be rebased, and a squash takes its title
+//                and its message from the commits of the pull request. The merge queue asks nobody
+//                for a message, so a pull request of one commit lands with the message of that commit
 //   kept         a ruleset that is always on: the main branch is not deleted and not force-pushed
 //   queue        a ruleset with the merge queue and its required checks, `checks` and `ownership`
 //
@@ -54,6 +57,8 @@ export const wanted = (app, required = REQUIRED) => [
     body: { name: "The ownership check may run on pull_request_target", enforcement: "active", conditions: { workflow_path: { include: [WORKFLOW], exclude: [] } }, rules: [{ type: "restrict_action_events", parameters: { allowed_events: ["pull_request_target", "merge_group"] } }] },
   },
   { name: "label", label: true, body: LABEL },
+  // The repository itself: a route from the root of the API, changed with PATCH.
+  { name: "merges", route: "/repos/{owner}/{repo}", method: "PATCH", body: { allow_squash_merge: true, allow_rebase_merge: false, squash_merge_commit_title: "COMMIT_OR_PR_TITLE", squash_merge_commit_message: "COMMIT_MESSAGES" } },
   {
     name: "kept",
     list: "rulesets",
@@ -165,7 +170,7 @@ export function settle(mode, gh, say) {
     const put = (body) => {
       if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, body);
       else if (item.label) gh(there === null ? "POST" : "PATCH", there === null ? "labels" : `labels/${item.body.name}`, body);
-      else gh("PUT", item.route, body);
+      else gh(item.method || "PUT", item.route, body);
     };
     const now = there === null ? "It is not set." : there.enforcement === "disabled" ? "It is switched off." : item.staged && requiredIn(there).length ? `It requires ${named(requiredIn(there))}.` : "It is set otherwise.";
     if (!item.staged) {
@@ -204,7 +209,8 @@ if (isMain(import.meta.url)) {
     console.error("Usage: node tools/ci/settings.mjs [--apply | --suspend]");
     process.exit(2);
   }
-  // gh fills {owner} and {repo} from the repository of the current folder.
+  // gh fills {owner} and {repo} from the repository of the current folder, also in a route that
+  // starts at the root of the API.
   const gh = (method, route, body) => {
     const argv = ["api", "-X", method, route.startsWith("/") ? route.slice(1) : `repos/{owner}/{repo}/${route}`, ...(body ? ["--input", "-"] : [])];
     const out = execFileSync("gh", argv, { input: body ? JSON.stringify(body) : "", encoding: "utf8", maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "pipe"] });

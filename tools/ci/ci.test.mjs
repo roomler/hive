@@ -789,7 +789,7 @@ test("a change that takes back the merged change of another block, in a merge co
 const RUN = (over = {}) => ({ id: 11, event: EVENT, path: WORKFLOW, head_sha: "h1", status: "completed", conclusion: "success", created_at: "2026-12-06T10:00:00Z", html_url: "https://example.invalid/runs/11", ...over });
 const JUDGED = { pull: 7, block: "B03", ticket: 3, author: "someone", base: "b1".padEnd(40, "0"), head: "h1", event: EVENT };
 // A log of a job as GitHub serves it: a byte-order mark, and a time stamp on every line.
-const logOf = (...lines) => `﻿${lines.map((l, i) => `2026-12-06T10:00:0${i}.1234567Z ${l}`).join("\n")}\n`;
+const logOf = (...lines) => `\uFEFF${lines.map((l, i) => `2026-12-06T10:00:0${i}.1234567Z ${l}`).join("\n")}\n`;
 
 test("the newest run of the workflow of the main branch on pull_request_target for the head is the one that counts", () => {
   assert.equal(newest([RUN(), RUN({ id: 12, created_at: "2026-12-06T11:00:00Z" })], "h1").id, 12);
@@ -817,11 +817,11 @@ test("what a run judged is read from the first line `judged:` of the log of its 
 });
 
 // A tracker in memory with the routes that genuine.mjs asks, for pull request #7 at the head h1.
-function trackerOf({ head = "h1", runs = [RUN()], jobs = { 11: [{ id: 21, name: CHECK, conclusion: "success" }] }, logs = { 21: logOf(judgedLine(JUDGED)) } } = {}) {
+function trackerOf({ head = "h1", base = null, runs = [RUN()], jobs = { 11: [{ id: 21, name: CHECK, conclusion: "success" }] }, logs = { 21: logOf(judgedLine(JUDGED)) } } = {}) {
   const asked = [];
   const gh = (route) => {
     asked.push(route);
-    if (route === "pulls/7") return { head: { sha: head } };
+    if (route === "pulls/7") return { head: { sha: head }, ...(base ? { base } : {}) };
     if (route === `actions/workflows/owners.yml/runs?event=${EVENT}&head_sha=${head}&per_page=100`) return { workflow_runs: runs };
     const of = route.match(/^actions\/runs\/(\d+)\/jobs\?per_page=100$/);
     if (of) return { jobs: jobs[of[1]] || [] };
@@ -862,6 +862,11 @@ test("genuine.mjs says what the run of the main branch judged, and passes only a
   const holder = trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, block: "B01", ticket: 71 })) } }).ask();
   assert.equal(holder.ok, true);
   assert.equal(holder.text.at(-1), "B01 holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.");
+  // A pull request onto another branch was held against that branch and its map, and that is said.
+  const onto = (ref) => trackerOf({ base: { ref, repo: { default_branch: "main" } } }).ask();
+  assert.equal(onto("a-side-branch").ok, true, "the run passed, and it is the reader who knows what the answer is for");
+  assert.equal(onto("a-side-branch").text.at(-1), "The pull request is to be merged into `a-side-branch`, so the run held it against that branch and its map. For the main branch, `main`, the answer is that of the pull request that goes there.");
+  assert.deepEqual(onto("main").text, passed.text, "nothing is added for the main branch");
 });
 
 test("a setting is as wanted where it holds every wanted value, whatever else the forge adds to it", () => {
@@ -885,11 +890,13 @@ test("a setting is as wanted where it holds every wanted value, whatever else th
 // A forge in memory, with the routes that the settings script asks: what is set once, the labels,
 // the lists of policies and rulesets, the files of the main branch, and the runs that passed, as
 // `file event`. `passed` may grow while the forge is in use.
+const REPOSITORY = "/repos/{owner}/{repo}";
 function forgeOf({ files = [], passed = [] } = {}) {
   const single = new Map([
     ["actions/permissions", { enabled: true, allowed_actions: "all", sha_pinning_required: false }],
     ["actions/permissions/workflow", { default_workflow_permissions: "write", can_approve_pull_request_reviews: true }],
     ["actions/permissions/fork-pr-contributor-approval", { approval_policy: "first_time_contributors" }],
+    [REPOSITORY, { name: "a-repository", allow_squash_merge: true, allow_rebase_merge: true, squash_merge_commit_title: "PR_TITLE", squash_merge_commit_message: "PR_BODY" }],
   ]);
   const chosen = "actions/permissions/selected-actions";
   const lists = { "actions/policies": [], rulesets: [] };
@@ -918,7 +925,7 @@ function forgeOf({ files = [], passed = [] } = {}) {
     if (route === chosen && single.get("actions/permissions").allowed_actions !== "selected") refuse(409);
     if (route === chosen && !single.has(chosen)) single.set(chosen, { github_owned_allowed: false, verified_allowed: false, patterns_allowed: [] });
     if (single.has(route)) {
-      if (method === "PUT") single.set(route, { ...single.get(route), ...body });
+      if (method === "PUT" || method === "PATCH") single.set(route, { ...single.get(route), ...body });
       return method === "PUT" ? null : single.get(route);
     }
     const [, name, id] = route.match(/^(actions\/policies|rulesets)(?:\/(\d+))?$/) || refuse(404);
@@ -934,13 +941,15 @@ function forgeOf({ files = [], passed = [] } = {}) {
     return list[at];
   };
   const ruleset = (name) => lists.rulesets.find((r) => r.name === name) || null;
-  return { gh, calls, lists, labels, passed, kept: () => ruleset("The main branch is kept"), queue: () => ruleset("The merge queue") };
+  return { gh, calls, lists, labels, passed, repository: () => single.get(REPOSITORY), kept: () => ruleset("The main branch is kept"), queue: () => ruleset("The merge queue") };
 }
 const WORKFLOWS = [WORKFLOW, ".github/workflows/ci.yml"];
 const settled = (mode, forge) => {
   const said = [];
   return { code: settle(mode, forge.gh, (line) => said.push(line)), said };
 };
+// What was said of the ruleset of the queue, wherever it stands among the settings.
+const ofQueue = (said) => said.find((line) => line.startsWith("queue:"));
 
 test("each required check of the queue waits for its own proof, and a check that is set stays", () => {
   assert.deepEqual(stageOf({ onMain: false }), { required: null, waits: "It waits: the workflows are not on the main branch yet." });
@@ -962,15 +971,15 @@ test("a read sets nothing, and the first --apply sets all but the queue, the rul
   const read = settled("", before);
   assert.equal(read.code, 1);
   assert.ok(before.calls.every((c) => c.startsWith("GET ")), "a read asks, and sets nothing");
-  assert.deepEqual(read.said.slice(0, 8), ["actions: differs. It is set otherwise.", "actions, the list: differs. It is not set.", "token: differs. It is set otherwise.", "forks: differs. It is set otherwise.", "policy: differs. It is not set.", "label: differs. It is not set.", "kept: differs. It is not set.", "queue: differs. It is not set. It waits: the workflows are not on the main branch yet."]);
-  assert.equal(read.said.at(-1), "8 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
+  assert.deepEqual(read.said.slice(0, 9), ["actions: differs. It is set otherwise.", "actions, the list: differs. It is not set.", "token: differs. It is set otherwise.", "forks: differs. It is set otherwise.", "policy: differs. It is not set.", "label: differs. It is not set.", "merges: differs. It is set otherwise.", "kept: differs. It is not set.", "queue: differs. It is not set. It waits: the workflows are not on the main branch yet."]);
+  assert.equal(read.said.at(-1), "9 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
 
   // The workflows are merged, and nothing has run yet.
   const merged = forgeOf({ files: WORKFLOWS });
   const first = settled("apply", merged);
   assert.equal(first.code, 1);
-  assert.deepEqual(first.said.slice(0, 7), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set.", "label: set.", "kept: set."]);
-  assert.match(first.said[7], /^queue: not set\. It waits: `checks` has not passed on a push to the main branch yet\. A required check that cannot pass would stop every merge/);
+  assert.deepEqual(first.said.slice(0, 8), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set.", "label: set.", "merges: set.", "kept: set."]);
+  assert.match(ofQueue(first.said), /^queue: not set\. It waits: `checks` has not passed on a push to the main branch yet\. A required check that cannot pass would stop every merge/);
   assert.equal(first.said.at(-1), "1 setting differs from what tools/ci/settings.mjs says.");
   assert.deepEqual(merged.kept().rules, [{ type: "deletion" }, { type: "non_fast_forward" }]);
   assert.equal(merged.kept().enforcement, "active");
@@ -981,16 +990,16 @@ test("the queue is set with `checks` alone once ci.yml has passed on a push to t
   const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push"] });
   const first = settled("apply", f);
   assert.equal(first.code, 1);
-  assert.equal(first.said[7], "queue: set, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
+  assert.equal(ofQueue(first.said), "queue: set, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
   assert.deepEqual(requiredIn(f.queue()), ["checks"]);
   assert.ok(f.queue().rules.some((r) => r.type === "merge_queue"));
   // Again, without a new proof: nothing is set, and the wait is said.
   f.calls.length = 0;
   const again = settled("apply", f);
   assert.equal(again.code, 1);
-  assert.equal(again.said[7], "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
+  assert.equal(ofQueue(again.said), "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
   assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), []);
-  assert.equal(settled("", f).said[7], "queue: differs. It requires `checks`. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet.");
+  assert.equal(ofQueue(settled("", f).said), "queue: differs. It requires `checks`. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet.");
 });
 
 test("`ownership` joins the queue only after owners.yml has passed on pull_request_target and on merge_group", () => {
@@ -998,18 +1007,18 @@ test("`ownership` joins the queue only after owners.yml has passed on pull_reque
   settled("apply", f);
   f.passed.push("owners.yml pull_request_target");
   const one = settled("apply", f);
-  assert.equal(one.said[7], "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has not passed on merge_group yet. Run this again after that.");
+  assert.equal(ofQueue(one.said), "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has not passed on merge_group yet. Run this again after that.");
   assert.deepEqual(requiredIn(f.queue()), ["checks"]);
   f.passed.push("owners.yml merge_group");
   const both = settled("apply", f);
   assert.equal(both.code, 0);
-  assert.equal(both.said[7], "queue: set, with `ownership` and `checks`.");
+  assert.equal(ofQueue(both.said), "queue: set, with `ownership` and `checks`.");
   assert.equal(both.said.at(-1), "Every setting is as tools/ci/settings.mjs says.");
   assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
   assert.equal(f.lists.rulesets.length, 2, "the ruleset of the queue is the same, changed");
   const read = settled("", f);
   assert.equal(read.code, 0);
-  assert.deepEqual(read.said.slice(0, 8), ["actions", "actions, the list", "token", "forks", "policy", "label", "kept", "queue"].map((n) => `${n}: as wanted.`));
+  assert.deepEqual(read.said.slice(0, 9), ["actions", "actions, the list", "token", "forks", "policy", "label", "merges", "kept", "queue"].map((n) => `${n}: as wanted.`));
   // The proofs are gone, as old runs are after a while. The required checks stay.
   f.passed.length = 0;
   assert.equal(settled("apply", f).code, 0);
@@ -1052,6 +1061,23 @@ test("the label of the approval is a setting: made where it is missing, and corr
   assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PATCH labels/${APPROVED}`]);
   assert.equal(f.labels.get(APPROVED).color, LABEL.color);
   assert.equal(f.labels.get("block").color, "1d76db", "another label is left as it is");
+});
+
+test("how a pull request lands is a setting: squashed and never rebased, with the message of its commits", () => {
+  const all = wanted(15368);
+  const merges = all.find((item) => item.name === "merges");
+  assert.deepEqual(merges.body, { allow_squash_merge: true, allow_rebase_merge: false, squash_merge_commit_title: "COMMIT_OR_PR_TITLE", squash_merge_commit_message: "COMMIT_MESSAGES" });
+  // The merge queue squashes, which the repository has to allow, and it asks nobody for a message.
+  const queue = all.find((item) => item.name === "queue").body.rules.find((r) => r.type === "merge_queue").parameters;
+  assert.equal(queue.merge_method, "SQUASH");
+  const f = forgeOf();
+  assert.ok(settled("", f).said.includes("merges: differs. It is set otherwise."));
+  settled("apply", f);
+  assert.deepEqual(f.calls.filter((c) => c.endsWith(` ${REPOSITORY}`) && !c.startsWith("GET ")), [`PATCH ${REPOSITORY}`], "the repository is changed, and not replaced");
+  assert.deepEqual(f.repository(), { name: "a-repository", ...merges.body });
+  f.calls.length = 0;
+  assert.ok(settled("apply", f).said.includes("merges: as wanted."));
+  assert.deepEqual(f.calls.filter((c) => c.endsWith(` ${REPOSITORY}`) && !c.startsWith("GET ")), []);
 });
 
 test("what was set before the forge refuses is said, and nothing after it is set", () => {

@@ -41,7 +41,7 @@ export function misplaced(metadata) {
   return problems;
 }
 
-export const flagsOf =(packages) => (packages === null ? "--workspace" : packages.map((p) => `-p ${p}`).join(" "));
+export const flagsOf = (packages) => (packages === null ? "--workspace" : packages.map((p) => `-p ${p}`).join(" "));
 
 // The flags for `cargo test --doc`. Cargo refuses a package by name that has no target with
 // examples to run, and passes over it where the whole workspace is asked for.
