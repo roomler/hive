@@ -330,6 +330,28 @@ A lane that fails at night opens one ticket and keeps it up to date. It does not
 
 **Budgets are tests.** The round trip of a hook, the ingest rate, the latency of the API, the first paint of the cockpit and a frame of the terminal cockpit have budgets. A regression of a fifth fails the night. The hook's budget is also measured on a real node with endpoint protection, because that is where a hook is slow.
 
+### The workflows
+
+Three workflows run on hosted runners, and none needs a secret. A step calls a recipe of the `justfile`, so the same command runs on a person's machine. An action is named by its commit and a tool by its version.
+
+| Workflow | Runs on | What it does |
+|---|---|---|
+| [`ci.yml`](../.github/workflows/ci.yml) | a pull request, the merge queue, a push to the main branch | the checks of a change, as the table above lists them |
+| [`owners.yml`](../.github/workflows/owners.yml) | a pull request, the merge queue | the ownership check, from the scripts of the main branch |
+| [`nightly.yml`](../.github/workflows/nightly.yml) | every night, and by hand | `just ci`, built plainly on each system, and the advisories against the dependencies. Later blocks add their lanes |
+
+**What a change needs** is read from its paths by [`tools/ci/scope.mjs`](../tools/ci/scope.mjs). A path under `crates/<name>/` needs that crate, and cargo's own description of the workspace adds the crates that depend on it. A path under `docs/` or `plan/`, and any Markdown page outside a crate, needs no heavy job. A path that the script does not know needs everything, so a new kind of file is checked in full until a line of the script names it. The light jobs run on every change: the plan, the docs and the tests of the scripts on Linux, Windows and macOS, the spelling, and the lint of the workflows with `actionlint` and `zizmor`.
+
+**The tests** run under `cargo-nextest` on Linux x86_64 and aarch64, on Windows and on macOS, in two shards per system, with line coverage measured by `cargo-llvm-cov`. A test that fails is run twice more, and one that passes then is marked flaky in the report. The examples in the documentation of the crates run beside them, because nextest does not run those. [`tools/ci/coverage.mjs`](../tools/ci/coverage.mjs) merges the reports of all systems and holds each crate whose tests ran against its floor in [`coverage.toml`](../coverage.toml). A line counts as covered where any system ran it, so code for one system is measured where it runs. The floor file belongs to block B02, so a crate does not set its own floor.
+
+**Two checks are required** by the merge queue: `checks`, which passes when every job of `ci.yml` passed or was rightly left out, and `ownership`.
+
+**The ownership check** is started by the event `pull_request_target`, for which GitHub runs the workflow file of the main branch whatever the pull request holds. The job checks out the main branch, fetches the commits of the change as data, and runs [`tools/ci/gate.mjs`](../tools/ci/gate.mjs) from that checkout. Nothing of the change is run. The gate takes the block from the `Block:` line of the pull request and holds it against the ticket of the `Ticket:` line: the open ticket of that block, or an open contract-change ticket made in the name of that block. Then it calls `node plan/owners.mjs check` with the head of the pull request and the tip of the branch it is to be merged into. In the merge queue it checks the commit that is about to land against the commit it lands on.
+
+**What the required check does not prove.** GitHub knows a required check by the name of its job. A workflow that runs from a branch of this repository may hold a job of any name, and may ask for the right to cancel or remove other runs. A change could therefore show a green `ownership` of its own making. The ownership check refuses such a change, because the workflows belong to a block, but the queue cannot tell the two answers apart. Who merges a change reads the answer from the run that no change can produce, the run of `owners.yml` on `pull_request_target`: `node tools/ci/genuine.mjs <pull request>`. The other checks may run from the change itself. What they run is written in files that belong to a block, and the ownership check passes a change to those only in the name of that block.
+
+**The settings of the repository** that the checks stand on are written down in [`tools/ci/settings.mjs`](../tools/ci/settings.mjs): which actions may run, what the token of a workflow may do, the policy that allows `pull_request_target` for `owners.yml` alone, and the ruleset of the main branch with the merge queue and the two required checks. GitHub blocks that event in a public repository unless such a policy allows it. Without an argument the script lists what differs. With `--apply` it sets them, which is the person's step.
+
 ## The coverage ledger
 
 Line coverage is measured on each system and merged, with a floor per crate. It says little about a control plane, where the question is whether every thing the design names is exercised.
