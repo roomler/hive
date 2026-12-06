@@ -29,6 +29,7 @@ pub mod clock;
 pub mod id;
 pub mod name;
 pub mod place;
+pub mod placement;
 pub mod spine;
 #[cfg(test)]
 mod strategy;
