@@ -48,7 +48,8 @@ plan: docs-check
 # The web UI: a clean install from the lock file, the type check and the build. The install runs no
 # script: none of ui/package.json, which is shared among blocks, and none of a package. The two tools
 # are called by their files in that install. npm is not asked to find them: it looks for a program of
-# that name in ui/package.json first, and runs what a block wrote there.
+# that name in ui/package.json first, and runs what a block wrote there. The packages come from that
+# install alone: the ownership check refuses every path under the name node_modules.
 [working-directory("ui")]
 ui:
     npm ci --ignore-scripts --no-audit --no-fund

@@ -15,6 +15,15 @@
 # pattern that names the file itself decides before that. The root of a crate, src/lib.rs or
 # src/main.rs, and a mod.rs are no module named lib, main or mod, and go with no folder.
 #
+# This file says of a path whether it is a file or a folder, and a change cannot make it the other.
+# A file where this file has a folder belongs to nobody, and so does a path under one of its files.
+# Either would shut a block out of its own paths. A folder above a path of this file is a folder,
+# and so is a folder that is open for new ground. A `*` stands for a name that this file does not
+# know, so a pattern says this only of a path whose last name it spells out.
+#
+# Nothing under the name node_modules is a part of the repository, wherever it stands. That is the
+# folder an install fills, and the tools take their packages from the nearest one.
+#
 # A pattern that stands under two blocks is theirs in turn, one after the other and never side by side.
 # The plan has to put one of the two first: the later block starts after the earlier one is merged,
 # or it joins the earlier one. A block that joins another cannot finish before the other is merged,
@@ -53,6 +62,14 @@ scaffold = "B01"
 # side by side merge without a conflict.
 open = ["crates/*/src", "crates/*/tests", "crates/*/fixtures", "ui/src", "ui/tests"]
 
+# New ground is a module of the code or a folder of the block's own, and nothing that a tool reads
+# by its name. Its names are plain: letters, digits, - and _, with a letter or a digit first. A file
+# has one ending more, and that is one of the endings below, those of source code. So a settings
+# file, as package.json, tsconfig.json and .npmrc are, is no new ground: in a folder that several
+# blocks fill it would decide for the code of all of them. In a folder of its own a block writes
+# what it needs, and what else it wants beside the folders of others is asked for.
+endings = ["rs", "ts", "vue", "css"]
+
 # A shared path with `within` is shared among the blocks that own a path in that folder, and not
 # among all blocks. The check fails any other block on it, but the block that made the skeleton.
 
@@ -62,7 +79,7 @@ paths = ["crates/*/Cargo.toml"]
 within = "crates/*"
 
 [[shared]]
-rule = "The manifest of the web UI, for the blocks that own a path under ui/. A block adds or removes the dependencies of its own code and changes no other line. No check of the repository runs a script or a program that this file names: `just ui` installs without scripts and calls the type check and the build by their files in that install. No script reads which packages this file names, so the reviewer reads every line of a change to it."
+rule = "The manifest of the web UI, for the blocks that own a path under ui/. A block adds or removes the dependencies of its own code and changes no other line. No check of the repository runs a script or a program that this file names: `just ui` installs without scripts and calls the type check and the build by their files in that install. The packages come from that install alone, because nothing under the name node_modules is a part of the repository. No script reads which packages this file names, so the reviewer reads every line of a change to it."
 paths = ["ui/package.json"]
 within = "ui"
 

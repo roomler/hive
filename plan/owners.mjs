@@ -23,7 +23,9 @@
 // a change that takes back what another change merged is seen to touch those paths. A change that
 // does not merge as it stands is not judged: bring it up to date with the branch first. The check
 // needs git 2.38 or later for this. What git writes for it goes into a folder of its own, which is
-// removed again, so the repository and its index stay as they were.
+// removed again. The repository keeps its commits, its branches, its index and its settings as they
+// were, and no hook of it runs. Git may renew the time of a file in its store when it meets an
+// object there that it was about to write.
 //
 // Who owns a path is decided by the map of the branch, as the branch stands now. The map as the
 // merge leaves it counts for two things only. A change may add new ground to the list of its own
@@ -54,6 +56,12 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const maxBuffer = 256 * 1024 * 1024;
 // `env` is added to the environment that git runs in.
 const runGit = (cwd, argv, env = null) => execFileSync("git", argv, { cwd, encoding: "utf8", maxBuffer, stdio: ["ignore", "pipe", "pipe"], ...(env ? { env: { ...process.env, ...env } } : {}) });
+// What git said went wrong, on one line: its first line that names an error, or else its last one.
+// The lines after the first are often hints, which say what to try and not what happened.
+export const saidBy = (text) => {
+  const lines = String(text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines.find((l) => /^(?:fatal|error):/.test(l)) || lines[lines.length - 1] || "";
+};
 
 // The branch that a change is to be merged into. `cwd` is the top folder of the repository.
 export function baseOf(cwd, base) {
@@ -91,8 +99,13 @@ function snapshot(cwd, scratch, env) {
   const index = path.join(scratch, "index");
   const own = { ...env, GIT_INDEX_FILE: index, GIT_AUTHOR_NAME: "hive", GIT_AUTHOR_EMAIL: "hive@example.invalid", GIT_COMMITTER_NAME: "hive", GIT_COMMITTER_EMAIL: "hive@example.invalid" };
   // No setting of the checkout makes this index write a file anywhere else, or has it take the word
-  // of a watcher of the checkout for what has changed.
-  const git = (...argv) => runGit(cwd, ["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", ...argv], own).trim();
+  // of a watcher of the checkout for what has changed. And no hook of the checkout runs: git starts
+  // `post-index-change` whenever an index is written, this one as well, and such a hook could change
+  // the checkout in a run that is to leave it as it was. So the hooks are looked for in a folder
+  // that holds none.
+  const hooks = path.join(scratch, "hooks");
+  fs.mkdirSync(hooks, { recursive: true });
+  const git = (...argv) => runGit(cwd, ["-c", "core.splitIndex=false", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", `core.hooksPath=${hooks.replace(/\\/g, "/")}`, ...argv], own).trim();
   // The index starts as a copy of the index of the checkout, which knows what is staged there. An
   // index made from HEAD would leave out a new file that was staged although git ignores it.
   const staged = runGit(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "index"], env).trim();
@@ -123,7 +136,7 @@ function mergeOf(cwd, branch, tip, change, env) {
     const paths = rest.slice(0, rest.indexOf("") === -1 ? rest.length : rest.indexOf("")).filter(Boolean);
     throw new Error(`The change does not merge into ${branch} as that branch stands now, so nothing says what it would do there.${paths.length ? ` In conflict:\n${paths.map((f) => `  ${f}`).join("\n")}\n` : " "}Bring the change up to date with ${branch}, by a merge or a rebase, and run the check again.`);
   }
-  const said = (r.stderr || "").trim().split("\n").pop() || `git merge-tree ended with ${r.status}`;
+  const said = saidBy(r.stderr) || `git merge-tree ended with ${r.status}`;
   throw new Error(`git could not merge the change into ${branch}: ${said}${/unknown option|usage:/i.test(r.stderr || "") ? "\nThe check needs git 2.38 or later." : ""}`);
 }
 
@@ -184,7 +197,7 @@ export function withMerge(cwd, { base, head } = {}, use) {
     try {
       change = head ? commitOf(head) : snapshot(cwd, scratch, env);
     } catch (e) {
-      throw new Error(head ? `there is no commit ${head}` : `the working tree could not be read: ${String(e.stderr || e.message).trim().split("\n").pop()}`);
+      throw new Error(head ? `there is no commit ${head}` : `the working tree could not be read: ${saidBy(e.stderr || e.message)}`);
     }
     const tree = mergeOf(cwd, branch, tip, change, env);
     const changes = [];
@@ -315,7 +328,7 @@ function report(p, block, { branch, changes, tip, head, read }) {
       if (x.full) console.log(`      ${block} made the skeleton and may add the file of an empty crate or module there. This one is not empty, or it could not be read.`);
     }
     for (const x of v.nobody) console.log(`  ${x.path}\n      belongs to nobody${x.why ? `: ${x.why}` : ""}.`);
-    if (v.nobody.some((x) => !x.why)) console.log(`\nA path that nobody owns is new ground. Under ${open || "no folder"}, a block adds it to its own list in ${MAP} as a part of its change. Anywhere else it is asked for with a contract-change ticket.`);
+    if (v.nobody.some((x) => !x.why)) console.log(`\nA path that nobody owns is new ground. Under ${open || "no folder"}, a block adds it to its own list in ${MAP} as a part of its change: a folder with a plain name, or a file of source code. Anywhere else, and for any other file, it is asked for with a contract-change ticket.`);
   }
   if (v.claimed.length) console.log(`\nNew in the map, added to ${block}. Nobody had these paths:\n${v.claimed.map((t) => `  ${t}`).join("\n")}`);
   if (v.shared.length) {

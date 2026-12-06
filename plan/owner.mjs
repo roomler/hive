@@ -178,9 +178,11 @@ const grant = (map, block, texts) => build({ ...map.source, blocks: { ...map.sou
 function build(toml) {
   const problems = [];
   const strings = (x) => Array.isArray(x) && x.every((s) => typeof s === "string");
-  for (const k of Object.keys(toml)) if (!["scaffold", "open", "shared", "blocks"].includes(k)) problems.push(`unknown entry ${k}`);
+  for (const k of Object.keys(toml)) if (!["scaffold", "open", "endings", "shared", "blocks"].includes(k)) problems.push(`unknown entry ${k}`);
   if (typeof toml.scaffold !== "string") problems.push("scaffold has to name a block");
   if (toml.open !== undefined && !strings(toml.open)) problems.push("open is a list of folders");
+  // The endings of the files that may be new ground: those of source code. See `claim`.
+  if (toml.endings !== undefined && !(strings(toml.endings) && toml.endings.every((e) => /^[a-z0-9]+$/.test(e)))) problems.push("endings is a list of the endings of source files, each in small letters and digits and without a dot");
   if (!Array.isArray(toml.shared)) problems.push("there is no [[shared]] entry");
   if (!toml.blocks || typeof toml.blocks !== "object" || Array.isArray(toml.blocks)) problems.push("there is no [blocks] table");
   if (problems.length) throw new Error("plan/owners.toml: " + problems.join("; "));
@@ -260,7 +262,33 @@ function build(toml) {
   }
   problems.push(...cased);
   if (problems.length) throw new Error("plan/owners.toml does not hold together:\n  " + problems.join("\n  "));
-  return { scaffold: toml.scaffold, open, shared, blocks, rules: all, source: toml };
+  return { scaffold: toml.scaffold, open, endings: toml.endings || [], shared, blocks, rules: all, source: toml };
+}
+
+// The map says of a path whether it is a file or a folder, and a change cannot make it the other.
+// A path is a folder where a pattern names it as one, or names something under it. It is a file
+// where a pattern names it as a file. A `*` stands for a name that the map does not know, so a
+// pattern says this only of a path whose last name it spells out: `crates/*/Cargo.toml` makes a
+// folder of `crates` and a file of the manifest of every crate, and says nothing of what else
+// stands in `crates`. `names` are the names of a path, without their case.
+//
+// A file in the place of a folder would shut the blocks of that folder out of it, and so would a
+// folder in the place of a file. Git cannot merge the two, and the block that came second could not
+// take the first away, because the path is not its own.
+const spells = (r, names, n) => r.key.length >= n && r.key[n - 1] === names[n - 1] && r.key.slice(0, n - 1).every((s, i) => s === "*" || s === names[i]);
+// The pattern that makes a folder of a path, or null. A folder that the map opens for new ground is
+// a folder as well, before anything lies in it.
+const folderAt = (map, names) =>
+  map.rules.find((r) => (r.key.length > names.length || (r.glob && r.key.length === names.length)) && spells(r, names, names.length)) ||
+  map.open.find((o) => spells(o, names, names.length)) ||
+  null;
+// The pattern that makes a file of a path above this one, or null.
+function fileAbove(map, names) {
+  for (let n = 1; n < names.length; n++) {
+    const r = map.rules.find((x) => !x.glob && x.key.length === n && spells(x, names, n));
+    if (r) return r;
+  }
+  return null;
 }
 
 // A file and a folder of one name, side by side, are one thing to the code around them: `x.rs` and
@@ -316,9 +344,21 @@ function foldersBeside(map, names) {
 // one module with two folders of different owners, as `x.d.ts` is beside `x/**` and `x.d/**`,
 // belongs to nobody. And a file that no pattern reaches stays nobody's: this rule moves a file
 // from one owner to another, and gives nobody new ground.
-export function ownerOf(map, path) {
+//
+// A file where the map has a folder, and a path under a file of the map, belong to nobody: see
+// `folderAt`. That holds for every block, the one of the folder included. Who wants a file where a
+// folder was changes the map, which is asked for.
+//
+// `gone` says that the path is being removed. What stands where it cannot is not kept there by the
+// rule that refuses it: the block that the patterns give the path to may remove it. So a tree that
+// came to hold such a path, by two changes that met, is put right by a change of a block.
+export function ownerOf(map, path, gone = false) {
   const given = path.split("/");
   const names = given.map(fold);
+  const above = gone ? null : fileAbove(map, names);
+  if (above) return { kind: "none", why: `${above.pattern} is a file by the map, and nothing lies under a file` };
+  const folder = gone ? null : folderAt(map, names);
+  if (folder) return { kind: "none", why: `the map has a folder there, by ${folder.pattern}, and a file cannot stand in the place of a folder` };
   let best = fitOf(map, names);
   // the names that say in which folder a shared path is shared: those of the path
   let at = given;
@@ -409,17 +449,40 @@ function twins(rules, p) {
   return rules.filter((r) => stems.some((s) => liesIn(r, [...beside, s])));
 }
 
+// New ground is a module of the code or a folder of the block's own, and nothing that a tool reads
+// by its name. So its names are plain: each starts with a letter or a digit and holds letters,
+// digits, - and _. A file has one ending more, and that is one of the endings of source code that
+// the map lists. This leaves out what the tools look for from the files around it: a settings file
+// such as package.json, tsconfig.json or .npmrc, a folder such as __mocks__ or .cargo, a file such
+// as vitest.config.ts. A file of that kind has a say over more than itself. In a folder that several
+// blocks fill it would decide for the code of all of them, so there it is asked for. In a folder of
+// the block's own it has a say over that folder alone.
+// `names` are the names below the folder that is open, and `endings` the list of the map. Returns
+// what is wrong, or null.
+const PLAIN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+function unplain(names, glob, endings) {
+  const bad = (glob ? names : names.slice(0, -1)).find((n) => !PLAIN.test(n));
+  if (bad !== undefined) return `a folder of new ground has a plain name: letters, digits, - and _, with a letter or a digit first. ${JSON.stringify(bad)} is not one`;
+  if (glob) return null;
+  const name = names[names.length - 1];
+  const dot = name.indexOf(".");
+  if (dot > 0 && PLAIN.test(name.slice(0, dot)) && endings.includes(name.slice(dot + 1))) return null;
+  return `a file of new ground is a file of source code: a plain name and one ending${endings.length ? `, one of ${endings.map((e) => `.${e}`).join(", ")}` : ", and the map lists no ending, so new ground is a folder here"}. ${JSON.stringify(name)} is not one. What else a block adds goes into a folder of its own, or is asked for`;
+}
+
 // May a block change the map as a part of its own change? It may add new ground to its own list: a
 // file or a folder that lies in one of the folders the map opens for it, in a crate (or in ui/) where
 // the block owns a path already, that no pattern of the old map reaches, and that reaches around no
-// pattern of the old map. Every other change to the map needs a ticket, and that holds for its text
-// as well: outside the list of the block, no comment, no space and no line moves. `base` is the map
-// of the branch, `head` the map as the change leaves it. Both come from `parseMap`, with their text.
+// pattern of the old map. Its names are plain, and a file is a file of source code: see `unplain`.
+// It is no file where the map has a folder, and it lies under no file of the map: see `folderAt`.
+// Every other change to the map needs a ticket, and that holds for its text as well: outside the
+// list of the block, no comment, no space and no line moves. `base` is the map of the branch, `head`
+// the map as the change leaves it. Both come from `parseMap`, with their text.
 export function claim(base, head, block) {
   const problems = [];
   const added = [];
   if (base.scaffold !== head.scaffold) problems.push("it names another block as the one that made the skeleton");
-  const openOf = (m) => JSON.stringify(m.open.map((p) => p.text));
+  const openOf = (m) => JSON.stringify([m.open.map((p) => p.text), m.endings]);
   if (openOf(base) !== openOf(head)) problems.push("it changes where new ground is allowed");
   const sharedOf = (m) => JSON.stringify(m.shared.map((s) => [s.rule, s.within ? s.within.text : null, s.paths.map((p) => p.text).sort()]));
   if (sharedOf(base) !== sharedOf(head)) problems.push("it changes what is shared");
@@ -441,6 +504,11 @@ export function claim(base, head, block) {
       const area = base.open.find((o) => p.body.length > o.body.length && o.body.every((s, i) => s === "*" || s === p.body[i]));
       // A name that the three systems do not hold alike would be ground that no change can stand on.
       const odd = oddPath(p.body.join("/"));
+      // What the path is made of below the folder that is open: see `unplain`.
+      const shape = area ? unplain(p.body.slice(area.body.length), p.glob, base.endings) : null;
+      // A file where the map has a folder, or a path under a file of the map: see `folderAt`.
+      const file = fileAbove(base, p.glob ? [...p.key, "a new file"] : p.key);
+      const folder = p.glob ? null : folderAt(base, p.key);
       if (p.body.includes("*")) problems.push(`${p.pattern} has a *. New ground is one file or one folder`);
       else if (odd) problems.push(`${p.pattern}: ${odd}`);
       else if (!area) problems.push(`${p.pattern} is not under a folder where a block may add new ground${base.open.length ? `. Those are ${base.open.map((o) => o.pattern).join(", ")}` : ""}`);
@@ -455,12 +523,15 @@ export function claim(base, head, block) {
         // asks more than `ownerOf` does of a file beside a folder: any path of another block in that
         // folder counts, and not only a pattern that names the folder.
         const others = (r) => r.kind === "shared" || r.blocks.some((x) => x !== id);
-        const whose = (r) => (r.kind === "shared" ? "is shared" : `belongs to ${r.blocks.join(" and ")}`);
+        const whose = (r) => (r.kind === "shared" ? "is shared" : r.kind === "block" ? `belongs to ${r.blocks.join(" and ")}` : "is open for new ground");
         const twin = twins(base.rules, p).find(others);
         if (!was.some((q) => liesIn(q, unit))) problems.push(`${id} owns no path in ${unit.join("/")} yet`);
         else if (reach) problems.push(`${p.pattern} ${whose(reach)} already, by ${reach.pattern}`);
         else if (around) problems.push(`${p.pattern} reaches around ${around.pattern}, which ${whose(around)}`);
         else if (twin) problems.push(`${p.pattern} is one module with ${twin.pattern}, which ${whose(twin)}. ${ONE_MODULE}`);
+        else if (file) problems.push(`${p.pattern} lies under ${file.pattern}, which is a file by the map and ${whose(file)}`);
+        else if (folder) problems.push(`${p.pattern} is a folder by the map: ${folder.pattern} ${whose(folder)}. A file cannot stand in the place of a folder`);
+        else if (shape) problems.push(`${p.pattern}: ${shape}`);
         else added.push(p.text);
       }
     }
@@ -487,12 +558,20 @@ function newGround(head, base, block) {
   }
 }
 
-// Why Windows, macOS and Linux do not hold a path alike, or null where they do. Windows has names
-// it cannot hold: see `unfitName`. It may know a file or a folder with a long name under a second,
-// short name as well, such as PROJEC~1 for projections: see `shortName`. And a letter outside ASCII
-// may be a letter of its own on one system and fold onto another letter on the next. In each case
-// the map could not say whose such a path is on every system, so a path of the repository has none
-// of this.
+// Why a path cannot be a path of the repository, or null where it can.
+//
+// Windows, macOS and Linux do not hold every path alike. Windows has names it cannot hold: see
+// `unfitName`. It may know a file or a folder with a long name under a second, short name as well,
+// such as PROJEC~1 for projections: see `shortName`. And a letter outside ASCII may be a letter of
+// its own on one system and fold onto another letter on the next. In each case the map could not
+// say whose such a path is on every system.
+//
+// And a folder named node_modules is where an install puts its packages. Node, TypeScript and the
+// bundler look for a package in the nearest folder of that name, from every file beside it and
+// below it. One that was a part of the repository would decide which packages the code of every
+// block around it is checked and built with, and neither the manifest of the web UI nor its lock
+// file, which a reviewer reads, would show it. The install of `just ui` writes ui/node_modules,
+// and git ignores it. Nothing under that name is a part of the repository, wherever it stands.
 export function oddPath(path) {
   const names = path.split("/");
   const bad = names.find(unfitName);
@@ -500,6 +579,7 @@ export function oddPath(path) {
   const short = names.find(shortName);
   if (short !== undefined) return `Windows may take ${JSON.stringify(short)} for the short name of another file or folder`;
   if (!/^[\x20-\x7e]*$/.test(path)) return "a path is written in plain ASCII. Windows, macOS and Linux do not fold a letter outside it alike";
+  if (names.some((n) => fold(n) === "node_modules")) return "node_modules is the folder that an install fills, and the tools take their packages from the nearest one. Nothing under that name is a part of the repository";
   return null;
 }
 
@@ -549,13 +629,15 @@ export function judge(head, block, changes, base = null, read = null) {
   for (const c of changes) {
     const { status, path } = c;
     if (claimed && c === change) continue;
-    // A path that the three systems do not hold alike has no owner. Whoever owns it may remove it.
+    // A path that cannot be a path of the repository has no owner: a name that the three systems do
+    // not hold alike, a path under node_modules, a file where the map has a folder, a path under a
+    // file of the map. Whoever the patterns give it to may remove it.
     const odd = status === "D" ? null : oddPath(path);
     if (odd) {
       out.nobody.push({ path, why: odd });
       continue;
     }
-    const o = ownerOf(map, path);
+    const o = ownerOf(map, path, status === "D");
     if (o.kind === "none") out.nobody.push(o.why ? { path, why: o.why } : { path });
     else if (o.kind === "shared") {
       const unit = o.among;
@@ -764,6 +846,14 @@ export function lint(map, world) {
       const same = r.kind === "block" && t.kind === "block" && r.blocks.length === t.blocks.length && r.blocks.every((id) => t.blocks.includes(id));
       if (!same) problems.add(`${r.pattern} and ${t.pattern} have different owners. ${ONE_MODULE}`);
     }
+  }
+
+  // The map says of a path whether it is a file or a folder, and says one thing only.
+  for (const r of map.rules) {
+    const above = fileAbove(map, r.glob ? [...r.key, "a file"] : r.key);
+    if (above) problems.add(`${r.pattern} lies under ${above.pattern}, which is a file by the map`);
+    const folder = !r.glob && r.key[r.key.length - 1] !== "*" ? folderAt(map, r.key) : null;
+    if (folder) problems.add(`${r.pattern} is a file, and ${folder.pattern} makes a folder of it`);
   }
 
   // Every path belongs to a block or is shared.

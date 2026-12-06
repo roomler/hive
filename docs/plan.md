@@ -388,7 +388,7 @@ After the freeze a path under `contract/` changes only through a ticket of its o
 
 ### Lanes and ownership
 
-Every block owns paths, written down in one file, and a script fails a change that touches a path its block does not own. This is what lets blocks run side by side: two of them meet only in the paths that the map shares, each under a rule of its own. Inside a block the same holds one level down: each worker has a worktree and a step of its own.
+Every block owns paths, written down in one file, and a script fails a change that touches a path its block does not own. This is what lets blocks run side by side: two blocks that run at the same time meet only in the paths that the map shares, each under a rule of its own. A path that blocks hold in turn is worked on by one of them at a time. Inside a block the same holds one level down: each worker has a worktree and a step of its own.
 
 The file is [`plan/owners.toml`](../plan/owners.toml), the ownership map. A ticket shows its block's part of it.
 
@@ -398,10 +398,12 @@ The file is [`plan/owners.toml`](../plan/owners.toml), the ownership map. A tick
 | held in turn by two blocks or more | each of them, one after the other and never side by side. The plan has to put one of them first: the later block starts after the earlier one, or it joins the earlier one and leaves the path alone until that one is merged. The map is refused where the plan does neither |
 | shared among all, such as a page of these docs or a lock file | any block, under the rule the map gives for it |
 | shared within a crate: its manifest, and the files that name the modules of a folder which several blocks fill | the blocks that own a path in that crate, under the rule the map gives for it, and B01 for what holds for every crate |
-| that nobody owns, under a folder the map opens for new ground | the block that adds it to its own list in the map, as a part of its own change. It has to own a path in that crate already, or under `ui/` for a path of the web UI |
+| that nobody owns, under a folder the map opens for new ground | the block that adds it to its own list in the map, as a part of its own change. It has to own a path in that crate already, or under `ui/` for a path of the web UI. New ground is a folder with a plain name, or a file of source code. A settings file is asked for |
+| where the map has a folder, or under a file of the map | nobody. The map says what is a file and what is a folder, and a change does not make one of the other |
+| under the name `node_modules`, wherever it stands | nobody. That folder is filled by an install, and the tools take their packages from the nearest one |
 | of the plan: `plan/`, with the map and the scripts of the checks | B01, on a decision of the person. One script there is another block's: `plan/next.mjs` of B51, which the checks do not load |
 
-A module that a block fills is a folder, and the file that names it is shared or belongs to the same block. The map is refused where that does not hold, because a block could then not plug its module in without a file of another block. A file beside a folder of its name is one module with that folder, so it goes with the folder and not with the block around the two.
+A module that a block fills is a folder, and the file that names it is shared or belongs to the same block. The map is refused where that does not hold, because a block could then not plug its module in without a file of another block. A file beside a folder of its name is one module with that folder. Where a pattern of the map names the folder, the file goes with it and not with the block around the two.
 
 What several blocks build on changes through a contract-change ticket and a change of its own: a contract after the freeze, a dependency of the workspace, a new crate, a command of the `justfile` for a block that does not hold that file in turn, and the map itself where a change is more than new ground for one block. Such a change is made in the name of the block that owns the path. For the workspace manifest, the `justfile`, the plan and the map that is B01. [`CONTRIBUTING.md`](../CONTRIBUTING.md) has the rules.
 

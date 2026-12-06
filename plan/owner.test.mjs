@@ -8,7 +8,7 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseToml, parsePattern, parseMap, ownerOf, ownsOf, blocksIn, claim, emptyPart, judge, lint, oddPath, readDependencies } from "./owner.mjs";
-import { baseOf, changed, mapAt, readChanges, withMerge } from "./owners.mjs";
+import { baseOf, changed, mapAt, readChanges, saidBy, withMerge } from "./owners.mjs";
 import { plan as loadPlan, before as startsAfter } from "./lib.mjs";
 import { ticketBody } from "./ticket.mjs";
 
@@ -20,6 +20,7 @@ const cli = path.join(here, "owners.mjs");
 const MAP = `
 scaffold = "B01"
 open = ["crates/*/src", "crates/*/tests"]
+endings = ["rs"]
 
 [[shared]]
 rule = "manifests"
@@ -508,7 +509,9 @@ test("a file and a folder of one name are one module, so new ground takes neithe
   assert.match(claim(parseMap(dotted), parseMap(withPaths(dotted, "B04", "crates/store/src/views.d.ts")), "B04").problems.join("\n"), /crates\/store\/src\/views\.d\.ts is one module with crates\/store\/src\/views\.d\/\*\*/);
   const filed = mapWith("B05", "crates/store/src/views.d.ts");
   assert.match(claim(parseMap(filed), parseMap(withPaths(filed, "B04", "crates/store/src/views/**")), "B04").problems.join("\n"), /crates\/store\/src\/views\/\*\* is one module with crates\/store\/src\/views\.d\.ts, which belongs to B05/);
-  assert.equal(claim(map, parseMap(mapWith("B04", "crates/store/src/.sqlite")), "B04").ok, true, "a dot at the start is a part of the name");
+  // A dot at the start is a part of the name, so `.sqlite` is not one module with the folder. It is
+  // refused as what it is: no file of source code.
+  assert.match(claim(map, parseMap(mapWith("B04", "crates/store/src/.sqlite")), "B04").problems.join("\n"), /^crates\/store\/src\/\.sqlite: a file of new ground is a file of source code/);
   // The other way round: a file is there, and a block asks for the folder.
   const base = mapWith("B05", "crates/store/src/views.rs");
   const folder = claim(parseMap(base), parseMap(withPaths(base, "B04", "crates/store/src/views/**")), "B04");
@@ -540,7 +543,9 @@ test("a file in the folder of one block, beside a folder of its name that is ano
   assert.deepEqual(ownerOf(map, "crates/core/src/clock.rs"), { kind: "block", pattern: "crates/core/src/clock/**", blocks: ["B04"], beside: true });
   assert.equal(who(map, "crates/core/src/Clock.test.ts"), "B04", "whatever its endings, and the case of its letters");
   assert.equal(who(map, "crates/core/src/clocks.rs"), "B03", "another name is another module");
-  assert.equal(who(map, "crates/core/src/clock"), "B03", "a name without an ending is the name of no folder beside it");
+  assert.equal(who(map, "crates/core/src/.clock.rs"), "B03", "a dot at the start is a part of the name");
+  // A file that bears the whole name of the folder would stand in its place, and is nobody's.
+  assert.equal(who(map, "crates/core/src/clock"), "none");
   const v = judge(map, "B03", change("A crates/core/src/clock.rs", "A crates/core/src/ids.rs"));
   assert.equal(v.ok, false);
   assert.deepEqual(v.foreign, [{ path: "crates/core/src/clock.rs", blocks: ["B04"], pattern: "crates/core/src/clock/**", beside: true }]);
@@ -585,6 +590,129 @@ test("a file in the folder of one block, beside a folder of its name that is ano
   }
   assert.deepEqual(ownerOf(gen, "crates/k/src/gen/a.rs").among, ["crates", "k", "src", "gen"]);
   assert.deepEqual(ownerOf(map, "Cargo.lock").among, [], "a path that is shared among all");
+});
+
+test("the map says what is a file and what is a folder, and a change cannot make one of the other", () => {
+  // B04 has the folder clock in the crate of B03. A file of that name would shut B04 out of its folder.
+  const inPlace = "the map has a folder there, by crates/core/src/clock/**, and a file cannot stand in the place of a folder";
+  assert.deepEqual(ownerOf(map, "crates/core/src/clock"), { kind: "none", why: inPlace });
+  assert.equal(ownerOf(map, "crates/core/src/Clock").why, inPlace, "whatever the case of its letters");
+  // Every folder above a path of the map is a folder as well.
+  for (const p of ["crates/core/src", "crates/core", "crates", "plan", "docs", "tools/check", "tools"]) assert.match(ownerOf(map, p).why, /^the map has a folder there, by /, p);
+  // So is a folder that the map opens for new ground, before anything lies in it: B03 owns its
+  // crate, and a file named tests there would shut the other blocks of the crate out of new ground.
+  assert.deepEqual(ownerOf(map, "crates/core/tests"), { kind: "none", why: "the map has a folder there, by crates/*/tests, and a file cannot stand in the place of a folder" });
+  assert.equal(judge(map, "B03", change("A crates/core/tests")).ok, false);
+  assert.equal(judge(map, "B03", change("A crates/core/tests/ids.rs")).ok, true);
+  assert.equal(ownerOf(map, "crates/core/benches").kind, "block", "a name that the map says nothing of");
+  // Nobody may put a file there: not the block around the folder, and not the block of the folder.
+  const v = judge(map, "B03", change("A crates/core/src/clock", "A crates/core/src/ids.rs"));
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.nobody, [{ path: "crates/core/src/clock", why: inPlace }]);
+  assert.deepEqual(v.own, [{ path: "crates/core/src/ids.rs" }]);
+  assert.deepEqual(judge(map, "B04", change("A crates/core/src/clock")).nobody, [{ path: "crates/core/src/clock", why: inPlace }]);
+
+  // A tree may come to hold such a file all the same, by two changes that met: one added the file,
+  // and one gave the folder to a block. Then the block that the patterns give the file to removes
+  // it, and no other. The file clock lies in the crate of B03, and no pattern names it.
+  const gone = judge(map, "B03", change("D crates/core/src/clock"));
+  assert.equal(gone.ok, true);
+  assert.deepEqual(gone.own, [{ path: "crates/core/src/clock" }]);
+  assert.deepEqual(judge(map, "B04", change("D crates/core/src/clock")).foreign.map((f) => [f.path, f.blocks]), [["crates/core/src/clock", ["B03"]]]);
+  assert.equal(judge(map, "B03", change("D crates/core/src/lib.rs/extra.rs")).ok, true, "B03 removes what lay under a file of its crate");
+  assert.equal(judge(map, "B05", change("D crates/core/src/lib.rs/extra.rs")).ok, false);
+  assert.equal(judge(map, "B04", change("M crates/core/src/clock")).ok, false, "and nobody changes it");
+
+  // A path under a file of the map would make a folder of that file.
+  const under = (file) => `${file} is a file by the map, and nothing lies under a file`;
+  assert.deepEqual(ownerOf(map, "crates/core/src/lib.rs/extra.rs"), { kind: "none", why: under("crates/core/src/lib.rs") });
+  assert.equal(ownerOf(map, "crates/core/Cargo.toml/more").why, under("crates/*/Cargo.toml"), "a file that a pattern names with a * above it");
+  assert.equal(ownerOf(map, "Cargo.toml/more/again.rs").why, under("Cargo.toml"));
+  assert.equal(ownerOf(map, "docs/one.md/more").why, under("docs/one.md"), "although docs/** would reach it");
+  assert.equal(judge(map, "B03", change("A crates/core/src/lib.rs/extra.rs")).ok, false, "although crates/core/** would reach it");
+
+  // A * stands for a name that the map does not know. It says nothing of that name: not that it is
+  // a folder, as `crates/*/Cargo.toml` might of a file in crates/, and not that it is a file.
+  assert.deepEqual(ownerOf(map, "crates/readme.md"), { kind: "none" });
+  const starred = parseMap(mapWith("B02", "tools/*"));
+  assert.deepEqual(ownerOf(starred, "tools/readme.md"), { kind: "block", pattern: "tools/*", blocks: ["B02"] });
+  assert.equal(ownerOf(starred, "tools/check/run.mjs").kind, "block", "tools/* makes no file of the folder tools/check");
+  assert.match(ownerOf(starred, "tools/check").why, /^the map has a folder there, by tools\/check\/\*\*/);
+
+  // New ground. B04 asks for a file where B05 has a folder, and for a folder where a file is shared.
+  const taken = (pattern, block = "B04", base = MAP) => claim(parseMap(base), parseMap(withPaths(base, block, pattern)), block);
+  assert.deepEqual(taken("crates/store/src/sqlite").problems, ["crates/store/src/sqlite is a folder by the map: crates/store/src/sqlite/** belongs to B05. A file cannot stand in the place of a folder"]);
+  assert.deepEqual(taken("crates/store/src/lib.rs/**").problems, ["crates/store/src/lib.rs/** lies under crates/store/src/lib.rs, which is a file by the map and is shared"]);
+  assert.deepEqual(taken("crates/store/src/lib.rs/more/deep.rs").problems, ["crates/store/src/lib.rs/more/deep.rs lies under crates/store/src/lib.rs, which is a file by the map and is shared"]);
+  // A folder above the folder of another block, taken as a file.
+  const deep = mapWith("B05", "crates/store/src/views/tables/**");
+  assert.match(taken("crates/store/src/views", "B04", deep).problems.join("\n"), /^crates\/store\/src\/views is a folder by the map: crates\/store\/src\/views\/tables\/\*\* belongs to B05/);
+
+  // A map that says both of one path does not hold, and the lint says so.
+  const both = parseMap(mapWith("B05", "crates/core/src/clock"));
+  assert.deepEqual(lint(both, world()).sort(), [
+    "crates/core/src/clock is a file, and crates/core/src/clock/** makes a folder of it",
+    `crates/core/src/clock/mod.rs belongs to nobody: ${under("crates/core/src/clock")}`,
+    "crates/core/src/clock/** lies under crates/core/src/clock, which is a file by the map",
+  ].sort());
+  // And a file of the tree that stands where the map has a folder.
+  assert.deepEqual(lint(map, world({ files: { ...FILES, "tools/check": "" } })), [`tools/check belongs to nobody: the map has a folder there, by tools/check/**, and a file cannot stand in the place of a folder`]);
+});
+
+test("new ground is a module or a folder of the block's own, and nothing that a tool reads by its name", () => {
+  const taken = (pattern, base = MAP) => claim(parseMap(base), parseMap(withPaths(base, "B04", pattern)), "B04");
+  for (const p of ["crates/store/src/views/**", "crates/store/src/views.rs", "crates/store/tests/it.rs", "crates/store/src/a-b_c/d2/**", "crates/store/src/2fa/**", "crates/store/src/Views.rs"]) {
+    assert.deepEqual(taken(p), { ok: true, added: [p], problems: [] }, p);
+  }
+  // A folder that a tool looks for by its name, from the files around it or above it.
+  for (const p of ["crates/store/src/.cargo/**", "crates/store/src/__mocks__/**", "crates/store/src/@types/**", "crates/store/src/a.b/**", "crates/store/src/views/.hidden/**", "crates/store/src/-x/**", "crates/store/src/.config/tool.rs"]) {
+    assert.match(taken(p).problems.join("\n"), /a folder of new ground has a plain name: letters, digits, - and _, with a letter or a digit first/, p);
+  }
+  assert.deepEqual(taken("crates/store/src/__mocks__/**").problems, ['crates/store/src/__mocks__/**: a folder of new ground has a plain name: letters, digits, - and _, with a letter or a digit first. "__mocks__" is not one']);
+  // A file that sets how the code of a folder is read, built or tested, and any file that is no source code.
+  for (const p of ["crates/store/src/package.json", "crates/store/src/tsconfig.json", "crates/store/src/.npmrc", "crates/store/src/.gitattributes", "crates/store/src/.gitignore", "crates/store/src/Cargo.toml", "crates/store/src/views.config.rs", "crates/store/src/views.d.rs", "crates/store/src/views", "crates/store/src/views.RS", "crates/store/src/views.ts", "crates/store/src/_views.rs", "crates/store/tests/data.json", "crates/store/src/views/notes.md"]) {
+    assert.match(taken(p).problems.join("\n"), /a file of new ground is a file of source code: a plain name and one ending, one of \.rs\./, p);
+  }
+  assert.deepEqual(taken("crates/store/src/package.json").problems, ['crates/store/src/package.json: a file of new ground is a file of source code: a plain name and one ending, one of .rs. "package.json" is not one. What else a block adds goes into a folder of its own, or is asked for']);
+  // In a folder of its own a block writes what it needs: the folder is the new ground, not the file.
+  const mine = judge(parseMap(mapWith("B04", "crates/store/src/views/**")), "B04", change("M plan/owners.toml", "A crates/store/src/views/package.json", "A crates/store/src/views/.hidden/notes.md"), map);
+  assert.equal(mine.ok, true);
+  assert.deepEqual(mine.claimed, ["crates/store/src/views/**"]);
+
+  // Which endings are those of source code is said by the map of the branch, and a block does not change it.
+  const more = claim(map, parseMap(mapWith("B04", "crates/store/src/views.ts").replace('endings = ["rs"]', 'endings = ["rs", "ts"]')), "B04");
+  assert.deepEqual(more.problems, [
+    "it changes where new ground is allowed",
+    'crates/store/src/views.ts: a file of new ground is a file of source code: a plain name and one ending, one of .rs. "views.ts" is not one. What else a block adds goes into a folder of its own, or is asked for',
+  ]);
+  assert.deepEqual(parseMap(MAP.replace('endings = ["rs"]', 'endings = ["rs", "ts"]')).endings, ["rs", "ts"]);
+  // A map that lists none has folders as new ground, and no file.
+  const none = MAP.replace('endings = ["rs"]\n', "");
+  assert.deepEqual(parseMap(none).endings, []);
+  assert.equal(taken("crates/store/src/views/**", none).ok, true);
+  assert.match(taken("crates/store/src/views.rs", none).problems.join("\n"), /a plain name and one ending, and the map lists no ending, so new ground is a folder here/);
+  for (const bad of ['[".rs"]', '["RS"]', '["r s"]', '["rs", ""]', '"rs"']) assert.throws(() => parseMap(MAP.replace('endings = ["rs"]', `endings = ${bad}`)), /endings is a list of the endings of source files/, bad);
+});
+
+test("nothing under the name node_modules is a part of the repository", () => {
+  const installed = /node_modules is the folder that an install fills, and the tools take their packages from the nearest one/;
+  assert.match(oddPath("ui/src/node_modules/vue/index.js"), installed);
+  assert.match(oddPath("node_modules"), installed);
+  assert.match(oddPath("ui/Node_Modules/vue/package.json"), installed, "whatever the case of its letters");
+  for (const p of ["ui/src/modules/node.ts", "ui/src/node_modules_of_mine/x.ts", "ui/src/my_node_modules/x.ts", "ui/src/node-modules/x.ts"]) assert.equal(oddPath(p), null, p);
+  // It is no new ground, at any depth.
+  const taken = (pattern) => claim(map, parseMap(mapWith("B04", pattern)), "B04");
+  for (const p of ["crates/store/src/node_modules/**", "crates/store/src/views/node_modules/**", "crates/store/src/node_modules/vue/index.rs", "crates/store/src/Node_Modules/**"]) assert.match(taken(p).problems.join("\n"), installed, p);
+  // And no block adds or changes a file under it, in a folder of its own either: a block around
+  // the folder of another would set the packages for that folder. Whoever owns the path removes it.
+  const v = judge(map, "B03", change("A crates/core/src/node_modules/vue/index.js", "M crates/core/node_modules/vue/package.json", "D crates/core/src/node_modules/old.js", "A crates/core/src/ids.rs"));
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.nobody.map((n) => n.path), ["crates/core/src/node_modules/vue/index.js", "crates/core/node_modules/vue/package.json"]);
+  for (const n of v.nobody) assert.match(n.why, installed);
+  assert.deepEqual(v.own, [{ path: "crates/core/src/node_modules/old.js" }, { path: "crates/core/src/ids.rs" }]);
+  // The lint refuses one in the tree, and a pattern that names one.
+  assert.match(lint(map, world({ files: { ...FILES, "crates/core/node_modules/vue/index.js": "" } })).join("\n"), /^crates\/core\/node_modules\/vue\/index\.js: node_modules is the folder that an install fills/m);
+  assert.match(lint(parseMap(mapWith("B03", "crates/core/src/node_modules/**")), world()).join("\n"), /^crates\/core\/src\/node_modules\/\*\*: node_modules is the folder that an install fills/m);
 });
 
 test("the ticket of a block shows its paths, who else holds them and what lies inside them", () => {
@@ -1030,6 +1158,43 @@ test("the working tree form starts from the index of the checkout it runs in: a 
   assert.equal(git("status", "--porcelain=v1"), ' M kept.txt\nA  "only here.txt"\n');
 });
 
+test("the working tree form runs no hook of the checkout", (t) => {
+  const { dir, git, write, commit } = scratchRepo(t);
+  write("plan/owners.toml", MAP);
+  write("kept.txt", "one\n");
+  commit("base");
+  // Git starts this hook whenever an index is written. The check writes an index of its own.
+  const hook = path.join(dir, ".git", "hooks", "post-index-change");
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, "#!/bin/sh\necho ran >> ignored/hook-ran.txt\n");
+  fs.chmodSync(hook, 0o755);
+  fs.mkdirSync(path.join(dir, "ignored"));
+  const ran = () => fs.existsSync(path.join(dir, "ignored", "hook-ran.txt"));
+  // The hook is alive: a write of the index of the checkout starts it.
+  write("kept.txt", "two\n");
+  git("add", "kept.txt");
+  assert.equal(ran(), true, "git starts the hook in this repository");
+  fs.rmSync(path.join(dir, "ignored", "hook-ran.txt"));
+  write("new.txt", "one\n");
+  assert.deepEqual(key(changed(dir, { base: "main" })), ["A new.txt", "M kept.txt"]);
+  assert.equal(ran(), false, "the check started the hook of the checkout");
+  // Nor where the settings of the checkout name the folder of its hooks.
+  git("config", "core.hooksPath", ".git/hooks");
+  assert.deepEqual(key(changed(dir, { base: "main" })), ["A new.txt", "M kept.txt"]);
+  assert.equal(ran(), false, "the check started the hook that the settings name");
+  git("add", "new.txt");
+  assert.equal(ran(), true, "and git still starts it for the checkout itself");
+});
+
+test("of what git says went wrong, the check shows the line that names the error", () => {
+  // The lines after it are hints, which say what to try and not what happened.
+  assert.equal(saidBy("error: The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:\nout/new.txt\nhint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: Disable this message with \"git config advice.updateSparsePath false\"\n"), "error: The following paths and/or pathspecs matched paths that exist");
+  assert.equal(saidBy("warning: in the working copy of 'a', LF will be replaced by CRLF\r\nfatal: not a git repository\r\n"), "fatal: not a git repository");
+  assert.equal(saidBy("one line\nthe last line\n\n"), "the last line");
+  assert.equal(saidBy(""), "");
+  assert.equal(saidBy(null), "");
+});
+
 test("a change that takes back what the branch merged from another block is seen to touch it", (t) => {
   const { dir, git, write, commit } = scratchRepo(t);
   write("plan/owners.toml", MAP);
@@ -1318,6 +1483,100 @@ test("the check gives a file beside the folder of another block to that block, a
   const who = run("who", "crates/hive/src/cli/run.rs", "crates/hive/src/cli/running.rs");
   assert.match(who.stdout, /crates\/hive\/src\/cli\/run\.rs\n\s+B43 · .*, then B50 · .*, by crates\/hive\/src\/cli\/run\/\*\*\n\s+A file beside a folder of its name is one module with that folder, and goes with it\.\n/);
   assert.match(who.stdout, /crates\/hive\/src\/cli\/running\.rs\n\s+B07 · .*, then B15 · .*, by crates\/hive\/src\/cli\/\*\*\n$/);
+});
+
+test("in the map of this repository a file never goes to a block that does not own the folder of its name", () => {
+  // The rule for a file beside a folder, held against every folder that the map names. Whatever
+  // the endings of the file and the case of its letters: it goes with the folder, or a pattern of
+  // its own names it, or it is nobody's. It never goes to a block that does not own the folder.
+  const real = parseMap(realMap());
+  const globs = real.rules.filter((r) => r.glob);
+  const same = (o, r) => o.kind === r.kind && (r.kind === "block" ? [...o.blocks].sort().join(" ") === [...r.blocks].sort().join(" ") : o.rule === r.rule);
+  let files = 0;
+  let moved = 0;
+  for (const r of globs) {
+    // the folder that the pattern names, with a name of its own for every *
+    const folder = r.body.map((s) => (s === "*" ? "zz" : s));
+    const exact = globs.filter((g) => g.key.length === folder.length && g.key.every((s, i) => s === "*" || s === folder[i].toLowerCase()));
+    for (const ending of [".rs", ".ts", ".vue", ".d.ts", ".test.ts", ".spec.ts", ".md", ".json", ".x", ".a.b.c", ".RS"]) {
+      for (const at of [folder.join("/"), [...folder.slice(0, -1), folder[folder.length - 1].toUpperCase()].join("/")]) {
+        const o = ownerOf(real, at + ending);
+        files++;
+        if (o.kind === "none") continue;
+        if (!o.beside && real.rules.some((x) => x.pattern === o.pattern && !x.glob)) continue;
+        assert.ok(exact.some((g) => same(o, g)), `${at + ending} goes by ${o.pattern}, and the folder is ${exact.map((g) => g.pattern).join(", ")}`);
+        assert.equal(o.beside, true, at + ending);
+        moved++;
+      }
+    }
+  }
+  assert.ok(files > 3000 && moved > 1000, `${files} files, ${moved} of them go with their folder`);
+});
+
+test("in the map of this repository no file stands in the place of a folder, and nothing lies under a file", () => {
+  const real = parseMap(realMap());
+  let folders = 0;
+  let files = 0;
+  for (const r of real.rules) {
+    const names = r.body.map((s) => (s === "*" ? "zz" : s));
+    // Every folder that a pattern spells out: those above its path, and the folder of a folder pattern.
+    for (let n = 1; n <= (r.glob ? names.length : names.length - 1); n++) {
+      if (r.body[n - 1] === "*") continue;
+      const at = names.slice(0, n).join("/");
+      assert.match(ownerOf(real, at).why || "", /^the map has a folder there, by /, `${at}, of ${r.pattern}`);
+      folders++;
+    }
+    // And what would lie under a file that a pattern spells out.
+    if (!r.glob && r.body[r.body.length - 1] !== "*") {
+      assert.match(ownerOf(real, [...names, "more.rs"].join("/")).why || "", / is a file by the map, and nothing lies under a file$/, r.pattern);
+      files++;
+    }
+  }
+  assert.ok(folders > 500 && files > 40, `${folders} folders and ${files} files of the map`);
+
+  // The ways that a review took. A block puts a file where the folder of another block is to be,
+  // inside its own folder. The other block could then not write into its folder, nor take the file away.
+  const b17 = withChanges("B17", ["A\tui/src/tabs/cockpit/actions", "A\tui/src/tabs/cockpit/panel.ts"]);
+  assert.equal(b17.status, 1, b17.stdout + b17.stderr);
+  assert.match(b17.stdout, /ui\/src\/tabs\/cockpit\/actions\n\s+belongs to nobody: the map has a folder there, by ui\/src\/tabs\/cockpit\/actions\/\*\*, and a file cannot stand in the place of a folder\./);
+  assert.equal(withChanges("B38", ["A\tui/src/tabs/cockpit/actions"]).status, 1, "nor does the block of the folder");
+  assert.equal(withChanges("B38", ["A\tui/src/tabs/cockpit/actions/index.ts"]).status, 0);
+  assert.equal(withChanges("B02", ["A\ttools/docs-check/definitions"]).status, 1);
+  assert.equal(withChanges("B11", ["A\ttools/docs-check/definitions/one.yaml"]).status, 0);
+  const who = run("who", "ui/src/tabs/graph", "ui/src/main.ts/more.ts");
+  assert.match(who.stdout, /ui\/src\/tabs\/graph\n\s+nobody: the map has a folder there, by ui\/src\/tabs\/graph\/\*\*/);
+  assert.match(who.stdout, /ui\/src\/main\.ts\/more\.ts\n\s+nobody: ui\/src\/main\.ts is a file by the map, and nothing lies under a file/);
+
+  // Or it takes such a path as new ground. The list of a block stands on one line or on several.
+  const base = parseMap(realMap());
+  const withPath = (id, pattern) => {
+    const open = new RegExp(`^${id} = \\[$`, "m");
+    return open.test(realMap()) ? realMap().replace(open, `${id} = [\n  ${JSON.stringify(pattern)},`) : withPaths(realMap(), id, pattern);
+  };
+  const taken = (pattern, block) => claim(base, parseMap(withPath(block, pattern)), block);
+  assert.match(taken("ui/src/tabs/graph", "B59").problems.join("\n"), /^ui\/src\/tabs\/graph is a folder by the map: ui\/src\/tabs\/graph\/\*\* belongs to B18\. A file cannot stand in the place of a folder$/);
+  assert.match(taken("crates/hive-claude/fixtures/hooks", "B32").problems.join("\n"), /^crates\/hive-claude\/fixtures\/hooks is a folder by the map: crates\/hive-claude\/fixtures\/hooks\/\*\* belongs to B07 and B12\./);
+  assert.match(taken("ui/src/main.ts/**", "B18").problems.join("\n"), /^ui\/src\/main\.ts\/\*\* lies under ui\/src\/main\.ts, which is a file by the map and belongs to B01 and B17$/);
+  assert.equal(taken("crates/hive-claude/fixtures/stream-more/**", "B32").ok, true);
+});
+
+test("in the map of this repository a block of the web UI cannot set the packages or the settings for the code of the others", () => {
+  // A folder node_modules under ui/src would be nearer to every file there than the install of
+  // `just ui`, so the type check and the build would take their packages from it. And a settings
+  // file there would be the nearest one for every file of the web UI.
+  const base = parseMap(realMap());
+  const taken = (pattern, block = "B18") => claim(base, parseMap(withPaths(realMap(), block, pattern)), block);
+  assert.deepEqual(taken("ui/src/node_modules/**").problems, ["ui/src/node_modules/**: node_modules is the folder that an install fills, and the tools take their packages from the nearest one. Nothing under that name is a part of the repository"]);
+  for (const p of ["ui/src/package.json", "ui/src/tsconfig.json", "ui/src/jsconfig.json", "ui/tests/vitest.config.ts", "ui/src/postcss.config.ts", "ui/src/.npmrc", "ui/src/.eslintrc.json", "ui/src/.browserslistrc", "ui/src/__mocks__/**", "ui/src/@types/**", "ui/src/env.d.ts", "ui/tests/setup.spec.ts", "ui/src/data.json"]) {
+    assert.equal(taken(p).ok, false, p);
+  }
+  for (const p of ["ui/src/widgets/**", "ui/src/use-graph.ts", "ui/src/Graph.vue", "ui/src/graph.css", "ui/tests/graph-more/**"]) assert.deepEqual(taken(p), { ok: true, added: [p], problems: [] }, p);
+  // In its own tab a block cannot add one either, where the cards of other blocks lie in that tab.
+  const inside = withChanges("B18", ["A\tui/src/tabs/graph/node_modules/vue/index.js", "A\tui/src/tabs/graph/view.ts"]);
+  assert.equal(inside.status, 1, inside.stdout + inside.stderr);
+  assert.match(inside.stdout, /ui\/src\/tabs\/graph\/node_modules\/vue\/index\.js\n\s+belongs to nobody: node_modules is the folder that an install fills/);
+  // The folder that the install writes is not a part of the repository: git ignores it.
+  assert.match(fs.readFileSync(path.join(path.dirname(here), ".gitignore"), "utf8"), /^node_modules\/$/m);
 });
 
 test("no recipe has npm run a script or a program of the manifest of the web UI", () => {
