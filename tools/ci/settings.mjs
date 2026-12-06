@@ -11,30 +11,38 @@
 //   forks        a workflow of a pull request from outside waits for approval
 //   policy       `pull_request_target`, which GitHub blocks in a public repository unless a policy
 //                allows it, is allowed for the workflow of the ownership check and for no other
-//   ruleset      the main branch is changed through the merge queue alone, and the queue requires
-//                the two checks: `ownership` and `checks`
+//   label        `approved`, with which the person approves a contract-change ticket
+//   kept         a ruleset that is always on: the main branch is not deleted and not force-pushed
+//   queue        a ruleset with the merge queue and its required checks, `checks` and `ownership`
 //
-// The ruleset comes last, and in a step of its own. A required check that cannot pass stops every
-// merge, the one that would repair it included. So --apply sets the ruleset only after both checks
-// have been seen to pass on the runners: the ownership check on a pull request, and `checks` on the
-// main branch. Until then it sets the rest, which is what lets the ownership check run at all, and
-// says what the ruleset waits for.
+// The ruleset of the queue comes last, and in steps. A required check that cannot pass stops every
+// merge, the one that would repair it included. So each required check waits for its own proof on
+// the runners. The ruleset is set once `ci.yml` has passed on a push to the main branch, and then
+// requires `checks`. `ownership` joins it once `owners.yml` has passed on `pull_request_target` and
+// on `merge_group`, which it does in the queue even while it is not required. Each --apply moves
+// the repository as far as the proofs allow and says for each step that waits which proof it waits
+// for. A required check that is set stays, whatever the proofs say later.
 //
-// --suspend switches the ruleset off and changes nothing else. It is the way out where the queue
-// holds every change back. --apply switches the ruleset on again.
+// --suspend switches the ruleset of the queue off and changes nothing else. It is the way out where
+// the queue holds every change back. The ruleset that keeps the main branch stays on. --apply
+// switches the queue on again.
 //
 // It asks the tracker through `gh`, as the person. Ends with 0 where nothing differs, with 1 where
 // something does, with 2 where it could not ask.
 import { execFileSync } from "node:child_process";
+import { APPROVED } from "./gate.mjs";
 import { CHECK, WORKFLOW } from "./genuine.mjs";
 import { isMain } from "./main.mjs";
 
 export const REQUIRED = [CHECK, "checks"];
 const CI = ".github/workflows/ci.yml";
 const QUEUE = { check_response_timeout_minutes: 60, grouping_strategy: "ALLGREEN", max_entries_to_build: 5, max_entries_to_merge: 5, merge_method: "SQUASH", min_entries_to_merge: 1, min_entries_to_merge_wait_minutes: 0 };
+export const LABEL = { name: APPROVED, color: "1a7f37", description: "The person approves this contract change. Only someone who may triage the repository sets it." };
+const onMainBranch = { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } };
 
-// What is wanted, in the order it is set. `app` is the id of GitHub Actions, which reports the checks.
-export const wanted = (app) => [
+// What is wanted, in the order it is set. `app` is the id of GitHub Actions, which reports the
+// checks, and `required` the checks that the merge queue requires.
+export const wanted = (app, required = REQUIRED) => [
   { name: "actions", route: "actions/permissions", body: { enabled: true, allowed_actions: "selected", sha_pinning_required: true } },
   { name: "actions, the list", route: "actions/permissions/selected-actions", body: { github_owned_allowed: true, verified_allowed: false, patterns_allowed: ["Swatinem/rust-cache@*", "taiki-e/install-action@*"] } },
   { name: "token", route: "actions/permissions/workflow", body: { default_workflow_permissions: "read", can_approve_pull_request_reviews: false } },
@@ -45,22 +53,27 @@ export const wanted = (app) => [
     key: "policies",
     body: { name: "The ownership check may run on pull_request_target", enforcement: "active", conditions: { workflow_path: { include: [WORKFLOW], exclude: [] } }, rules: [{ type: "restrict_action_events", parameters: { allowed_events: ["pull_request_target", "merge_group"] } }] },
   },
+  { name: "label", label: true, body: LABEL },
   {
-    name: "ruleset",
+    name: "kept",
     list: "rulesets",
     key: null,
-    afterProof: true,
+    body: { name: "The main branch is kept", target: "branch", enforcement: "active", bypass_actors: [], conditions: onMainBranch, rules: [{ type: "deletion" }, { type: "non_fast_forward" }] },
+  },
+  {
+    name: "queue",
+    list: "rulesets",
+    key: null,
+    staged: true,
     body: {
-      name: "The main branch",
+      name: "The merge queue",
       target: "branch",
       enforcement: "active",
       bypass_actors: [],
-      conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+      conditions: onMainBranch,
       rules: [
-        { type: "deletion" },
-        { type: "non_fast_forward" },
         { type: "merge_queue", parameters: QUEUE },
-        { type: "required_status_checks", parameters: { strict_required_status_checks_policy: false, required_status_checks: REQUIRED.map((context) => ({ context, integration_id: app })) } },
+        { type: "required_status_checks", parameters: { strict_required_status_checks_policy: false, required_status_checks: required.map((context) => ({ context, integration_id: app })) } },
       ],
     },
   },
@@ -82,16 +95,28 @@ export function holds(there, want) {
   return there === want;
 }
 
-// What the ruleset still waits for, and nothing where it may be set.
-export function waitsFor({ onMain, ownership, checks }) {
-  if (!onMain) return ["the workflows are not on the main branch yet"];
-  return [...(ownership ? [] : ["the ownership check has not passed on a pull request yet"]), ...(checks ? [] : ["`checks` has not passed on the main branch yet"])];
+// The checks that a ruleset as the forge holds it requires.
+export const requiredIn = (ruleset) => (ruleset?.rules || []).filter((r) => r.type === "required_status_checks").flatMap((r) => (r.parameters?.required_status_checks || []).map((c) => c.context));
+
+const named = (checks) => checks.map((c) => `\`${c}\``).join(" and ");
+
+// How far the ruleset of the queue may go: { required, waits }. `required` is null where it waits
+// as a whole, and else the checks it requires, in the order of REQUIRED. `waits` says what the
+// next step waits for, or is empty. A check that `already` holds stays.
+export function stageOf({ onMain, ciPush, ownersPR, ownersQueue, already = [] }) {
+  if (!(onMain && ciPush) && !already.includes("checks")) {
+    return { required: null, waits: `It waits: ${onMain ? "`checks` has not passed on a push to the main branch yet" : "the workflows are not on the main branch yet"}.` };
+  }
+  if ((ownersPR && ownersQueue) || already.includes(CHECK)) return { required: [...REQUIRED], waits: "" };
+  const missing = [ownersPR ? null : "pull_request_target", ownersQueue ? null : "merge_group"].filter(Boolean);
+  const yet = missing.length === 2 ? `has passed neither on ${missing[0]} nor on ${missing[1]} yet` : `has not passed on ${missing[0]} yet`;
+  return { required: REQUIRED.filter((c) => c !== CHECK), waits: `\`${CHECK}\` waits: owners.yml ${yet}.` };
 }
 
-// Reads the settings and, by `mode`, sets them ("apply") or switches the ruleset off ("suspend").
-// `gh(method, route, body)` asks the forge, and throws an error with the text of the refusal as
-// `stderr`. `say` is told each line as it happens, so that what was set before a refusal is not
-// lost. Returns the code to end with.
+// Reads the settings and, by `mode`, sets them ("apply") or switches the ruleset of the queue off
+// ("suspend"). `gh(method, route, body)` asks the forge, and throws an error with the text of the
+// refusal as `stderr`. `say` is told each line as it happens, so that what was set before a refusal
+// is not lost. Returns the code to end with.
 export function settle(mode, gh, say) {
   const read = (route) => {
     try {
@@ -102,22 +127,24 @@ export function settle(mode, gh, say) {
       throw e;
     }
   };
-  const all = wanted(gh("GET", "/apps/github-actions").id);
+  const app = gh("GET", "/apps/github-actions").id;
+  const all = wanted(app);
+  const kept = all.find((item) => item.name === "kept").body.name;
   if (mode === "suspend") {
-    const { list, body } = all.find((item) => item.afterProof);
+    const { list, body } = all.find((item) => item.staged);
     const found = read(list)?.find((x) => x.name === body.name);
-    if (!found) say(`There is no ruleset named "${body.name}". Nothing holds the main branch.`);
+    if (!found) say(`There is no ruleset named "${body.name}". No merge queue holds the main branch.`);
     else {
       gh("PUT", `${list}/${found.id}`, { enforcement: "disabled" });
-      say(`The ruleset "${body.name}" is switched off. The main branch is no longer held by the merge queue and its two checks.`);
-      say("`node tools/ci/settings.mjs --apply` switches it on again.");
+      say(`The ruleset "${body.name}" is switched off. The main branch is no longer held by the merge queue and its required checks. The ruleset "${kept}" stays on, so the main branch is still not deleted and not force-pushed.`);
+      say("`node tools/ci/settings.mjs --apply` switches the queue on again.");
     }
     return 0;
   }
   const passed = (file, event) => (read(`actions/workflows/${file.split("/").pop()}/runs?event=${event}&status=success&per_page=1`)?.total_count ?? 0) > 0;
   const onMain = [WORKFLOW, CI].every((file) => read(`contents/${file}`) !== null);
   // ci.yml runs on a push to the main branch alone, so a run on that event is a run on that branch.
-  const waits = waitsFor({ onMain, ownership: onMain && passed(WORKFLOW, "pull_request_target"), checks: onMain && passed(CI, "push") });
+  const proofs = { onMain, ciPush: onMain && passed(CI, "push"), ownersPR: onMain && passed(WORKFLOW, "pull_request_target"), ownersQueue: onMain && passed(WORKFLOW, "merge_group") };
   let differs = 0;
   for (const item of all) {
     let there = null;
@@ -128,20 +155,42 @@ export function settle(mode, gh, say) {
       // A list of rulesets names them only. The rules are read from the ruleset itself.
       id = found?.id ?? null;
       there = id === null ? null : read(`${item.list}/${id}`);
-    } else there = read(item.route);
+    } else if (item.label) there = read(`labels/${item.body.name}`);
+    else there = read(item.route);
     if (holds(there, item.body)) {
       say(`${item.name}: as wanted.`);
       continue;
     }
     differs++;
-    const waiting = item.afterProof && waits.length ? ` It waits: ${waits.join(", and ")}.` : "";
-    if (mode !== "apply") say(`${item.name}: differs. ${there === null ? "It is not set." : there.enforcement === "disabled" ? "It is switched off." : "It is set otherwise."}${waiting}`);
-    else if (waiting) say(`${item.name}: not set.${waiting} A required check that cannot pass would stop every merge, the one that repairs it included. Run this again after that.`);
+    const put = (body) => {
+      if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, body);
+      else if (item.label) gh(there === null ? "POST" : "PATCH", there === null ? "labels" : `labels/${item.body.name}`, body);
+      else gh("PUT", item.route, body);
+    };
+    const now = there === null ? "It is not set." : there.enforcement === "disabled" ? "It is switched off." : item.staged && requiredIn(there).length ? `It requires ${named(requiredIn(there))}.` : "It is set otherwise.";
+    if (!item.staged) {
+      if (mode !== "apply") say(`${item.name}: differs. ${now}`);
+      else {
+        put(item.body);
+        say(`${item.name}: set.`);
+        differs--;
+      }
+      continue;
+    }
+    // The ruleset of the queue goes as far as the proofs allow.
+    const stage = stageOf({ ...proofs, already: there === null ? [] : requiredIn(there) });
+    const waits = stage.waits ? ` ${stage.waits}` : "";
+    const want = stage.required && wanted(app, stage.required).find((x) => x.staged).body;
+    if (mode !== "apply") say(`${item.name}: differs. ${now}${waits}`);
+    else if (!want) say(`${item.name}: not set.${waits} A required check that cannot pass would stop every merge, the one that repairs it included. Run this again after that.`);
+    else if (holds(there, want)) say(`${item.name}: set as far as the proofs allow, with ${named(stage.required)} alone.${waits} Run this again after that.`);
     else {
-      if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, item.body);
-      else gh("PUT", item.route, item.body);
-      say(`${item.name}: set.`);
-      differs--;
+      put(want);
+      if (stage.waits) say(`${item.name}: set, with ${named(stage.required)} alone.${waits} Run this again after that.`);
+      else {
+        say(`${item.name}: set, with ${named(stage.required)}.`);
+        differs--;
+      }
     }
   }
   say("");

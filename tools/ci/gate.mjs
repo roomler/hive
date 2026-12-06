@@ -7,13 +7,28 @@
 // ticket it names, fetches the commits of the change as data, and calls
 // `node plan/owners.mjs check <block> --base <commit> --head <commit>`:
 //   on a pull request   the head of the pull request against the tip of the branch it is to be merged into
-//   in the merge queue  the commit the queue is about to land against the commit it lands on
+//   in the merge queue  the commit the queue is about to land against its first parent, the commit it
+//                       lands on. The queue builds that commit on the entries ahead of it, so the
+//                       check sees this change alone and the map as the entries ahead left it.
+//                       What the event names as its base is said and not used.
 //
-// The block comes from the `Block:` line of the pull request, and it is held against the ticket of
-// the `Ticket:` line: the open ticket of that block, as plan/tickets.json of the main branch
-// records it, or an open contract-change ticket made in the name of that block. A change in the
+// On a pull request GitHub runs the workflow file of the main branch. In the merge queue it runs
+// the workflow file of the commit that is about to land, which holds the change. That run catches
+// what changed ahead of a change in the queue. For a change that edits this check or its workflow,
+// the answer that counts is the run on the pull request, read with tools/ci/genuine.mjs.
+//
+// The gate answers only for a pull request whose branch is in this repository, where only someone
+// who may write can push. The block comes from the `Block:` line of the pull request, and it is
+// held against the ticket of the `Ticket:` line: the open ticket of that block, as
+// plan/tickets.json of the main branch records it, or an open contract-change ticket made in the
+// name of that block that also carries the label `approved`. Only someone who may triage the
+// repository can put a label on a ticket, so that label is the person's approval. A change in the
 // name of B01 is held against the map as the change itself made it, so for B01 the ticket and the
 // person's merge are the guard.
+//
+// Once the pull request, its two lines and the two commits are known, the gate prints one line
+// `judged: <JSON>` with what it judged. It comes before anything that the text or the paths of a
+// change could spread over several lines, and tools/ci/genuine.mjs reads the first such line.
 //
 // The text of a pull request and the names of its branches are written by whoever opened it. They
 // are read here as data and never reach a shell. Nothing of the change is run.
@@ -25,6 +40,9 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isMain } from "./main.mjs";
+
+// The label with which the person approves a contract-change ticket.
+export const APPROVED = "approved";
 
 // The one line of a kind in the text of a pull request, as `Block: B02` or `Ticket: #2`.
 function lineOf(body, name, value, example) {
@@ -58,22 +76,40 @@ export function ticketFits(block, number, ticket, tickets) {
     if (named !== block) return [`The contract change #${number} is made in the name of ${named ?? "no block that can be read"}, and the pull request names ${block}.`];
   }
   if (ticket.state !== "open") return [`Ticket #${number} is closed. A change stands on an open ticket: for a block whose ticket is closed, a contract-change ticket.`];
+  if (!own && !labels.includes(APPROVED)) {
+    return [`The contract change #${number} does not carry the label \`${APPROVED}\`, so the person has not approved it. The person puts that label on the ticket. The check does not start by itself when a ticket changes, so it is run again after that: a new run of this job, or an edit of the text of the pull request.`];
+  }
   return [];
 }
 
-// Which pull request a run is for, with the commits where the event names them.
+// Is the branch of the pull request in this repository? Returns the problem, or null where it is.
+// Only someone who may write can push a branch here, and a fork is anybody's.
+export function fromHere(pull) {
+  const head = pull.head?.repo;
+  const base = pull.base?.repo;
+  const how = "Such a change gets in when someone who may write pushes its commits to a branch of this repository and opens the pull request from there.";
+  if (!head) return `The branch of pull request #${pull.number} lies in a repository that is gone. The check answers only for a change whose branch is in this repository. ${how}`;
+  if (!base || head.id !== base.id) return `Pull request #${pull.number} comes from a branch of another repository. The check answers only for a change whose branch is in this repository, where only someone who may write can push. ${how}`;
+  return null;
+}
+
+// Which pull request a run is for, with the head commit that the event names. In the merge queue
+// the event also names a base, which is kept to be shown and is not used.
 export function runOf(event, payload) {
   if (event === "pull_request_target" || event === "pull_request") {
     const pr = payload.pull_request;
-    return pr ? { number: pr.number, head: pr.head.sha, base: null, baseRef: pr.base.ref } : null;
+    return pr ? { number: pr.number, head: pr.head.sha, eventBase: null } : null;
   }
   if (event === "merge_group") {
     const g = payload.merge_group || {};
     const m = (g.head_ref || "").match(/^refs\/heads\/gh-readonly-queue\/.+\/pr-(\d+)-[0-9a-f]+$/);
-    return m && g.head_sha && g.base_sha ? { number: Number(m[1]), head: g.head_sha, base: g.base_sha, baseRef: null } : null;
+    return m && g.head_sha ? { number: Number(m[1]), head: g.head_sha, eventBase: g.base_sha || null } : null;
   }
   return null;
 }
+
+// The line that says what a run judged. JSON keeps it on one line, whatever its values hold.
+export const judgedLine = ({ pull, block, ticket, author, base, head, event }) => `judged: ${JSON.stringify({ pull, block, ticket, author, base, head, event })}`;
 
 if (isMain(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -90,6 +126,7 @@ if (isMain(import.meta.url)) {
   if (!event || !eventPath || !repo || !token) stop("It is started by a workflow, which gives it GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_REPOSITORY and GITHUB_TOKEN.");
   const run = runOf(event, JSON.parse(fs.readFileSync(eventPath, "utf8")));
   if (!run) stop(`A run on ${event} names no pull request that can be read.`);
+  const queue = event === "merge_group";
 
   // Asks the tracker. A 404 is an answer, anything else that is no success stops the check.
   const ask = async (what) => {
@@ -100,9 +137,42 @@ if (isMain(import.meta.url)) {
   };
   const pull = await ask(`pulls/${run.number}`);
   if (!pull) stop(`Pull request #${run.number} was not found.`);
-  say(`Pull request #${run.number}, ${event === "merge_group" ? "in the merge queue" : `to be merged into \`${pull.base.ref}\``}.`);
-
+  // Every line before the line `judged:` starts with words of this script, and holds no text that a
+  // pull request could spread over several lines. Git allows no line break in the name of a branch.
+  say(`Pull request #${run.number}, ${queue ? "in the merge queue" : `to be merged into \`${pull.base.ref}\``}.`);
+  const foreign = fromHere(pull);
+  if (foreign) {
+    say(foreign);
+    end(1);
+  }
   const names = namesOf(pull.body);
+
+  // The commits arrive as data. The token goes to git through its environment, for these fetches only.
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.${server}/.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` };
+  const git = (...argv) => execFileSync("git", argv, { cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const fetchAs = (what, ref) => git("fetch", "--quiet", "--no-tags", "--force", `${server}/${repo}.git`, `${what}:${ref}`);
+  let base = null;
+  try {
+    if (queue) {
+      // The commit that the queue is about to land, with its history. Its first parent is what it lands on.
+      fetchAs(run.head, "refs/gate/head");
+      base = git("rev-parse", "--verify", `${run.head}^1^{commit}`);
+    } else {
+      fetchAs(`refs/heads/${pull.base.ref}`, "refs/gate/base");
+      fetchAs(`refs/pull/${run.number}/head`, "refs/gate/head");
+      base = git("rev-parse", "--verify", "refs/gate/base^{commit}");
+    }
+    git("cat-file", "-e", `${run.head}^{commit}`);
+  } catch (e) {
+    stop(`The commits of the change could not be fetched: ${String(e.stderr || e.message).trim().split(/\r?\n/)[0]}`);
+  }
+
+  say(judgedLine({ pull: run.number, block: names.block, ticket: names.ticket, author: pull.user?.login ?? null, base, head: run.head, event }));
+  if (queue) {
+    const same = run.eventBase === base;
+    say(`The commit lands on its first parent, ${base}. The event names ${run.eventBase ? `${run.eventBase} as its base, ${same ? "the same commit" : "another commit"}` : "no base"}. The check holds the commit against its first parent.`);
+  }
+
   const problems = [...names.problems];
   const tickets = JSON.parse(fs.readFileSync(path.join(root, "plan", "tickets.json"), "utf8")).tickets;
   if (names.block && names.ticket) problems.push(...ticketFits(names.block, names.ticket, await ask(`issues/${names.ticket}`), tickets));
@@ -113,25 +183,6 @@ if (isMain(import.meta.url)) {
     end(1);
   }
   say(`It names block ${names.block} and ticket #${names.ticket}, and the ticket stands behind a change of that block.`);
-
-  // The commits arrive as data. The token goes to git through its environment, for these fetches only.
-  const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.${server}/.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` };
-  const git = (...argv) => execFileSync("git", argv, { cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  const fetchAs = (what, ref) => git("fetch", "--quiet", "--no-tags", "--force", `${server}/${repo}.git`, `${what}:${ref}`);
-  let base = run.base;
-  try {
-    if (event === "merge_group") {
-      fetchAs(run.base, "refs/gate/base");
-      fetchAs(run.head, "refs/gate/head");
-    } else {
-      fetchAs(`refs/heads/${pull.base.ref}`, "refs/gate/base");
-      fetchAs(`refs/pull/${run.number}/head`, "refs/gate/head");
-      base = git("rev-parse", "refs/gate/base");
-    }
-    git("cat-file", "-e", `${run.head}^{commit}`);
-  } catch (e) {
-    stop(`The commits of the change could not be fetched: ${String(e.stderr || e.message).trim().split(/\r?\n/)[0]}`);
-  }
 
   const check = spawnSync(process.execPath, [path.join(root, "plan", "owners.mjs"), "check", names.block, "--base", base, "--head", run.head], { cwd: root, encoding: "utf8" });
   const out = `${check.stdout || ""}${check.stderr || ""}`.trim();

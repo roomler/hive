@@ -10,12 +10,12 @@ import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf } from "./scope.mjs";
-import { affected, flagsOf, docFlagsOf } from "./crates.mjs";
+import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
-import { namesOf, ticketFits, runOf } from "./gate.mjs";
-import { CHECK, WORKFLOW, sort, verdict } from "./genuine.mjs";
-import { REQUIRED, wanted, holds, waitsFor, settle } from "./settings.mjs";
+import { APPROVED, namesOf, ticketFits, fromHere, runOf, judgedLine } from "./gate.mjs";
+import { CHECK, WORKFLOW, EVENT, newest, judgedIn, verdict, genuine } from "./genuine.mjs";
+import { REQUIRED, LABEL, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
@@ -51,6 +51,28 @@ test("a script knows that it was started, also where the command line reaches it
     assert.match(text, /^if \(isMain\(import\.meta\.url\)\) \{$/m, name);
     assert.doesNotMatch(text, /process\.argv\[1\]/, name);
   }
+});
+
+// Blocks that come later own folders under tools/ and hold no turn on the justfile. Their tests run
+// in CI only because the recipe finds every test under tools/.
+test("`just tools` runs every test of a script under tools/, at any depth, and none of a package", (t) => {
+  const recipe = fs.readFileSync(path.join(root, "justfile"), "utf8").match(/^tools:.*\r?\n((?:[ \t]+\S.*(?:\r?\n|$))+)/m);
+  assert.ok(recipe, "the justfile has a recipe `tools`");
+  const lines = recipe[1].split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  assert.deepEqual(lines, ['node --test "tools/**/*.test.mjs"']);
+  const dir = scratch(t);
+  const named = (name) => `import { test } from "node:test";\ntest(${JSON.stringify(name)}, () => {});\n`;
+  write(dir, "tools/ci/top.test.mjs", named("top"));
+  write(dir, "tools/later/b/c/deep.test.mjs", named("deep"));
+  write(dir, "tools/later/node_modules/pkg/package.test.mjs", named("package"));
+  write(dir, "tools/later/helper.mjs", named("helper"));
+  write(dir, "elsewhere/outside.test.mjs", named("outside"));
+  // The runner tells a test file that it runs under another runner by this variable. Here it runs alone.
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const r = spawnSync(process.execPath, ["--test", "--test-reporter=tap", "tools/**/*.test.mjs"], { cwd: dir, encoding: "utf8", env });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual([...r.stdout.matchAll(/^ok \d+ - (\S+)$/gm)].map((m) => m[1]).sort(), ["deep", "top"]);
 });
 
 // ---- scope
@@ -127,8 +149,12 @@ test("the scope is read from the merge that git holds, and everything is checked
   assert.equal(pr.out, "rust=hive-core\nui=false\ndeps=false\nheavy=true\n");
   assert.match(pr.said, /^2 paths changed\. The checks follow the paths of the change\.\n/);
   assert.equal(run("pull_request", { pull_request: { head: { sha: base } } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the checkout is not the merge of that pull request");
-  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: git("rev-parse", "HEAD") } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\n");
-  assert.equal(run("merge_group", { merge_group: { base_sha: head } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the commit does not stand on the tip that the event names");
+  // In the queue the change is read against the first parent of the commit, whatever base the event names.
+  const merged = git("rev-parse", "HEAD");
+  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: merged } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\n");
+  assert.equal(run("merge_group", { merge_group: { base_sha: head, head_sha: merged } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\n", "a base that is not the first parent is not used");
+  assert.match(run("merge_group", { merge_group: { base_sha: head, head_sha: merged } }).said, /^2 paths changed\./);
+  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: head } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the checkout is not the commit that the event names");
   assert.equal(run("push", {}).out, "rust=all\nui=true\ndeps=true\nheavy=true\n");
 });
 
@@ -296,11 +322,173 @@ test("one report is rewritten for the folder it was measured in", (t) => {
   assert.match(fs.readFileSync(path.join(dir, "out.info"), "utf8"), /^SF:crates\/hive-core\/src\/lib\.rs\n/);
 });
 
+// ---- the rules that the scope and the coverage rest on
+
+// Every Cargo.toml under crates/ with the name of its package, as cargo describes a workspace.
+function manifestsUnder(top) {
+  const packages = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory() && e.name !== "target") walk(path.join(dir, e.name));
+      else if (e.name === "Cargo.toml") {
+        const lines = fs.readFileSync(path.join(dir, e.name), "utf8").split(/\r?\n/);
+        const from = lines.findIndex((l) => l.trim() === "[package]");
+        const to = lines.findIndex((l, i) => i > from && /^\s*\[/.test(l));
+        const name = from < 0 ? null : lines.slice(from + 1, to < 0 ? undefined : to).map((l) => l.match(/^name\s*=\s*"([^"]+)"/)).find(Boolean);
+        if (name) packages.push({ name: name[1], manifest_path: path.join(dir, e.name) });
+      }
+    }
+  };
+  walk(path.join(top, "crates"));
+  return { workspace_root: top, packages };
+}
+
+test("a crate's folder bears the name of its package, because coverage tells crates apart by folder", () => {
+  const top = path.resolve(os.tmpdir(), "workspace");
+  const meta = (...pairs) => ({ workspace_root: top, packages: pairs.map(([folder, name]) => ({ name, manifest_path: path.join(top, ...folder.split("/"), "Cargo.toml") })) });
+  assert.deepEqual(misplaced(meta(["crates/hive-core", "hive-core"], ["crates/hive", "hive"], ["tools/helper", "helper"])), [], "a package outside crates/ is not held to it");
+  assert.deepEqual(misplaced(meta(["crates/core", "hive-core"])), ["The package hive-core lives in crates/core. A crate's folder bears the name of its package, crates/hive-core, because the coverage check tells crates apart by their folder."]);
+  assert.equal(misplaced(meta(["crates/hive/inner", "inner"])).length, 1, "a crate one folder deeper is not crates/<name>");
+  // The workspace of this repository keeps to it.
+  const here = manifestsUnder(root);
+  assert.ok(here.packages.length > 0);
+  assert.deepEqual(misplaced(here), []);
+});
+
+test("crates.mjs refuses a workspace of cargo where a crate lives in a folder of another name", (t) => {
+  const dir = scratch(t);
+  if (spawnSync("cargo", ["--version"], { cwd: dir, encoding: "utf8" }).status !== 0) return t.skip("cargo is not installed on this machine");
+  const workspace = (...folders) => write(dir, "Cargo.toml", `[workspace]\nresolver = "2"\nmembers = [${folders.map((f) => `"crates/${f}"`).join(", ")}]\n`);
+  const crate = (folder, name) => {
+    write(dir, `crates/${folder}/Cargo.toml`, `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n`);
+    write(dir, `crates/${folder}/src/lib.rs`, "");
+  };
+  const run = () => spawnSync(process.execPath, [path.join(here, "crates.mjs"), "alpha"], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: "" } });
+  crate("alpha", "alpha");
+  crate("beta-crate", "beta");
+  workspace("alpha", "beta-crate");
+  const wrong = run();
+  assert.equal(wrong.status, 1, wrong.stdout + wrong.stderr);
+  assert.match(wrong.stderr, /^The package beta lives in crates\/beta-crate\. A crate's folder bears the name of its package, crates\/beta,/);
+  fs.rmSync(path.join(dir, "crates", "beta-crate"), { recursive: true, force: true });
+  crate("beta", "beta");
+  workspace("alpha", "beta");
+  const right = run();
+  assert.equal(right.status, 0, right.stdout + right.stderr);
+  assert.match(right.stdout, /^-p alpha\n/);
+});
+
+// What a source file under crates/ includes when it is built: each macro with the path it reads,
+// or with null where the path cannot be read from the source.
+function includedBy(file, text, crateDir) {
+  const out = [];
+  for (const m of text.matchAll(/\binclude(?:_str|_bytes)?!\s*[([{]/g)) {
+    // The arguments up to the closing bracket, with the string literals among them.
+    let depth = 1;
+    let i = m.index + m[0].length;
+    const literals = [];
+    while (i < text.length && depth > 0) {
+      const raw = text.slice(i, i + 40).match(/^r(#*)"/);
+      if (raw && !/\w/.test(text[i - 1])) {
+        const close = text.indexOf(`"${raw[1]}`, i + raw[0].length);
+        literals.push(text.slice(i + raw[0].length, close));
+        i = close + 1 + raw[1].length;
+        continue;
+      }
+      if (text[i] === '"') {
+        let s = "";
+        let j = i + 1;
+        while (j < text.length && text[j] !== '"') {
+          if (text[j] === "\\") (s += text[j + 1]), (j += 2);
+          else s += text[j++];
+        }
+        literals.push(s);
+        i = j + 1;
+        continue;
+      }
+      if ("([{".includes(text[i])) depth++;
+      else if (")]}".includes(text[i])) depth--;
+      i++;
+    }
+    const args = text.slice(m.index + m[0].length, i - 1).trim();
+    let read = null;
+    if (/\bOUT_DIR\b/.test(args)) read = path.join(crateDir, "target"); // written by the build, into its own folder
+    else if (/\bCARGO_MANIFEST_DIR\b/.test(args)) read = path.resolve(crateDir, "./" + literals.filter((l) => l !== "CARGO_MANIFEST_DIR").join(""));
+    else if (literals.length === 1 && /^r?#*"/.test(args)) read = path.resolve(path.dirname(file), literals[0]);
+    out.push({ macro: text.slice(m.index, i).replace(/\s+/g, " "), read });
+  }
+  return out;
+}
+
+// The includes under a folder of crates that read outside it, or whose path cannot be read.
+function includesOutside(cratesDir) {
+  const found = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const at = path.join(dir, e.name);
+      if (e.isDirectory() && e.name !== "target") walk(at);
+      else if (e.name.endsWith(".rs")) {
+        const crateDir = path.join(cratesDir, path.relative(cratesDir, at).split(path.sep)[0]);
+        for (const inc of includedBy(at, fs.readFileSync(at, "utf8"), crateDir)) {
+          const rel = inc.read === null ? null : path.relative(cratesDir, inc.read);
+          if (rel === null || rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) found.push(`${path.relative(cratesDir, at).split(path.sep).join("/")}: ${inc.macro}`);
+        }
+      }
+    }
+  };
+  walk(cratesDir);
+  return found;
+}
+
+test("no crate reads a file outside crates/ when it is built, which the light paths of the scope rest on", (t) => {
+  // The rule on a scratch tree: what may be included and what may not.
+  const dir = scratch(t);
+  const crates = path.join(dir, "crates");
+  const source = (text) => {
+    fs.rmSync(crates, { recursive: true, force: true });
+    write(dir, "crates/hive-core/src/lib.rs", text);
+    return includesOutside(crates);
+  };
+  for (const fine of [
+    'const A: &str = include_str!("../README.md");',
+    'const A: &[u8] = include_bytes!("data/table.bin");',
+    'const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture.json"));',
+    'include!(concat!(env!("OUT_DIR"), "/generated.rs"));',
+    'const A: &str = include_str! { "../../hive-store/README.md" };',
+  ]) assert.deepEqual(source(fine), [], fine);
+  for (const outside of [
+    'const A: &str = include_str!("../../../docs/plan.md");',
+    'const A: &str = include_str!(r"../../../plan/owners.toml");',
+    'const A: &str = include_str!(r#"../../../README.md"#);',
+    'const A: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/a.md"));',
+    'include!("../../../tools/ci/gen.rs");',
+    "const A: &str = include_str!(SOME_PATH);",
+  ]) assert.equal(source(outside).length, 1, outside);
+  // And on the crates of this repository.
+  assert.deepEqual(includesOutside(path.join(root, "crates")), [], "a crate reads a file outside crates/ when it is built: the scope would leave its tests out for a change to that file");
+});
+
+test("the patterns that the spelling check passes over are literal strings, and the one for a commit matches a commit", () => {
+  const text = fs.readFileSync(path.join(root, ".config", "typos.toml"), "utf8");
+  const list = text.match(/^extend-ignore-re = \[\r?\n([\s\S]*?)^\]/m);
+  assert.ok(list, "the list of patterns is there");
+  const entries = list[1].split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  assert.ok(entries.length > 0);
+  // In a basic string, in double quotes, TOML reads \b as a backspace, and the pattern never matches.
+  for (const e of entries) assert.match(e, /^'[^']*',?$/, `${e} is a literal string`);
+  const patterns = entries.map((e) => new RegExp(e.replace(/^'|',?$/g, "")));
+  const commit = patterns.find((p) => p.test("0123456789abcdef0123456789abcdef01234567"));
+  assert.ok(commit, "a pattern matches a commit of git in full");
+  assert.ok(commit.test("at eba524e60123456789abcdef0123456789abcdef. Then"), "a commit inside a line of text");
+  assert.equal(commit.test("0123456789abcdef0123456789abcdef012345678"), false, "41 digits are no commit");
+  assert.equal(commit.test("0123456789abcdef0123456789abcdef0123456"), false, "39 digits are no commit");
+});
+
 // ---- the gate
 
 const TICKETS = { B01: { number: 1 }, B02: { number: 2 }, B03: { number: 3 } };
 const ticket = (over = {}) => ({ state: "open", labels: [{ name: "block" }], body: "", ...over });
-const change = (inTheNameOf) => ticket({ labels: [{ name: "contract-change" }], body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
+const change = (inTheNameOf, ...labels) => ticket({ labels: ["contract-change", ...labels].map((name) => ({ name })), body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
 
 test("the block and the ticket are read from one line each of the pull request", () => {
   assert.deepEqual(namesOf("## What changed\n\nText.\n\nBlock: B02\nTicket: #2\n"), { block: "B02", ticket: 2, problems: [] });
@@ -316,23 +504,49 @@ test("the block and the ticket are read from one line each of the pull request",
   for (const bad of ["Ticket: 2", "Ticket: #2a", "Ticket: roomler/other#2", "Ticket: https://example.invalid/2"]) assert.equal(namesOf(`Block: B02\n${bad}\n`).ticket, null, bad);
 });
 
-test("the ticket stands behind a change of the block: its own open ticket, or an open contract change in its name", () => {
-  assert.deepEqual(ticketFits("B02", 2, ticket(), TICKETS), []);
-  assert.deepEqual(ticketFits("B01", 71, change("B01"), TICKETS), []);
+test("the ticket stands behind a change of the block: its own open ticket, or an open contract change in its name that the person approved", () => {
+  assert.deepEqual(ticketFits("B02", 2, ticket(), TICKETS), [], "the block's own ticket needs no label");
+  assert.deepEqual(ticketFits("B01", 71, change("B01", APPROVED), TICKETS), []);
+  // A contract change that the person has not approved: anybody can open one with the form.
+  const unapproved = ticketFits("B01", 71, change("B01"), TICKETS);
+  assert.equal(unapproved.length, 1);
+  assert.match(unapproved[0], /^The contract change #71 does not carry the label `approved`, so the person has not approved it\. The person puts that label on the ticket\. The check does not start by itself when a ticket changes, so it is run again after that/);
+  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: [{ name: APPROVED }], body: change("B03").body }), TICKETS), ["#71 is not the ticket of B03, which is #3, and it is no contract-change ticket."], "the label alone makes no contract change");
   assert.match(ticketFits("B02", 2, ticket({ state: "closed" }), TICKETS)[0], /^Ticket #2 is closed\./);
-  assert.match(ticketFits("B01", 71, change("B01") && { ...change("B01"), state: "closed" }, TICKETS)[0], /^Ticket #71 is closed\./);
+  assert.match(ticketFits("B01", 71, { ...change("B01", APPROVED), state: "closed" }, TICKETS)[0], /^Ticket #71 is closed\./);
   assert.deepEqual(ticketFits("B02", 3, ticket(), TICKETS), ["#3 is not the ticket of B02, which is #2, and it is no contract-change ticket."]);
-  assert.deepEqual(ticketFits("B03", 71, change("B01"), TICKETS), ["The contract change #71 is made in the name of B01, and the pull request names B03."]);
-  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: ["contract-change"], body: "No headings at all." }), TICKETS), ["The contract change #71 is made in the name of no block that can be read, and the pull request names B03."]);
+  assert.deepEqual(ticketFits("B03", 71, change("B01", APPROVED), TICKETS), ["The contract change #71 is made in the name of B01, and the pull request names B03."]);
+  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: ["contract-change", APPROVED], body: "No headings at all." }), TICKETS), ["The contract change #71 is made in the name of no block that can be read, and the pull request names B03."]);
   // The name of the block stands on a line of its own under the heading. A longer line is another answer.
-  assert.equal(ticketFits("B01", 71, change("B01 or B03"), TICKETS).length, 1);
+  assert.equal(ticketFits("B01", 71, change("B01 or B03", APPROVED), TICKETS).length, 1);
   assert.deepEqual(ticketFits("B02", 9, null, TICKETS), ["Ticket #9 does not exist in this repository."]);
   assert.deepEqual(ticketFits("B02", 72, ticket({ pull_request: {} }), TICKETS), ["#72 is a pull request. The `Ticket:` line names a ticket."]);
 });
 
+test("no form of the repository puts the label of the approval on a ticket", () => {
+  assert.equal(APPROVED, "approved");
+  const forms = path.join(root, ".github", "ISSUE_TEMPLATE");
+  for (const name of fs.readdirSync(forms).filter((n) => /\.ya?ml$/.test(n))) {
+    const text = fs.readFileSync(path.join(forms, name), "utf8");
+    const inline = [...text.matchAll(/^labels:[ \t]*\[(.*)\]/gm)].flatMap((m) => m[1].split(","));
+    const listed = [...text.matchAll(/^labels:[ \t]*\r?\n((?:[ \t]+-.*\r?\n?)+)/gm)].flatMap((m) => m[1].split(/\r?\n/));
+    const labels = [...inline, ...listed].map((l) => l.replace(/^[\s-]*["']?|["']?\s*$/g, "")).filter(Boolean);
+    assert.ok(!labels.includes(APPROVED), `${name} adds the label ${APPROVED}`);
+  }
+});
+
+test("the gate answers only for a pull request whose branch is in this repository", () => {
+  const pr = (head, base = { id: 1, full_name: "o/r" }) => ({ number: 7, head: { sha: "h", repo: head }, base: { ref: "main", repo: base } });
+  assert.equal(fromHere(pr({ id: 1, full_name: "o/r" })), null);
+  assert.equal(fromHere(pr({ id: 2, full_name: "stranger/r" })), "Pull request #7 comes from a branch of another repository. The check answers only for a change whose branch is in this repository, where only someone who may write can push. Such a change gets in when someone who may write pushes its commits to a branch of this repository and opens the pull request from there.");
+  assert.match(fromHere(pr(null)), /^The branch of pull request #7 lies in a repository that is gone\. .* Such a change gets in when someone who may write pushes its commits to a branch of this repository/);
+});
+
 test("a run names its pull request: by the event, and in the merge queue by the branch of the queue", () => {
-  assert.deepEqual(runOf("pull_request_target", { pull_request: { number: 7, head: { sha: "h" }, base: { ref: "main", sha: "old" } } }), { number: 7, head: "h", base: null, baseRef: "main" });
-  assert.deepEqual(runOf("merge_group", { merge_group: { head_ref: "refs/heads/gh-readonly-queue/main/pr-72-0123abc", head_sha: "h", base_sha: "b" } }), { number: 72, head: "h", base: "b", baseRef: null });
+  assert.deepEqual(runOf("pull_request_target", { pull_request: { number: 7, head: { sha: "h" }, base: { ref: "main", sha: "old" } } }), { number: 7, head: "h", eventBase: null });
+  assert.deepEqual(runOf("merge_group", { merge_group: { head_ref: "refs/heads/gh-readonly-queue/main/pr-72-0123abc", head_sha: "h", base_sha: "b" } }), { number: 72, head: "h", eventBase: "b" });
+  // The base comes from the commit itself, so a run in the queue needs none from the event.
+  assert.deepEqual(runOf("merge_group", { merge_group: { head_ref: "refs/heads/gh-readonly-queue/main/pr-72-0123abc", head_sha: "h" } }), { number: 72, head: "h", eventBase: null });
   assert.deepEqual(runOf("merge_group", { merge_group: { head_ref: "refs/heads/gh-readonly-queue/release/1.x/pr-5-ffff", head_sha: "h", base_sha: "b" } }).number, 5);
   assert.equal(runOf("merge_group", { merge_group: { head_ref: "refs/heads/some-branch", head_sha: "h", base_sha: "b" } }), null);
   assert.equal(runOf("push", {}), null);
@@ -341,7 +555,8 @@ test("a run names its pull request: by the event, and in the merge queue by the 
 
 // The gate from end to end, without the forge: a copy of this repository stands in for the checkout
 // of the main branch, a bare repository for the remote, and a server on this machine for the
-// tracker. `propose` makes a pull request of a commit and returns what the gate says to it.
+// tracker. `propose` makes a pull request of a commit and returns what the gate says to it, and
+// `enqueue` does the same for a commit that the merge queue builds.
 async function forge(t) {
   const dir = scratch(t);
   const trusted = path.join(dir, "trusted");
@@ -355,35 +570,56 @@ async function forge(t) {
   const remote = path.join(dir, "srv", "o", "r.git");
   fs.mkdirSync(path.dirname(remote), { recursive: true });
   execFileSync("git", ["clone", "--quiet", "--bare", "--no-hardlinks", pathToFileURL(trusted).href, remote], { stdio: ["ignore", "pipe", "pipe"] });
+  const remoteUrl = pathToFileURL(remote).href;
   const tickets = JSON.parse(fs.readFileSync(path.join(trusted, "plan", "tickets.json"), "utf8")).tickets;
   const pulls = new Map();
+  // Tickets beyond those of the blocks, as contract changes, by number.
+  const issues = new Map();
   const asked = [];
   const server = http.createServer((req, res) => {
     asked.push(`${req.headers.authorization} ${req.url}`);
     const pull = req.url.match(/^\/repos\/o\/r\/pulls\/(\d+)$/);
     const issue = req.url.match(/^\/repos\/o\/r\/issues\/(\d+)$/);
-    const answer = pull ? pulls.get(Number(pull[1])) : issue && Object.values(tickets).some((x) => x.number === Number(issue[1])) ? ticket() : null;
+    const number = issue ? Number(issue[1]) : null;
+    const answer = pull ? pulls.get(Number(pull[1])) : issue ? (issues.get(number) ?? (Object.values(tickets).some((x) => x.number === number) ? ticket() : null)) : null;
     res.writeHead(answer ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(answer || { message: "Not Found" }));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
   t.after(() => server.close());
   let next = 7;
+  let runs = 0;
   // The main branch of the remote follows that of the checkout, as it does after a merge.
-  const land = () => git("push", "--quiet", "--force", pathToFileURL(remote).href, "main:main");
-  const propose = (head, body) => {
-    const number = next++;
-    git("push", "--quiet", pathToFileURL(remote).href, `${head}:refs/pull/${number}/head`);
-    pulls.set(number, { number, body, base: { ref: "main" }, head: { sha: head } });
-    const eventPath = path.join(dir, `event-${number}.json`);
-    fs.writeFileSync(eventPath, JSON.stringify({ pull_request: { number, head: { sha: head }, base: { ref: "main" } } }));
+  const land = () => git("push", "--quiet", "--force", remoteUrl, "main:main");
+  const gate = (event, payload) => {
+    const eventPath = path.join(dir, `event-${++runs}.json`);
+    fs.writeFileSync(eventPath, JSON.stringify(payload));
     return new Promise((done) => {
-      const env = { ...process.env, GITHUB_EVENT_NAME: "pull_request_target", GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t0ken", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_SERVER_URL: pathToFileURL(path.join(dir, "srv")).href, GITHUB_STEP_SUMMARY: "" };
+      const env = { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t0ken", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_SERVER_URL: pathToFileURL(path.join(dir, "srv")).href, GITHUB_STEP_SUMMARY: "" };
       const child = spawn(process.execPath, [path.join(trusted, "tools", "ci", "gate.mjs")], { env });
       let out = "";
       child.stdout.on("data", (d) => (out += d));
       child.stderr.on("data", (d) => (out += d));
-      child.on("close", (status) => done({ status, out, number }));
+      child.on("close", (status) => done({ status, out }));
     });
+  };
+  // A pull request of a commit, from a branch of this repository. `over` changes what the tracker
+  // answers for it, as the repository of its branch.
+  const open = (head, body, over = {}) => {
+    const number = next++;
+    git("push", "--quiet", remoteUrl, `${head}:refs/pull/${number}/head`);
+    const here = { id: 1, full_name: "o/r" };
+    pulls.set(number, { number, body, user: { login: "someone" }, base: { ref: "main", repo: here }, head: { sha: head, repo: here }, ...over });
+    return number;
+  };
+  const propose = async (head, body, over) => {
+    const number = open(head, body, over);
+    return { ...(await gate("pull_request_target", { pull_request: { number, head: { sha: head }, base: { ref: "main" } } })), number };
+  };
+  // The merge queue has built `sha` for pull request `number`, and the event names `base` as its base.
+  const enqueue = (number, sha, base) => {
+    const ref = `refs/heads/gh-readonly-queue/main/pr-${number}-${sha}`;
+    git("push", "--quiet", remoteUrl, `${sha}:${ref}`);
+    return gate("merge_group", { merge_group: { head_ref: ref, head_sha: sha, base_sha: base } });
   };
   // A commit on a branch of its own, made of files to write and files to remove, and back to main.
   const commit = (branch, from, files, message = "a change") => {
@@ -395,17 +631,21 @@ async function forge(t) {
     git("checkout", "--quiet", "main");
     return sha;
   };
-  const named = (block) => `Block: ${block}\nTicket: #${tickets[block].number}\n`;
-  return { trusted, git, tickets, asked, propose, commit, land, named };
+  const named = (block, number = tickets[block].number) => `Block: ${block}\nTicket: #${number}\n`;
+  return { trusted, git, tickets, issues, asked, open, propose, enqueue, commit, land, named };
 }
 
 test("the gate fetches a change as data and holds it against the map, in the name of the block that the pull request names", async (t) => {
   const f = await forge(t);
+  const main = f.git("rev-parse", "main");
   const head = f.commit("change", "main", { "crates/hive-core/src/extra/mod.rs": "// A module of B03.\n" });
 
   const own = await f.propose(head, f.named("B03"));
   assert.equal(own.status, 0, own.out);
-  assert.match(own.out, /^Pull request #7, to be merged into `main`\.\nIt names block B03 and ticket #\d+, and the ticket stands behind a change of that block\.\n/);
+  const judged = { pull: 7, block: "B03", ticket: f.tickets.B03.number, author: "someone", base: main, head, event: "pull_request_target" };
+  // The line of what was judged comes before anything that a change wrote, and reads back as it was written.
+  assert.ok(own.out.startsWith(`Pull request #7, to be merged into \`main\`.\n${judgedLine(judged)}\nIt names block B03 and ticket #${f.tickets.B03.number}, and the ticket stands behind a change of that block.\n`), own.out);
+  assert.deepEqual(judgedIn(own.out), judged);
   assert.match(own.out, /1 path\. 1 its own/);
   assert.ok(f.asked.every((a) => a.startsWith("Bearer t0ken ")), "the tracker is asked with the token of the run");
   assert.ok(!own.out.includes("t0ken"), "and the token is not shown");
@@ -417,6 +657,7 @@ test("the gate fetches a change as data and holds it against the map, in the nam
   const unnamed = await f.propose(head, "A change without the two lines.\n");
   assert.equal(unnamed.status, 1, unnamed.out);
   assert.match(unnamed.out, /The pull request has no line `Block:`/);
+  assert.deepEqual(judgedIn(unnamed.out), { ...judged, pull: unnamed.number, block: null, ticket: null }, "a run that fails on the two lines still says what it judged");
 
   const wrongTicket = await f.propose(head, `Block: B03\nTicket: #${f.tickets.B04.number}\n`);
   assert.equal(wrongTicket.status, 1, wrongTicket.out);
@@ -430,6 +671,65 @@ test("the gate fetches a change as data and holds it against the map, in the nam
   assert.equal(f.git("rev-parse", "refs/gate/head"), head);
   assert.equal(f.git("rev-parse", "--abbrev-ref", "HEAD"), "main");
   assert.equal(fs.existsSync(path.join(f.trusted, "crates", "hive-core", "src", "extra")), false);
+});
+
+test("a contract change stands behind a change only once the person has put the label `approved` on it", async (t) => {
+  const f = await forge(t);
+  const head = f.commit("contract", "main", { "plan/rates.mjs": `${fs.readFileSync(path.join(f.trusted, "plan", "rates.mjs"), "utf8")}// A note of B01.\n` });
+  f.issues.set(500, { number: 500, ...change("B01") });
+  const waiting = await f.propose(head, f.named("B01", 500));
+  assert.equal(waiting.status, 1, waiting.out);
+  assert.match(waiting.out, /The contract change #500 does not carry the label `approved`/);
+  f.issues.set(500, { number: 500, ...change("B01", APPROVED) });
+  const approved = await f.propose(head, f.named("B01", 500));
+  assert.equal(approved.status, 0, approved.out);
+  assert.equal(judgedIn(approved.out).block, "B01");
+});
+
+test("a pull request from a fork, or from a repository that is gone, is not judged, on the pull request and in the queue", async (t) => {
+  const f = await forge(t);
+  const head = f.commit("fork", "main", { "crates/hive-core/src/extra/mod.rs": "// A module of B03.\n" });
+  const fork = { head: { sha: head, repo: { id: 2, full_name: "stranger/r" } } };
+  const forked = await f.propose(head, f.named("B03"), fork);
+  assert.equal(forked.status, 1, forked.out);
+  assert.match(forked.out, /comes from a branch of another repository\..* pushes its commits to a branch of this repository and opens the pull request from there\./);
+  assert.equal(judgedIn(forked.out), null, "nothing was judged");
+  const gone = await f.propose(head, f.named("B03"), { head: { sha: head, repo: null } });
+  assert.equal(gone.status, 1, gone.out);
+  assert.match(gone.out, /lies in a repository that is gone/);
+  const main = f.git("rev-parse", "main");
+  const queued = await f.enqueue(f.open(head, f.named("B03"), fork), head, main);
+  assert.equal(queued.status, 1, queued.out);
+  assert.match(queued.out, /^Pull request #\d+, in the merge queue\.\nPull request #\d+ comes from a branch of another repository\./);
+});
+
+test("in the merge queue each entry is held against the commit it lands on, so entries of different blocks pass side by side", async (t) => {
+  const f = await forge(t);
+  const main = f.git("rev-parse", "main");
+  // Two pull requests of different blocks, each made from the main branch.
+  const fileA = "crates/hive-core/src/clock/probe_a.rs";
+  const fileB = "crates/hive-store/src/sqlite/probe_b.rs";
+  const a = f.open(f.commit("a", "main", { [fileA]: "// A file of B04.\n" }), f.named("B04"));
+  const b = f.open(f.commit("b", "main", { [fileB]: "// A file of B08.\n" }), f.named("B08"));
+  // The queue builds the entry of A on the main branch and the entry of B on that of A. Both events
+  // name the tip of the main branch as their base.
+  const groupA = f.commit("queue-a", "main", { [fileA]: "// A file of B04.\n" }, "pull request A");
+  const groupB = f.commit("queue-b", groupA, { [fileB]: "// A file of B08.\n" }, "pull request B");
+  const first = await f.enqueue(a, groupA, main);
+  assert.equal(first.status, 0, first.out);
+  assert.deepEqual(judgedIn(first.out), { pull: a, block: "B04", ticket: f.tickets.B04.number, author: "someone", base: main, head: groupA, event: "merge_group" });
+  assert.match(first.out, new RegExp(`The commit lands on its first parent, ${main}\\. The event names ${main} as its base, the same commit\\.`));
+  const second = await f.enqueue(b, groupB, main);
+  assert.equal(second.status, 0, second.out);
+  assert.equal(judgedIn(second.out).base, groupA, "the entry of B lands on the entry of A");
+  assert.match(second.out, /The event names [0-9a-f]{40} as its base, another commit\. The check holds the commit against its first parent\./);
+  assert.match(second.out, /1 path\. 1 its own/);
+  // An entry that touches a path of the block ahead of it fails.
+  const c = f.open(f.commit("c", "main", { [fileB]: "// A file of B08.\n" }), f.named("B08"));
+  const groupC = f.commit("queue-c", groupA, { [fileB]: "// A file of B08.\n", [fileA]: "// Changed by B08.\n" }, "pull request C");
+  const third = await f.enqueue(c, groupC, main);
+  assert.equal(third.status, 1, third.out);
+  assert.ok(third.out.includes(fileA), third.out);
 });
 
 // The three seeded changes that the ticket of B02 names. Each is stopped by the check as CI runs it.
@@ -486,49 +786,105 @@ test("a change that takes back the merged change of another block, in a merge co
 
 // ---- the genuine run, and the settings
 
-const check = (suite, over = {}) => ({ name: CHECK, status: "completed", conclusion: "success", started_at: "2026-12-06T10:00:00Z", check_suite: { id: suite }, ...over });
-const GENUINE = { event: "pull_request_target", path: WORKFLOW, html_url: "https://example.invalid/runs/1" };
-const COPY = { event: "pull_request", path: ".github/workflows/ci.yml", html_url: "https://example.invalid/runs/2" };
+const RUN = (over = {}) => ({ id: 11, event: EVENT, path: WORKFLOW, head_sha: "h1", status: "completed", conclusion: "success", created_at: "2026-12-06T10:00:00Z", html_url: "https://example.invalid/runs/11", ...over });
+const JUDGED = { pull: 7, block: "B03", ticket: 3, author: "someone", base: "b1".padEnd(40, "0"), head: "h1", event: EVENT };
+// A log of a job as GitHub serves it: a byte-order mark, and a time stamp on every line.
+const logOf = (...lines) => `﻿${lines.map((l, i) => `2026-12-06T10:00:0${i}.1234567Z ${l}`).join("\n")}\n`;
 
-test("the answer of the ownership check is read from its own run, and a job of the same name elsewhere is no answer", () => {
-  const passed = verdict(sort([check(1)], new Map([[1, GENUINE]])));
-  assert.deepEqual(passed, { ok: true, text: ["The ownership check passed: https://example.invalid/runs/1"] });
-  // The genuine run failed, and a job of that name in the change's own workflow is green.
-  const forged = verdict(sort([check(1, { conclusion: "failure" }), check(2)], new Map([[1, GENUINE], [2, COPY]])));
-  assert.equal(forged.ok, false);
-  assert.deepEqual(forged.text, ["The ownership check did not pass, it ended as failure: https://example.invalid/runs/1", "A job named `ownership` also ran in .github/workflows/ci.yml on pull_request. It is no answer of the ownership check."]);
-  // The genuine run was removed, and only the copy is left.
-  const removed = verdict(sort([check(2)], new Map([[2, COPY]])));
-  assert.equal(removed.ok, false);
-  assert.match(removed.text[0], /^No run of \.github\/workflows\/owners\.yml on pull_request_target has answered/);
-  // The same file on another event is the copy of a change, as GitHub runs it from the branch.
-  assert.equal(verdict(sort([check(3)], new Map([[3, { ...GENUINE, event: "pull_request" }]]))).ok, false);
-  assert.equal(verdict(sort([check(4)], new Map())).ok, false, "a run that cannot be read is no answer");
-  assert.equal(verdict(sort([check(1, { status: "in_progress", conclusion: null })], new Map([[1, GENUINE]]))).ok, false);
-  // After the text of the pull request was edited there are two genuine runs, and the last one counts.
-  const edited = sort([check(1, { conclusion: "failure" }), check(5, { started_at: "2026-12-06T11:00:00Z" })], new Map([[1, GENUINE], [5, { ...GENUINE, path: `${WORKFLOW}@refs/heads/main` }]]));
-  assert.equal(verdict(edited).ok, true);
-  assert.equal(verdict(sort([{ ...check(1), name: "checks" }], new Map([[1, GENUINE]]))).ok, false);
+test("the newest run of the workflow of the main branch on pull_request_target for the head is the one that counts", () => {
+  assert.equal(newest([RUN(), RUN({ id: 12, created_at: "2026-12-06T11:00:00Z" })], "h1").id, 12);
+  assert.equal(newest([RUN({ id: 13 }), RUN({ id: 12 })], "h1").id, 13, "of two made at the same second, the later one");
+  assert.equal(newest([RUN({ path: `${WORKFLOW}@refs/heads/main` })], "h1").id, 11);
+  // A run on another event is the copy of a change, as GitHub runs it from the branch.
+  assert.equal(newest([RUN({ event: "pull_request" }), RUN({ event: "merge_group" })], "h1"), null);
+  assert.equal(newest([RUN({ path: ".github/workflows/ci.yml" })], "h1"), null);
+  assert.equal(newest([RUN({ head_sha: "h0" })], "h1"), null);
+});
+
+test("what a run judged is read from the first line `judged:` of the log of its job, and from no later one", () => {
+  const before = ["##[group]Run node tools/ci/gate.mjs", "node tools/ci/gate.mjs", "##[endgroup]", "Pull request #7, to be merged into `main`."];
+  assert.deepEqual(judgedIn(logOf(...before, judgedLine(JUDGED), "It names block B03.")), JUDGED);
+  // After the first line the gate prints what a change wrote, as the paths it touches.
+  const forged = judgedLine({ ...JUDGED, block: "B01" });
+  assert.deepEqual(judgedIn(logOf(...before, judgedLine(JUDGED), "```", forged)), JUDGED);
+  assert.equal(judgedIn(logOf(...before, "judged: {broken", forged)), null, "a first line that cannot be read is not passed over");
+  assert.equal(judgedIn(logOf("The text says judged: {}", ...before)), null, "the line starts with it");
+  assert.equal(judgedIn(logOf("judged: [1]")), null);
+  assert.equal(judgedIn(""), null);
+  assert.equal(judgedIn(null), null);
+  // Without time stamps, as the gate prints it on a terminal.
+  assert.deepEqual(judgedIn(`Pull request #7.\r\n${judgedLine(JUDGED)}\r\n`), JUDGED);
+});
+
+// A tracker in memory with the routes that genuine.mjs asks, for pull request #7 at the head h1.
+function trackerOf({ head = "h1", runs = [RUN()], jobs = { 11: [{ id: 21, name: CHECK, conclusion: "success" }] }, logs = { 21: logOf(judgedLine(JUDGED)) } } = {}) {
+  const asked = [];
+  const gh = (route) => {
+    asked.push(route);
+    if (route === "pulls/7") return { head: { sha: head } };
+    if (route === `actions/workflows/owners.yml/runs?event=${EVENT}&head_sha=${head}&per_page=100`) return { workflow_runs: runs };
+    const of = route.match(/^actions\/runs\/(\d+)\/jobs\?per_page=100$/);
+    if (of) return { jobs: jobs[of[1]] || [] };
+    throw new Error(`no route ${route}`);
+  };
+  const text = (route) => (asked.push(route), logs[(route.match(/^actions\/jobs\/(\d+)\/logs$/) || [])[1]] ?? null);
+  return { asked, ask: () => genuine(7, gh, text) };
+}
+
+test("genuine.mjs says what the run of the main branch judged, and passes only a run that judged this pull request at its head", () => {
+  const passed = trackerOf().ask();
+  assert.deepEqual(passed, { head: "h1", ok: true, text: ["The ownership check passed: https://example.invalid/runs/11", "It judged pull request #7 on pull_request_target: block B03, ticket #3, opened by someone, the head h1 against the base b10000000."] });
+  const failed = trackerOf({ jobs: { 11: [{ id: 21, name: CHECK, conclusion: "failure" }] } }).ask();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.text[0], "The ownership check did not pass, it ended as failure: https://example.invalid/runs/11");
+  // A job of the same name in another run is no answer, and neither is a run that has not finished.
+  const running = trackerOf({ runs: [RUN(), RUN({ id: 12, created_at: "2026-12-06T11:00:00Z", status: "in_progress", conclusion: null, html_url: "https://example.invalid/runs/12" })] });
+  assert.deepEqual(running.ask(), { head: "h1", ok: false, text: ["The ownership check is still running: https://example.invalid/runs/12"] });
+  assert.ok(!running.asked.some((r) => r.startsWith("actions/runs/")), "the jobs of a run that has not finished are not read");
+  assert.deepEqual(trackerOf({ runs: [RUN({ event: "pull_request" })] }).ask().text, [`No run of ${WORKFLOW} on ${EVENT} has answered for this commit.`]);
+  assert.equal(trackerOf({ jobs: { 11: [{ id: 22, name: "checks", conclusion: "success" }] } }).ask().ok, false, "a run without the job is no answer");
+  // The newest run counts, also where an older one passed.
+  assert.equal(trackerOf({ runs: [RUN(), RUN({ id: 12, created_at: "2026-12-06T11:00:00Z" })], jobs: { 11: [{ id: 21, name: CHECK, conclusion: "success" }], 12: [{ id: 22, name: CHECK, conclusion: "failure" }] }, logs: { 21: logOf(judgedLine(JUDGED)), 22: logOf(judgedLine(JUDGED)) } }).ask().ok, false);
+  // Without a line `judged:`, or without a log, it cannot be said what the run judged.
+  for (const logs of [{ 21: logOf("The check could not run.") }, {}]) {
+    const blind = trackerOf({ logs }).ask();
+    assert.equal(blind.ok, false);
+    assert.equal(blind.text.at(-1), "No line `judged:` can be read from the log of the job, so it cannot be said what the run judged.");
+  }
+  // A run that judged another pull request, or another head than the pull request has now.
+  const elsewhere = trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, pull: 8 })) } }).ask();
+  assert.equal(elsewhere.ok, false);
+  assert.equal(elsewhere.text.at(-1), "That is another pull request than #7.");
+  const moved = trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, head: "h0" })) } }).ask();
+  assert.equal(moved.ok, false);
+  assert.equal(moved.text.at(-1), "That is another head than the pull request has now, h1.");
+  // A change in the name of the block that holds the map passes the check, and that is said plainly.
+  const holder = trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, block: "B01", ticket: 71 })) } }).ask();
+  assert.equal(holder.ok, true);
+  assert.equal(holder.text.at(-1), "B01 holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.");
 });
 
 test("a setting is as wanted where it holds every wanted value, whatever else the forge adds to it", () => {
-  const [, , token, , policy, ruleset] = wanted(15368);
+  const all = wanted(15368);
+  const [token, policy, queue] = ["token", "policy", "queue"].map((n) => all.find((item) => item.name === n));
   assert.equal(holds({ default_workflow_permissions: "read", can_approve_pull_request_reviews: false, extra: 1 }, token.body), true);
   assert.equal(holds({ default_workflow_permissions: "write", can_approve_pull_request_reviews: false }, token.body), false);
   assert.equal(holds(null, token.body), false);
-  const there = JSON.parse(JSON.stringify({ id: 7, created_at: "x", ...ruleset.body }));
+  const there = JSON.parse(JSON.stringify({ id: 7, created_at: "x", ...queue.body }));
   there.rules.reverse();
   there.rules.forEach((r) => (r.ruleset_id = 7));
-  assert.equal(holds(there, ruleset.body), true, "the order of the rules is no difference");
+  assert.equal(holds(there, queue.body), true, "the order of the rules is no difference");
+  assert.deepEqual(requiredIn(there).sort(), ["checks", "ownership"]);
   there.rules.find((r) => r.type === "required_status_checks").parameters.required_status_checks.pop();
-  assert.equal(holds(there, ruleset.body), false, "a required check is missing");
+  assert.equal(holds(there, queue.body), false, "a required check is missing");
   const loose = JSON.parse(JSON.stringify(policy.body));
   loose.conditions.workflow_path.include.push(".github/workflows/ci.yml");
   assert.equal(holds(loose, policy.body), false, "the policy allows the event for one workflow more");
 });
 
-// A forge in memory, with the routes that the settings script asks: what is set once, the lists of
-// policies and rulesets, the files of the main branch, and the runs that passed.
+// A forge in memory, with the routes that the settings script asks: what is set once, the labels,
+// the lists of policies and rulesets, the files of the main branch, and the runs that passed, as
+// `file event`. `passed` may grow while the forge is in use.
 function forgeOf({ files = [], passed = [] } = {}) {
   const single = new Map([
     ["actions/permissions", { enabled: true, allowed_actions: "all", sha_pinning_required: false }],
@@ -537,6 +893,7 @@ function forgeOf({ files = [], passed = [] } = {}) {
   ]);
   const chosen = "actions/permissions/selected-actions";
   const lists = { "actions/policies": [], rulesets: [] };
+  const labels = new Map([["block", { id: 1, name: "block", color: "1d76db", description: "A block of the build plan" }]]);
   const calls = [];
   let next = 100;
   const refuse = (code) => {
@@ -549,6 +906,14 @@ function forgeOf({ files = [], passed = [] } = {}) {
     if (file) return files.includes(file[1]) ? { path: file[1] } : refuse(404);
     const runs = route.match(/^actions\/workflows\/([^/]+)\/runs\?event=([a-z_]+)&status=success&per_page=1$/);
     if (runs) return { total_count: passed.includes(`${runs[1]} ${runs[2]}`) ? 1 : 0, workflow_runs: [] };
+    const label = route.match(/^labels(?:\/(.+))?$/);
+    if (label) {
+      if (method === "POST" && !label[1]) return labels.set(body.name, { id: next++, ...body }).get(body.name);
+      const found = labels.get(decodeURIComponent(label[1] || ""));
+      if (!found) refuse(404);
+      if (method === "PATCH") labels.set(found.name, { ...found, ...body });
+      return labels.get(found.name);
+    }
     // The forge has no list of chosen actions while every action is allowed.
     if (route === chosen && single.get("actions/permissions").allowed_actions !== "selected") refuse(409);
     if (route === chosen && !single.has(chosen)) single.set(chosen, { github_owned_allowed: false, verified_allowed: false, patterns_allowed: [] });
@@ -568,74 +933,129 @@ function forgeOf({ files = [], passed = [] } = {}) {
     if (method === "PUT") list[at] = { ...list[at], ...body };
     return list[at];
   };
-  return { gh, calls, lists };
+  const ruleset = (name) => lists.rulesets.find((r) => r.name === name) || null;
+  return { gh, calls, lists, labels, passed, kept: () => ruleset("The main branch is kept"), queue: () => ruleset("The merge queue") };
 }
+const WORKFLOWS = [WORKFLOW, ".github/workflows/ci.yml"];
+const settled = (mode, forge) => {
+  const said = [];
+  return { code: settle(mode, forge.gh, (line) => said.push(line)), said };
+};
 
-test("the ruleset waits until both required checks have passed on the runners, and it alone waits", () => {
-  assert.deepEqual(waitsFor({ onMain: false, ownership: false, checks: false }), ["the workflows are not on the main branch yet"]);
-  assert.deepEqual(waitsFor({ onMain: true, ownership: false, checks: true }), ["the ownership check has not passed on a pull request yet"]);
-  assert.deepEqual(waitsFor({ onMain: true, ownership: true, checks: false }), ["`checks` has not passed on the main branch yet"]);
-  assert.deepEqual(waitsFor({ onMain: true, ownership: true, checks: true }), []);
-  // The settings before it are what lets the ownership check run at all, so they are set at once.
-  assert.deepEqual(wanted(15368).filter((item) => item.afterProof).map((item) => item.name), ["ruleset"]);
-  assert.equal(wanted(15368).at(-1).name, "ruleset", "and it is set last");
+test("each required check of the queue waits for its own proof, and a check that is set stays", () => {
+  assert.deepEqual(stageOf({ onMain: false }), { required: null, waits: "It waits: the workflows are not on the main branch yet." });
+  assert.deepEqual(stageOf({ onMain: true, ciPush: false, ownersPR: true, ownersQueue: true }), { required: null, waits: "It waits: `checks` has not passed on a push to the main branch yet." });
+  assert.deepEqual(stageOf({ onMain: true, ciPush: true }), { required: ["checks"], waits: "`ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet." });
+  assert.equal(stageOf({ onMain: true, ciPush: true, ownersPR: true }).waits, "`ownership` waits: owners.yml has not passed on merge_group yet.");
+  assert.equal(stageOf({ onMain: true, ciPush: true, ownersQueue: true }).waits, "`ownership` waits: owners.yml has not passed on pull_request_target yet.");
+  assert.deepEqual(stageOf({ onMain: true, ciPush: true, ownersPR: true, ownersQueue: true }), { required: REQUIRED, waits: "" });
+  // A run that proved a check may be gone after a while. What is set is not taken back for that.
+  assert.deepEqual(stageOf({ onMain: true, ciPush: false, already: ["checks"] }).required, ["checks"]);
+  assert.deepEqual(stageOf({ onMain: true, ciPush: false, already: ["checks", "ownership"] }).required, REQUIRED);
+  // The settings before the queue are what lets the checks run at all, so they are set at once.
+  assert.deepEqual(wanted(15368).filter((item) => item.staged).map((item) => item.name), ["queue"]);
+  assert.equal(wanted(15368).at(-1).name, "queue", "and it is set last");
 });
 
-test("the settings are set in two steps, and the ruleset can be switched off and on again", () => {
-  const said = [];
-  const say = (line) => said.push(line);
-  const workflows = [WORKFLOW, ".github/workflows/ci.yml"];
-
-  // Nothing is merged yet. A read sets nothing and lists six differences.
+test("a read sets nothing, and the first --apply sets all but the queue, the ruleset that keeps the main branch included", () => {
   const before = forgeOf();
-  assert.equal(settle("", before.gh, say), 1);
+  const read = settled("", before);
+  assert.equal(read.code, 1);
   assert.ok(before.calls.every((c) => c.startsWith("GET ")), "a read asks, and sets nothing");
-  assert.ok(said.includes("ruleset: differs. It is not set. It waits: the workflows are not on the main branch yet."), said.join("\n"));
-  assert.equal(said.at(-1), "6 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
+  assert.deepEqual(read.said.slice(0, 8), ["actions: differs. It is set otherwise.", "actions, the list: differs. It is not set.", "token: differs. It is set otherwise.", "forks: differs. It is set otherwise.", "policy: differs. It is not set.", "label: differs. It is not set.", "kept: differs. It is not set.", "queue: differs. It is not set. It waits: the workflows are not on the main branch yet."]);
+  assert.equal(read.said.at(-1), "8 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
 
-  // The workflows are merged. The first --apply sets all but the ruleset, which waits for its proof.
-  const merged = forgeOf({ files: workflows });
-  said.length = 0;
-  assert.equal(settle("apply", merged.gh, say), 1);
-  assert.deepEqual(said.slice(0, 5), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set."]);
-  assert.match(said[5], /^ruleset: not set\. It waits: the ownership check has not passed on a pull request yet, and `checks` has not passed on the main branch yet\. A required check that cannot pass would stop every merge/);
-  assert.equal(said.at(-1), "1 setting differs from what tools/ci/settings.mjs says.");
-  assert.equal(merged.lists.rulesets.length, 0);
-  assert.equal(merged.lists["actions/policies"].length, 1);
+  // The workflows are merged, and nothing has run yet.
+  const merged = forgeOf({ files: WORKFLOWS });
+  const first = settled("apply", merged);
+  assert.equal(first.code, 1);
+  assert.deepEqual(first.said.slice(0, 7), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set.", "label: set.", "kept: set."]);
+  assert.match(first.said[7], /^queue: not set\. It waits: `checks` has not passed on a push to the main branch yet\. A required check that cannot pass would stop every merge/);
+  assert.equal(first.said.at(-1), "1 setting differs from what tools/ci/settings.mjs says.");
+  assert.deepEqual(merged.kept().rules, [{ type: "deletion" }, { type: "non_fast_forward" }]);
+  assert.equal(merged.kept().enforcement, "active");
+  assert.equal(merged.queue(), null);
+});
 
-  // Both checks have passed once. Now the ruleset is set, and a read after it agrees.
-  const proven = forgeOf({ files: workflows, passed: ["owners.yml pull_request_target", "ci.yml push"] });
-  said.length = 0;
-  assert.equal(settle("apply", proven.gh, say), 0);
-  assert.equal(said.at(-1), "Every setting is as tools/ci/settings.mjs says.");
-  assert.equal(proven.lists.rulesets.length, 1);
-  said.length = 0;
-  assert.equal(settle("", proven.gh, say), 0);
-  assert.deepEqual(said.slice(0, 6), ["actions: as wanted.", "actions, the list: as wanted.", "token: as wanted.", "forks: as wanted.", "policy: as wanted.", "ruleset: as wanted."]);
+test("the queue is set with `checks` alone once ci.yml has passed on a push to the main branch", () => {
+  const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push"] });
+  const first = settled("apply", f);
+  assert.equal(first.code, 1);
+  assert.equal(first.said[7], "queue: set, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
+  assert.deepEqual(requiredIn(f.queue()), ["checks"]);
+  assert.ok(f.queue().rules.some((r) => r.type === "merge_queue"));
+  // Again, without a new proof: nothing is set, and the wait is said.
+  f.calls.length = 0;
+  const again = settled("apply", f);
+  assert.equal(again.code, 1);
+  assert.equal(again.said[7], "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
+  assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), []);
+  assert.equal(settled("", f).said[7], "queue: differs. It requires `checks`. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet.");
+});
 
-  // The way out: --suspend switches the ruleset off and touches nothing else.
-  proven.calls.length = 0;
-  said.length = 0;
-  assert.equal(settle("suspend", proven.gh, say), 0);
-  const [ruleset] = proven.lists.rulesets;
-  assert.equal(proven.lists.rulesets[0].enforcement, "disabled");
-  assert.deepEqual(proven.calls.filter((c) => !c.startsWith("GET ")), [`PUT rulesets/${ruleset.id}`]);
-  assert.match(said[0], /^The ruleset "The main branch" is switched off\./);
-  said.length = 0;
-  assert.equal(settle("", proven.gh, say), 1);
-  assert.ok(said.includes("ruleset: differs. It is switched off."), said.join("\n"));
-  // And --apply switches it on again, as the same ruleset.
-  assert.equal(settle("apply", proven.gh, say), 0);
-  assert.equal(proven.lists.rulesets.length, 1);
-  assert.equal(proven.lists.rulesets[0].enforcement, "active");
-  // Where there is no ruleset, that is said.
-  said.length = 0;
-  assert.equal(settle("suspend", forgeOf().gh, say), 0);
-  assert.match(said[0], /^There is no ruleset named "The main branch"\. Nothing holds the main branch\.$/);
+test("`ownership` joins the queue only after owners.yml has passed on pull_request_target and on merge_group", () => {
+  const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push"] });
+  settled("apply", f);
+  f.passed.push("owners.yml pull_request_target");
+  const one = settled("apply", f);
+  assert.equal(one.said[7], "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has not passed on merge_group yet. Run this again after that.");
+  assert.deepEqual(requiredIn(f.queue()), ["checks"]);
+  f.passed.push("owners.yml merge_group");
+  const both = settled("apply", f);
+  assert.equal(both.code, 0);
+  assert.equal(both.said[7], "queue: set, with `ownership` and `checks`.");
+  assert.equal(both.said.at(-1), "Every setting is as tools/ci/settings.mjs says.");
+  assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
+  assert.equal(f.lists.rulesets.length, 2, "the ruleset of the queue is the same, changed");
+  const read = settled("", f);
+  assert.equal(read.code, 0);
+  assert.deepEqual(read.said.slice(0, 8), ["actions", "actions, the list", "token", "forks", "policy", "label", "kept", "queue"].map((n) => `${n}: as wanted.`));
+  // The proofs are gone, as old runs are after a while. The required checks stay.
+  f.passed.length = 0;
+  assert.equal(settled("apply", f).code, 0);
+  assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
+});
+
+test("--suspend switches the queue off and leaves the ruleset that keeps the main branch on, and --apply switches the queue on again", () => {
+  const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push", "owners.yml pull_request_target", "owners.yml merge_group"] });
+  assert.equal(settled("apply", f).code, 0);
+  f.calls.length = 0;
+  const off = settled("suspend", f);
+  assert.equal(off.code, 0);
+  assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PUT rulesets/${f.queue().id}`], "the queue alone is touched");
+  assert.equal(f.queue().enforcement, "disabled");
+  assert.equal(f.kept().enforcement, "active");
+  assert.deepEqual(off.said, ['The ruleset "The merge queue" is switched off. The main branch is no longer held by the merge queue and its required checks. The ruleset "The main branch is kept" stays on, so the main branch is still not deleted and not force-pushed.', "`node tools/ci/settings.mjs --apply` switches the queue on again."]);
+  const read = settled("", f);
+  assert.equal(read.code, 1);
+  assert.ok(read.said.includes("kept: as wanted."), read.said.join("\n"));
+  assert.ok(read.said.includes("queue: differs. It is switched off."), read.said.join("\n"));
+  assert.equal(settled("apply", f).code, 0);
+  assert.equal(f.lists.rulesets.length, 2);
+  assert.equal(f.queue().enforcement, "active");
+  // Where there is no queue, that is said.
+  assert.deepEqual(settled("suspend", forgeOf()).said, ['There is no ruleset named "The merge queue". No merge queue holds the main branch.']);
+});
+
+test("the label of the approval is a setting: made where it is missing, and corrected where it differs", () => {
+  assert.equal(LABEL.name, APPROVED);
+  assert.ok(LABEL.description.length <= 100, `GitHub takes a description of at most 100 characters: ${LABEL.description.length}`);
+  assert.match(LABEL.color, /^[0-9a-f]{6}$/);
+  const f = forgeOf();
+  settled("apply", f);
+  assert.deepEqual(f.labels.get(APPROVED), { id: f.labels.get(APPROVED).id, ...LABEL });
+  assert.ok(f.calls.includes("POST labels"));
+  f.labels.set(APPROVED, { ...f.labels.get(APPROVED), color: "ffffff" });
+  assert.ok(settled("", f).said.includes("label: differs. It is set otherwise."));
+  f.calls.length = 0;
+  settled("apply", f);
+  assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PATCH labels/${APPROVED}`]);
+  assert.equal(f.labels.get(APPROVED).color, LABEL.color);
+  assert.equal(f.labels.get("block").color, "1d76db", "another label is left as it is");
 });
 
 test("what was set before the forge refuses is said, and nothing after it is set", () => {
-  const forge = forgeOf({ files: [WORKFLOW, ".github/workflows/ci.yml"], passed: ["owners.yml pull_request_target", "ci.yml push"] });
+  const forge = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push", "owners.yml pull_request_target", "owners.yml merge_group"] });
   const gh = (method, route, body) => {
     if (method === "POST" && route === "actions/policies") throw Object.assign(new Error("refused"), { stderr: "gh: Validation Failed (HTTP 422)" });
     return forge.gh(method, route, body);
@@ -643,7 +1063,8 @@ test("what was set before the forge refuses is said, and nothing after it is set
   const said = [];
   assert.throws(() => settle("apply", gh, (line) => said.push(line)), (e) => /HTTP 422/.test(e.stderr));
   assert.deepEqual(said, ["actions: set.", "actions, the list: set.", "token: set.", "forks: set."]);
-  assert.equal(forge.lists.rulesets.length, 0, "the ruleset is not reached");
+  assert.equal(forge.lists.rulesets.length, 0, "no ruleset is reached");
+  assert.equal(forge.labels.has(APPROVED), false);
 });
 
 test("the checks that the merge queue requires are jobs of the workflows, and the policy names the workflow of the gate", () => {
@@ -656,6 +1077,7 @@ test("the checks that the merge queue requires are jobs of the workflows, and th
   const owners = fs.readFileSync(path.join(root, WORKFLOW), "utf8");
   // The gate runs from the main branch and holds no credentials after the checkout.
   assert.match(owners, /^ {2}pull_request_target:/m);
+  assert.match(owners, /^ {2}merge_group:/m);
   assert.match(owners, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
   assert.match(owners, /persist-credentials: false/);
   assert.match(owners, /^permissions: \{\}$/m);

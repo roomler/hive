@@ -1,18 +1,23 @@
 # The ownership check: a change touches the paths of the block it names, and no other.
 #
-# This workflow and the scripts it runs are taken from the main branch, never from the change. On a
-# pull request it is started by `pull_request_target`, which runs the workflow file of the main
-# branch whatever the pull request holds. The checkout is the main branch. The commits of the
-# change are fetched as data, and nothing of the change is run, installed or built here. So a
-# change cannot be checked by its own copy of the check.
+# The scripts it runs are taken from the main branch, never from the change: the checkout is the
+# main branch, the commits of the change are fetched as data, and nothing of the change is run,
+# installed or built here.
 #
-# In the merge queue it holds the commit that the queue is about to land against the commit it
-# lands on. tools/ci/gate.mjs reads the pull request and its ticket and calls plan/owners.mjs.
+# On a pull request it is started by `pull_request_target`, for which GitHub runs this file as the
+# main branch holds it, whatever the pull request holds. So on a pull request a change cannot be
+# checked by its own copy of the check.
+#
+# In the merge queue GitHub runs this file as the commit that is about to land holds it, which is
+# the change's copy. That run holds the landing commit against its first parent, the commit it
+# lands on, and so catches what changed ahead of it in the queue. For a change that edits the check
+# or this workflow it proves nothing. tools/ci/gate.mjs reads the pull request and its ticket and
+# calls plan/owners.mjs.
 #
 # The job `ownership` is required by the merge queue. GitHub knows a required check by the name of
 # its job alone, so a change could bring a job of that name in a workflow of its own. The check of
-# this file refuses such a change, because the workflows belong to a block. Who merges reads that
-# answer from the run of this workflow on the event `pull_request_target`, which no change can
+# this file refuses such a change, because the workflows belong to a block. Who merges reads the
+# answer that counts from the run of this workflow on `pull_request_target`, which no change can
 # produce: `node tools/ci/genuine.mjs <pull request>`. docs/testing.md says more.
 
 name: owners
@@ -38,9 +43,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read
-      issues: read
-      pull-requests: read
+      contents: read # the checkout of the main branch, and the fetch of the commits of the change
+      issues: read # the ticket that the pull request names: its state, its labels and its text
+      pull-requests: read # the pull request: its two lines, its author and where its branch lies
     steps:
       - name: Check out the main branch, whose scripts judge the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

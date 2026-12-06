@@ -6,8 +6,10 @@
 // where the later steps of the job read them ($GITHUB_OUTPUT): `flags`, the names as `crates`, and
 // `doc`, the flags for the examples in the documentation, which only a crate with a library has.
 //
-// The crates and what they depend on come from cargo itself: `cargo metadata --no-deps`.
+// The crates and what they depend on come from cargo itself: `cargo metadata --no-deps`. It ends
+// with 1 where a package under crates/ lives in a folder that does not bear its name.
 import fs from "node:fs";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { isMain } from "./main.mjs";
 
@@ -26,7 +28,20 @@ export function affected(metadata, names) {
   return found.size === members.size ? null : [...found].sort();
 }
 
-export const flagsOf = (packages) => (packages === null ? "--workspace" : packages.map((p) => `-p ${p}`).join(" "));
+// The packages of the workspace under crates/ that live in a folder of another name, each with a
+// text. The coverage check tells crates apart by their folder, crates/<name>/src/, and holds the
+// crates whose tests ran by their package names, so the two names are one.
+export function misplaced(metadata) {
+  const problems = [];
+  for (const p of metadata.packages) {
+    const folder = path.relative(metadata.workspace_root, path.dirname(p.manifest_path)).split(path.sep).join("/");
+    const inside = folder.match(/^crates\/(.+)$/);
+    if (inside && inside[1] !== p.name) problems.push(`The package ${p.name} lives in crates/${inside[1]}. A crate's folder bears the name of its package, crates/${p.name}, because the coverage check tells crates apart by their folder.`);
+  }
+  return problems;
+}
+
+export const flagsOf =(packages) => (packages === null ? "--workspace" : packages.map((p) => `-p ${p}`).join(" "));
 
 // The flags for `cargo test --doc`. Cargo refuses a package by name that has no target with
 // examples to run, and passes over it where the whole workspace is asked for.
@@ -43,6 +58,11 @@ if (isMain(import.meta.url)) {
   if (asked !== "none") {
     // On Windows cargo is a program with the ending .exe, which the system finds by the bare name.
     metadata = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], { encoding: "utf8", maxBuffer: 1 << 28 }));
+    const problems = misplaced(metadata);
+    if (problems.length) {
+      for (const p of problems) console.error(p);
+      process.exit(1);
+    }
     packages = asked === "all" ? null : affected(metadata, asked.split(","));
   }
   const names = packages === null ? metadata.packages.map((p) => p.name).sort() : packages;

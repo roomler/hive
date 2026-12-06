@@ -1,47 +1,99 @@
 // Usage: node tools/ci/genuine.mjs <pull request>
 //
-// Says whether the ownership check passed for the head of a pull request, and reads that from the
-// one place that no change can write: the run of .github/workflows/owners.yml on the event
-// `pull_request_target`. GitHub starts such a run from the workflow file of the main branch, whatever
-// the pull request holds.
+// Says whether the ownership check passed for the head of a pull request, and what it judged. It
+// reads that from the run of .github/workflows/owners.yml on the event `pull_request_target`, for
+// which GitHub starts the workflow file of the main branch, whatever the pull request holds.
 //
 // Why this is asked at all: the merge queue knows its required check by the name of a job, and a
-// workflow that runs from a branch of this repository may hold a job of any name, and may ask for
-// the right to cancel or remove other runs. So a green mark named `ownership` is no proof. The run
-// that this script finds is. Who merges a change runs it first.
+// workflow that runs from a branch of this repository may hold a job of any name. In the queue the
+// workflow file is that of the commit about to land, so a change that edits the check runs its own
+// copy there. A green mark named `ownership` is therefore no proof. The run that this script finds
+// is. Who merges a change runs it first.
 //
-// It asks the tracker through `gh`. Ends with 0 where the genuine run passed, with 1 where it did
-// not, is not there or has not finished, and with 2 where the question could not be asked.
+// It lists the runs of that workflow on that event for the head commit of the pull request and
+// takes the newest. It reads the conclusion of the job `ownership` from the jobs of that run, and
+// what the run judged from the log of that job: the first line `judged:`, which the gate prints
+// before anything that a change could spread over several lines. It prints the block, the ticket,
+// the author and the two commits that the run judged.
+//
+// It asks the tracker through `gh`. Ends with 0 where the run passed and judged this pull request at
+// its head, with 1 where it did not pass, has not finished or is not there, where no line `judged:`
+// can be read, or where that line names another pull request or another head than the pull request
+// has now. Ends with 2 where the question could not be asked.
 import { execFileSync } from "node:child_process";
 import { isMain } from "./main.mjs";
 
 export const CHECK = "ownership";
 export const WORKFLOW = ".github/workflows/owners.yml";
-const EVENT = "pull_request_target";
+export const EVENT = "pull_request_target";
+// The block that holds the ownership map.
+export const MAP_HOLDER = "B01";
 
-// The jobs named like the check on one commit, each with the workflow run it belongs to, sorted
-// into the genuine ones and the others. `runOf` maps the id of a check suite to its workflow run.
-export function sort(checkRuns, runOf) {
-  const genuine = [];
-  const others = [];
-  for (const c of checkRuns.filter((c) => c.name === CHECK)) {
-    const run = runOf.get(c.check_suite?.id) || null;
-    const real = run && run.event === EVENT && String(run.path).split("@")[0] === WORKFLOW;
-    (real ? genuine : others).push({ check: c, run });
-  }
-  // Of several genuine runs, as after the text of the pull request was edited, the last one counts.
-  genuine.sort((a, b) => (a.check.started_at < b.check.started_at ? 1 : -1));
-  return { genuine, others };
+// The newest run of the workflow on the event for the commit, or null.
+export function newest(runs, head) {
+  const fit = runs.filter((r) => r.event === EVENT && String(r.path).split("@")[0] === WORKFLOW && r.head_sha === head);
+  fit.sort((a, b) => (a.created_at === b.created_at ? b.id - a.id : a.created_at < b.created_at ? 1 : -1));
+  return fit[0] || null;
 }
 
-// The answer: { ok, text }.
-export function verdict({ genuine, others }) {
-  const also = others.map(({ run }) => `A job named \`${CHECK}\` also ran in ${run ? `${String(run.path).split("@")[0]} on ${run.event}` : "a run that could not be read"}. It is no answer of the ownership check.`);
-  if (!genuine.length) return { ok: false, text: [`No run of ${WORKFLOW} on ${EVENT} has answered for this commit.`, ...also] };
-  const { check, run } = genuine[0];
-  if (check.status !== "completed") return { ok: false, text: [`The ownership check is still running: ${run.html_url}`, ...also] };
-  const ok = check.conclusion === "success";
-  return { ok, text: [`The ownership check ${ok ? "passed" : `did not pass, it ended as ${check.conclusion}`}: ${run.html_url}`, ...also] };
+// Each line of the log of a job starts with a time stamp, and the log itself with a byte-order mark.
+const STAMP = /^\uFEFF?(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z )?/;
+
+// What the run judged, from the first line `judged:` of the log, or null where none can be read. A
+// later line is never taken: after the first one, the gate prints what a change wrote.
+export function judgedIn(log) {
+  for (const raw of String(log ?? "").split(/\r?\n/)) {
+    const line = raw.replace(STAMP, "");
+    if (!line.startsWith("judged: ")) continue;
+    try {
+      const judged = JSON.parse(line.slice("judged: ".length));
+      return judged && typeof judged === "object" && !Array.isArray(judged) ? judged : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+// The answer: { ok, text }. `run` is the newest run or null, `job` its job `ownership` or null,
+// and `judged` what its log says it judged, or null.
+export function verdict({ number, head, run, job, judged }) {
+  if (!run) return { ok: false, text: [`No run of ${WORKFLOW} on ${EVENT} has answered for this commit.`] };
+  if (run.status !== "completed") return { ok: false, text: [`The ownership check is still running: ${run.html_url}`] };
+  if (!job) return { ok: false, text: [`The run holds no job named \`${CHECK}\`: ${run.html_url}`] };
+  const passed = job.conclusion === "success";
+  const text = [`The ownership check ${passed ? "passed" : `did not pass, it ended as ${job.conclusion}`}: ${run.html_url}`];
+  if (!judged) return { ok: false, text: [...text, "No line `judged:` can be read from the log of the job, so it cannot be said what the run judged."] };
+  const short = (sha) => (typeof sha === "string" ? sha.slice(0, 9) : "no commit");
+  text.push(`It judged pull request #${judged.pull} on ${judged.event}: block ${judged.block ?? "none"}, ticket ${judged.ticket === null || judged.ticket === undefined ? "none" : `#${judged.ticket}`}, opened by ${judged.author ?? "nobody that can be read"}, the head ${short(judged.head)} against the base ${short(judged.base)}.`);
+  let ok = passed;
+  if (judged.pull !== number) {
+    text.push(`That is another pull request than #${number}.`);
+    ok = false;
+  }
+  if (judged.head !== head) {
+    text.push(`That is another head than the pull request has now, ${short(head)}.`);
+    ok = false;
+  }
+  if (judged.block === MAP_HOLDER) {
+    text.push(`${MAP_HOLDER} holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.`);
+  }
+  return { ok, text };
+}
+
+// Asks the forge. `gh(route)` answers with JSON and `text(route)` with plain text, or null where
+// that text is not there. Returns { head, ok, text }.
+export function genuine(number, gh, text) {
+  const head = gh(`pulls/${number}`).head.sha;
+  const runs = gh(`actions/workflows/${WORKFLOW.split("/").pop()}/runs?event=${EVENT}&head_sha=${head}&per_page=100`).workflow_runs;
+  const run = newest(runs, head);
+  let job = null;
+  let judged = null;
+  if (run && run.status === "completed") {
+    job = gh(`actions/runs/${run.id}/jobs?per_page=100`).jobs.find((j) => j.name === CHECK) || null;
+    if (job) judged = judgedIn(text(`actions/jobs/${job.id}/logs`));
+  }
+  return { head, ...verdict({ number, head, run, job, judged }) };
 }
 
 if (isMain(import.meta.url)) {
@@ -50,18 +102,21 @@ if (isMain(import.meta.url)) {
     console.error("Usage: node tools/ci/genuine.mjs <pull request>");
     process.exit(2);
   }
-  // gh fills {owner} and {repo} from the repository of the current folder.
-  const gh = (route) => JSON.parse(execFileSync("gh", ["api", `repos/{owner}/{repo}/${route}`], { encoding: "utf8", maxBuffer: 1 << 26, stdio: ["ignore", "pipe", "pipe"] }));
-  try {
-    const head = gh(`pulls/${number}`).head.sha;
-    const checks = gh(`commits/${head}/check-runs?check_name=${CHECK}&per_page=100`).check_runs;
-    const runOf = new Map();
-    for (const suite of new Set(checks.map((c) => c.check_suite?.id).filter(Boolean))) {
-      const [run] = gh(`actions/runs?check_suite_id=${suite}`).workflow_runs;
-      if (run) runOf.set(suite, run);
+  // gh fills {owner} and {repo} from the repository of the current folder, and follows the
+  // redirection of a log to its plain text.
+  const ask = (route) => execFileSync("gh", ["api", `repos/{owner}/{repo}/${route}`], { encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
+  const text = (route) => {
+    try {
+      return ask(route);
+    } catch (e) {
+      // A log that has expired, or was removed, is an answer: there is nothing to read.
+      if (/\(HTTP (404|410)\)/.test(String(e.stderr))) return null;
+      throw e;
     }
-    const answer = verdict(sort(checks, runOf));
-    console.log(`Pull request #${number}, at ${head.slice(0, 9)}.`);
+  };
+  try {
+    const answer = genuine(Number(number), (route) => JSON.parse(ask(route)), text);
+    console.log(`Pull request #${number}, at ${answer.head.slice(0, 9)}.`);
     for (const line of answer.text) console.log(line);
     process.exit(answer.ok ? 0 : 1);
   } catch (e) {

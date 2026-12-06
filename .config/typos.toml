@@ -8,9 +8,10 @@ extend-exclude = ["Cargo.lock", "package-lock.json", "plan/tickets.json", "*.svg
 
 [default]
 extend-ignore-re = [
-  # A commit of git, in full, and a sum of a package.
-  "\b[0-9a-f]{40}\b",
-  "sha(256|512)-[A-Za-z0-9+/=]+",
+  # A commit of git, in full, and a sum of a package. A pattern is a literal string, in single
+  # quotes, because in a string in double quotes TOML reads \b as a backspace.
+  '\b[0-9a-f]{40}\b',
+  'sha(256|512)-[A-Za-z0-9+/=]+',
 ]
 
 [default.extend-words]

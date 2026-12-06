@@ -65,9 +65,12 @@ ui:
     node node_modules/vue-tsc/bin/vue-tsc.js --noEmit
     node node_modules/vite/bin/vite.js build
 
-# The tests of the scripts under tools/: the docs check, and what CI runs.
+# Node expands the pattern itself, at any depth, and passes over every folder named node_modules.
+# The quotes keep `sh` from expanding it, and Node takes them off where `cmd.exe` hands them over.
+# A folder with packages of its own installs them in a recipe of its block, as docs-tools does.
+[doc("The tests of the scripts under tools/, wherever they lie.")]
 tools: docs-tools
-    node --test tools/ci/*.test.mjs tools/docs-check/*.test.mjs
+    node --test "tools/**/*.test.mjs"
 
 # What follows is what CI runs beyond `just ci`. Each recipe names the tool it needs. The workflow
 # .github/workflows/ci.yml names the versions that CI installs.

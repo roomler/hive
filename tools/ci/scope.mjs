@@ -74,13 +74,15 @@ export const outputOf = (s) => {
 const git = (...argv) => execFileSync("git", argv, { encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] });
 
 // The paths of the change, or null. The checkout is the commit that is checked: the merge of a pull
-// request, or the commit the merge queue is about to land. Its first parent is what it lands on.
+// request, or the commit the merge queue is about to land. Its first parent is what it lands on: in
+// the queue that is the entry ahead of it, or the tip of the branch. The base that a merge_group
+// event names is not used, because what it names is not the same in every case.
 function changed(event, payload) {
   try {
-    const [, first, second] = git("rev-list", "--parents", "-n", "1", "HEAD").trim().split(" ");
+    const [self, first, second] = git("rev-list", "--parents", "-n", "1", "HEAD").trim().split(" ");
     if (!first) return null;
     if (event === "pull_request" && second !== payload.pull_request?.head?.sha) return null;
-    if (event === "merge_group" && first !== payload.merge_group?.base_sha) return null;
+    if (event === "merge_group" && self !== payload.merge_group?.head_sha) return null;
     return git("-c", "core.quotePath=false", "diff", "--name-only", "-z", "--no-renames", first, "HEAD").split("\0").filter(Boolean);
   } catch {
     return null;
