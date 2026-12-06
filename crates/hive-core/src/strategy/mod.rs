@@ -3,6 +3,10 @@
 //! Every property test runs from a fixed seed and keeps no file of failures, so a failure in CI is
 //! the same failure on every machine. The steps that follow add their generators here.
 //!
+//! A generator makes values that keep their rules. The exceptions are named `any_..._fields`:
+//! they make the fields of a value that keeps rules of its own, and break those rules often, so
+//! that a test can hold reading against the rules.
+//!
 //! A generator of an enum with fields is held against the variants that serde reads for that enum,
 //! by [`assert_covers`], so that a variant added to the enum cannot be left out unseen.
 
@@ -19,7 +23,8 @@ use serde::de::{self, DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::actor::Actor;
-use crate::id::{AgentId, PersonId, RANDOM_BYTES};
+use crate::id::{AgentId, PersonId, ProjectId, RANDOM_BYTES};
+use crate::spine::ProjectFields;
 use crate::time::Timestamp;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
@@ -158,4 +163,24 @@ pub fn assert_covers<T: Serialize + DeserializeOwned + Debug>(strategy: impl Str
         .collect();
     let all: BTreeSet<String> = variants::<T>().into_iter().map(str::to_owned).collect();
     assert_eq!(made, all, "{}", core::any::type_name::<T>());
+}
+
+/// An id, and a parent that is none, the id itself or another, each a third of the time.
+fn id_and_parent<T: Copy + Debug>(
+    make: fn(Timestamp, [u8; RANDOM_BYTES]) -> T,
+) -> impl Strategy<Value = (T, Option<T>)> {
+    (id(make), id(make), 0..3_usize)
+        .prop_map(|(id, other, pick)| (id, [None, Some(id), Some(other)][pick]))
+}
+
+/// The fields of a project, which may break its rules.
+pub fn any_project_fields() -> impl Strategy<Value = ProjectFields> {
+    (id_and_parent(ProjectId::new), name(), any::<bool>()).prop_map(
+        |((id, parent), name, sealed)| ProjectFields {
+            id,
+            name,
+            parent,
+            sealed,
+        },
+    )
 }

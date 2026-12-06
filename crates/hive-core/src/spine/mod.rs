@@ -1,0 +1,192 @@
+//! The spine: the nested things that carry every number in Hive.
+//!
+//! A run belongs to a project, and projects form a tree. A run owns its agents, which form a tree
+//! below its coordinator, or in a workflow one tree for each step that started an agent. An agent
+//! lives through sessions, one generation after another. A session holds turns, and a turn holds
+//! steps (`docs/architecture.md`, section 4). Cost, time and status are measured on steps and
+//! summed upward.
+//!
+//! The run, the agent, the session, the turn and the step are projections, as the crate says: each
+//! is the state of one thing as the events so far leave it, built again from the events when its
+//! shape changes. No event carries one of them whole, so a record holds its end beside its start
+//! and fills in a field, such as the model of an observed placement, once the harness has reported
+//! it.
+//!
+//! An end is what the record says now. A later event can take it back, as when a session is
+//! resumed or the agent of an adopted run comes back. That is why every `end` is an `Option`.
+//!
+//! A rule that holds within one value is kept when the value is made and when it is read: such a
+//! value is made from its fields by `new`, which refuses fields that break a rule, and it is read
+//! through the same check. A rule that spans several values (a tree, the generations of an agent)
+//! is checked by a function here. The daemon calls such a function before it accepts a command,
+//! and a projection calls it and reports a breach as a finding. Reading an event never calls it,
+//! because events arrive late and out of order. That an end does not come before its start is a
+//! finding and no reason to refuse a value: the two times may come from the clocks of two nodes,
+//! and clocks on different nodes differ (`docs/concepts/event.md`).
+
+use core::fmt;
+use std::collections::BTreeMap;
+
+mod project;
+
+pub use project::{Project, ProjectFields, check_projects};
+
+/// A rule of the spine that a value breaks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpineError {
+    /// A project names itself as its parent.
+    OwnParent,
+    /// A parent that is not among the values checked.
+    UnknownParent,
+    /// Parents that lead in a circle, so the values do not form a tree.
+    Cycle,
+    /// The same id twice among the values checked.
+    Duplicate,
+    /// Two projects with one name under one parent, so that one address names two things.
+    DuplicateName,
+}
+
+impl fmt::Display for SpineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::OwnParent => "a project is not its own parent",
+            Self::UnknownParent => "the parent is not known",
+            Self::Cycle => "parents lead in a circle",
+            Self::Duplicate => "the same id appears twice",
+            Self::DuplicateName => "one name appears twice where it is an address",
+        })
+    }
+}
+
+impl std::error::Error for SpineError {}
+
+/// Defines a value that keeps the rules of its fields: a newtype over them, made by `new` and read
+/// through the same check. The fields are read through the value and never changed in it.
+macro_rules! checked {
+    ($(#[$doc:meta])* $name:ident($fields:ident) = $text:tt) => {
+        $(#[$doc])*
+        #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+        #[serde(try_from = $text, into = $text)]
+        pub struct $name($fields);
+
+        impl $name {
+            /// Makes the value from its fields, or says which rule they break.
+            pub fn new(fields: $fields) -> Result<Self, $crate::spine::SpineError> {
+                fields.check()?;
+                Ok(Self(fields))
+            }
+
+            /// The fields, to change them and make the value again.
+            pub fn into_fields(self) -> $fields {
+                self.0
+            }
+        }
+
+        impl core::ops::Deref for $name {
+            type Target = $fields;
+
+            fn deref(&self) -> &$fields {
+                &self.0
+            }
+        }
+
+        impl TryFrom<$fields> for $name {
+            type Error = $crate::spine::SpineError;
+
+            fn try_from(fields: $fields) -> Result<Self, $crate::spine::SpineError> {
+                Self::new(fields)
+            }
+        }
+
+        impl From<$name> for $fields {
+            fn from(value: $name) -> Self {
+                value.0
+            }
+        }
+    };
+}
+pub(crate) use checked;
+
+/// Where the walk of [`check_forest`] has been.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// On the walk that is under way.
+    OnWalk,
+    /// Known to lead to a root.
+    Settled,
+}
+
+/// Checks that ids with at most one parent each form a forest: no id appears twice, every parent is
+/// known, and following parents always reaches a root.
+///
+/// Each id is walked over once: a walk upward stops at a root or at an id already settled, and
+/// then everything on it is settled. So a chain of n ids costs n steps, and not n times n.
+fn check_forest<K: Ord + Copy>(
+    links: impl IntoIterator<Item = (K, Option<K>)>,
+) -> Result<(), SpineError> {
+    let mut parents = BTreeMap::new();
+    for (id, parent) in links {
+        if parents.insert(id, parent).is_some() {
+            return Err(SpineError::Duplicate);
+        }
+    }
+    let mut seen = BTreeMap::new();
+    let mut walk = Vec::new();
+    for &start in parents.keys() {
+        let mut at = Some(start);
+        while let Some(id) = at {
+            match seen.get(&id) {
+                Some(Seen::Settled) => break,
+                Some(Seen::OnWalk) => return Err(SpineError::Cycle),
+                None => {}
+            }
+            seen.insert(id, Seen::OnWalk);
+            walk.push(id);
+            at = parents.get(&id).copied().flatten();
+            if at.is_some_and(|parent| !parents.contains_key(&parent)) {
+                return Err(SpineError::UnknownParent);
+            }
+        }
+        for id in walk.drain(..) {
+            seen.insert(id, Seen::Settled);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_forest_has_known_parents_and_no_circle() {
+        let forest = check_forest([(1, None), (2, Some(1)), (3, Some(1)), (4, None)]);
+        assert_eq!(forest, Ok(()));
+        for (links, error) in [
+            (vec![(1, None), (2, Some(9))], SpineError::UnknownParent),
+            (vec![(1, None), (1, None)], SpineError::Duplicate),
+            (vec![(1, Some(1))], SpineError::Cycle),
+            (
+                vec![(1, None), (2, Some(3)), (3, Some(2))],
+                SpineError::Cycle,
+            ),
+            (
+                vec![(5, Some(1)), (1, Some(2)), (2, Some(3)), (3, Some(1))],
+                SpineError::Cycle,
+            ),
+        ] {
+            assert_eq!(check_forest(links.clone()), Err(error), "{links:?}");
+        }
+    }
+
+    #[test]
+    fn a_long_chain_is_walked_once() {
+        // Walked from every id to the root, this chain takes some five thousand million steps. The
+        // first id walked is the far end, so the first walk is the whole chain.
+        let n: u32 = 100_000;
+        let chain = (0..n).map(|id| (id, (id + 1 < n).then_some(id + 1)));
+        assert_eq!(check_forest(chain), Ok(()));
+        let circle = (0..n).map(|id| (id, Some((id + 1) % n)));
+        assert_eq!(check_forest(circle), Err(SpineError::Cycle));
+    }
+}
