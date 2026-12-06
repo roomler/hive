@@ -93,6 +93,7 @@ macro_rules! define_name {
         }
     };
 }
+pub(crate) use define_name;
 
 define_name! {
     /// The name of a project within its parent, such as `shop-backend`. The project tree gives its
