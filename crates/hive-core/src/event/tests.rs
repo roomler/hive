@@ -6,6 +6,7 @@ use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::*;
 use crate::strategy::{any_event_fields, config, data, event_of};
@@ -41,7 +42,7 @@ pub fn text(id: &str, kind: &str, data: &str, actor: &str, depth: Depth) -> Stri
 /// Reads an event, with the rule that kept it unread as the error.
 pub fn read(text: &str) -> Result<Event, EventError> {
     match text.parse::<ReadEvent>().expect("the text of an event") {
-        ReadEvent::Read(event) => Ok(event),
+        ReadEvent::Read(event) => Ok(*event),
         ReadEvent::Unread(unread) => Err(unread.error().clone()),
     }
 }
@@ -56,7 +57,7 @@ pub fn round_trip(text: &str) -> Event {
     let event = read(text).unwrap();
     assert_eq!(serde_json::to_string(&event).unwrap(), text);
     let again = text.parse::<ReadEvent>().unwrap();
-    assert_eq!(again, ReadEvent::Read(event.clone()));
+    assert_eq!(again, ReadEvent::Read(Box::new(event.clone())));
     event
 }
 
@@ -411,6 +412,65 @@ proptest! {
     #[test]
     fn every_event_survives_its_text(event in event_of(data())) {
         let text = serde_json::to_string(&event).unwrap();
-        prop_assert_eq!(text.parse::<ReadEvent>().unwrap(), ReadEvent::Read(event));
+        prop_assert_eq!(text.parse::<ReadEvent>().unwrap(), ReadEvent::Read(Box::new(event)));
     }
+
+    /// No kind has a field for prose. Every text in the data of an event is one of the bounded
+    /// types (a checked name, an id, a label, a reported name or a reference to a body), and a
+    /// body is the only door for words. This holds it by putting a sentence of two lines in the
+    /// place of each text, which every one of those types refuses. A single line of words does fit
+    /// into a reported name, so it does not hold that no words get in: the bound of every text by a
+    /// length, a pattern or a list is held from the schema.
+    #[test]
+    fn no_kind_has_a_field_for_prose(data in data()) {
+        let value = serde_json::to_value(&data).unwrap();
+        let mut texts = Vec::new();
+        texts_of(&value, &mut Vec::new(), &mut texts);
+        for path in texts {
+            let mut said = value.clone();
+            *place(&mut said, &path) = Value::from(SENTENCE);
+            let read = Data::read(data.name(), data.version(), &raw(&said.to_string()));
+            prop_assert!(read.is_err(), "{} {:?}", data.name(), path);
+        }
+    }
+}
+
+/// What an agent or a person might write, which no field of an event may hold.
+const SENTENCE: &str = "Please review the change to the parser.\nIt fixes the bug we saw.";
+
+/// One step into a value of JSON: a field of an object or a place in an array.
+#[derive(Clone, Debug)]
+enum Step {
+    Field(String),
+    Place(usize),
+}
+
+/// The paths of every text in a value of JSON.
+fn texts_of(value: &Value, path: &mut Vec<Step>, texts: &mut Vec<Vec<Step>>) {
+    match value {
+        Value::String(_) => texts.push(path.clone()),
+        Value::Array(items) => {
+            for (at, item) in items.iter().enumerate() {
+                path.push(Step::Place(at));
+                texts_of(item, path, texts);
+                path.pop();
+            }
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                path.push(Step::Field(name.clone()));
+                texts_of(field, path, texts);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The value at a path.
+fn place<'a>(value: &'a mut Value, path: &[Step]) -> &'a mut Value {
+    path.iter().fold(value, |value, step| match step {
+        Step::Field(name) => &mut value[name.as_str()],
+        Step::Place(at) => &mut value[*at],
+    })
 }

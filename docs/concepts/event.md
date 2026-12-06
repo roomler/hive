@@ -39,7 +39,7 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 | run | started, ended | the project, the name, the trigger, the parent run, the shape, the ticket, the owner, the outcome. The goal is the plan's. An end is taken back when a session of the run goes on |
 | plan | matched, checked, question asked, question answered, approved, rejected | the definition and its version, what the preflight found, the estimate, what was assumed, who approved |
 | agent | started, finished, message sent | role, brief, parent, hosting, how it ended. An end is taken back when a session of the agent goes on |
-| session | started, ended, compacted, rotated | placement, generation, cause |
+| session | started, launched, reported, ended, compacted, resumed | started: the harness, the workspace and the harness's id, from which the session's id is derived. Launched, which only Hive writes: who asked for the launch or the rotation, and for a later generation the cause of its rotation, how the state was carried over (a handoff or a pack) with that body, and the session it continues. Reported, each source's report on a start: the model, the effort and the account it saw, and the harness's lineage of the session. An end that Hive caused, rotated or stopped, names who caused it. Resumed is a session that had ended and goes on under the same id of the harness with its whole context, whatever its generation and its end: no new generation, its end is taken back with its agent's and its run's, and it names the cause and a new placement where there are. A conversation that the harness continues under a new id is a new session. The number of a generation is in no event: the projection of the tree numbers them |
 | turn | started, ended, reported | the harness's id of the prompt, why it ended: finished, interrupted, or its session ended under it. Who prompted is said where it is known: by the kind that Hive wrote when it prompted, or by a source's report (person or another agent). Where none says, the harness or Hive prompted |
 | model request | completed, failed, retried, refused, fell back | model asked for and model that answered, effort, tokens by class, time to first token, duration, cache read or written |
 | tool | called, finished | tool, class, duration, result size, failure |
@@ -47,7 +47,7 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 | needs-you | raised, answered, expired | kind, question, answer |
 | task | created, updated, item checked | status, evidence |
 | account | limit observed, profile changed | used share, reset time |
-| placement | decided | the choice and the reason |
+| placement | decided | the chosen placement and its reason, and whether it was reported (shadow), shown (advise) or applied (enforce). What the router decided may differ from what the session runs with |
 | schedule, loop, workflow | fired, iteration, step started, step finished | inputs and outputs |
 | artifact | produced | what and where |
 | analysis | finding recorded, proposal made, proposal decided | evidence, the diff, who decided |

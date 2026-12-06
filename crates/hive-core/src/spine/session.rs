@@ -88,10 +88,11 @@ pub struct SessionFields {
     pub id: SessionId,
     /// The agent the session belongs to.
     pub agent: AgentId,
-    /// Which session of its agent this is: the order in which the sessions of the agent first
-    /// started, and nothing more. A generation starts only with a fresh context, from a handoff,
-    /// from a pack or from nothing. A resume carries the whole context over and is never a
-    /// generation.
+    /// Which session of its agent this is: the order in which the sessions of the agent follow one
+    /// another, each continuing the one before, as Hive launched them or as the harness reported
+    /// them, and nothing more. A generation starts with a fresh context, from a handoff, from a
+    /// pack or from nothing, or under a new id of the harness. A resume under the same id of the
+    /// harness carries the whole context over and is never a generation.
     pub generation: Generation,
     /// What made the rotation that started this session necessary, or `None` for g1. The session
     /// before records only that it ended, and how: a crash and the rotation that followed it are
@@ -100,8 +101,9 @@ pub struct SessionFields {
     /// Where the session runs, and why there.
     pub placement: Placement,
     /// The harness's own id of the session, once the harness has reported it. What the harness
-    /// reports under this id belongs to this session, whenever it comes. Where a harness gives a
-    /// resumed conversation a new id of its own, the session takes the new id.
+    /// reports under this id belongs to this session, whenever it comes. A conversation that the
+    /// harness continues under a new id of its own is another session, the next generation of this
+    /// one.
     pub harness_id: Option<ExternalId>,
     /// When the session started.
     pub started_at: Timestamp,

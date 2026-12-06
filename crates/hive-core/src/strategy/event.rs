@@ -2,14 +2,18 @@
 
 use proptest::prelude::*;
 
-use super::body_ref;
-use super::{actor, agent_role, every, external_id, id, name, random_bytes, shape, timestamp};
+use super::{
+    account_ref, actor, agent_role, any_placement_fields, body_ref, dial, every, external_id, id,
+    name, random_bytes, shape, timestamp,
+};
 use crate::actor::Actor;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    agent, run, turn,
+    agent, placement, run, session, turn,
 };
-use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId};
+use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
+use crate::name::HarnessName;
+use crate::placement::{Placement, PlacementFields};
 use crate::spine::Trigger;
 
 /// The data of any `run.started`, which may name a parent and a ticket that its trigger does not
@@ -62,6 +66,113 @@ pub fn agent_started() -> impl Strategy<Value = agent::Started> {
     )
 }
 
+/// Any placement that keeps its rules.
+pub fn placement() -> impl Strategy<Value = Placement> {
+    any_placement_fields().prop_filter_map("a rule of the placement", |fields| {
+        Placement::new(fields).ok()
+    })
+}
+
+/// The data of any `session.started`.
+pub fn session_started() -> impl Strategy<Value = session::Started> {
+    (
+        name::<HarnessName>(),
+        id(WorkspaceId::new),
+        proptest::option::of(external_id()),
+    )
+        .prop_map(|(harness, workspace, harness_id)| session::Started {
+            harness,
+            workspace,
+            harness_id,
+        })
+}
+
+/// The data of any `session.launched`, which may break its rules. A later generation names all
+/// three of its facts more often than not, so that later generations are made.
+pub fn session_launched() -> impl Strategy<Value = session::Launched> {
+    let carry = || (every(), body_ref()).prop_map(|(how, body)| session::Carry { how, body });
+    prop_oneof![
+        Just((None, None, None)),
+        (every(), carry(), id(SessionId::new)).prop_map(|(cause, carry, session)| (
+            Some(cause),
+            Some(carry),
+            Some(session)
+        )),
+        (
+            proptest::option::of(every()),
+            proptest::option::of(carry()),
+            proptest::option::of(id(SessionId::new)),
+        ),
+    ]
+    .prop_map(|(rotation, carry, continues)| session::Launched {
+        rotation,
+        carry,
+        continues,
+    })
+}
+
+/// The data of any `session.reported`, whose lineage may name an earlier session twice.
+pub fn session_reported() -> impl Strategy<Value = session::Reported> {
+    let derivation =
+        (every(), external_id()).prop_map(|(how, session)| session::Derivation { how, session });
+    let dials = (
+        proptest::option::of(dial()),
+        proptest::option::of(dial()),
+        proptest::option::of(account_ref()),
+    );
+    (
+        event_id(),
+        dials,
+        proptest::option::of(proptest::collection::vec(derivation, 0..3)),
+    )
+        .prop_map(
+            |(about, (model, effort, account), derived_from)| session::Reported {
+                about,
+                on: session::ReportOn::Started {
+                    model,
+                    effort,
+                    account,
+                    derived_from,
+                },
+            },
+        )
+}
+
+/// The data of any `placement.decided`, which may break the rules of a placement.
+pub fn placement_decided() -> impl Strategy<Value = placement::Decided> {
+    let chosen = any_placement_fields().prop_filter_map("a chosen placement", |fields| {
+        let PlacementFields::Chosen {
+            harness,
+            node,
+            workspace,
+            tier,
+            model,
+            effort,
+            account,
+            reason,
+        } = fields
+        else {
+            return None;
+        };
+        Some(placement::Chosen {
+            harness,
+            node,
+            workspace,
+            tier,
+            model,
+            effort,
+            account,
+            reason,
+        })
+    });
+    (chosen, every()).prop_map(|(placement, level)| placement::Decided { placement, level })
+}
+
+/// A count of tokens in a context, as a harness reports one.
+fn context() -> impl Strategy<Value = Option<u64>> {
+    proptest::option::of(0..2_000_000_u64)
+}
+
 /// One generator of the data of a kind, boxed, so that a union of fifty stays small on the stack.
 fn kind<K: Into<Data> + core::fmt::Debug + 'static>(
     strategy: impl Strategy<Value = K> + 'static,
@@ -83,11 +194,30 @@ pub fn event_id() -> impl Strategy<Value = EventId> {
     ]
 }
 
-/// The generators of the data of the families of the spine: agent and turn.
+/// The generators of the data of the families of the spine: agent, session, turn and placement.
 fn spine_kinds() -> Vec<BoxedStrategy<Data>> {
+    let resumed = (
+        proptest::option::of(every()),
+        proptest::option::of(placement()),
+    )
+        .prop_map(|(rotation, placement)| session::Resumed {
+            rotation,
+            placement,
+        });
+    let compacted =
+        (context(), context()).prop_map(|(context_before, context_after)| session::Compacted {
+            context_before,
+            context_after,
+        });
     vec![
         kind(agent_started()),
         kind(every().prop_map(|outcome| agent::Finished { outcome })),
+        kind(session_started()),
+        kind(session_launched()),
+        kind(session_reported()),
+        kind(every().prop_map(|cause| session::Ended { cause })),
+        kind(compacted),
+        kind(resumed),
         kind(
             proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
         ),
@@ -96,6 +226,7 @@ fn spine_kinds() -> Vec<BoxedStrategy<Data>> {
             about,
             on: turn::ReportOn::Started {},
         })),
+        kind(placement_decided()),
     ]
 }
 
@@ -178,6 +309,13 @@ fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
         actor,
         data,
     };
+    if fit
+        && let Data::SessionStarted(start) = &event.data
+        && let Some(harness_id) = &start.harness_id
+    {
+        let node = (random[1] % 2 == 0).then_some(node);
+        event.session = Some(SessionId::derived(&start.harness, node, harness_id));
+    }
     if fit || random[0] % 2 == 0 {
         derive_id(&mut event);
     }

@@ -1,0 +1,157 @@
+//! The placement family: the router decided a placement.
+
+use serde::{Deserialize, Serialize};
+
+use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
+use crate::id::{NodeId, WorkspaceId};
+use crate::name::HarnessName;
+use crate::placement::{AccountRef, DialSetting, Placement, PlacementFields, Reason, Tier};
+
+/// `placement.decided`: the router chose a placement for a session, with its reason
+/// (`docs/concepts/router.md`).
+///
+/// The envelope's session is the session the placement is for. Hive makes the session's id when it
+/// decides, so the decision comes before the session's start. A decision is always a choice, so
+/// the event carries the chosen placement as it is, with no kind beside it.
+///
+/// What the router decided and what the session runs with, which the sources of the session
+/// report in `session.reported`, may differ. In shadow mode the session is one that Hive observes
+/// and the decision is what the router would have chosen, and at the level advise the person or
+/// the coordinator may apply it or not: that difference is the point of both levels. Only Hive
+/// writes the kind, which has no key and a made id. Serialised as
+/// `{"placement":{"harness":"claude-code","node":"<id>","workspace":"<id>","tier":"deep","model":"...","effort":"high","account":null,"reason":{...}},"level":"enforce"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decided {
+    /// The choice and the reason.
+    pub placement: Chosen,
+    /// What became of the choice: reported, shown, or applied.
+    pub level: Level,
+}
+
+/// A placement that the router chose: the fields of a chosen [`Placement`], which keep its rules.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chosen {
+    /// The harness the session runs in.
+    pub harness: HarnessName,
+    /// The node the session runs on.
+    pub node: NodeId,
+    /// The workspace the session runs in.
+    pub workspace: WorkspaceId,
+    /// The tier.
+    pub tier: Tier,
+    /// The model the tier resolved to on the harness.
+    pub model: DialSetting,
+    /// The effort the tier resolved to, or `null` where the model has no effort to set.
+    pub effort: Option<DialSetting>,
+    /// The account, or `null` while no harness has reported it.
+    pub account: Option<AccountRef>,
+    /// What decided the tier and the account.
+    pub reason: Reason,
+}
+
+impl Chosen {
+    /// The placement that this choice is, or the rule of a placement that it breaks.
+    pub fn placement(&self) -> Result<Placement, EventError> {
+        Ok(Placement::new(PlacementFields::Chosen {
+            harness: self.harness.clone(),
+            node: self.node,
+            workspace: self.workspace,
+            tier: self.tier,
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            account: self.account.clone(),
+            reason: self.reason.clone(),
+        })?)
+    }
+}
+
+impl Kind for Decided {
+    const NAME: &'static str = "placement.decided";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Either;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    fn check(&self, _event: &EventFields) -> Result<(), EventError> {
+        self.placement.placement().map(|_| ())
+    }
+}
+
+/// The level of control the router decided at (`docs/concepts/router.md`, three levels).
+///
+/// Serialised as `"shadow"`, `"advise"` or `"enforce"`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// Computed for a session Hive observes, to report the difference in cost. Nothing changed.
+    Shadow,
+    /// Shown to the person or the coordinator, who applies it.
+    Advise,
+    /// Set at the launch of the session.
+    Enforce,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::tests::{EVENT, read, round_trip, text};
+    use crate::spine::SpineError;
+
+    const PLACE: &str = r#""harness":"claude-code","node":"019af463-8f9b-7005-8203-040506070809","workspace":"019af463-8f9b-7006-8203-040506070809""#;
+
+    fn chosen(tier: &str, downgraded_from: &str) -> String {
+        format!(
+            r#"{{{PLACE},"tier":"{tier}","model":"claude-opus-4-5","effort":"high","account":null,"reason":{{"tier":{{"kind":"rule","rule":"reviewers"}},"downgraded_from":{downgraded_from},"account":{{"kind":"kept"}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_placement_decided_is_a_chosen_one_with_its_level() {
+        let rule = r#"{"kind":"rule","rule":"reviewers"}"#;
+        for level in ["shadow", "advise", "enforce"] {
+            let data = format!(
+                r#"{{"placement":{},"level":"{level}"}}"#,
+                chosen("deep", "null")
+            );
+            round_trip(&text(
+                EVENT,
+                "placement.decided",
+                &data,
+                rule,
+                Depth::Session,
+            ));
+        }
+        let tagged = format!(
+            r#"{{"placement":{},"level":"shadow"}}"#,
+            chosen("deep", "null")
+        )
+        .replace(r#"{"placement":{"#, r#"{"placement":{"kind":"chosen","#);
+        assert!(matches!(
+            read(&text(
+                EVENT,
+                "placement.decided",
+                &tagged,
+                "null",
+                Depth::Session
+            )),
+            Err(EventError::Data { .. })
+        ));
+        let to_itself = format!(
+            r#"{{"placement":{},"level":"advise"}}"#,
+            chosen("fast", r#""fast""#)
+        );
+        assert_eq!(
+            read(&text(
+                EVENT,
+                "placement.decided",
+                &to_itself,
+                "null",
+                Depth::Session
+            ))
+            .unwrap_err(),
+            EventError::Spine(SpineError::DowngradedToSame)
+        );
+    }
+}
