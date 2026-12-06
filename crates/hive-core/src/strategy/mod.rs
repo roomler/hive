@@ -40,10 +40,12 @@ use crate::time::Timestamp;
 mod account;
 mod body;
 mod cost;
+mod task;
 
 pub use account::*;
 pub use body::*;
 pub use cost::*;
+pub use task::*;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
 /// that the environment could change pinned to proptest's own default, so that a variable such as

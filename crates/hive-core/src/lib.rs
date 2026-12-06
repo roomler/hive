@@ -37,4 +37,5 @@ pub mod placement;
 pub mod spine;
 #[cfg(test)]
 mod strategy;
+pub mod task;
 pub mod time;
