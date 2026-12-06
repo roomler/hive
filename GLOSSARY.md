@@ -107,7 +107,7 @@ A reusable description of a kind of agent: its purpose, prompts, skills, tools a
 _Avoid_: persona, agent type, agent definition
 
 **Coordinator**:
-The agent at the root of a run. It plans, delegates and integrates, and does little of the work itself.
+The agent at the root of a run that the run itself started. It plans, delegates and integrates, and does little of the work itself. An agent that a step of a workflow started is no coordinator and has no word of its own: it is called by its step, as "the agent of the step `review`".
 _Avoid_: hub, lead, orchestrator, manager, main session
 
 **Worker**:
@@ -155,7 +155,7 @@ _Avoid_: mail, notification
 ### How work is shaped
 
 **Run**:
-One execution toward one goal, from its trigger to its outcome. It owns a tree of agents and is the unit the cockpit draws.
+One execution toward one goal, from its trigger to its outcome. It owns its agents and is the unit the cockpit draws.
 _Avoid_: job, session, mission, task
 
 **Goal**:

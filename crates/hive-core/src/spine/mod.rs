@@ -27,16 +27,18 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
+mod agent;
 mod project;
 mod run;
 
+pub use agent::{Agent, AgentEnd, AgentFields, AgentOutcome, AgentRole, Hosting, check_agents};
 pub use project::{Project, ProjectFields, check_projects};
 pub use run::{Run, RunEnd, RunFields, RunOutcome, Shape, Trigger, check_runs};
 
 /// A rule of the spine that a value breaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SpineError {
-    /// A project names itself as its parent.
+    /// A project or an agent names itself as its parent.
     OwnParent,
     /// A parent that is not among the values checked.
     UnknownParent,
@@ -44,8 +46,8 @@ pub enum SpineError {
     Cycle,
     /// The same id twice among the values checked.
     Duplicate,
-    /// Two projects with one name under one parent, or two runs with one name in one project, so
-    /// that one address names two things.
+    /// Two projects with one name under one parent, two runs with one name in one project, or two
+    /// agents with one name in one run, so that one address names two things.
     DuplicateName,
     /// A run started by another run that does not name it, or a run that names a parent run
     /// without having been started by one.
@@ -54,12 +56,25 @@ pub enum SpineError {
     StartedBy,
     /// A run that a ticket event started and that names no ticket.
     NoTicket,
+    /// A run of one agent or of a swarm with more than one agent without a parent.
+    Root,
+    /// An agent that names a step of a workflow in a run that is no workflow, or an agent without
+    /// a parent in a workflow run that names no step.
+    Step,
+    /// An agent that names both the agent and the step of a workflow that started it. One of them
+    /// started it, or the run itself did.
+    ParentAndStep,
+    /// An agent of another run among the agents of a run.
+    OtherRun,
+    /// An in-session worker without a parent. Its sessions are hosted inside its parent's
+    /// harness session, so it has a parent.
+    InSessionRoot,
 }
 
 impl fmt::Display for SpineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::OwnParent => "a project is not its own parent",
+            Self::OwnParent => "a project or an agent is not its own parent",
             Self::UnknownParent => "the parent is not known",
             Self::Cycle => "parents lead in a circle",
             Self::Duplicate => "the same id appears twice",
@@ -67,6 +82,11 @@ impl fmt::Display for SpineError {
             Self::RunParent => "a run names a parent run exactly when another run started it",
             Self::StartedBy => "the actor does not fit the trigger",
             Self::NoTicket => "a run that a ticket started names the ticket",
+            Self::Root => "a run of one agent or of a swarm has one agent without a parent",
+            Self::Step => "an agent names a step exactly when a step of a workflow run started it",
+            Self::ParentAndStep => "an agent names a parent or a step, not both",
+            Self::OtherRun => "an agent works on another run",
+            Self::InSessionRoot => "an in-session worker has a parent",
         })
     }
 }

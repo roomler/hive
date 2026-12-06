@@ -56,7 +56,7 @@ These shapes are borrowed vocabulary. The frameworks that popularised them (supe
 | Predictability | bounded by limits | fixed |
 | Failure mode | wanders, over-spawns | too rigid for surprises |
 
-They combine. A workflow step can run a swarm ("implement this phase"), and a coordinator can start a workflow ("release it").
+They combine. A workflow step can run a swarm ("implement this phase"), and a coordinator can start a workflow ("release it"). Each of the two is then a child [run](run.md).
 
 ## Limits that protect the machine and the bill
 

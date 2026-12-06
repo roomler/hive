@@ -1,6 +1,6 @@
 # Run
 
-> One execution toward one goal, from its trigger to its outcome. It owns a tree of agents and is the unit the cockpit draws.
+> One execution toward one goal, from its trigger to its outcome. It owns its agents and is the unit the cockpit draws.
 
 Cluster: how work is shaped · Related: [Agent](agent.md), [Swarm](swarm.md), [Workflow](workflow.md), [Planner](planner.md), [Template](template.md), [Task and checklist](task-and-checklist.md), [Cockpit](cockpit.md)
 
@@ -17,7 +17,7 @@ A run has:
 - a **plan**: what the [planner](planner.md) settled before the first agent started;
 - a **shape**: one agent alone, a [swarm](swarm.md), or a [workflow](workflow.md);
 - one [project](project.md), and optionally one ticket;
-- a root [agent](agent.md) and the tree below it;
+- a root [agent](agent.md) and the tree below it, or in a workflow a tree for each step that started an agent;
 - [tasks](task-and-checklist.md), **artifacts**, a status and totals.
 
 A run outlives its sessions. A coordinator that rotated four times in two days is still one run.

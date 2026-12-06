@@ -89,7 +89,7 @@ Both plan, on different levels.
 | Is | a template: mostly code, an agent when one is needed | an agent, for the length of the run |
 | Ends | when the plan is approved | when the goal is met |
 
-The coordinator receives a finished brief and does not have to open with twenty questions. A workflow may have no coordinator at all: the plan names the steps and the definition decides their order.
+The coordinator receives a finished brief and does not have to open with twenty questions. A workflow has no coordinator, because the plan names the steps and the definition decides their order.
 
 ## Learning from earlier runs
 

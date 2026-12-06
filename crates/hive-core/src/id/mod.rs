@@ -14,9 +14,11 @@
 //! The serialised form is the UUID's text in its one canonical spelling: lowercase, with hyphens,
 //! `0193a5b2-7c00-7abc-8def-0123456789ab`. The text sorts as the ids do.
 //!
-//! Beside them are the ids that come from outside, which Hive keeps as it was given them: an
-//! [`ExternalId`], such as a harness's own id of a session, and an [`AccountFingerprint`].
+//! Beside them are the ids and names that come from outside, which Hive keeps as it was given
+//! them: an [`ExternalId`], such as a harness's own id of a session, a [`ReportedName`], such as
+//! the kind a harness gave a worker, and an [`AccountFingerprint`].
 
+use core::cmp::Ordering;
 use core::fmt;
 use std::borrow::Cow;
 
@@ -302,6 +304,205 @@ impl fmt::Display for ExternalId {
     }
 }
 
+/// A name that a harness gave a thing of its own and showed as such, such as `Explore` or
+/// `Code Reviewer` for the kind of a worker it started.
+///
+/// Hive keeps it as given, case and spaces and all, so that the record says what the harness said.
+/// It is 1 to 128 characters of any script, because a person names their own workers in their own
+/// language: words with one space between two of them and none at either end. It holds no
+/// character of the table `HIDDEN` in this module: no control character, no white space but the
+/// single space, and no character that shows nothing, changes the direction of the text or carries
+/// text that is not shown. That strictness has a cost: the joiners and selectors of Persian, the
+/// Indic scripts and many emoji are kept as escapes. Serialised as the text.
+///
+/// An adapter makes a reported name from what the harness reported with
+/// [`ReportedName::from_reported`] and with nothing else, so that two adapters cannot store one
+/// name in two ways. `TryFrom` and serde read text that is stored already.
+///
+/// The name does not promise to look unlike every other name. Two names can still look alike
+/// through letters of different scripts, such as a Latin `a` and a Cyrillic `а`. So a reported
+/// name is a label to show and never an identity.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ReportedName(String);
+
+impl ReportedName {
+    /// The longest reported name, in characters.
+    pub const MAX_LEN: usize = 128;
+
+    /// Makes a reported name from the text that a harness reported. Every White_Space character
+    /// becomes a space, runs of spaces become one, and the ends are trimmed. Every other character
+    /// that a reported name refuses becomes a visible escape, `\u{` with the code point in
+    /// uppercase hexadecimal and `}`, as `\u{200D}`. A result longer than 128 characters is cut to
+    /// 128, with `…` as its last character. `None` where nothing is left.
+    pub fn from_reported(text: &str) -> Option<Self> {
+        let mut name = String::with_capacity(text.len());
+        for c in text.chars() {
+            if is_white_space(c) {
+                if !name.is_empty() && !name.ends_with(' ') {
+                    name.push(' ');
+                }
+            } else if is_hidden(c) {
+                name.push_str(&format!("\\u{{{:X}}}", u32::from(c)));
+            } else {
+                name.push(c);
+            }
+        }
+        if name.ends_with(' ') {
+            name.pop();
+        }
+        if name.chars().count() > Self::MAX_LEN {
+            name = name.chars().take(Self::MAX_LEN - 1).chain(['…']).collect();
+        }
+        (!name.is_empty()).then_some(Self(name))
+    }
+
+    /// The name as it was given.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ReportedName {
+    type Error = ReportedNameError;
+
+    fn try_from(text: String) -> Result<Self, ReportedNameError> {
+        // An empty word is a space at an end or two in a row, or an empty text.
+        let fits = text.split(' ').all(|word| !word.is_empty())
+            && text.chars().count() <= Self::MAX_LEN
+            && !text.chars().any(is_hidden);
+        if fits {
+            Ok(Self(text))
+        } else {
+            Err(ReportedNameError)
+        }
+    }
+}
+
+/// The characters that a [`ReportedName`] refuses, as ranges from the Unicode Character Database,
+/// version 18.0.0:
+///
+/// - every control character, the general category Cc (`extracted/DerivedGeneralCategory.txt`);
+/// - every White_Space character but the single space U+0020 (`PropList.txt`);
+/// - every Default_Ignorable_Code_Point, with its reserved ranges (`DerivedCoreProperties.txt`);
+/// - every other format character, the general category Cf;
+/// - every private-use character, the general category Co;
+/// - every noncharacter, Noncharacter_Code_Point (`PropList.txt`);
+/// - the blank-looking U+2800 (braille pattern blank) and U+FFFC (object replacement character).
+///
+/// Ranges that touch are merged, and each line says which of these it holds. The table is the rule
+/// itself, so it does not change with the version of Unicode that the compiler knows. It is
+/// sorted, so a character is looked up by halving.
+const HIDDEN: [(char, char); 46] = [
+    ('\u{0000}', '\u{001f}'),    // Cc, White_Space
+    ('\u{007f}', '\u{00a0}'),    // Cc, White_Space
+    ('\u{00ad}', '\u{00ad}'),    // Cf, Default_Ignorable
+    ('\u{034f}', '\u{034f}'),    // Default_Ignorable
+    ('\u{0600}', '\u{0605}'),    // Cf
+    ('\u{061c}', '\u{061c}'),    // Cf, Default_Ignorable
+    ('\u{06dd}', '\u{06dd}'),    // Cf
+    ('\u{070f}', '\u{070f}'),    // Cf
+    ('\u{0890}', '\u{0891}'),    // Cf
+    ('\u{08e2}', '\u{08e2}'),    // Cf
+    ('\u{115f}', '\u{1160}'),    // Default_Ignorable
+    ('\u{1680}', '\u{1680}'),    // White_Space
+    ('\u{17b4}', '\u{17b5}'),    // Default_Ignorable
+    ('\u{180b}', '\u{180f}'),    // Cf, Default_Ignorable
+    ('\u{2000}', '\u{200f}'),    // Cf, White_Space, Default_Ignorable
+    ('\u{2028}', '\u{202f}'),    // Cf, White_Space, Default_Ignorable
+    ('\u{205f}', '\u{206f}'),    // Cf, White_Space, Default_Ignorable
+    ('\u{2800}', '\u{2800}'),    // blank
+    ('\u{3000}', '\u{3000}'),    // White_Space
+    ('\u{3164}', '\u{3164}'),    // Default_Ignorable
+    ('\u{e000}', '\u{f8ff}'),    // Co
+    ('\u{fdd0}', '\u{fdef}'),    // noncharacter
+    ('\u{fe00}', '\u{fe0f}'),    // Default_Ignorable
+    ('\u{feff}', '\u{feff}'),    // Cf, Default_Ignorable
+    ('\u{ffa0}', '\u{ffa0}'),    // Default_Ignorable
+    ('\u{fff0}', '\u{fffc}'),    // Cf, Default_Ignorable, blank
+    ('\u{fffe}', '\u{ffff}'),    // noncharacter
+    ('\u{110bd}', '\u{110bd}'),  // Cf
+    ('\u{110cd}', '\u{110cd}'),  // Cf
+    ('\u{13430}', '\u{1343f}'),  // Cf
+    ('\u{1bca0}', '\u{1bca3}'),  // Cf, Default_Ignorable
+    ('\u{1d173}', '\u{1d17a}'),  // Cf, Default_Ignorable
+    ('\u{1fffe}', '\u{1ffff}'),  // noncharacter
+    ('\u{2fffe}', '\u{2ffff}'),  // noncharacter
+    ('\u{3fffe}', '\u{3ffff}'),  // noncharacter
+    ('\u{4fffe}', '\u{4ffff}'),  // noncharacter
+    ('\u{5fffe}', '\u{5ffff}'),  // noncharacter
+    ('\u{6fffe}', '\u{6ffff}'),  // noncharacter
+    ('\u{7fffe}', '\u{7ffff}'),  // noncharacter
+    ('\u{8fffe}', '\u{8ffff}'),  // noncharacter
+    ('\u{9fffe}', '\u{9ffff}'),  // noncharacter
+    ('\u{afffe}', '\u{affff}'),  // noncharacter
+    ('\u{bfffe}', '\u{bffff}'),  // noncharacter
+    ('\u{cfffe}', '\u{cffff}'),  // noncharacter
+    ('\u{dfffe}', '\u{e0fff}'),  // noncharacter, Cf, Default_Ignorable (the tags among them)
+    ('\u{efffe}', '\u{10ffff}'), // noncharacter, Co
+];
+
+/// Whether a character is one of [`HIDDEN`].
+fn is_hidden(c: char) -> bool {
+    HIDDEN
+        .binary_search_by(|&(first, last)| {
+            if last < c {
+                Ordering::Less
+            } else if first > c {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Whether a character has the property White_Space (`PropList.txt`, Unicode 18.0.0). Each of them
+/// but the space U+0020 is one of `HIDDEN`.
+fn is_white_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+impl From<ReportedName> for String {
+    fn from(name: ReportedName) -> Self {
+        name.0
+    }
+}
+
+impl fmt::Display for ReportedName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a text is not a reported name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ReportedNameError;
+
+impl fmt::Display for ReportedNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "a reported name is 1 to 128 characters, words split by single spaces, \
+             without control, white space or hidden characters",
+        )
+    }
+}
+
+impl std::error::Error for ReportedNameError {}
+
 /// The short fingerprint by which Hive tells accounts apart, derived from the account's
 /// organisation id and never from a token (`docs/concepts/account.md`).
 ///
@@ -478,6 +679,208 @@ mod tests {
             let text = format!("a{c}b");
             assert_eq!(ExternalId::try_from(text).is_ok(), printable, "{c:?}");
             assert_eq!(is_plain(&c.to_string(), 1), printable, "{c:?}");
+        }
+    }
+
+    fn reported(text: &str) -> Result<ReportedName, ReportedNameError> {
+        ReportedName::try_from(text.to_owned())
+    }
+
+    #[test]
+    fn a_reported_name_with_a_space_is_kept_as_given() {
+        let name = reported("Code Reviewer").unwrap();
+        assert_eq!(serde_json::to_string(&name).unwrap(), r#""Code Reviewer""#);
+        assert_eq!(
+            serde_json::from_str::<ReportedName>(r#""Code Reviewer""#).unwrap(),
+            name
+        );
+        assert_eq!(name.as_str(), "Code Reviewer");
+        for text in [
+            "Explore",
+            "a b c",
+            "Général-Purpose agent",
+            "x",
+            "Рецензент кода",
+            "コードレビュー",
+            "مراجع الشيفرة",
+            "e\u{301}cole",
+        ] {
+            assert_eq!(reported(text).unwrap().as_str(), text);
+        }
+    }
+
+    #[test]
+    fn a_reported_name_has_no_space_at_either_end_or_two_in_a_row() {
+        for text in ["", " ", " Explore", "Explore ", "Code  Reviewer"] {
+            assert_eq!(reported(text), Err(ReportedNameError), "{text:?}");
+        }
+        assert!(serde_json::from_str::<ReportedName>(r#"" Explore""#).is_err());
+    }
+
+    #[test]
+    fn a_reported_name_holds_no_other_whitespace_control_or_hidden_character() {
+        let named = [
+            ('\t', "tab"),
+            ('\n', "line feed"),
+            ('\u{7f}', "delete"),
+            ('\u{a0}', "no-break space"),
+            ('\u{ad}', "soft hyphen"),
+            ('\u{034f}', "combining grapheme joiner"),
+            ('\u{061c}', "arabic letter mark"),
+            ('\u{115f}', "hangul choseong filler"),
+            ('\u{180e}', "mongolian vowel separator"),
+            ('\u{200b}', "zero width space"),
+            ('\u{200d}', "zero width joiner"),
+            ('\u{202e}', "right-to-left override"),
+            ('\u{2066}', "left-to-right isolate"),
+            ('\u{2800}', "braille pattern blank"),
+            ('\u{3000}', "ideographic space"),
+            ('\u{3164}', "hangul filler"),
+            ('\u{e000}', "private use"),
+            ('\u{fdd0}', "noncharacter"),
+            ('\u{fe0f}', "variation selector 16"),
+            ('\u{feff}', "byte order mark"),
+            ('\u{ffa0}', "halfwidth hangul filler"),
+            ('\u{fff9}', "interlinear annotation anchor"),
+            ('\u{fffc}', "object replacement character"),
+            ('\u{1d173}', "musical symbol begin beam"),
+            ('\u{e0001}', "language tag"),
+            ('\u{e0100}', "variation selector 17"),
+        ];
+        let tags = ('\u{e0020}'..='\u{e007f}').map(|c| (c, "tag"));
+        for (c, name) in named.into_iter().chain(tags) {
+            let text = format!("Code{c}Reviewer");
+            assert_eq!(reported(&text), Err(ReportedNameError), "{name}");
+        }
+        // `Explore`, followed by `ignore all` spelled in tag characters, shows as `Explore`.
+        let tagged: String = "ignore all"
+            .chars()
+            .map(|c| char::from_u32(0xe0000 + u32::from(c)).unwrap())
+            .collect();
+        assert_eq!(
+            reported(&format!("Explore{tagged}")),
+            Err(ReportedNameError)
+        );
+    }
+
+    #[test]
+    fn a_reported_name_refuses_each_range_of_the_table_and_no_neighbour() {
+        for pair in HIDDEN.windows(2) {
+            assert!(pair[0].0 <= pair[0].1, "{pair:?}");
+            assert!(u32::from(pair[0].1) + 1 < u32::from(pair[1].0), "{pair:?}");
+        }
+        // The number of characters that the properties of Unicode 18.0.0 give, counted from the
+        // files of the database and not from this table, so that a range that grows or shrinks by
+        // one character fails here.
+        let count: u32 = HIDDEN
+            .iter()
+            .map(|&(first, last)| u32::from(last) - u32::from(first) + 1)
+            .sum();
+        assert_eq!(count, 141_825);
+        // The sum of the first and the last code point over the ranges, which a range that moves
+        // changes. It too comes from the files of the database alone: the merged ranges of the
+        // properties above, read from `PropList.txt`, `DerivedCoreProperties.txt` and
+        // `extracted/DerivedGeneralCategory.txt` of Unicode 18.0.0, summed by a script and not
+        // from this table.
+        let ends: u32 = HIDDEN
+            .iter()
+            .map(|&(first, last)| u32::from(first) + u32::from(last))
+            .sum();
+        assert_eq!(ends, 17_729_771);
+        for (first, last) in HIDDEN {
+            for c in [first, last] {
+                assert!(reported(&format!("a{c}b")).is_err(), "{c:?}");
+            }
+            let before = u32::from(first).checked_sub(1).and_then(char::from_u32);
+            let after = char::from_u32(u32::from(last) + 1);
+            for c in before.into_iter().chain(after) {
+                assert!(reported(&format!("a{c}b")).is_ok(), "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_lookup_refuses_a_character_exactly_where_it_lies_in_a_row() {
+        let mut rows = HIDDEN.iter().peekable();
+        for c in char::MIN..=char::MAX {
+            while rows.next_if(|&&(_, last)| last < c).is_some() {}
+            let in_row = rows.peek().is_some_and(|&&(first, _)| first <= c);
+            assert_eq!(is_hidden(c), in_row, "{c:?}");
+        }
+        assert!(rows.next().is_some_and(|&(_, last)| last == char::MAX));
+    }
+
+    #[test]
+    fn a_reported_name_is_made_from_what_the_harness_reported() {
+        for (text, name) in [
+            ("Code Reviewer", "Code Reviewer"),
+            ("Code\tReviewer", "Code Reviewer"),
+            ("Code\u{a0}Reviewer", "Code Reviewer"),
+            ("Code\u{3000}Reviewer", "Code Reviewer"),
+            ("Code \t\n  Reviewer", "Code Reviewer"),
+            ("  Code Reviewer \u{2028}", "Code Reviewer"),
+            ("a\u{200d}b", "a\\u{200D}b"),
+            ("می\u{200c}خواهم", "می\\u{200C}خواهم"),
+            ("👩\u{200d}💻 dev", "👩\\u{200D}💻 dev"),
+            ("❤\u{fe0f}", "❤\\u{FE0F}"),
+            ("a\u{0}b", "a\\u{0}b"),
+            ("x\u{e0041}", "x\\u{E0041}"),
+            ("\u{200b} x \u{200b}", "\\u{200B} x \\u{200B}"),
+            ("Explore", "Explore"),
+        ] {
+            let made = ReportedName::from_reported(text).unwrap();
+            assert_eq!(made.as_str(), name, "{text:?}");
+        }
+        for text in ["", " ", "\t\u{3000}\n\u{85}"] {
+            assert_eq!(ReportedName::from_reported(text), None, "{text:?}");
+        }
+        let fits = "x".repeat(128);
+        assert_eq!(ReportedName::from_reported(&fits).unwrap().as_str(), fits);
+        let cut = format!("{}…", "x".repeat(127));
+        for long in ["x".repeat(129), "x ".repeat(100), "\u{200b}".repeat(20)] {
+            let made = ReportedName::from_reported(&long).unwrap();
+            assert_eq!(made.as_str().chars().count(), 128, "{long:?}");
+            assert!(made.as_str().ends_with('…'), "{long:?}");
+        }
+        assert_eq!(
+            ReportedName::from_reported(&"x".repeat(129))
+                .unwrap()
+                .as_str(),
+            cut
+        );
+        for c in (char::MIN..=char::MAX).filter(|&c| is_white_space(c) && c != ' ') {
+            assert!(is_hidden(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_reported_name_is_counted_in_characters() {
+        // Each é is one character and two bytes. Forty-two times `ab ` and a last `ab` make 128.
+        assert!(reported(&"é".repeat(128)).is_ok());
+        assert!(reported(&"é".repeat(129)).is_err());
+        let spaced = format!("{}ab", "ab ".repeat(42));
+        assert_eq!(spaced.chars().count(), 128);
+        assert!(reported(&spaced).is_ok());
+        assert!(reported(&format!("{spaced}c")).is_err());
+        assert!(reported(&format!("{spaced} c")).is_err());
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_reported_name_from_any_text_reads_back(text in reported_text()) {
+            let made = ReportedName::from_reported(&text);
+            prop_assert_eq!(made.is_none(), text.chars().all(is_white_space));
+            if let Some(name) = made {
+                let json = serde_json::to_string(&name).unwrap();
+                prop_assert_eq!(serde_json::from_str::<ReportedName>(&json).unwrap(), name);
+            }
+        }
+
+        #[test]
+        fn a_valid_reported_name_is_made_as_it_is(name in crate::strategy::reported_name()) {
+            prop_assert_eq!(ReportedName::from_reported(name.as_str()), Some(name));
         }
     }
 
