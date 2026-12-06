@@ -157,6 +157,13 @@ define_name! {
     RuleName
 }
 
+define_name! {
+    /// The name the person gave a thing in a landscape file: a landscape, a node, a VPN or a
+    /// tunnel, such as `app-vm` or `corp`. It is never a host name or an address, which stay in
+    /// the file (`docs/concepts/node-and-landscape.md`).
+    LandscapeName
+}
+
 /// Why a text is not a name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NameError;

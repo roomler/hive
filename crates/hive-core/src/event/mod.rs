@@ -54,7 +54,9 @@ mod kind;
 pub mod permission;
 pub mod placement;
 mod read;
+pub mod route;
 pub mod run;
+pub mod schedule;
 pub mod session;
 pub mod tool;
 pub mod turn;
@@ -212,6 +214,12 @@ kinds! {
     PermissionModeSet(permission::ModeSet),
     /// `placement.decided`
     PlacementDecided(placement::Decided),
+    /// `schedule.fired`
+    ScheduleFired(schedule::Fired),
+    /// `workflow.step_started`
+    WorkflowStepStarted(schedule::StepStarted),
+    /// `route.checked`
+    RouteChecked(route::Checked),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -573,6 +581,8 @@ pub enum EventError {
     /// A launch of a session with some but not all of a cause, a carry and the session it
     /// continues, or that continues itself.
     Launch,
+    /// A list that must name at least one thing and names none, such as the parts of a route.
+    NoParts,
 }
 
 impl fmt::Display for EventError {
@@ -602,6 +612,7 @@ impl fmt::Display for EventError {
             Self::Launch => f.write_str(
                 "a later generation names its cause, its carry and the session it continues, all three, and continues another session",
             ),
+            Self::NoParts => f.write_str("the list names at least one thing"),
         }
     }
 }

@@ -48,11 +48,11 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 | task | created, updated, item checked | status, evidence |
 | account | limit observed, profile changed | used share, reset time |
 | placement | decided | the chosen placement and its reason, and whether it was reported (shadow), shown (advise) or applied (enforce). What the router decided may differ from what the session runs with |
-| schedule, loop, workflow | fired, iteration, step started, step finished | inputs and outputs |
+| schedule, loop, workflow | fired, iteration, step started, step finished | when a firing was due and what came of it: started, queued, skipped, deferred, held or missed; the step, its kind, which visit of it, and the place of its item at each level of `foreach`. The inputs are the plan's and the outputs are bodies |
 | artifact | produced | what and where |
 | analysis | finding recorded, proposal made, proposal decided | evidence, the diff, who decided |
 | template | ran | which template and version, at which point, the rung that answered, duration, cost |
-| route | checked | from, to, what each part of the route answered, the verdict |
+| route | checked | from, the landscape and the node it reaches, what each part of the route answered, the verdict |
 | secret | used, caught, exposed | handle or the name of the pattern, the door, what was done, by whom. Never the value |
 
 ## From many sources to one log
