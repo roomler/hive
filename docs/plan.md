@@ -743,9 +743,16 @@ plan/
 | check the map against the plan and the tree, and every line of the manifests of the crates | `node plan/owners.mjs lint` |
 | see whether a block may start | `node plan/ready.mjs B08`, or `just ready B08` |
 | see the tickets as text, without touching the tracker | `node plan/tickets.mjs --dry <folder>` |
+| see which tickets the tracker shows otherwise than the plan has them | `node plan/tickets.mjs --check` |
 | create or update labels, milestones, tickets and their relations | `node plan/tickets.mjs --all` |
 
 A block is changed in its source file, never in its ticket. The tracker shows the plan. It does not hold it.
+
+The tickets are brought up to date from the main branch, after a change to the plan is merged. The script asks the tracker what each ticket shows and how the tickets are related. It writes only the tickets that differ and makes only the relations that are missing, so it keeps no record of its last run. `plan/tickets.json` says which block is which ticket and changes when a ticket is created, at no other time. A run that creates no ticket leaves the repository as it is, and no commit follows it.
+
+A relation between two blocks that the plan no longer has is taken away. A block that somebody has marked as blocked by another ticket, a contract change for one, keeps that mark.
+
+A box of a checklist is ticked on the ticket, and the tick belongs to the tracker. A ticket with ticked boxes still shows the plan. When a ticket is written again, a box stays ticked where the plan has kept its line word for word, and a line that the plan has changed starts empty. Labels that the plan does not set, and whether a ticket is open or closed, are left as they are.
 
 The tracker is GitHub, where a ticket is an issue.
 

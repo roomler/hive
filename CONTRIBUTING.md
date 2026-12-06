@@ -179,7 +179,7 @@ B01 holds the map, so the ownership check holds a change that names B01 against 
 | a block, or a planning constant | `node plan/render.mjs`, which writes the generated tables of the docs again |
 | the ownership map, or the manifest of a crate | `node plan/owners.mjs lint`, which checks the map against the plan and the tree, and every line of the manifests of the crates |
 
-The tickets are written to the tracker by `node plan/tickets.mjs`. The person runs it.
+The tickets are written to the tracker by `node plan/tickets.mjs`, from the main branch, after a change to the plan is merged. The person runs it. The script asks the tracker what is there and writes what differs. It leaves the repository as it is, unless it creates a ticket. `node plan/tickets.mjs --check` says what differs and changes nothing.
 
 The docs are written in plain declarative prose. They use the words of the [glossary](GLOSSARY.md), each with its one meaning: a ticket and not an issue, a node and not a host. The scripts of the plan refuse a long dash in a block.
 
