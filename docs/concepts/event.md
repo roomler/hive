@@ -53,7 +53,7 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 | analysis | finding recorded, proposal made, proposal decided | evidence, the diff, who decided |
 | template | ran | which template and version, at which point, the rung that answered, duration, cost |
 | route | checked | from, the landscape and the node it reaches, what each part of the route answered, the verdict |
-| secret | used, caught, exposed | handle or the name of the pattern, the door, what was done, by whom. Never the value |
+| secret | used, denied, caught, exposed | the handle and how it was delivered, or why the vault refused it: outside its scope for the project, the role or the node, or unknown; the handle or the name of the pattern, the door and what was done there: replaced, masked, held or refused; by whom. Never the value |
 
 ## From many sources to one log
 
