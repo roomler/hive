@@ -41,8 +41,10 @@ publish = false
 # Hive's own crates are not listed. A crate names another by its path: `hive-core = { path = "../hive-core" }`.
 [workspace.dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sha2 = { version = "0.11.3", default-features = false }
 uuid = { version = "1.29.3", features = ["serde"] }
 
 # Lints that hold for every crate. `just ci` runs clippy with every warning as an error.
