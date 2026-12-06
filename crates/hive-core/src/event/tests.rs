@@ -1,6 +1,6 @@
 //! The tests of the envelope, and the helpers that the tests of every family use.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
@@ -9,7 +9,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::*;
-use crate::strategy::{any_event_fields, config, data, event_of};
+use crate::strategy::{
+    Generator, any_event_fields, config, data, event_of, examples, generators, runner_of,
+};
 
 pub const RUN: &str = "019af463-8f9b-7001-8203-040506070809";
 pub const AGENT: &str = "019af463-8f9b-7002-8203-040506070809";
@@ -395,6 +397,800 @@ fn an_older_version_is_brought_up_by_its_upcast() {
         EventError::LaterVersion
     );
     assert!(read_kind::<ProbeV1>(v1, &raw(r#"{"size":7,"size":8}"#)).is_err());
+}
+
+/// The examples name every kind once, in the order of the list of kinds, so that a kind added
+/// without a generator fails here. Each is read back from its text as it was, twice the same.
+#[test]
+fn every_kind_has_one_example_that_is_written_back_as_it_was_read() {
+    let examples = examples();
+    let names: Vec<&str> = examples.iter().map(|event| event.data.name()).collect();
+    assert_eq!(names, Data::KINDS);
+    for event in &examples {
+        let text = serde_json::to_string(event).unwrap();
+        assert_eq!(round_trip(&text), *event);
+    }
+    assert_eq!(examples, crate::strategy::examples());
+}
+
+/// A row of the table of kinds.
+type Row = (&'static str, Depth, Depth, Who, Keying, &'static [By]);
+
+/// Every kind in one table, in the order of the list of kinds: the least and the most depth at
+/// which it sits, whether its envelope names who caused it, how the id of its event is given, and
+/// the kinds of actor it admits. Each is part of the stored form, so a change to one shows here as
+/// a changed row.
+const TABLE: &[Row] = &[
+    (
+        "run.started",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::OtherAgent, By::Schedule, By::Rule],
+    ),
+    (
+        "run.ended",
+        Depth::Run,
+        Depth::Run,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "agent.started",
+        Depth::Agent,
+        Depth::Agent,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "agent.finished",
+        Depth::Agent,
+        Depth::Agent,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.started",
+        Depth::Session,
+        Depth::Session,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "session.launched",
+        Depth::Session,
+        Depth::Session,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.reported",
+        Depth::Session,
+        Depth::Session,
+        Who::Absent,
+        Keying::Report,
+        &[By::Nobody],
+    ),
+    (
+        "session.ended",
+        Depth::Session,
+        Depth::Session,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.compacted",
+        Depth::Session,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.resumed",
+        Depth::Session,
+        Depth::Session,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "turn.started",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "turn.ended",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "turn.reported",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Needed,
+        Keying::Report,
+        &[By::Person, By::OtherAgent],
+    ),
+    (
+        "tool.called",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "tool.finished",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "tool.reported",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Report,
+        &[By::Nobody],
+    ),
+    (
+        "permission.requested",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "permission.decided",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "permission.reported",
+        Depth::Turn,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Report,
+        &[By::Nobody],
+    ),
+    (
+        "permission.mode_set",
+        Depth::Session,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "placement.decided",
+        Depth::Session,
+        Depth::Session,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "schedule.fired",
+        Depth::Installation,
+        Depth::Agent,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Schedule],
+    ),
+    (
+        "workflow.step_started",
+        Depth::Run,
+        Depth::Run,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "route.checked",
+        Depth::Installation,
+        Depth::Run,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "model_request.completed",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "model_request.failed",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "model_request.retried",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "model_request.refused",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "model_request.fell_back",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Occurrence,
+        &[By::Nobody],
+    ),
+    (
+        "model_request.reported",
+        Depth::Session,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Report,
+        &[By::Nobody],
+    ),
+    (
+        "account.limit_observed",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "account.profile_changed",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person],
+    ),
+    (
+        "secret.used",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person, By::Schedule, By::Rule],
+    ),
+    (
+        "secret.denied",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person, By::Schedule, By::Rule],
+    ),
+    (
+        "secret.caught",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "secret.exposed",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "needs_you.raised",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "needs_you.answered",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "needs_you.expired",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "task.created",
+        Depth::Run,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "task.updated",
+        Depth::Run,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "task.item_checked",
+        Depth::Run,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person, By::OwnAgent, By::OtherAgent],
+    ),
+    (
+        "task.check_failed",
+        Depth::Run,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "plan.matched",
+        Depth::Run,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "plan.checked",
+        Depth::Run,
+        Depth::Run,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "plan.question_asked",
+        Depth::Run,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "plan.question_answered",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "plan.approved",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "plan.rejected",
+        Depth::Run,
+        Depth::Run,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::Rule],
+    ),
+    (
+        "analysis.finding_recorded",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Rule],
+    ),
+    (
+        "analysis.proposal_made",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Rule],
+    ),
+    (
+        "analysis.proposal_decided",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person],
+    ),
+    (
+        "loop.iteration",
+        Depth::Run,
+        Depth::Agent,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Rule],
+    ),
+    (
+        "workflow.step_finished",
+        Depth::Run,
+        Depth::Run,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person, By::Rule],
+    ),
+    (
+        "template.ran",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "agent.message_sent",
+        Depth::Agent,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "artifact.produced",
+        Depth::Run,
+        Depth::Turn,
+        Who::Either,
+        Keying::Unkeyed,
+        &[By::Nobody, By::Person, By::Schedule, By::Rule],
+    ),
+];
+
+/// Who caused an event, by the kinds of actor that the table of kinds names.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum By {
+    /// No actor.
+    Nobody,
+    /// A person.
+    Person,
+    /// The envelope's own agent.
+    OwnAgent,
+    /// An agent other than the envelope's, such as the parent that started an agent.
+    OtherAgent,
+    /// A schedule.
+    Schedule,
+    /// A rule.
+    Rule,
+}
+
+/// Every kind of actor of the table.
+const EVERY_BY: [By; 6] = [
+    By::Nobody,
+    By::Person,
+    By::OwnAgent,
+    By::OtherAgent,
+    By::Schedule,
+    By::Rule,
+];
+
+/// The actor of this kind for this event, or `None` where the event cannot have it, as its own
+/// agent where its envelope names none.
+fn actor_by(by: By, event: &EventFields) -> Option<Option<Actor>> {
+    let named = |text: &str| Some(Some(serde_json::from_str::<Actor>(text).unwrap()));
+    match by {
+        By::Nobody => Some(None),
+        By::Person => named(PERSON),
+        By::Schedule => named(r#"{"kind":"schedule","schedule":"nightly-import"}"#),
+        By::Rule => named(r#"{"kind":"rule","rule":"until-green"}"#),
+        By::OwnAgent => event.agent.map(|agent| Some(Actor::Agent { agent })),
+        By::OtherAgent => {
+            let parent = match &event.data {
+                Data::AgentStarted(started) => started.parent,
+                _ => None,
+            };
+            let agent = parent.unwrap_or_else(|| OTHER.parse().unwrap());
+            (event.agent != Some(agent)).then_some(Some(Actor::Agent { agent }))
+        }
+    }
+}
+
+/// 64 events of a kind's generator that keep every rule, drawn by a runner seeded by its name.
+fn draws(generator: &Generator) -> Vec<EventFields> {
+    let mut runner = runner_of(generator.name);
+    let events = event_of(generator.data.clone());
+    (0..64)
+        .map(|_| {
+            events
+                .new_tree(&mut runner)
+                .expect("a draw of the generator")
+                .current()
+                .into_fields()
+        })
+        .collect()
+}
+
+/// The kinds of actor that a kind admits, as its draws show: each draw is made again with each
+/// kind of actor in its place.
+fn admitted(draws: &[EventFields]) -> BTreeSet<By> {
+    let mut admitted = BTreeSet::new();
+    for fields in draws {
+        for by in EVERY_BY {
+            if let Some(actor) = actor_by(by, fields)
+                && Event::new(EventFields {
+                    actor,
+                    ..fields.clone()
+                })
+                .is_ok()
+            {
+                admitted.insert(by);
+            }
+        }
+    }
+    admitted
+}
+
+/// Every kind declares what its row of the table says, its draws agree with how its id is given,
+/// and the data of each refuses a field it does not know: the envelope keeps an unknown field of
+/// its own, and the data of a kind never.
+#[test]
+fn every_kind_declares_what_the_table_says_and_refuses_an_unknown_field() {
+    let names: Vec<&str> = TABLE.iter().map(|row| row.0).collect();
+    assert_eq!(names, Data::KINDS);
+    let mut generators: BTreeMap<&str, Generator> = generators()
+        .into_iter()
+        .map(|generator| (generator.name, generator))
+        .collect();
+    for (example, &(name, least, most, who, keying, by)) in examples().iter().zip(TABLE) {
+        assert_eq!(example.data.name(), name);
+        assert_eq!(example.data.depth(), (least, most), "{name}");
+        assert_eq!(example.data.who(), who, "{name}");
+        assert_eq!(example.data.keying(), keying, "{name}");
+        let generator = generators.remove(name).expect("one generator of the kind");
+        let draws = draws(&generator);
+        let keys = draws.iter().filter(|d| d.data.key().is_some()).count();
+        let abouts = draws.iter().filter(|d| d.data.about().is_some()).count();
+        let (keys_fit, abouts_fit) = match keying {
+            Keying::Unkeyed => (keys == 0, abouts == 0),
+            Keying::Occurrence => (keys > 0, abouts == 0),
+            Keying::Report => (keys == 0, abouts == draws.len()),
+        };
+        assert!(
+            keys_fit && abouts_fit,
+            "{name}: {keys} keys, {abouts} abouts"
+        );
+        assert_eq!(admitted(&draws), by.iter().copied().collect(), "{name}");
+        let mut text = serde_json::to_value(example).unwrap();
+        text["data"]
+            .as_object_mut()
+            .expect("the data of a kind is an object")
+            .insert("unknown".to_owned(), Value::from(1));
+        let read_back = read(&text.to_string());
+        assert!(
+            matches!(read_back, Err(EventError::Data { kind, .. }) if kind == name),
+            "{name}"
+        );
+    }
+    assert!(
+        generators.is_empty(),
+        "a generator of a kind outside the list"
+    );
+}
+
+/// The fields of every kind keyed by its occurrence, which every source that can form the key
+/// writes alike. A field added to one of these kinds shows here, and must be a fact that every
+/// such source reports alike; a fact that only some sources know goes to the family's report.
+const KEYED_FIELDS: &[(&str, &[&str])] = &[
+    ("session.started", &["harness", "workspace", "harness_id"]),
+    ("turn.started", &["harness_id"]),
+    ("tool.called", &["harness_id", "tool", "class"]),
+    ("tool.finished", &["harness_id", "tool", "outcome"]),
+    ("permission.requested", &["harness_id", "tool", "class"]),
+    ("permission.decided", &["harness_id", "verdict"]),
+    (
+        "model_request.completed",
+        &["harness_id", "model", "tokens", "billing"],
+    ),
+    ("model_request.failed", &["harness_id", "error"]),
+    ("model_request.retried", &["harness_id", "attempt"]),
+    ("model_request.refused", &["harness_id"]),
+    ("model_request.fell_back", &["harness_id", "from", "to"]),
+];
+
+#[test]
+fn a_kind_keyed_by_its_occurrence_carries_the_fields_of_the_walk() {
+    let examples = examples();
+    let keyed: Vec<&Event> = examples
+        .iter()
+        .filter(|event| event.data.keying() == Keying::Occurrence)
+        .collect();
+    let names: Vec<&str> = keyed.iter().map(|event| event.data.name()).collect();
+    let listed: Vec<&str> = KEYED_FIELDS.iter().map(|row| row.0).collect();
+    assert_eq!(names, listed);
+    for (event, &(name, fields)) in keyed.iter().zip(KEYED_FIELDS) {
+        let data = serde_json::to_value(&event.data).unwrap();
+        let written: Vec<&str> = data
+            .as_object()
+            .expect("the data of a kind is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected = fields.to_vec();
+        expected.sort_unstable();
+        let mut written = written;
+        written.sort_unstable();
+        assert_eq!(written, expected, "{name}");
+    }
+}
+
+/// The paths of every object in a value of JSON, the value itself first where it is one.
+fn objects_of(value: &Value, path: &mut Vec<Step>, objects: &mut Vec<Vec<Step>>) {
+    match value {
+        Value::Array(items) => {
+            for (at, item) in items.iter().enumerate() {
+                path.push(Step::Place(at));
+                objects_of(item, path, objects);
+                path.pop();
+            }
+        }
+        Value::Object(fields) => {
+            objects.push(path.clone());
+            for (name, field) in fields {
+                path.push(Step::Field(name.clone()));
+                objects_of(field, path, objects);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every object in the data of every kind refuses a field it does not know, below the top as well
+/// as at it: 16 draws of each kind, each object of each draw given an unknown field in turn.
+#[test]
+fn every_object_of_the_data_refuses_an_unknown_field() {
+    for generator in generators() {
+        let mut runner = runner_of(generator.name);
+        for _ in 0..16 {
+            let data = generator
+                .data
+                .new_tree(&mut runner)
+                .expect("a draw of the generator")
+                .current();
+            let value = serde_json::to_value(&data).unwrap();
+            let mut objects = Vec::new();
+            objects_of(&value, &mut Vec::new(), &mut objects);
+            for path in objects {
+                let mut more = value.clone();
+                place(&mut more, &path)
+                    .as_object_mut()
+                    .expect("an object")
+                    .insert("unknown".to_owned(), Value::from(1));
+                let read = Data::read(data.name(), data.version(), &raw(&more.to_string()));
+                assert!(read.is_err(), "{} {path:?}", data.name());
+            }
+        }
+    }
 }
 
 proptest! {

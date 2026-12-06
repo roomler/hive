@@ -13,7 +13,10 @@ checked! {
     /// policies and its knowledge.
     ///
     /// A project has at most one parent and is not its own parent. Projects form a tree under the
-    /// installation. Serialised as its fields,
+    /// installation. A project is read from the file the person keeps, `.hive/project.toml` or its
+    /// copy under `~/.hive/projects/`, as every definition is (`docs/concepts/storage.md`,
+    /// `docs/concepts/project.md`, Sketch). No event makes, renames or moves one, so it is no
+    /// projection of the event log, and the log names it only by its id. Serialised as its fields,
     /// `{"id":"<id>","name":"shop-backend","parent":"<id>","sealed":false}`, with `"parent":null`
     /// for a project at the top of the tree.
     Project(ProjectFields) = "ProjectFields"
