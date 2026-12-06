@@ -99,10 +99,11 @@ workflows:
     zizmor --offline .github/workflows
 
 # `just cover` runs all, `just cover 1 2 -p hive-core` the first of two shards of one crate. The
-# report is target/lcov.info.
+# report is target/lcov.info. The script runs the tests and then writes the report, and it writes an
+# empty one where the chosen crates hold no code to measure.
 [doc("The tests under nextest, with line coverage, as CI runs them. Needs cargo-nextest and cargo-llvm-cov.")]
 cover shard="1" of="1" *packages="--workspace":
-    cargo llvm-cov nextest --locked --no-tests=pass --partition slice:{{ shard }}/{{ of }} --lcov --output-path target/lcov.info {{ packages }}
+    node tools/ci/cover.mjs {{ shard }} {{ of }} {{ packages }}
 
 # The examples in the documentation of the crates, which nextest does not run.
 doctest *packages="--workspace":

@@ -11,6 +11,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf } from "./scope.mjs";
 import { affected, flagsOf, docFlagsOf } from "./crates.mjs";
+import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
 import { namesOf, ticketFits, runOf } from "./gate.mjs";
 import { CHECK, WORKFLOW, sort, verdict } from "./genuine.mjs";
@@ -159,9 +160,51 @@ test("the whole workspace is meant where every crate is touched, and where a cra
   assert.equal(bad.status, 2);
 });
 
+// ---- the tests under coverage
+
+test("the tests and the report are two commands of cargo, each for the chosen crates", () => {
+  assert.deepEqual(commands("2", "2", ["-p", "hive-core", "-p", "hive-store"]), {
+    tests: ["llvm-cov", "nextest", "--locked", "--no-tests=pass", "--partition", "slice:2/2", "--no-report", "-p", "hive-core", "-p", "hive-store"],
+    report: ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info", "-p", "hive-core", "-p", "hive-store"],
+  });
+  assert.deepEqual(commands("1", "1", ["--workspace"]).tests.slice(-2), ["--no-report", "--workspace"]);
+  assert.deepEqual(commands("1", "1", ["--workspace"]).report, ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info"]);
+  // A wrong call is refused before cargo is started.
+  for (const argv of [[], ["0", "2", "--workspace"], ["3", "2", "--workspace"], ["1", "2"], ["1", "2", "--workspace", "--no-fail-fast"], ["1", "2", "-p"], ["1", "2", "-p", "a b"]]) {
+    const called = spawnSync(process.execPath, [path.join(here, "cover.mjs"), ...argv], { encoding: "utf8" });
+    assert.equal(called.status, 2, argv.join(" "));
+    assert.match(called.stderr, /^Usage: /);
+  }
+});
+
+test("a failing test fails the run, and a report with nothing to measure does not", () => {
+  // What llvm-cov wrote on the runners where no chosen crate held a function for that system.
+  const NOTHING = "error: failed to generate report: process didn't exit successfully\n--- stderr\nerror: failed to load coverage: 'seeded-549a, hive_core-9fb9': no coverage data found\nerror: could not load coverage information\n";
+  assert.equal(nothingToMeasure(NOTHING), true);
+  assert.equal(nothingToMeasure("error: failed to load coverage: malformed instrumentation profile data\n"), false);
+  assert.equal(nothingToMeasure(""), false);
+  // `steps` are the answers of cargo, in the order it is started.
+  const cargo = (...steps) => {
+    const asked = [];
+    return { asked, run: (argv, quiet) => (asked.push(`${argv[1]}${quiet ? " quiet" : ""}`), steps.shift()) };
+  };
+  const failed = cargo({ status: 100 });
+  assert.deepEqual(cover("1", "2", ["--workspace"], failed.run), { code: 100 });
+  assert.deepEqual(failed.asked, ["nextest"], "the report is not written for tests that failed");
+  const passed = cargo({ status: 0 }, { status: 0, stderr: "" });
+  assert.deepEqual(cover("1", "2", ["--workspace"], passed.run), { code: 0 });
+  assert.deepEqual(passed.asked, ["nextest", "report quiet"]);
+  assert.deepEqual(cover("1", "2", ["-p", "hive-core"], cargo({ status: 0 }, { status: 1, stderr: NOTHING }).run), { code: 0, empty: true });
+  const broken = "error: failed to load coverage: malformed instrumentation profile data\n";
+  assert.deepEqual(cover("1", "2", ["-p", "hive-core"], cargo({ status: 0 }, { status: 1, stderr: broken }).run), { code: 1, stderr: broken });
+  // A step that a signal ended has no code, and that is a failure too.
+  assert.deepEqual(cover("1", "2", ["--workspace"], cargo({ status: null }).run), { code: 1 });
+  assert.equal(cover("1", "2", ["--workspace"], cargo({ status: 0 }, { status: null, stderr: "" }).run).code, 1);
+});
+
 // ---- coverage
 
-const LINUX = ["TN:", "SF:/home/runner/work/hive/hive/crates/hive-core/src/id/mod.rs", "FN:1,new", "FN:5,parse", "FNDA:3,new", "FNDA:0,parse", "DA:1,3", "DA:2,3", "DA:5,0", "DA:6,0", "LF:4", "LH:2", "end_of_record", "SF:/home/runner/work/hive/hive/crates/hive-core/tests/ids.rs", "DA:1,1", "end_of_record", "SF:/home/runner/.cargo/registry/src/index/serde/src/lib.rs", "DA:1,9", "end_of_record", ""].join("\n");
+const LINUX =["TN:", "SF:/home/runner/work/hive/hive/crates/hive-core/src/id/mod.rs", "FN:1,new", "FN:5,parse", "FNDA:3,new", "FNDA:0,parse", "DA:1,3", "DA:2,3", "DA:5,0", "DA:6,0", "LF:4", "LH:2", "end_of_record", "SF:/home/runner/work/hive/hive/crates/hive-core/tests/ids.rs", "DA:1,1", "end_of_record", "SF:/home/runner/.cargo/registry/src/index/serde/src/lib.rs", "DA:1,9", "end_of_record", ""].join("\n");
 const WINDOWS = ["SF:D:\\a\\hive\\hive\\crates\\hive-core\\src\\id\\mod.rs", "FN:5,parse", "FNDA:2,parse", "DA:1,0", "DA:5,2", "DA:9,1", "end_of_record", "SF:D:\\a\\hive\\hive\\crates\\hive-node\\src\\service.rs", "DA:1,0", "DA:2,0", "end_of_record", ""].join("\r\n");
 
 test("the reports of the systems are merged line by line, with their paths from the root of the checkout", () => {
