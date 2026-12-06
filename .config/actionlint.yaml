@@ -1,0 +1,4 @@
+# actionlint, which reads the workflows for mistakes: https://github.com/rhysd/actionlint
+# `just workflows` runs it. A label of a hosted runner that this version does not know yet is named here.
+self-hosted-runner:
+  labels: []

@@ -1,0 +1,16 @@
+# The floor of line coverage per crate, in per cent of the lines of the crate's own src/ folder.
+#
+# CI measures coverage on each system, merges the reports, and holds every crate whose tests ran
+# against its floor: `node tools/ci/coverage.mjs`. A line counts as covered where any system ran it.
+# A crate with no line to measure, as a skeleton has none, is under no floor.
+#
+# Every crate is held to the default. A crate with a floor of its own has a line under [floor],
+# with the reason beside it. This file belongs to block B02, so a crate does not set its own floor:
+# another floor for a crate is asked for with a contract-change ticket.
+#
+# Line coverage says little about a control plane. Whether every thing that the design names is
+# exercised is the question of the coverage ledger: docs/testing.md.
+
+default = 80
+
+[floor]

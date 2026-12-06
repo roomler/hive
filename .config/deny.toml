@@ -1,0 +1,51 @@
+# cargo-deny, which judges the crates from outside the workspace: https://embarkstudios.github.io/cargo-deny/
+# `just deny` holds a change against the licences, the bans and the sources. `just advisories` reads
+# the advisories, which CI does when a change touches the dependencies, and every night.
+
+[graph]
+# The systems that Hive is built for. A crate that only another system pulls in is not judged.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+version = 2
+# A version that its author took back is refused like a known flaw.
+yanked = "deny"
+
+[licenses]
+version = 2
+# The licences under which a crate may be built into Hive, which is given on under MIT. A crate
+# under any other licence is asked for with a contract-change ticket, as its line in the workspace
+# manifest is.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.93
+# The list says what may come in. That no crate bears one of these licences yet is no finding.
+unused-allowed-license = "allow"
+
+[bans]
+# Two versions of one crate are reported and not refused: a crate from outside decides that.
+multiple-versions = "warn"
+# A dependency names its version. One crate of Hive names another by its path, without a version.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io, and from nowhere else.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

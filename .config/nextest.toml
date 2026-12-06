@@ -1,0 +1,20 @@
+# nextest, which runs the tests of the Cargo workspace: https://nexte.st
+# `cargo nextest run` reads this file. CI runs with the profile `ci`, which it names in NEXTEST_PROFILE.
+
+[profile.default]
+# A test is reported as slow after a minute and stopped after three. A test that waits for
+# something waits on the test clock, and not on this one.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+# Every test runs to its end, so that one failure does not hide the next.
+fail-fast = false
+# A test that fails is run twice more. One that passes then is marked flaky in the report.
+retries = 2
+# What a failing test wrote is shown at once, and again at the end of the run.
+failure-output = "immediate-final"
+
+[profile.ci.junit]
+# The report that the lanes of the night read: target/nextest/ci/junit.xml, or under
+# target/llvm-cov-target/ where coverage is measured.
+path = "junit.xml"

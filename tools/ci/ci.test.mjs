@@ -1,0 +1,396 @@
+// Tests of the scripts that CI runs. Run: node --test tools/ci/*.test.mjs
+// No network and no model. Some tests build throwaway git repositories in the system's temporary
+// folder, and one answers the questions of the gate from a server on this machine.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { scopeOf, decide, outputOf } from "./scope.mjs";
+import { affected, flagsOf, docFlagsOf } from "./crates.mjs";
+import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
+import { namesOf, ticketFits, runOf } from "./gate.mjs";
+import { CHECK, WORKFLOW, sort, verdict } from "./genuine.mjs";
+import { REQUIRED, wanted, holds } from "./settings.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const root = path.resolve(here, "..", "..");
+const scratch = (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hive-ci-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+};
+const gitIn = (dir) => (...argv) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=", ...argv], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const write = (dir, name, text) => {
+  fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+  fs.writeFileSync(path.join(dir, name), text);
+};
+
+// ---- scope
+
+test("a change to a crate needs that crate, and a change to its manifest has the advisories read", () => {
+  assert.deepEqual(scopeOf(["crates/hive-core/src/id/mod.rs", "crates/hive-store/tests/log.rs", "crates/hive-core/src/lib.rs"]), { rust: ["hive-core", "hive-store"], ui: false, deps: false });
+  assert.deepEqual(scopeOf(["crates/hive-core/Cargo.toml"]), { rust: ["hive-core"], ui: false, deps: true });
+  // A page inside a crate may be the text of its documentation, so it counts as the crate.
+  assert.deepEqual(scopeOf(["crates/hive-core/README.md"]).rust, ["hive-core"]);
+});
+
+test("a light change needs no heavy check, and the web UI is built for its own paths", () => {
+  const light = ["docs/plan.md", "docs/concepts/event.md", "README.md", "CONTRIBUTING.md", "plan/owners.toml", "plan/blocks/0-foundations.mjs", "tools/docs-check/check.mjs", ".github/ISSUE_TEMPLATE/contract-change.yml", ".github/pull_request_template.md", "LICENSE", ".gitignore"];
+  for (const path of light) assert.deepEqual(scopeOf([path]), { rust: [], ui: false, deps: false }, path);
+  assert.deepEqual(outputOf(scopeOf(light)), { rust: "none", ui: "false", deps: "false", heavy: "false" });
+  assert.deepEqual(outputOf(scopeOf(["ui/src/App.vue", "docs/plan.md"])), { rust: "none", ui: "true", deps: "false", heavy: "true" });
+});
+
+test("what the checks themselves are made of needs everything, and so does a path that no line names", () => {
+  for (const path of ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "justfile", "coverage.toml", ".config/nextest.toml", ".config/deny.toml", ".github/workflows/ci.yml", "tools/ci/scope.mjs", ".gitattributes", "crates/notes.txt", "a/new/kind.of.file"]) {
+    const s = scopeOf([path, "docs/plan.md"]);
+    assert.equal(s.rust, "all", path);
+    assert.equal(s.ui, true, path);
+  }
+  for (const path of ["Cargo.toml", "Cargo.lock", ".config/deny.toml"]) assert.equal(scopeOf([path]).deps, true, path);
+  assert.equal(scopeOf(["justfile"]).deps, false);
+  assert.deepEqual(outputOf(scopeOf(["crates/hive-core/src/lib.rs", "justfile"])), { rust: "all", ui: "true", deps: "false", heavy: "true" });
+});
+
+test("a pull request is checked by its paths, the merge queue in full, and anything else in full as well", () => {
+  const crate = ["crates/hive-core/src/lib.rs"];
+  assert.deepEqual(outputOf(decide("pull_request", crate)), { rust: "hive-core", ui: "false", deps: "false", heavy: "true" });
+  assert.deepEqual(outputOf(decide("merge_group", crate)), { rust: "all", ui: "true", deps: "false", heavy: "true" });
+  assert.deepEqual(outputOf(decide("merge_group", ["crates/hive-core/Cargo.toml"])).deps, "true");
+  for (const event of ["pull_request", "merge_group"]) {
+    assert.deepEqual(outputOf(decide(event, ["docs/plan.md"])), { rust: "none", ui: "false", deps: "false", heavy: "false" }, event);
+    assert.deepEqual(outputOf(decide(event, null)), { rust: "all", ui: "true", deps: "true", heavy: "true" }, `${event}, with a change that could not be read`);
+  }
+  for (const event of ["push", "schedule", "workflow_dispatch", ""]) assert.equal(outputOf(decide(event, ["docs/plan.md"])).rust, "all", event);
+});
+
+test("the scope is read from the merge that git holds, and everything is checked where that is not the merge of the event", (t) => {
+  const dir = scratch(t);
+  const git = gitIn(dir);
+  git("init", "--quiet", "--initial-branch=main");
+  write(dir, "crates/hive-core/src/lib.rs", "// one\n");
+  write(dir, "docs/plan.md", "# The plan\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "base");
+  git("checkout", "--quiet", "-b", "change");
+  write(dir, "crates/hive-core/src/lib.rs", "// two\n");
+  write(dir, "docs/plan.md", "# The plan, changed\n");
+  git("commit", "--quiet", "-am", "change");
+  const head = git("rev-parse", "HEAD");
+  git("checkout", "--quiet", "main");
+  write(dir, "docs/other.md", "# Another page\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "the branch moved on");
+  const base = git("rev-parse", "HEAD");
+  git("merge", "--quiet", "--no-ff", "-m", "merge", "change");
+  const run = (event, payload) => {
+    const out = path.join(dir, "..", `${path.basename(dir)}.out`);
+    fs.writeFileSync(out, "");
+    t.after(() => fs.rmSync(out, { force: true }));
+    const eventPath = path.join(dir, "..", `${path.basename(dir)}.json`);
+    fs.writeFileSync(eventPath, JSON.stringify(payload));
+    t.after(() => fs.rmSync(eventPath, { force: true }));
+    const r = spawnSync(process.execPath, [path.join(here, "scope.mjs")], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: out } });
+    assert.equal(r.status, 0, r.stderr);
+    return { said: r.stdout, out: fs.readFileSync(out, "utf8") };
+  };
+  // What the branch gained meanwhile, docs/other.md, is no part of the change.
+  const pr = run("pull_request", { pull_request: { head: { sha: head } } });
+  assert.equal(pr.out, "rust=hive-core\nui=false\ndeps=false\nheavy=true\n");
+  assert.match(pr.said, /^2 paths changed\. The checks follow the paths of the change\.\n/);
+  assert.equal(run("pull_request", { pull_request: { head: { sha: base } } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the checkout is not the merge of that pull request");
+  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: git("rev-parse", "HEAD") } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\n");
+  assert.equal(run("merge_group", { merge_group: { base_sha: head } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the commit does not stand on the tip that the event names");
+  assert.equal(run("push", {}).out, "rust=all\nui=true\ndeps=true\nheavy=true\n");
+});
+
+// ---- crates
+
+const pkg = (name, ...deps) => ({ name, targets: [{ kind: [name === "hive-cli" ? "bin" : "lib"], doctest: name !== "hive-cli" }], dependencies: deps.map((d) => (typeof d === "string" ? { name: d, source: null } : d)) });
+const WORKSPACE = { packages: [pkg("hive-core", { name: "serde", source: "registry+https://github.com/rust-lang/crates.io-index" }), pkg("hive-store", "hive-core"), pkg("hive-api", "hive-store"), pkg("hive-cli", "hive-api", "hive-core"), pkg("hive-testkit")] };
+
+test("a crate is checked with every crate that depends on it, through any number of crates", () => {
+  assert.deepEqual(affected(WORKSPACE, ["hive-api"]), ["hive-api", "hive-cli"]);
+  assert.deepEqual(affected(WORKSPACE, ["hive-store"]), ["hive-api", "hive-cli", "hive-store"]);
+  assert.deepEqual(affected(WORKSPACE, ["hive-testkit"]), ["hive-testkit"]);
+  assert.deepEqual(affected(WORKSPACE, ["hive-cli", "hive-testkit"]), ["hive-cli", "hive-testkit"]);
+  assert.equal(flagsOf(affected(WORKSPACE, ["hive-api"])), "-p hive-api -p hive-cli");
+  // The examples in the documentation are run for the crates that have a library.
+  assert.equal(docFlagsOf(WORKSPACE, affected(WORKSPACE, ["hive-api"])), "-p hive-api");
+  assert.equal(docFlagsOf(WORKSPACE, ["hive-cli"]), "");
+  assert.equal(docFlagsOf(WORKSPACE, null), "--workspace");
+  // A crate from outside that bears the name of one of ours is no crate of the workspace.
+  const twin = { packages: [pkg("hive-core"), pkg("hive-store", { name: "hive-core", source: "registry+https://github.com/rust-lang/crates.io-index" })] };
+  assert.deepEqual(affected(twin, ["hive-core"]), ["hive-core"]);
+});
+
+test("the whole workspace is meant where every crate is touched, and where a crate is gone", () => {
+  assert.equal(affected(WORKSPACE, ["hive-core", "hive-testkit"]), null);
+  assert.equal(affected(WORKSPACE, ["hive-gone"]), null, "nobody can say what depended on a crate that is no longer there");
+  assert.equal(flagsOf(null), "--workspace");
+  const bad = spawnSync(process.execPath, [path.join(here, "crates.mjs"), "hive-core; rm -rf ."], { encoding: "utf8" });
+  assert.equal(bad.status, 2);
+});
+
+// ---- coverage
+
+const LINUX = ["TN:", "SF:/home/runner/work/hive/hive/crates/hive-core/src/id/mod.rs", "FN:1,new", "FN:5,parse", "FNDA:3,new", "FNDA:0,parse", "DA:1,3", "DA:2,3", "DA:5,0", "DA:6,0", "LF:4", "LH:2", "end_of_record", "SF:/home/runner/work/hive/hive/crates/hive-core/tests/ids.rs", "DA:1,1", "end_of_record", "SF:/home/runner/.cargo/registry/src/index/serde/src/lib.rs", "DA:1,9", "end_of_record", ""].join("\n");
+const WINDOWS = ["SF:D:\\a\\hive\\hive\\crates\\hive-core\\src\\id\\mod.rs", "FN:5,parse", "FNDA:2,parse", "DA:1,0", "DA:5,2", "DA:9,1", "end_of_record", "SF:D:\\a\\hive\\hive\\crates\\hive-node\\src\\service.rs", "DA:1,0", "DA:2,0", "end_of_record", ""].join("\r\n");
+
+test("the reports of the systems are merged line by line, with their paths from the root of the checkout", () => {
+  const files = new Map();
+  for (const [k, v] of relative(parseLcov(LINUX), "/home/runner/work/hive/hive")) files.set(k, v);
+  assert.deepEqual([...files.keys()], ["crates/hive-core/src/id/mod.rs", "crates/hive-core/tests/ids.rs"], "a file outside the checkout is left out");
+  // The same paths arrive from Windows with \ and with the letter of the drive in either case.
+  const merged = parseLcov(writeLcov(relative(parseLcov(WINDOWS), "d:\\a\\hive\\hive\\")), parseLcov(writeLcov(files)));
+  assert.equal(
+    writeLcov(merged),
+    ["SF:crates/hive-core/src/id/mod.rs", "FN:1,new", "FN:5,parse", "FNDA:3,new", "FNDA:2,parse", "FNF:2", "FNH:2", "DA:1,3", "DA:2,3", "DA:5,2", "DA:6,0", "DA:9,1", "LF:5", "LH:4", "end_of_record", "SF:crates/hive-core/tests/ids.rs", "FNF:0", "FNH:0", "DA:1,1", "LF:1", "LH:1", "end_of_record", "SF:crates/hive-node/src/service.rs", "FNF:0", "FNH:0", "DA:1,0", "DA:2,0", "LF:2", "LH:0", "end_of_record", ""].join("\n"),
+  );
+  // A crate is measured by its src/ folder: its tests are not counted as its lines.
+  assert.deepEqual(byCrate(merged), { "hive-core": { found: 5, hit: 4 }, "hive-node": { found: 2, hit: 0 } });
+});
+
+test("the floors are read from their file, which is refused where a line is not understood", () => {
+  assert.deepEqual(parseFloors("# The floors\ndefault = 80\n\n[floor]\nhive-node = 55 # service code\nhive-core=95\n"), { default: 80, crates: { "hive-node": 55, "hive-core": 95 } });
+  assert.throws(() => parseFloors("[floor]\nhive-core = 90\n"), /names no default floor/);
+  assert.throws(() => parseFloors("default = 80\ndefault = 70\n"), /line 2: default is set twice/);
+  assert.throws(() => parseFloors("default = 101\n"), /line 1: a floor is between 0 and 100/);
+  assert.throws(() => parseFloors("default = 80\nhive-core = 90\n"), /line 2: hive-core stands outside of \[floor\]/);
+  assert.throws(() => parseFloors("default = 80\n[floor]\nhive-core = 90\nhive-core = 91\n"), /line 4: hive-core is set twice/);
+  for (const bad of ["default = \"80\"", "default = 80.5", "[floors]", "default: 80", "default = -1"]) assert.throws(() => parseFloors(`${bad}\n`), /line 1: a line is/, bad);
+  // The floor file of this repository reads.
+  assert.ok(parseFloors(fs.readFileSync(path.join(root, "coverage.toml"), "utf8")).default >= 0);
+});
+
+test("a measured crate is held to its floor, and a crate with nothing to measure is under none", () => {
+  const floors = { default: 80, crates: { "hive-node": 50 } };
+  const crates = { "hive-core": { found: 10, hit: 8 }, "hive-node": { found: 4, hit: 1 }, "hive-store": { found: 1000, hit: 799 } };
+  const all = hold(crates, floors, "all");
+  assert.deepEqual(all.rows.map((r) => [r.name, r.percent, r.floor, r.under]), [["hive-core", 80, 80, false], ["hive-node", 25, 50, true], ["hive-store", 79.9, 80, true]]);
+  assert.deepEqual(all.under.map((r) => r.name), ["hive-node", "hive-store"]);
+  // Only the crates whose tests ran in full are judged. The others have a part of their numbers.
+  assert.deepEqual(hold(crates, floors, ["hive-core"]).rows.map((r) => r.name), ["hive-core"]);
+  assert.deepEqual(hold({}, floors, ["hive-cli"]).rows, [{ name: "hive-cli", found: 0, hit: 0, percent: null, floor: 80, under: false }]);
+});
+
+test("the merge fails where a crate is under its floor, where a part is missing and where the parts disagree", (t) => {
+  const dir = scratch(t);
+  const part = (name, report, crates) => (write(dir, `parts/${name}/lcov.info`, report), write(dir, `parts/${name}/crates.txt`, `${crates}\n`));
+  const covered = (hits) => ["SF:crates/hive-core/src/lib.rs", ...hits.map((h, i) => `DA:${i + 1},${h}`), "end_of_record", ""].join("\n");
+  write(dir, "coverage.toml", "default = 60\n");
+  const run = (...argv) => spawnSync(process.execPath, [path.join(here, "coverage.mjs"), ...argv], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
+  part("linux-1", covered([1, 0, 0, 0]), "hive-core");
+  part("windows-1", covered([0, 1, 0, 0]), "hive-core");
+  const under = run("merge", "parts", "--expect", "2");
+  assert.equal(under.status, 1, under.stdout + under.stderr);
+  assert.match(under.stdout, /^Line coverage, merged from 2 parts\. One crate is under the floor: hive-core at 50\.0 %, floor 60 %\.\n/);
+  assert.match(under.stdout, /\| `hive-core` \| 4 \| 2 \| \*\*50\.0 %\*\* \| 60 % \|/);
+  part("macos-1", covered([0, 0, 1, 0]), "hive-core");
+  const fine = run("merge", "parts", "--expect", "3", "--out", "merged/lcov.info");
+  assert.equal(fine.status, 0, fine.stdout + fine.stderr);
+  assert.match(fine.stdout, /Every measured crate is at or above its floor\./);
+  assert.match(fs.readFileSync(path.join(dir, "merged", "lcov.info"), "utf8"), /^SF:crates\/hive-core\/src\/lib\.rs\n.*DA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nLF:4\nLH:3\n/s);
+  const missing = run("merge", "parts", "--expect", "8");
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /^8 parts were expected and 3 are there: linux-1, macos-1, windows-1\. A test job did not send its report\.\n/);
+  part("macos-1", covered([0, 0, 1, 0]), "all");
+  const split = run("merge", "parts", "--expect", "3");
+  assert.equal(split.status, 2);
+  assert.match(split.stderr, /^The parts do not agree on the crates they measured/);
+  assert.equal(run("merge", "nowhere", "--expect", "1").status, 2);
+  assert.equal(run("nonsense").status, 2);
+});
+
+test("one report is rewritten for the folder it was measured in", (t) => {
+  const dir = scratch(t);
+  const at = fs.realpathSync(dir);
+  write(dir, "in.info", [`SF:${path.join(at, "crates", "hive-core", "src", "lib.rs")}`, "DA:1,1", "end_of_record", `SF:${path.join(os.tmpdir(), "elsewhere.rs")}`, "DA:1,1", "end_of_record", ""].join("\n"));
+  const r = spawnSync(process.execPath, [path.join(here, "coverage.mjs"), "relative", "in.info", "out.info"], { cwd: at, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "1 file of the repository in out.info.\n");
+  assert.match(fs.readFileSync(path.join(dir, "out.info"), "utf8"), /^SF:crates\/hive-core\/src\/lib\.rs\n/);
+});
+
+// ---- the gate
+
+const TICKETS = { B01: { number: 1 }, B02: { number: 2 }, B03: { number: 3 } };
+const ticket = (over = {}) => ({ state: "open", labels: [{ name: "block" }], body: "", ...over });
+const change = (inTheNameOf) => ticket({ labels: [{ name: "contract-change" }], body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
+
+test("the block and the ticket are read from one line each of the pull request", () => {
+  assert.deepEqual(namesOf("## What changed\n\nText.\n\nBlock: B02\nTicket: #2\n"), { block: "B02", ticket: 2, problems: [] });
+  assert.deepEqual(namesOf("Block:B03  \r\nTicket:   #71\r\n"), { block: "B03", ticket: 71, problems: [] });
+  assert.deepEqual(namesOf(null).problems, ["The pull request has no line `Block:`. It needs one, as `Block: B02`.", "The pull request has no line `Ticket:`. It needs one, as `Ticket: #2`."]);
+  assert.deepEqual(namesOf("Block: B02\nBlock: B03\nTicket: #2\n").problems, ["The pull request has 2 lines `Block:`. It needs one, as `Block: B02`."]);
+  // The template as it stands, not filled in: B00 is read and is no block of the plan, and the ticket has no number.
+  const blank = namesOf("Block: B00\nTicket: #\n");
+  assert.equal(blank.block, "B00");
+  assert.deepEqual(blank.problems, ["The line `Ticket: #` is not read. It is written as `Ticket: #2`."]);
+  assert.deepEqual(ticketFits("B00", 2, ticket(), TICKETS), ["B00 is no block of the plan."]);
+  for (const bad of ["Block: b02", "Block: B2", "Block: B02 and B03", "Block: `B02`", "  Block: B02", "> Block: B02"]) assert.equal(namesOf(`${bad}\nTicket: #2\n`).block, null, bad);
+  for (const bad of ["Ticket: 2", "Ticket: #2a", "Ticket: roomler/other#2", "Ticket: https://example.invalid/2"]) assert.equal(namesOf(`Block: B02\n${bad}\n`).ticket, null, bad);
+});
+
+test("the ticket stands behind a change of the block: its own open ticket, or an open contract change in its name", () => {
+  assert.deepEqual(ticketFits("B02", 2, ticket(), TICKETS), []);
+  assert.deepEqual(ticketFits("B01", 71, change("B01"), TICKETS), []);
+  assert.match(ticketFits("B02", 2, ticket({ state: "closed" }), TICKETS)[0], /^Ticket #2 is closed\./);
+  assert.match(ticketFits("B01", 71, change("B01") && { ...change("B01"), state: "closed" }, TICKETS)[0], /^Ticket #71 is closed\./);
+  assert.deepEqual(ticketFits("B02", 3, ticket(), TICKETS), ["#3 is not the ticket of B02, which is #2, and it is no contract-change ticket."]);
+  assert.deepEqual(ticketFits("B03", 71, change("B01"), TICKETS), ["The contract change #71 is made in the name of B01, and the pull request names B03."]);
+  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: ["contract-change"], body: "No headings at all." }), TICKETS), ["The contract change #71 is made in the name of no block that can be read, and the pull request names B03."]);
+  // The name of the block stands on a line of its own under the heading. A longer line is another answer.
+  assert.equal(ticketFits("B01", 71, change("B01 or B03"), TICKETS).length, 1);
+  assert.deepEqual(ticketFits("B02", 9, null, TICKETS), ["Ticket #9 does not exist in this repository."]);
+  assert.deepEqual(ticketFits("B02", 72, ticket({ pull_request: {} }), TICKETS), ["#72 is a pull request. The `Ticket:` line names a ticket."]);
+});
+
+test("a run names its pull request: by the event, and in the merge queue by the branch of the queue", () => {
+  assert.deepEqual(runOf("pull_request_target", { pull_request: { number: 7, head: { sha: "h" }, base: { ref: "main", sha: "old" } } }), { number: 7, head: "h", base: null, baseRef: "main" });
+  assert.deepEqual(runOf("merge_group", { merge_group: { head_ref: "refs/heads/gh-readonly-queue/main/pr-72-0123abc", head_sha: "h", base_sha: "b" } }), { number: 72, head: "h", base: "b", baseRef: null });
+  assert.deepEqual(runOf("merge_group", { merge_group: { head_ref: "refs/heads/gh-readonly-queue/release/1.x/pr-5-ffff", head_sha: "h", base_sha: "b" } }).number, 5);
+  assert.equal(runOf("merge_group", { merge_group: { head_ref: "refs/heads/some-branch", head_sha: "h", base_sha: "b" } }), null);
+  assert.equal(runOf("push", {}), null);
+  assert.equal(runOf("pull_request_target", {}), null);
+});
+
+// The gate from end to end, without the forge: a copy of this repository stands in for the checkout
+// of the main branch, a bare repository for the remote, and a server on this machine for the tracker.
+test("the gate fetches a change as data and holds it against the map, in the name of the block that the pull request names", async (t) => {
+  const dir = scratch(t);
+  const trusted = path.join(dir, "trusted");
+  execFileSync("git", ["clone", "--quiet", "--no-hardlinks", pathToFileURL(root).href, trusted], { stdio: ["ignore", "pipe", "pipe"] });
+  const git = gitIn(trusted);
+  // The scripts under test are those of the working tree, committed or not.
+  for (const folder of ["plan", "tools/ci"]) fs.cpSync(path.join(root, folder), path.join(trusted, folder), { recursive: true });
+  git("checkout", "--quiet", "-B", "main");
+  git("add", "-A");
+  git("commit", "--quiet", "--allow-empty", "-m", "the main branch");
+  git("checkout", "--quiet", "-b", "change");
+  write(trusted, "crates/hive-core/src/extra/mod.rs", "// A module of B03.\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "a change of B03");
+  const head = git("rev-parse", "HEAD");
+  git("checkout", "--quiet", "main");
+  const remote = path.join(dir, "srv", "o", "r.git");
+  fs.mkdirSync(path.dirname(remote), { recursive: true });
+  execFileSync("git", ["clone", "--quiet", "--bare", "--no-hardlinks", pathToFileURL(trusted).href, remote], { stdio: ["ignore", "pipe", "pipe"] });
+  execFileSync("git", ["update-ref", "refs/pull/7/head", head], { cwd: remote });
+
+  const tickets = JSON.parse(fs.readFileSync(path.join(trusted, "plan", "tickets.json"), "utf8")).tickets;
+  let body = "";
+  const asked = [];
+  const answers = () => ({ "/repos/o/r/pulls/7": { number: 7, body, base: { ref: "main" }, head: { sha: head } }, [`/repos/o/r/issues/${tickets.B03.number}`]: ticket(), [`/repos/o/r/issues/${tickets.B04.number}`]: ticket() });
+  const server = http.createServer((req, res) => {
+    asked.push(`${req.headers.authorization} ${req.url}`);
+    const answer = answers()[req.url];
+    res.writeHead(answer ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(answer || { message: "Not Found" }));
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  t.after(() => server.close());
+  const eventPath = path.join(dir, "event.json");
+  fs.writeFileSync(eventPath, JSON.stringify({ pull_request: { number: 7, head: { sha: head }, base: { ref: "main" } } }));
+  const gate = (text) =>
+    new Promise((done) => {
+      body = text;
+      const env = { ...process.env, GITHUB_EVENT_NAME: "pull_request_target", GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: "o/r", GITHUB_TOKEN: "t0ken", GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`, GITHUB_SERVER_URL: pathToFileURL(path.join(dir, "srv")).href, GITHUB_STEP_SUMMARY: "" };
+      const child = spawn(process.execPath, [path.join(trusted, "tools", "ci", "gate.mjs")], { env });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      child.on("close", (status) => done({ status, out }));
+    });
+
+  const own = await gate(`Block: B03\nTicket: #${tickets.B03.number}\n`);
+  assert.equal(own.status, 0, own.out);
+  assert.match(own.out, /^Pull request #7, to be merged into `main`\.\nIt names block B03 and ticket #\d+, and the ticket stands behind a change of that block\.\n/);
+  assert.match(own.out, /1 path\. 1 its own/);
+  assert.ok(asked.every((a) => a.startsWith("Bearer t0ken ")), "the tracker is asked with the token of the run");
+  assert.ok(!own.out.includes("t0ken"), "and the token is not shown");
+
+  const other = await gate(`Block: B04\nTicket: #${tickets.B04.number}\n`);
+  assert.equal(other.status, 1, other.out);
+  assert.match(other.out, /crates\/hive-core\/src\/extra\/mod\.rs/);
+
+  const unnamed = await gate("A change without the two lines.\n");
+  assert.equal(unnamed.status, 1, unnamed.out);
+  assert.match(unnamed.out, /The pull request has no line `Block:`/);
+
+  const wrongTicket = await gate(`Block: B03\nTicket: #${tickets.B04.number}\n`);
+  assert.equal(wrongTicket.status, 1, wrongTicket.out);
+  assert.match(wrongTicket.out, /is not the ticket of B03/);
+
+  const noTicket = await gate("Block: B03\nTicket: #99999\n");
+  assert.equal(noTicket.status, 1, noTicket.out);
+  assert.match(noTicket.out, /Ticket #99999 does not exist in this repository\./);
+
+  // The change is data in the trusted checkout: its commit is there, and no file of it is checked out.
+  assert.equal(git("rev-parse", "refs/gate/head"), head);
+  assert.equal(git("rev-parse", "--abbrev-ref", "HEAD"), "main");
+  assert.equal(fs.existsSync(path.join(trusted, "crates", "hive-core", "src", "extra")), false);
+});
+
+// ---- the genuine run, and the settings
+
+const check = (suite, over = {}) => ({ name: CHECK, status: "completed", conclusion: "success", started_at: "2026-12-06T10:00:00Z", check_suite: { id: suite }, ...over });
+const GENUINE = { event: "pull_request_target", path: WORKFLOW, html_url: "https://example.invalid/runs/1" };
+const COPY = { event: "pull_request", path: ".github/workflows/ci.yml", html_url: "https://example.invalid/runs/2" };
+
+test("the answer of the ownership check is read from its own run, and a job of the same name elsewhere is no answer", () => {
+  const passed = verdict(sort([check(1)], new Map([[1, GENUINE]])));
+  assert.deepEqual(passed, { ok: true, text: ["The ownership check passed: https://example.invalid/runs/1"] });
+  // The genuine run failed, and a job of that name in the change's own workflow is green.
+  const forged = verdict(sort([check(1, { conclusion: "failure" }), check(2)], new Map([[1, GENUINE], [2, COPY]])));
+  assert.equal(forged.ok, false);
+  assert.deepEqual(forged.text, ["The ownership check did not pass, it ended as failure: https://example.invalid/runs/1", "A job named `ownership` also ran in .github/workflows/ci.yml on pull_request. It is no answer of the ownership check."]);
+  // The genuine run was removed, and only the copy is left.
+  const removed = verdict(sort([check(2)], new Map([[2, COPY]])));
+  assert.equal(removed.ok, false);
+  assert.match(removed.text[0], /^No run of \.github\/workflows\/owners\.yml on pull_request_target has answered/);
+  // The same file on another event is the copy of a change, as GitHub runs it from the branch.
+  assert.equal(verdict(sort([check(3)], new Map([[3, { ...GENUINE, event: "pull_request" }]]))).ok, false);
+  assert.equal(verdict(sort([check(4)], new Map())).ok, false, "a run that cannot be read is no answer");
+  assert.equal(verdict(sort([check(1, { status: "in_progress", conclusion: null })], new Map([[1, GENUINE]]))).ok, false);
+  // After the text of the pull request was edited there are two genuine runs, and the last one counts.
+  const edited = sort([check(1, { conclusion: "failure" }), check(5, { started_at: "2026-12-06T11:00:00Z" })], new Map([[1, GENUINE], [5, { ...GENUINE, path: `${WORKFLOW}@refs/heads/main` }]]));
+  assert.equal(verdict(edited).ok, true);
+  assert.equal(verdict(sort([{ ...check(1), name: "checks" }], new Map([[1, GENUINE]]))).ok, false);
+});
+
+test("a setting is as wanted where it holds every wanted value, whatever else the forge adds to it", () => {
+  const [, , token, , policy, ruleset] = wanted(15368);
+  assert.equal(holds({ default_workflow_permissions: "read", can_approve_pull_request_reviews: false, extra: 1 }, token.body), true);
+  assert.equal(holds({ default_workflow_permissions: "write", can_approve_pull_request_reviews: false }, token.body), false);
+  assert.equal(holds(null, token.body), false);
+  const there = JSON.parse(JSON.stringify({ id: 7, created_at: "x", ...ruleset.body }));
+  there.rules.reverse();
+  there.rules.forEach((r) => (r.ruleset_id = 7));
+  assert.equal(holds(there, ruleset.body), true, "the order of the rules is no difference");
+  there.rules.find((r) => r.type === "required_status_checks").parameters.required_status_checks.pop();
+  assert.equal(holds(there, ruleset.body), false, "a required check is missing");
+  const loose = JSON.parse(JSON.stringify(policy.body));
+  loose.conditions.workflow_path.include.push(".github/workflows/ci.yml");
+  assert.equal(holds(loose, policy.body), false, "the policy allows the event for one workflow more");
+});
+
+test("the checks that the merge queue requires are jobs of the workflows, and the policy names the workflow of the gate", () => {
+  const jobNames = (file) => [...fs.readFileSync(path.join(root, ".github", "workflows", file), "utf8").matchAll(/^ {4}name: (.+)$/gm)].map((m) => m[1]);
+  assert.deepEqual(REQUIRED, ["ownership", "checks"]);
+  assert.ok(jobNames("owners.yml").includes(CHECK), "the ownership check is a job of owners.yml");
+  assert.ok(jobNames("ci.yml").includes("checks"), "and `checks` is a job of ci.yml");
+  assert.ok(!jobNames("ci.yml").includes(CHECK) && !jobNames("nightly.yml").includes(CHECK), "no other workflow has a job named like the ownership check");
+  assert.ok(fs.existsSync(path.join(root, WORKFLOW)));
+  const owners = fs.readFileSync(path.join(root, WORKFLOW), "utf8");
+  // The gate runs from the main branch and holds no credentials after the checkout.
+  assert.match(owners, /^ {2}pull_request_target:/m);
+  assert.match(owners, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
+  assert.match(owners, /persist-credentials: false/);
+  assert.match(owners, /^permissions: \{\}$/m);
+  // Every action of every workflow is named by a commit.
+  for (const file of ["ci.yml", "owners.yml", "nightly.yml"]) for (const m of fs.readFileSync(path.join(root, ".github", "workflows", file), "utf8").matchAll(/^\s*uses: (\S+)/gm)) assert.match(m[1], /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${file}: ${m[1]}`);
+});
