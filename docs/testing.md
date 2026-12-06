@@ -431,3 +431,10 @@ After each acceptance the plan is re-based: the measured agent-hours and cost of
 A seeded line for the checks of block B02. It is never merged.
 
 A seeded line for the checks of block B02. It is never merged.
+
+A seeded link that leads nowhere: [nowhere](concepts/no-such-page.md).
+
+```mermaid
+flowchart LR
+    A --> --> B
+```
