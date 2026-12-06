@@ -27,6 +27,8 @@ Most kinds stop an agent. Two do not. A plan stops a run from starting, and noth
 
 Each item carries where it came from (run, agent and path in the tree), the question, the options with a recommended one where there is one, what the agent will do on each answer, and the context needed to decide without opening a terminal.
 
+An item's options do not change once it is raised. The recommendation and the choice of an answer name an option by its place in the list, and rest on that.
+
 ## Ordered by what waiting costs
 
 The inbox is not sorted by time of arrival. It is sorted by the cost of leaving the item open:
@@ -72,6 +74,8 @@ Not everything needs a fresh decision. A person can state rules:
 - "Read-only commands in this project: always yes."
 - "Decisions with a recommendation: take the recommendation after 30 minutes, and keep the item open so I can overturn it."
 - "Anything that publishes, merges or deletes: always ask."
+
+A rule never answers a review, a reached budget or an exposed secret. Those stay with the person.
 
 An item answered by rule is still recorded, with the rule that answered it. The second example is how long programmes actually run: decisions are taken at the recommendation, and each stays open to being overturned.
 

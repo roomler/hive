@@ -41,6 +41,7 @@ pub mod decider;
 pub mod handle;
 pub mod id;
 pub mod name;
+pub mod needs;
 pub mod place;
 pub mod placement;
 pub mod spine;
