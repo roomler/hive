@@ -3,6 +3,7 @@
 use proptest::option::of;
 use proptest::prelude::*;
 
+use crate::event::EventId;
 use crate::needs::{AnswerFields, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItemFields};
 use crate::task::{ChecklistItemId, TaskId};
 
@@ -18,7 +19,7 @@ pub fn needs_you_kind() -> impl Strategy<Value = NeedsYouKind> {
         },
     );
     prop_oneof![
-        Just(NeedsYouKind::Permission {}),
+        id(EventId::new).prop_map(|request| NeedsYouKind::Permission { request }),
         Just(NeedsYouKind::Question {}),
         Just(NeedsYouKind::Plan {}),
         (name(), name()).prop_map(|(workflow, step)| NeedsYouKind::Gate { workflow, step }),

@@ -6,7 +6,7 @@
 //!
 //! The leaf types, which the events of the family needs-you carry as facts: the item as it was
 //! raised, without its answer ([`RaisedItem`]), with its [`NeedsYouKind`] and [`NeedsYouOption`]s.
-//! The run and the agent it came from are the envelope's.
+//! The run and the agent it came from are the envelope's, and an item may come from no run.
 //!
 //! The record: [`NeedsYouItem`] is the item as the events so far leave it, built from the raised
 //! item and the [`Answer`] in force, the part that an answer fills in. In an event of an answer,
@@ -23,6 +23,7 @@ use crate::account::LimitWindow;
 use crate::body::BodyRef;
 use crate::check::checked_by;
 use crate::decider::Decider;
+use crate::event::EventId;
 use crate::handle::SecretRef;
 use crate::id::{AgentId, RunId, define_id};
 use crate::name::{WorkflowName, WorkflowStepName};
@@ -50,7 +51,8 @@ impl NeedsYouId {
 
 /// What kind of point an item is, with the facts of that kind. A leaf type.
 ///
-/// Serialised with its kind, by the words of `needs-you.md`: `{"kind":"permission"}`,
+/// Serialised with its kind, by the words of `needs-you.md`:
+/// `{"kind":"permission","request":"<id>"}`,
 /// `{"kind":"question"}`, `{"kind":"plan"}`, `{"kind":"gate","workflow":"<name>","step":"<name>"}`,
 /// `{"kind":"done"}`,
 /// `{"kind":"limit","used_up":{"kind":"listed","account":"<id>"},"move_to":null,"window":{"kind":"five_hour"}}`,
@@ -62,7 +64,12 @@ impl NeedsYouId {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NeedsYouKind {
     /// A tool call needs a yes.
-    Permission {},
+    Permission {
+        /// The request it is about: the id of the event `permission.requested`. The link goes
+        /// from the item to the request, so that the decision names no item and reads alike from
+        /// every source, and the item says that the decision went through Hive.
+        request: EventId,
+    },
     /// An agent asks something only the person can answer.
     Question {},
     /// The planner has questions before a run can start, or a plan waits for approval. One item
@@ -217,22 +224,39 @@ fn offers(options: &[NeedsYouOption], at: u32) -> bool {
     usize::try_from(at).is_ok_and(|at| at < options.len())
 }
 
-/// A point where work cannot go on without the person. The record, as the module says: the item
-/// as raised, where it came from, and the answer in force.
-///
-/// Serialised as
-/// `{"run":"<id>","agent":"<id>","raised":{...},"answer":null}`.
+checked_by! {
+    /// A point where work cannot go on without the person. The record, as the module says: the
+    /// item as raised, where it came from, and the answer in force.
+    ///
+    /// An item with an agent has a run, the agent's: an agent works in a run. An item without a
+    /// run sits at the installation and names no agent. Serialised as
+    /// `{"run":"<id>","agent":"<id>","raised":{...},"answer":null}`.
+    NeedsYouItem(NeedsYouItemFields) = "NeedsYouItemFields", NeedsError
+}
+
+/// The fields of the record of an item, as they are written. [`NeedsYouItem::new`] checks them.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NeedsYouItem {
-    /// The run it came from.
-    pub run: RunId,
+pub struct NeedsYouItemFields {
+    /// The run it came from, or `None` for an item of no run, as a held firing of a schedule or a
+    /// limit seen while nothing runs.
+    pub run: Option<RunId>,
     /// The agent that raised it, or `None` where none did, as for a plan before any agent runs.
     pub agent: Option<AgentId>,
     /// The item as it was raised.
     pub raised: RaisedItem,
     /// The answer in force, or `None` while the item is open. A later answer overturns it.
     pub answer: Option<Answer>,
+}
+
+impl NeedsYouItemFields {
+    /// The rule of the record: an item with an agent has a run.
+    fn check(&self) -> Result<(), NeedsError> {
+        if self.agent.is_some() && self.run.is_none() {
+            return Err(NeedsError::NoRun);
+        }
+        Ok(())
+    }
 }
 
 impl NeedsYouItem {
@@ -316,6 +340,8 @@ pub enum NeedsError {
     RuleWords,
     /// A rule's answer to an item that only the person may answer.
     PersonOnly,
+    /// An item with an agent and no run.
+    NoRun,
 }
 
 impl fmt::Display for NeedsError {
@@ -325,6 +351,7 @@ impl fmt::Display for NeedsError {
             Self::Empty => "an answer chooses an option or says something",
             Self::RuleWords => "a rule answers by choosing an option, without words",
             Self::PersonOnly => "only the person answers a review, a budget or a secret",
+            Self::NoRun => "an item with an agent has the agent's run",
         })
     }
 }
@@ -390,13 +417,24 @@ mod tests {
         let read: NeedsYouItem = serde_json::from_str(&json).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), json);
         assert_eq!(read.contradictions(), []);
+        let of_no_run = json.replace(
+            &format!(r#""run":"{ID}","agent":"{ID}""#),
+            r#""run":null,"agent":null"#,
+        );
+        let read: NeedsYouItem = serde_json::from_str(&of_no_run).unwrap();
+        assert_eq!((read.run, read.agent), (None, None));
+        let agent_of_no_run = json.replace(&format!(r#""run":"{ID}""#), r#""run":null"#);
+        assert!(serde_json::from_str::<NeedsYouItem>(&agent_of_no_run).is_err());
+        let mut fields = read.into_fields();
+        fields.agent = Some(ID.parse().unwrap());
+        assert_eq!(NeedsYouItem::new(fields).err(), Some(NeedsError::NoRun));
         // The raised item holds no answer, so an event that raises an item cannot answer it.
         let mut with_answer = raised(gate, "0");
         with_answer.pop();
         with_answer.push_str(r#","answer":null}"#);
         assert!(serde_json::from_str::<RaisedItem>(&with_answer).is_err());
         // A limit whose facts are all unknown reads from its kind alone.
-        let bare = "budget done limit permission plan question";
+        let bare = "budget done limit plan question";
         assert_eq!(
             kinds_without_fields::<NeedsYouKind>(),
             bare.split(' ').collect()
@@ -489,9 +527,10 @@ mod tests {
             assert_eq!(fits(kind, &by_rule), Err(NeedsError::PersonOnly), "{kind}");
             assert_eq!(fits(kind, &by_person), Ok(()), "{kind}");
         }
+        let permission = format!(r#"{{"kind":"permission","request":"{ID}"}}"#);
         for kind in [
             QUESTION,
-            r#"{"kind":"permission"}"#,
+            permission.as_str(),
             r#"{"kind":"plan"}"#,
             r#"{"kind":"done"}"#,
             r#"{"kind":"failure","cause":"crashed"}"#,
@@ -555,12 +594,13 @@ mod tests {
                 return Ok(());
             };
             let fits = raised.fits(&answer).is_ok();
-            let item = NeedsYouItem {
-                run: ID.parse().unwrap(),
+            let item = NeedsYouItem::new(NeedsYouItemFields {
+                run: Some(ID.parse().unwrap()),
                 agent: None,
                 raised,
                 answer: Some(answer),
-            };
+            })
+            .unwrap();
             let json = serde_json::to_string(&item).unwrap();
             prop_assert_eq!(serde_json::from_str::<NeedsYouItem>(&json).unwrap(), item.clone());
             prop_assert_eq!(item.contradictions().is_empty(), fits);
