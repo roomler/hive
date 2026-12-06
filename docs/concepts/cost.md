@@ -81,7 +81,7 @@ The [analyser](analyser.md) reads these measurements after every run and turns t
 
 ## Prices
 
-Hive ships a price table: one row per model and token class, dated. It can be overridden. Cost is always computed from the table, so the same token counts priced a month apart can be compared. A harness's own cost figure is kept beside it for reference.
+Hive ships a price table, dated. A vendor prices one model by more than the class of a token: by speed, by batch, by where the inference ran, and by the length of the prompt of the one request. So a row holds for a model, a token class, the conditions it is priced under (such as fast mode) and, where the price changes with the length of the prompt, the number of prompt tokens above which it holds. Another kind of row prices a use that is no token, such as a web search, per million uses. Each request records what it was billed under beside its token counts, and its cost is computed on its own: the cost of a run is the sum of the costs of its requests. A condition of a request that the table neither prices nor lists as changing no price makes the cost unknown. Of the rows that fit a request, the price is that of the row which names every condition that each other fitting row names, with a threshold at least as high. Where no fitting row is that specific, such as a row for fast mode and a row for a long prompt without a row for both, the cost is unknown. The table multiplies nothing, so a combination without a row is never guessed. It can be overridden. Cost is always computed from the table, so the same token counts priced a month apart can be compared. A harness's own cost figure is kept beside it for reference.
 
 ## Reused, and what Hive adds
 

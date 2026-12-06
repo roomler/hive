@@ -32,7 +32,7 @@ The five tiers and their names are decided. The mapping is configuration. It cha
 
 - The [router](router.md) picks a tier. The [adapter](harness.md) turns it into flags, environment or a generated agent definition.
 - Each model request is recorded as an [event](event.md) with the model and effort that were requested and the model that answered. A difference between them (a fallback, a silent reroute) is flagged on the session as **drift**.
-- [Cost](cost.md) is computed from a price table: one row per model and token class (input, output, cache read, cache write by lifetime). The table ships with Hive, carries a date, and can be overridden.
+- [Cost](cost.md) is computed for each request from a price table. A row holds for a model, a token class (input, output, cache read, cache write by lifetime), the conditions the request was billed under, such as fast mode or batch, and, where it changes the price, the length of the prompt. A request is priced by the fitting row that names every condition of each other fitting row, with a threshold at least as high, and its cost is unknown where no row is that specific. A condition that the table does not know makes the cost unknown. The table ships with Hive, carries a date, and can be overridden.
 
 ## Reused, and what Hive adds
 

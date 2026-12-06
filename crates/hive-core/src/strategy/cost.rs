@@ -3,11 +3,13 @@
 use proptest::prelude::*;
 
 use crate::cost::{
-    BillingFields, CacheLifetime, CacheWrite, Condition, MAX_EXACT, Money, TokenClass,
-    TokenCountFields, TokenCounts, UseCount,
+    BillingFields, CacheLifetime, CacheWrite, Condition, MAX_EXACT, Money, PriceTableFields,
+    TokenClass, TokenCountFields, TokenCounts, TokenRow, UseCount, UseRow,
 };
 use crate::id::ExternalId;
-use crate::time::Duration;
+use crate::time::{Duration, Timestamp};
+
+use super::timestamp;
 
 /// Any amount of money.
 pub fn money() -> impl Strategy<Value = Money> {
@@ -85,4 +87,46 @@ pub fn any_billing_fields() -> impl Strategy<Value = BillingFields> {
     let conditions = proptest::collection::vec(condition(), 0..3);
     (conditions, proptest::collection::vec(used, 0..3))
         .prop_map(|(conditions, uses)| BillingFields { conditions, uses })
+}
+
+/// The fields of a price table, which may price one key twice from one time, name a condition
+/// twice or out of order, or set a threshold past the largest.
+pub fn any_price_table_fields() -> impl Strategy<Value = PriceTableFields> {
+    let model = prop::sample::select(vec!["opus", "sonnet"]);
+    let from = || {
+        prop::sample::select(vec![0_i64, 1_000, 2_000])
+            .prop_map(|millis| Timestamp::from_unix_millis(millis).unwrap())
+    };
+    let price = || (0..100_000_000_u64).prop_map(|micros| Money::from_micros(micros).unwrap());
+    let above = proptest::option::of(prop_oneof![
+        8 => Just(100_000_u64),
+        1 => Just(MAX_EXACT + 1),
+    ]);
+    let conditions = proptest::collection::vec(condition(), 0..2);
+    let token_row = (model, token_class(), conditions, above, from(), price()).prop_map(
+        |(model, class, conditions, prompt_above, from, per_million)| TokenRow {
+            model: model.to_owned().try_into().unwrap(),
+            class,
+            conditions,
+            prompt_above,
+            from,
+            per_million,
+        },
+    );
+    let use_row = (billing_word(), from(), price()).prop_map(|(unit, from, per_million)| UseRow {
+        unit,
+        from,
+        per_million,
+    });
+    let neutral = proptest::collection::vec(condition(), 0..3);
+    let rows = (
+        proptest::collection::vec(token_row, 0..8),
+        proptest::collection::vec(use_row, 0..3),
+    );
+    (timestamp(), neutral, rows).prop_map(|(as_of, neutral, (tokens, uses))| PriceTableFields {
+        as_of,
+        neutral,
+        tokens,
+        uses,
+    })
 }

@@ -27,10 +27,14 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::id::ExternalId;
+
 mod billing;
+mod price;
 mod tokens;
 
 pub use billing::{Billing, BillingFields, Condition, UseCount};
+pub use price::{PriceTable, PriceTableFields, TokenRow, UseRow};
 pub use tokens::{CacheLifetime, CacheWrite, TokenClass, TokenCountFields, TokenCounts};
 
 /// The largest amount and the largest count: 2^53 - 1.
@@ -171,6 +175,18 @@ pub enum CostError {
     Conditions,
     /// Uses that are not sorted with each unit once, or a use counted as none.
     Uses,
+    /// Two rows of a price table for one key from one time, or two rows that fit a request where
+    /// neither is the more specific: neither names every condition of the other with a threshold
+    /// at least the other's. The table has no row for that combination, so its cost is unknown.
+    TwoPrices,
+    /// Tokens of a class that the table has no row for at that time. That is an unknown cost, and
+    /// not a cost of nothing.
+    NoPrice(TokenClass),
+    /// A condition of a request that the row which prices it does not name, and that the table
+    /// does not list as changing no price. That is an unknown cost.
+    UnknownCondition(Condition),
+    /// Uses of a unit that the table has no row for at that time. That is an unknown cost.
+    NoUsePrice(ExternalId),
 }
 
 impl fmt::Display for CostError {
@@ -184,6 +200,14 @@ impl fmt::Display for CostError {
             }
             Self::Conditions => f.write_str("conditions are sorted by name, each name once"),
             Self::Uses => f.write_str("uses are sorted by unit, each unit once and above zero"),
+            Self::TwoPrices => f.write_str("one price fits a request, and one row holds one key"),
+            Self::NoPrice(class) => write!(f, "no price is known for {class:?}"),
+            Self::UnknownCondition(condition) => write!(
+                f,
+                "no price is known under {}={}",
+                condition.name, condition.setting
+            ),
+            Self::NoUsePrice(unit) => write!(f, "no price is known for a use of {unit}"),
         }
     }
 }
