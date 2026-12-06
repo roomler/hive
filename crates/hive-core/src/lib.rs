@@ -13,8 +13,10 @@
 //!
 //! The modules named below are folders that `plan/owners.toml` gives to blocks. Their lines stay.
 
+pub mod actor;
 pub mod clock;
 pub mod id;
+pub mod name;
 pub mod place;
 #[cfg(test)]
 mod strategy;
