@@ -51,6 +51,7 @@ use crate::time::Timestamp;
 pub mod agent;
 mod id;
 mod kind;
+pub mod model_request;
 pub mod permission;
 pub mod placement;
 mod read;
@@ -220,6 +221,18 @@ kinds! {
     WorkflowStepStarted(schedule::StepStarted),
     /// `route.checked`
     RouteChecked(route::Checked),
+    /// `model_request.completed`
+    ModelRequestCompleted(model_request::Completed),
+    /// `model_request.failed`
+    ModelRequestFailed(model_request::Failed),
+    /// `model_request.retried`
+    ModelRequestRetried(model_request::Retried),
+    /// `model_request.refused`
+    ModelRequestRefused(model_request::Refused),
+    /// `model_request.fell_back`
+    ModelRequestFellBack(model_request::FellBack),
+    /// `model_request.reported`
+    ModelRequestReported(model_request::Reported),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -583,6 +596,10 @@ pub enum EventError {
     Launch,
     /// A list that must name at least one thing and names none, such as the parts of a route.
     NoParts,
+    /// A retry that names the first attempt, which is no retry.
+    Attempt,
+    /// A fallback to the model that was asked for.
+    SameModel,
 }
 
 impl fmt::Display for EventError {
@@ -613,6 +630,8 @@ impl fmt::Display for EventError {
                 "a later generation names its cause, its carry and the session it continues, all three, and continues another session",
             ),
             Self::NoParts => f.write_str("the list names at least one thing"),
+            Self::Attempt => f.write_str("a retry is attempt 2 or later"),
+            Self::SameModel => f.write_str("a fallback moves to another model"),
         }
     }
 }
