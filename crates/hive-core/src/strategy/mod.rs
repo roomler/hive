@@ -41,12 +41,14 @@ mod account;
 mod body;
 mod cost;
 mod decider;
+mod needs;
 mod task;
 
 pub use account::*;
 pub use body::*;
 pub use cost::*;
 pub use decider::*;
+pub use needs::*;
 pub use task::*;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
