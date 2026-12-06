@@ -12,17 +12,22 @@
 // is. Who merges a change runs it first.
 //
 // It lists the runs of that workflow on that event for the head commit of the pull request and
-// takes the newest. It reads the conclusion of the job `ownership` from the jobs of that run, and
-// what the run judged from the log of that job: the first line `judged:`, which the gate prints
-// before anything that a change could spread over several lines. It prints the block, the ticket,
-// the author and the two commits that the run judged. The run holds a change against the branch
-// that the pull request is to be merged into, so for another branch than the main branch that is
-// said as well.
+// takes the newest. It reads the conclusion of the run and that of its job `ownership`, and what
+// the run judged from the log of that job: the first line `judged:`, which the gate prints before
+// anything that a change could spread over several lines. It prints the block, the ticket, the
+// author, the branch and the two commits that the run judged. The run holds a change against the
+// branch that the pull request is to be merged into, so for another branch than the main branch
+// that is said as well.
 //
-// It asks the tracker through `gh`. Ends with 0 where the run passed and judged this pull request at
-// its head, with 1 where it did not pass, has not finished or is not there, where no line `judged:`
-// can be read, or where that line names another pull request or another head than the pull request
-// has now. Ends with 2 where the question could not be asked.
+// On a pass it prints the command that puts the pull request into the merge queue at the head that
+// was judged. The branch can be pushed between this answer and the queue, and the queue would then
+// take a head that no run of the main branch has judged.
+//
+// It asks the tracker through `gh`. Ends with 0 where the run and its job passed and the run judged
+// this pull request at its head, for the branch it goes to now. Ends with 1 where the run or its job
+// did not pass, where the run has not finished or is not there, where no line `judged:` can be
+// read, or where that line names another pull request, another head or another branch than the
+// pull request has now. Ends with 2 where the question could not be asked.
 import { execFileSync } from "node:child_process";
 import { isMain } from "./main.mjs";
 
@@ -67,10 +72,13 @@ export function verdict({ number, head, run, job, judged, into = null, main = nu
   if (!job) return { ok: false, text: [`The run holds no job named \`${CHECK}\`: ${run.html_url}`] };
   const passed = job.conclusion === "success";
   const text = [`The ownership check ${passed ? "passed" : `did not pass, it ended as ${job.conclusion}`}: ${run.html_url}`];
+  // The conclusion of a job is that of its check run. The run's own is the runner's, and both count.
+  const runPassed = run.conclusion === "success";
+  if (!runPassed) text.push(`The run itself ended as ${run.conclusion}. The check passed only where the run and its job both ended with success.`);
   if (!judged) return { ok: false, text: [...text, "No line `judged:` can be read from the log of the job, so it cannot be said what the run judged."] };
   const short = (sha) => (typeof sha === "string" ? sha.slice(0, 9) : "no commit");
-  text.push(`It judged pull request #${judged.pull} on ${judged.event}: block ${judged.block ?? "none"}, ticket ${judged.ticket === null || judged.ticket === undefined ? "none" : `#${judged.ticket}`}, opened by ${judged.author ?? "nobody that can be read"}, the head ${short(judged.head)} against the base ${short(judged.base)}.`);
-  let ok = passed;
+  text.push(`It judged pull request #${judged.pull} on ${judged.event}: block ${judged.block ?? "none"}, ticket ${judged.ticket === null || judged.ticket === undefined ? "none" : `#${judged.ticket}`}, opened by ${judged.author ?? "nobody that can be read"}, to be merged into ${typeof judged.into === "string" ? `\`${judged.into}\`` : "no branch that can be read"}, the head ${short(judged.head)} against the base ${short(judged.base)}.`);
+  let ok = passed && runPassed;
   if (judged.pull !== number) {
     text.push(`That is another pull request than #${number}.`);
     ok = false;
@@ -79,14 +87,23 @@ export function verdict({ number, head, run, job, judged, into = null, main = nu
     text.push(`That is another head than the pull request has now, ${short(head)}.`);
     ok = false;
   }
+  if (judged.into !== into) {
+    text.push(`The pull request is to be merged into ${into === null ? "no branch that can be read" : `\`${into}\``} now, and the run judged it for another branch. A new run of the check, for the branch it goes to now, answers for it.`);
+    ok = false;
+  }
   if (into && main && into !== main) {
     text.push(`The pull request is to be merged into \`${into}\`, so the run held it against that branch and its map. For the main branch, \`${main}\`, the answer is that of the pull request that goes there.`);
   }
   if (judged.block === MAP_HOLDER) {
     text.push(`${MAP_HOLDER} holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.`);
   }
+  if (ok) text.push(`Queue it at the head that was judged, so that a push after this answer does not reach the queue: \`${queueCommand(number, head)}\``);
   return { ok, text };
 }
+
+// The command that puts a pull request into the merge queue only while its head is the one given.
+// The queue sets how it merges, and the forge ignores the method of the command there.
+export const queueCommand = (number, head) => `gh pr merge ${number} --squash --match-head-commit ${head}`;
 
 // Asks the forge. `gh(route)` answers with JSON and `text(route)` with plain text, or null where
 // that text is not there. Returns { head, ok, text }.

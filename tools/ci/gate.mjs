@@ -21,14 +21,25 @@
 // who may write can push. The block comes from the `Block:` line of the pull request, and it is
 // held against the ticket of the `Ticket:` line: the open ticket of that block, as
 // plan/tickets.json of the main branch records it, or an open contract-change ticket made in the
-// name of that block that also carries the label `approved`. Only someone who may triage the
-// repository can put a label on a ticket, so that label is the person's approval. A change in the
-// name of B01 is held against the map as the change itself made it, so for B01 the ticket and the
-// person's merge are the guard.
+// name of that block that also carries the label `approved`. A label is put on by someone who may
+// triage the repository, or by a workflow of this repository that asks for the right to write to
+// tickets, which only someone who may write can add. So that label is the person's approval. A
+// change in the name of B01 is held against the map as the change itself made it, so for B01 the
+// ticket and the person's merge are the guard.
+//
+// The person approves a ticket as it shows, and the gate reads its text. The two can differ, and
+// the text can be changed after the label. So a contract-change ticket counts only where its author
+// may write to the repository, as the forge answers for that author now, and only where it names
+// its block under one heading. Anyone else's proposal is filed again by someone who may write.
+//
+// Every request to the forge is for this repository. A redirection is not followed: a ticket that
+// moved to another repository is no ticket of this one, and a pull request that moved stops the
+// check.
 //
 // Once the pull request, its two lines and the two commits are known, the gate prints one line
-// `judged: <JSON>` with what it judged. It comes before anything that the text or the paths of a
-// change could spread over several lines, and tools/ci/genuine.mjs reads the first such line.
+// `judged: <JSON>` with what it judged, the branch that the pull request is to be merged into among
+// it. It comes before anything that the text or the paths of a change could spread over several
+// lines, and tools/ci/genuine.mjs reads the first such line.
 //
 // The text of a pull request and the names of its branches are written by whoever opened it. They
 // are read here as data and never reach a shell. Nothing of the change is run.
@@ -43,6 +54,11 @@ import { isMain } from "./main.mjs";
 
 // The label with which the person approves a contract-change ticket.
 export const APPROVED = "approved";
+// What the gate holds in place of a ticket that the forge answers with a redirection.
+export const MOVED = "moved";
+// The permissions of someone who may write to the repository, as the forge names them. The forge
+// reports the role `maintain` as `write`.
+export const WRITERS = ["admin", "write"];
 
 // The one line of a kind in the text of a pull request, as `Block: B02` or `Ticket: #2`.
 function lineOf(body, name, value, example) {
@@ -61,21 +77,41 @@ export function namesOf(body) {
 
 // What a contract-change ticket says under one of its headings, as the form writes it.
 const under = (body, heading) => ((body || "").match(new RegExp(`^### ${heading}[ \\t]*\\r?\\n+[ \\t]*(.*?)[ \\t]*\\r?$`, "m")) || [])[1] ?? null;
+// How many headings of that name the text holds, of any level, hidden or not.
+const headingsOf = (body, heading) => ((body || "").match(new RegExp(`^[ \\t]*#+[ \\t]*${heading}\\b`, "gim")) || []).length;
 
-// Holds the ticket against the block. `tickets` is the record of the plan, block to { number }.
-// Returns the problems, and none where the ticket stands behind a change of that block.
-export function ticketFits(block, number, ticket, tickets) {
+const labelsOf = (ticket) => (ticket.labels || []).map((l) => (typeof l === "string" ? l : l.name));
+
+// The author of a contract-change ticket, whose permission the answer turns on, or null where the
+// answer does not turn on an author. `ticket` is what the forge answered.
+export function authorToAsk(ticket) {
+  if (!ticket || typeof ticket !== "object" || ticket.pull_request || !labelsOf(ticket).includes("contract-change")) return null;
+  return typeof ticket.user?.login === "string" ? ticket.user.login : null;
+}
+
+// Holds the ticket against the block. `tickets` is the record of the plan, block to { number }, and
+// `permission` what the forge answered for the author of a contract-change ticket: `admin`, `write`,
+// `read` or `none`, or null where it was not asked. Returns the problems, and none where the ticket
+// stands behind a change of that block.
+export function ticketFits(block, number, ticket, tickets, permission = null) {
   if (!Object.hasOwn(tickets, block)) return [`${block} is no block of the plan.`];
   if (ticket === null) return [`Ticket #${number} does not exist in this repository.`];
+  if (ticket === MOVED) return [`Ticket #${number} has moved to another repository, so it is no ticket of this one. A change stands on a ticket of this repository.`];
   if (ticket.pull_request) return [`#${number} is a pull request. The \`Ticket:\` line names a ticket.`];
   const own = tickets[block].number === number;
-  const labels = (ticket.labels || []).map((l) => (typeof l === "string" ? l : l.name));
+  const labels = labelsOf(ticket);
   if (!own && !labels.includes("contract-change")) return [`#${number} is not the ticket of ${block}, which is #${tickets[block].number}, and it is no contract-change ticket.`];
   if (!own) {
+    const headings = headingsOf(ticket.body, "Made in the name of");
+    if (headings > 1) return [`The contract change #${number} has ${headings} headings \`### Made in the name of\`. A contract change names its block once, as the form writes it.`];
     const named = under(ticket.body, "Made in the name of");
     if (named !== block) return [`The contract change #${number} is made in the name of ${named ?? "no block that can be read"}, and the pull request names ${block}.`];
   }
   if (ticket.state !== "open") return [`Ticket #${number} is closed. A change stands on an open ticket: for a block whose ticket is closed, a contract-change ticket.`];
+  if (!own && !WRITERS.includes(permission)) {
+    const author = authorToAsk(ticket);
+    return [`The contract change #${number} was written by ${author ?? "an author who cannot be read"}, who may not write to this repository. A contract change stands behind a change only where its author may write, because the text of a ticket can read otherwise than it shows, and can be changed after the label. Such a proposal gets in when someone who may write files it again as a ticket of their own.`];
+  }
   if (!own && !labels.includes(APPROVED)) {
     return [`The contract change #${number} does not carry the label \`${APPROVED}\`, so the person has not approved it. The person puts that label on the ticket. The check does not start by itself when a ticket changes, so it is run again after that: a new run of this job, or an edit of the text of the pull request.`];
   }
@@ -108,8 +144,9 @@ export function runOf(event, payload) {
   return null;
 }
 
-// The line that says what a run judged. JSON keeps it on one line, whatever its values hold.
-export const judgedLine = ({ pull, block, ticket, author, base, head, event }) => `judged: ${JSON.stringify({ pull, block, ticket, author, base, head, event })}`;
+// The line that says what a run judged. JSON keeps it on one line, whatever its values hold. `into`
+// is the branch that the pull request is to be merged into.
+export const judgedLine = ({ pull, block, ticket, author, into, base, head, event }) => `judged: ${JSON.stringify({ pull, block, ticket, author, into, base, head, event })}`;
 
 if (isMain(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -128,10 +165,13 @@ if (isMain(import.meta.url)) {
   if (!run) stop(`A run on ${event} names no pull request that can be read.`);
   const queue = event === "merge_group";
 
-  // Asks the tracker. A 404 is an answer, anything else that is no success stops the check.
-  const ask = async (what) => {
-    const r = await fetch(`${api}/repos/${repo}/${what}`, { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
+  // Asks the tracker about this repository, and follows no redirection. A 404 is an answer, and so
+  // is a redirection where `moved` says what stands for it. Anything else that is no success stops
+  // the check.
+  const ask = async (what, moved = undefined) => {
+    const r = await fetch(`${api}/repos/${repo}/${what}`, { redirect: "manual", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
     if (r.status === 404) return null;
+    if (r.status >= 300 && r.status < 400 && moved !== undefined) return moved;
     if (!r.ok) stop(`The tracker answered ${r.status} for ${what}.`);
     return r.json();
   };
@@ -167,7 +207,7 @@ if (isMain(import.meta.url)) {
     stop(`The commits of the change could not be fetched: ${String(e.stderr || e.message).trim().split(/\r?\n/)[0]}`);
   }
 
-  say(judgedLine({ pull: run.number, block: names.block, ticket: names.ticket, author: pull.user?.login ?? null, base, head: run.head, event }));
+  say(judgedLine({ pull: run.number, block: names.block, ticket: names.ticket, author: pull.user?.login ?? null, into: pull.base.ref, base, head: run.head, event }));
   if (queue) {
     const same = run.eventBase === base;
     say(`The commit lands on its first parent, ${base}. The event names ${run.eventBase ? `${run.eventBase} as its base, ${same ? "the same commit" : "another commit"}` : "no base"}. The check holds the commit against its first parent.`);
@@ -175,7 +215,13 @@ if (isMain(import.meta.url)) {
 
   const problems = [...names.problems];
   const tickets = JSON.parse(fs.readFileSync(path.join(root, "plan", "tickets.json"), "utf8")).tickets;
-  if (names.block && names.ticket) problems.push(...ticketFits(names.block, names.ticket, await ask(`issues/${names.ticket}`), tickets));
+  if (names.block && names.ticket) {
+    const ticket = await ask(`issues/${names.ticket}`, MOVED);
+    // The permission of the author as the forge answers it now. A 404 for that author is no permission.
+    const author = authorToAsk(ticket);
+    const permission = author === null ? null : ((await ask(`collaborators/${encodeURIComponent(author)}/permission`))?.permission ?? "none");
+    problems.push(...ticketFits(names.block, names.ticket, ticket, tickets, permission));
+  }
   else if (names.block && !Object.hasOwn(tickets, names.block)) problems.push(`${names.block} is no block of the plan.`);
   if (problems.length) {
     for (const p of problems) say(p);

@@ -13,8 +13,8 @@ import { scopeOf, decide, outputOf } from "./scope.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
-import { APPROVED, namesOf, ticketFits, fromHere, runOf, judgedLine } from "./gate.mjs";
-import { CHECK, WORKFLOW, EVENT, newest, judgedIn, verdict, genuine } from "./genuine.mjs";
+import { APPROVED, MOVED, WRITERS, namesOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine } from "./gate.mjs";
+import { CHECK, WORKFLOW, EVENT, newest, judgedIn, verdict, genuine, queueCommand } from "./genuine.mjs";
 import { REQUIRED, LABEL, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -420,7 +420,41 @@ function includedBy(file, text, crateDir) {
   return out;
 }
 
-// The includes under a folder of crates that read outside it, or whose path cannot be read.
+// What a source file under crates/ takes as the file of a module: each `#[path = "..."]`, also one
+// inside `cfg_attr`, with the file it names from the folder of the source file, or with null where
+// the path is no string that can be read. Inside an inline module the compiler starts deeper than
+// that folder, so a path that leaves crates/ from the folder leaves it from there as well, or names
+// a folder under crates/ that the test counts as outside.
+function pathAttributesOf(file, text) {
+  const out = [];
+  for (const m of text.matchAll(/#!?\[/g)) {
+    // The attribute up to its closing bracket, past the strings in it.
+    let depth = 1;
+    let i = m.index + m[0].length;
+    while (i < text.length && depth > 0) {
+      if (text[i] === '"') {
+        i++;
+        while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+      } else if (text[i] === "[") depth++;
+      else if (text[i] === "]") depth--;
+      i++;
+    }
+    const attr = text.slice(m.index, i);
+    const inner = attr.replace(/^#!?\[\s*/, "");
+    if (!/^(?:path\s*=|cfg_attr\s*\()/.test(inner)) continue;
+    for (const p of inner.matchAll(/\bpath\s*=\s*/g)) {
+      const rest = inner.slice(p.index + p[0].length);
+      const raw = rest.match(/^r(#*)"([\s\S]*?)"\1/);
+      const plain = rest.match(/^"((?:[^"\\]|\\.)*)"/);
+      const value = raw ? raw[2] : plain ? plain[1].replace(/\\(.)/g, "$1") : null;
+      out.push({ what: attr.replace(/\s+/g, " "), read: value === null ? null : path.resolve(path.dirname(file), value) });
+    }
+  }
+  return out;
+}
+
+// The includes and the module paths under a folder of crates that read outside it, or whose path
+// cannot be read.
 function includesOutside(cratesDir) {
   const found = [];
   const walk = (dir) => {
@@ -429,9 +463,45 @@ function includesOutside(cratesDir) {
       if (e.isDirectory() && e.name !== "target") walk(at);
       else if (e.name.endsWith(".rs")) {
         const crateDir = path.join(cratesDir, path.relative(cratesDir, at).split(path.sep)[0]);
-        for (const inc of includedBy(at, fs.readFileSync(at, "utf8"), crateDir)) {
+        const text = fs.readFileSync(at, "utf8");
+        for (const inc of [...includedBy(at, text, crateDir).map((x) => ({ what: x.macro, read: x.read })), ...pathAttributesOf(at, text)]) {
           const rel = inc.read === null ? null : path.relative(cratesDir, inc.read);
-          if (rel === null || rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) found.push(`${path.relative(cratesDir, at).split(path.sep).join("/")}: ${inc.macro}`);
+          if (rel === null || rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) found.push(`${path.relative(cratesDir, at).split(path.sep).join("/")}: ${inc.what}`);
+        }
+      }
+    }
+  };
+  walk(cratesDir);
+  return found;
+}
+
+// The keys of the manifests under a folder of crates that name a file outside the crate: `path`,
+// `build`, `readme` and `license-file`. A dependency's `path` names another crate, and that may lie
+// anywhere under the folder of crates. A `readme` or `license-file` taken from the workspace is a
+// file of the root, outside every crate.
+function manifestsOutside(cratesDir) {
+  const found = [];
+  const walk = (dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const at = path.join(dir, e.name);
+      if (e.isDirectory() && e.name !== "target") walk(at);
+      else if (e.name === "Cargo.toml") {
+        const name = path.relative(cratesDir, at).split(path.sep).join("/");
+        let table = "";
+        for (const raw of fs.readFileSync(at, "utf8").split(/\r?\n/)) {
+          if (/^\s*#/.test(raw)) continue;
+          const header = raw.match(/^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$/);
+          if (header) {
+            table = header[1];
+            continue;
+          }
+          for (const m of raw.matchAll(/^\s*(readme|license-file)\s*(?:\.\s*workspace\s*=\s*true|=\s*\{\s*workspace\s*=\s*true\s*\})/g)) found.push(`${name}: ${m[1]} is taken from the workspace`);
+          for (const m of raw.matchAll(/(?:^|[{,\s.])(path|build|readme|license-file)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)')/g)) {
+            const target = path.resolve(dir, m[2] ?? m[3]);
+            const dependency = m[1] === "path" && /dependencies/.test(`${table} ${raw.split("=")[0]}`);
+            const rel = path.relative(dependency ? cratesDir : dir, target);
+            if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) found.push(`${name}: ${raw.trim()}`);
+          }
         }
       }
     }
@@ -463,9 +533,53 @@ test("no crate reads a file outside crates/ when it is built, which the light pa
     'const A: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/a.md"));',
     'include!("../../../tools/ci/gen.rs");',
     "const A: &str = include_str!(SOME_PATH);",
+    // A module whose file lies outside crates/.
+    '#[path = "../../../docs/probe.rs"]\nmod probe;',
+    '#[path=r"../../../plan/probe.rs"] mod probe;',
+    '#[cfg_attr(unix, path = "../../../docs/unix.rs")]\nmod sys;',
+    'mod outer {\n    #[path = "../../../../docs/x.rs"]\n    mod x;\n}',
+    "#[path = SOME_PATH] mod probe;",
   ]) assert.equal(source(outside).length, 1, outside);
+  for (const fine of ['#[path = "sys/unix.rs"]\nmod sys;', '#[path = "../../hive-store/src/shared.rs"] mod shared;', '#[cfg_attr(windows, path = "windows.rs")] mod sys;', '#[derive(Debug)]\n#[serde(rename = "path")]\nstruct A;', '#[doc = "path = ../../../docs"]\nstruct B;']) assert.deepEqual(source(fine), [], fine);
   // And on the crates of this repository.
   assert.deepEqual(includesOutside(path.join(root, "crates")), [], "a crate reads a file outside crates/ when it is built: the scope would leave its tests out for a change to that file");
+});
+
+test("no crate's manifest names a file outside its crate, and a crate it depends on lies under crates/", (t) => {
+  const dir = scratch(t);
+  const crates = path.join(dir, "crates");
+  const manifest = (text) => {
+    fs.rmSync(crates, { recursive: true, force: true });
+    write(dir, "crates/hive-core/Cargo.toml", `[package]\nname = "hive-core"\nversion.workspace = true\n${text}\n`);
+    return manifestsOutside(crates);
+  };
+  for (const fine of [
+    "",
+    'build = "build.rs"',
+    "build = false",
+    'readme = "README.md"',
+    "readme = false",
+    "license-file = 'LICENSE'",
+    '[lib]\npath = "src/lib.rs"',
+    '[[bin]]\nname = "x"\npath = "src/bin/x.rs"',
+    '[dependencies]\nhive-store = { path = "../hive-store" }',
+    '[dev-dependencies]\nhive-testkit = { path = "../hive-testkit", version = "0.0.0" }',
+    '[dependencies.hive-store]\npath = "../hive-store"',
+    "[dependencies]\nserde.workspace = true",
+  ]) assert.deepEqual(manifest(fine), [], fine);
+  for (const outside of [
+    'build = "../../tools/build.rs"',
+    'readme = "../../README.md"',
+    'license-file = "../../LICENSE"',
+    "readme.workspace = true",
+    "license-file = { workspace = true }",
+    '[lib]\npath = "../../docs/lib.rs"',
+    '[[test]]\nname = "t"\npath = "../hive-store/tests/t.rs"',
+    '[dependencies]\nhelper = { path = "../../tools/helper" }',
+    "[target.'cfg(unix)'.dependencies]\nhelper = { path = '../../plan/helper' }",
+  ]) assert.equal(manifest(outside).length, 1, outside);
+  // And on the crates of this repository.
+  assert.deepEqual(manifestsOutside(path.join(root, "crates")), [], "a manifest names a file outside its crate: the scope would leave its tests out for a change to that file");
 });
 
 test("the patterns that the spelling check passes over are literal strings, and the one for a commit matches a commit", () => {
@@ -488,7 +602,7 @@ test("the patterns that the spelling check passes over are literal strings, and 
 
 const TICKETS = { B01: { number: 1 }, B02: { number: 2 }, B03: { number: 3 } };
 const ticket = (over = {}) => ({ state: "open", labels: [{ name: "block" }], body: "", ...over });
-const change = (inTheNameOf, ...labels) => ticket({ labels: ["contract-change", ...labels].map((name) => ({ name })), body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
+const change = (inTheNameOf, ...labels) => ticket({ user: { login: "a-writer" }, labels: ["contract-change", ...labels].map((name) => ({ name })), body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
 
 test("the block and the ticket are read from one line each of the pull request", () => {
   assert.deepEqual(namesOf("## What changed\n\nText.\n\nBlock: B02\nTicket: #2\n"), { block: "B02", ticket: 2, problems: [] });
@@ -506,21 +620,60 @@ test("the block and the ticket are read from one line each of the pull request",
 
 test("the ticket stands behind a change of the block: its own open ticket, or an open contract change in its name that the person approved", () => {
   assert.deepEqual(ticketFits("B02", 2, ticket(), TICKETS), [], "the block's own ticket needs no label");
-  assert.deepEqual(ticketFits("B01", 71, change("B01", APPROVED), TICKETS), []);
+  assert.deepEqual(ticketFits("B01", 71, change("B01", APPROVED), TICKETS, "write"), []);
   // A contract change that the person has not approved: anybody can open one with the form.
-  const unapproved = ticketFits("B01", 71, change("B01"), TICKETS);
+  const unapproved = ticketFits("B01", 71, change("B01"), TICKETS, "write");
   assert.equal(unapproved.length, 1);
   assert.match(unapproved[0], /^The contract change #71 does not carry the label `approved`, so the person has not approved it\. The person puts that label on the ticket\. The check does not start by itself when a ticket changes, so it is run again after that/);
-  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: [{ name: APPROVED }], body: change("B03").body }), TICKETS), ["#71 is not the ticket of B03, which is #3, and it is no contract-change ticket."], "the label alone makes no contract change");
+  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: [{ name: APPROVED }], body: change("B03").body }), TICKETS, "write"), ["#71 is not the ticket of B03, which is #3, and it is no contract-change ticket."], "the label alone makes no contract change");
   assert.match(ticketFits("B02", 2, ticket({ state: "closed" }), TICKETS)[0], /^Ticket #2 is closed\./);
-  assert.match(ticketFits("B01", 71, { ...change("B01", APPROVED), state: "closed" }, TICKETS)[0], /^Ticket #71 is closed\./);
+  assert.match(ticketFits("B01", 71, { ...change("B01", APPROVED), state: "closed" }, TICKETS, "write")[0], /^Ticket #71 is closed\./);
   assert.deepEqual(ticketFits("B02", 3, ticket(), TICKETS), ["#3 is not the ticket of B02, which is #2, and it is no contract-change ticket."]);
-  assert.deepEqual(ticketFits("B03", 71, change("B01", APPROVED), TICKETS), ["The contract change #71 is made in the name of B01, and the pull request names B03."]);
-  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: ["contract-change", APPROVED], body: "No headings at all." }), TICKETS), ["The contract change #71 is made in the name of no block that can be read, and the pull request names B03."]);
+  assert.deepEqual(ticketFits("B03", 71, change("B01", APPROVED), TICKETS, "write"), ["The contract change #71 is made in the name of B01, and the pull request names B03."]);
+  assert.deepEqual(ticketFits("B03", 71, ticket({ labels: ["contract-change", APPROVED], body: "No headings at all." }), TICKETS, "write"), ["The contract change #71 is made in the name of no block that can be read, and the pull request names B03."]);
   // The name of the block stands on a line of its own under the heading. A longer line is another answer.
-  assert.equal(ticketFits("B01", 71, change("B01 or B03", APPROVED), TICKETS).length, 1);
+  assert.equal(ticketFits("B01", 71, change("B01 or B03", APPROVED), TICKETS, "write").length, 1);
   assert.deepEqual(ticketFits("B02", 9, null, TICKETS), ["Ticket #9 does not exist in this repository."]);
   assert.deepEqual(ticketFits("B02", 72, ticket({ pull_request: {} }), TICKETS), ["#72 is a pull request. The `Ticket:` line names a ticket."]);
+});
+
+test("the label of the approval is that word alone, and a label that only contains it approves nothing", () => {
+  for (const near of ["not-approved", "approved-later", "unapproved", "approved ", "Approved?"]) {
+    const labelled = ticket({ ...change("B01"), labels: ["contract-change", near].map((name) => ({ name })) });
+    assert.match(ticketFits("B01", 71, labelled, TICKETS, "write")[0] ?? "", /does not carry the label `approved`/, near);
+  }
+});
+
+test("a contract change stands behind a change only where its author may write to the repository", () => {
+  assert.deepEqual(WRITERS, ["admin", "write"]);
+  for (const permission of WRITERS) assert.deepEqual(ticketFits("B01", 71, change("B01", APPROVED), TICKETS, permission), [], permission);
+  // The forge reports `triage` as `read`, and a 404 for the author is no permission. Not asked is no permission either.
+  for (const permission of ["read", "none", null, undefined, "maintain", "triage"]) {
+    const refused = ticketFits("B01", 71, change("B01", APPROVED), TICKETS, permission);
+    assert.deepEqual(refused, ["The contract change #71 was written by a-writer, who may not write to this repository. A contract change stands behind a change only where its author may write, because the text of a ticket can read otherwise than it shows, and can be changed after the label. Such a proposal gets in when someone who may write files it again as a ticket of their own."], String(permission));
+  }
+  assert.match(ticketFits("B01", 71, { ...change("B01", APPROVED), user: null }, TICKETS, "none")[0], /^The contract change #71 was written by an author who cannot be read, who may not write/);
+  // The author is asked for where the answer turns on it: a contract-change ticket, and nothing else.
+  assert.equal(authorToAsk(change("B01")), "a-writer");
+  for (const none of [ticket({ user: { login: "a-writer" } }), { ...change("B01"), pull_request: {} }, { ...change("B01"), user: null }, null, MOVED]) assert.equal(authorToAsk(none), null);
+  // The block's own ticket does not turn on its author.
+  assert.deepEqual(ticketFits("B02", 2, ticket({ user: { login: "a-stranger" } }), TICKETS, "none"), []);
+});
+
+test("a contract change names its block under one heading, hidden or not", () => {
+  // What the person sees rendered names B05, and the hidden heading names B01.
+  const hidden = `<!--\n### Made in the name of\n\nB01\n-->\n${change("B05").body}`;
+  const approved = { ...change("B05", APPROVED), body: hidden };
+  const refused = "The contract change #71 has 2 headings `### Made in the name of`. A contract change names its block once, as the form writes it.";
+  for (const block of ["B01", "B05"]) assert.deepEqual(ticketFits(block, 71, approved, { ...TICKETS, B05: { number: 5 } }, "write"), [refused], block);
+  for (const second of ["## Made in the name of", "###Made in the name of", "  ### made in the name of B01"]) {
+    assert.equal(ticketFits("B05", 71, { ...approved, body: `${change("B05").body}\n${second}\n\nB01\n` }, { ...TICKETS, B05: { number: 5 } }, "write").length, 1, second);
+  }
+});
+
+test("a ticket that has moved to another repository is no ticket of this one", () => {
+  assert.equal(MOVED, "moved");
+  assert.deepEqual(ticketFits("B01", 600, MOVED, TICKETS, "write"), ["Ticket #600 has moved to another repository, so it is no ticket of this one. A change stands on a ticket of this repository."]);
 });
 
 test("no form of the repository puts the label of the approval on a ticket", () => {
@@ -575,13 +728,22 @@ async function forge(t) {
   const pulls = new Map();
   // Tickets beyond those of the blocks, as contract changes, by number.
   const issues = new Map();
+  // What the forge answers for the permission of a person, by login. A login it does not know is a 404.
+  const permissions = new Map([["a-writer", "write"]]);
+  // Routes that the forge answers with a redirection to a ticket of another repository.
+  const moved = new Set();
+  const elsewhere = { number: 1, state: "open", user: { login: "a-writer" }, labels: ["contract-change", APPROVED].map((name) => ({ name })), body: "### Made in the name of\n\nB01\n" };
   const asked = [];
   const server = http.createServer((req, res) => {
     asked.push(`${req.headers.authorization} ${req.url}`);
+    if (moved.has(req.url)) return res.writeHead(301, { location: "/repositories/9/issues/1" }).end();
+    if (req.url === "/repositories/9/issues/1") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(elsewhere));
     const pull = req.url.match(/^\/repos\/o\/r\/pulls\/(\d+)$/);
     const issue = req.url.match(/^\/repos\/o\/r\/issues\/(\d+)$/);
+    const person = req.url.match(/^\/repos\/o\/r\/collaborators\/([^/]+)\/permission$/);
     const number = issue ? Number(issue[1]) : null;
-    const answer = pull ? pulls.get(Number(pull[1])) : issue ? (issues.get(number) ?? (Object.values(tickets).some((x) => x.number === number) ? ticket() : null)) : null;
+    const permission = person ? permissions.get(decodeURIComponent(person[1])) : undefined;
+    const answer = pull ? pulls.get(Number(pull[1])) : issue ? (issues.get(number) ?? (Object.values(tickets).some((x) => x.number === number) ? ticket() : null)) : permission ? { permission, role_name: permission, user: { login: person[1] } } : null;
     res.writeHead(answer ? 200 : 404, { "content-type": "application/json" }).end(JSON.stringify(answer || { message: "Not Found" }));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
@@ -632,7 +794,7 @@ async function forge(t) {
     return sha;
   };
   const named = (block, number = tickets[block].number) => `Block: ${block}\nTicket: #${number}\n`;
-  return { trusted, git, tickets, issues, asked, open, propose, enqueue, commit, land, named };
+  return { trusted, git, tickets, issues, permissions, moved, asked, gate, open, propose, enqueue, commit, land, named };
 }
 
 test("the gate fetches a change as data and holds it against the map, in the name of the block that the pull request names", async (t) => {
@@ -642,7 +804,7 @@ test("the gate fetches a change as data and holds it against the map, in the nam
 
   const own = await f.propose(head, f.named("B03"));
   assert.equal(own.status, 0, own.out);
-  const judged = { pull: 7, block: "B03", ticket: f.tickets.B03.number, author: "someone", base: main, head, event: "pull_request_target" };
+  const judged = { pull: 7, block: "B03", ticket: f.tickets.B03.number, author: "someone", into: "main", base: main, head, event: "pull_request_target" };
   // The line of what was judged comes before anything that a change wrote, and reads back as it was written.
   assert.ok(own.out.startsWith(`Pull request #7, to be merged into \`main\`.\n${judgedLine(judged)}\nIt names block B03 and ticket #${f.tickets.B03.number}, and the ticket stands behind a change of that block.\n`), own.out);
   assert.deepEqual(judgedIn(own.out), judged);
@@ -673,6 +835,26 @@ test("the gate fetches a change as data and holds it against the map, in the nam
   assert.equal(fs.existsSync(path.join(f.trusted, "crates", "hive-core", "src", "extra")), false);
 });
 
+test("on a pull request the change is held against the branch as it stands today, with the map of today", async (t) => {
+  const f = await forge(t);
+  const file = "crates/hive-core/src/extra/mod.rs";
+  const head = f.commit("left", "main", { [file]: "// A module of B03.\n" });
+  const before = await f.propose(head, f.named("B03"));
+  assert.equal(before.status, 0, before.out);
+  // After the change left the branch, the branch gives that folder to B04.
+  f.git("checkout", "--quiet", "main");
+  const map = fs.readFileSync(path.join(f.trusted, "plan", "owners.toml"), "utf8");
+  write(f.trusted, "plan/owners.toml", map.replace(/^B04 = \[$/m, 'B04 = [\n  "crates/hive-core/src/extra/**",'));
+  f.git("add", "-A");
+  f.git("commit", "--quiet", "-m", "the map gives the folder to B04");
+  f.land();
+  const tip = f.git("rev-parse", "main");
+  const after = await f.propose(head, f.named("B03"));
+  assert.equal(after.status, 1, after.out);
+  assert.equal(judgedIn(after.out).base, tip, "the base is the tip of the branch, not the commit the change left it at");
+  assert.ok(after.out.includes(file), after.out);
+});
+
 test("a contract change stands behind a change only once the person has put the label `approved` on it", async (t) => {
   const f = await forge(t);
   const head = f.commit("contract", "main", { "plan/rates.mjs": `${fs.readFileSync(path.join(f.trusted, "plan", "rates.mjs"), "utf8")}// A note of B01.\n` });
@@ -684,6 +866,39 @@ test("a contract change stands behind a change only once the person has put the 
   const approved = await f.propose(head, f.named("B01", 500));
   assert.equal(approved.status, 0, approved.out);
   assert.equal(judgedIn(approved.out).block, "B01");
+  assert.ok(f.asked.includes("Bearer t0ken /repos/o/r/collaborators/a-writer/permission"), "the forge is asked for the permission of the author, with the token of the run");
+});
+
+test("a contract change of someone who may not write is refused, with the label and without it, and so is one with two headings", async (t) => {
+  const f = await forge(t);
+  const head = f.commit("contract", "main", { "plan/rates.mjs": `${fs.readFileSync(path.join(f.trusted, "plan", "rates.mjs"), "utf8")}// A note of B01.\n` });
+  f.permissions.set("a-reader", "read");
+  for (const [author, number] of [["a-reader", 501], ["a-stranger", 502]]) {
+    f.issues.set(number, { number, ...change("B01", APPROVED), user: { login: author } });
+    const r = await f.propose(head, f.named("B01", number));
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, new RegExp(`The contract change #${number} was written by ${author}, who may not write to this repository\\. .* someone who may write files it again as a ticket of their own\\.`), author);
+  }
+  // A heading hidden from the person, before the one the form wrote.
+  f.issues.set(503, { number: 503, ...change("B01", APPROVED), body: `<!--\n### Made in the name of\n\nB01\n-->\n${change("B04").body}` });
+  const hidden = await f.propose(head, f.named("B01", 503));
+  assert.equal(hidden.status, 1, hidden.out);
+  assert.match(hidden.out, /The contract change #503 has 2 headings/);
+});
+
+test("the gate follows no redirection: a moved ticket is refused, and a moved pull request stops the check", async (t) => {
+  const f = await forge(t);
+  const head = f.commit("moved", "main", { "plan/rates.mjs": `${fs.readFileSync(path.join(f.trusted, "plan", "rates.mjs"), "utf8")}// A note of B01.\n` });
+  f.moved.add("/repos/o/r/issues/600");
+  const ticketMoved = await f.propose(head, f.named("B01", 600));
+  assert.equal(ticketMoved.status, 1, ticketMoved.out);
+  assert.match(ticketMoved.out, /Ticket #600 has moved to another repository, so it is no ticket of this one\./);
+  assert.ok(!f.asked.some((a) => a.endsWith("/repositories/9/issues/1")), "the ticket of the other repository is never asked for");
+  const number = f.open(head, f.named("B03"));
+  f.moved.add(`/repos/o/r/pulls/${number}`);
+  const pullMoved = await f.gate("pull_request_target", { pull_request: { number, head: { sha: head }, base: { ref: "main" } } });
+  assert.equal(pullMoved.status, 2, pullMoved.out);
+  assert.match(pullMoved.out, new RegExp(`^The check could not run\\. The tracker answered 301 for pulls/${number}\\.$`, "m"));
 });
 
 test("a pull request from a fork, or from a repository that is gone, is not judged, on the pull request and in the queue", async (t) => {
@@ -717,7 +932,7 @@ test("in the merge queue each entry is held against the commit it lands on, so e
   const groupB = f.commit("queue-b", groupA, { [fileB]: "// A file of B08.\n" }, "pull request B");
   const first = await f.enqueue(a, groupA, main);
   assert.equal(first.status, 0, first.out);
-  assert.deepEqual(judgedIn(first.out), { pull: a, block: "B04", ticket: f.tickets.B04.number, author: "someone", base: main, head: groupA, event: "merge_group" });
+  assert.deepEqual(judgedIn(first.out), { pull: a, block: "B04", ticket: f.tickets.B04.number, author: "someone", into: "main", base: main, head: groupA, event: "merge_group" });
   assert.match(first.out, new RegExp(`The commit lands on its first parent, ${main}\\. The event names ${main} as its base, the same commit\\.`));
   const second = await f.enqueue(b, groupB, main);
   assert.equal(second.status, 0, second.out);
@@ -787,7 +1002,7 @@ test("a change that takes back the merged change of another block, in a merge co
 // ---- the genuine run, and the settings
 
 const RUN = (over = {}) => ({ id: 11, event: EVENT, path: WORKFLOW, head_sha: "h1", status: "completed", conclusion: "success", created_at: "2026-12-06T10:00:00Z", html_url: "https://example.invalid/runs/11", ...over });
-const JUDGED = { pull: 7, block: "B03", ticket: 3, author: "someone", base: "b1".padEnd(40, "0"), head: "h1", event: EVENT };
+const JUDGED = { pull: 7, block: "B03", ticket: 3, author: "someone", into: "main", base: "b1".padEnd(40, "0"), head: "h1", event: EVENT };
 // A log of a job as GitHub serves it: a byte-order mark, and a time stamp on every line.
 const logOf = (...lines) => `\uFEFF${lines.map((l, i) => `2026-12-06T10:00:0${i}.1234567Z ${l}`).join("\n")}\n`;
 
@@ -817,11 +1032,11 @@ test("what a run judged is read from the first line `judged:` of the log of its 
 });
 
 // A tracker in memory with the routes that genuine.mjs asks, for pull request #7 at the head h1.
-function trackerOf({ head = "h1", base = null, runs = [RUN()], jobs = { 11: [{ id: 21, name: CHECK, conclusion: "success" }] }, logs = { 21: logOf(judgedLine(JUDGED)) } } = {}) {
+function trackerOf({ head = "h1", base = { ref: "main", repo: { default_branch: "main" } }, runs = [RUN()], jobs = { 11: [{ id: 21, name: CHECK, conclusion: "success" }] }, logs = { 21: logOf(judgedLine(JUDGED)) } } = {}) {
   const asked = [];
   const gh = (route) => {
     asked.push(route);
-    if (route === "pulls/7") return { head: { sha: head }, ...(base ? { base } : {}) };
+    if (route === "pulls/7") return { head: { sha: head }, base };
     if (route === `actions/workflows/owners.yml/runs?event=${EVENT}&head_sha=${head}&per_page=100`) return { workflow_runs: runs };
     const of = route.match(/^actions\/runs\/(\d+)\/jobs\?per_page=100$/);
     if (of) return { jobs: jobs[of[1]] || [] };
@@ -833,7 +1048,7 @@ function trackerOf({ head = "h1", base = null, runs = [RUN()], jobs = { 11: [{ i
 
 test("genuine.mjs says what the run of the main branch judged, and passes only a run that judged this pull request at its head", () => {
   const passed = trackerOf().ask();
-  assert.deepEqual(passed, { head: "h1", ok: true, text: ["The ownership check passed: https://example.invalid/runs/11", "It judged pull request #7 on pull_request_target: block B03, ticket #3, opened by someone, the head h1 against the base b10000000."] });
+  assert.deepEqual(passed, { head: "h1", ok: true, text: ["The ownership check passed: https://example.invalid/runs/11", "It judged pull request #7 on pull_request_target: block B03, ticket #3, opened by someone, to be merged into `main`, the head h1 against the base b10000000.", "Queue it at the head that was judged, so that a push after this answer does not reach the queue: `gh pr merge 7 --squash --match-head-commit h1`"] });
   const failed = trackerOf({ jobs: { 11: [{ id: 21, name: CHECK, conclusion: "failure" }] } }).ask();
   assert.equal(failed.ok, false);
   assert.equal(failed.text[0], "The ownership check did not pass, it ended as failure: https://example.invalid/runs/11");
@@ -861,12 +1076,50 @@ test("genuine.mjs says what the run of the main branch judged, and passes only a
   // A change in the name of the block that holds the map passes the check, and that is said plainly.
   const holder = trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, block: "B01", ticket: 71 })) } }).ask();
   assert.equal(holder.ok, true);
-  assert.equal(holder.text.at(-1), "B01 holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.");
+  assert.equal(holder.text.at(-2), "B01 holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.");
   // A pull request onto another branch was held against that branch and its map, and that is said.
-  const onto = (ref) => trackerOf({ base: { ref, repo: { default_branch: "main" } } }).ask();
-  assert.equal(onto("a-side-branch").ok, true, "the run passed, and it is the reader who knows what the answer is for");
-  assert.equal(onto("a-side-branch").text.at(-1), "The pull request is to be merged into `a-side-branch`, so the run held it against that branch and its map. For the main branch, `main`, the answer is that of the pull request that goes there.");
-  assert.deepEqual(onto("main").text, passed.text, "nothing is added for the main branch");
+  const side = "a-side-branch";
+  const onto = trackerOf({ base: { ref: side, repo: { default_branch: "main" } }, logs: { 21: logOf(judgedLine({ ...JUDGED, into: side })) } }).ask();
+  assert.equal(onto.ok, true, "the run passed, and it is the reader who knows what the answer is for");
+  assert.equal(onto.text.at(-2), "The pull request is to be merged into `a-side-branch`, so the run held it against that branch and its map. For the main branch, `main`, the answer is that of the pull request that goes there.");
+});
+
+test("genuine.mjs fails a run that judged the pull request for another branch than the one it goes to now", () => {
+  // The run judged the change for a side branch. The pull request was then turned to the main branch.
+  const turned = trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, into: "a-side-branch" })) } }).ask();
+  assert.equal(turned.ok, false);
+  assert.equal(turned.text.at(-1), "The pull request is to be merged into `main` now, and the run judged it for another branch. A new run of the check, for the branch it goes to now, answers for it.");
+  assert.match(turned.text[1], /to be merged into `a-side-branch`/);
+  // A line of a run made before the branch was part of it names none, and is no answer either.
+  const { into, ...old } = JUDGED;
+  assert.equal(trackerOf({ logs: { 21: logOf(judgedLine(old)) } }).ask().ok, false);
+  assert.equal(into, "main");
+});
+
+test("genuine.mjs passes only where the run and its job both ended with success", () => {
+  const job = (conclusion) => ({ 11: [{ id: 21, name: CHECK, conclusion }] });
+  // The job passed, and the run as a whole did not.
+  const runFailed = trackerOf({ runs: [RUN({ conclusion: "failure" })], jobs: job("success") }).ask();
+  assert.equal(runFailed.ok, false);
+  assert.equal(runFailed.text[1], "The run itself ended as failure. The check passed only where the run and its job both ended with success.");
+  // The run passed, and its job did not.
+  const jobFailed = trackerOf({ runs: [RUN({ conclusion: "success" })], jobs: job("failure") }).ask();
+  assert.equal(jobFailed.ok, false);
+  assert.equal(jobFailed.text[0], "The ownership check did not pass, it ended as failure: https://example.invalid/runs/11");
+  assert.equal(trackerOf({ runs: [RUN({ conclusion: "success" })], jobs: job("success") }).ask().ok, true);
+});
+
+test("on a pass genuine.mjs gives the command that queues the pull request at the head that was judged, and on no other answer", () => {
+  assert.equal(queueCommand(7, "0123abc"), "gh pr merge 7 --squash --match-head-commit 0123abc");
+  const head = "c".repeat(40);
+  const passed = trackerOf({ head, runs: [RUN({ head_sha: head })], logs: { 21: logOf(judgedLine({ ...JUDGED, head })) } }).ask();
+  assert.equal(passed.ok, true);
+  assert.ok(passed.text.at(-1).endsWith(`\`gh pr merge 7 --squash --match-head-commit ${head}\``), passed.text.at(-1));
+  for (const failed of [trackerOf({ jobs: { 11: [{ id: 21, name: CHECK, conclusion: "failure" }] } }), trackerOf({ logs: { 21: logOf(judgedLine({ ...JUDGED, head: "h0" })) } })]) {
+    const answer = failed.ask();
+    assert.equal(answer.ok, false);
+    assert.ok(!answer.text.some((line) => line.includes("gh pr merge")), answer.text.join("\n"));
+  }
 });
 
 test("a setting is as wanted where it holds every wanted value, whatever else the forge adds to it", () => {
@@ -889,30 +1142,44 @@ test("a setting is as wanted where it holds every wanted value, whatever else th
 
 // A forge in memory, with the routes that the settings script asks: what is set once, the labels,
 // the lists of policies and rulesets, the files of the main branch, and the runs that passed, as
-// `file event`. `passed` may grow while the forge is in use.
+// `file event` or `file event branch`. `passed` may grow while the forge is in use. A run on a push
+// is on the main branch, and a run on merge_group in its queue, unless a branch is named. A ruleset
+// or a policy is replaced by the body it is sent, as a strict PUT would.
 const REPOSITORY = "/repos/{owner}/{repo}";
 function forgeOf({ files = [], passed = [] } = {}) {
   const single = new Map([
     ["actions/permissions", { enabled: true, allowed_actions: "all", sha_pinning_required: false }],
     ["actions/permissions/workflow", { default_workflow_permissions: "write", can_approve_pull_request_reviews: true }],
     ["actions/permissions/fork-pr-contributor-approval", { approval_policy: "first_time_contributors" }],
-    [REPOSITORY, { name: "a-repository", allow_squash_merge: true, allow_rebase_merge: true, squash_merge_commit_title: "PR_TITLE", squash_merge_commit_message: "PR_BODY" }],
+    [REPOSITORY, { name: "a-repository", default_branch: "main", allow_squash_merge: true, allow_rebase_merge: true, squash_merge_commit_title: "PR_TITLE", squash_merge_commit_message: "PR_BODY" }],
   ]);
   const chosen = "actions/permissions/selected-actions";
   const lists = { "actions/policies": [], rulesets: [] };
   const labels = new Map([["block", { id: 1, name: "block", color: "1d76db", description: "A block of the build plan" }]]);
   const calls = [];
+  // The body of every request that changes something, as `method route` to body.
+  const bodies = [];
   let next = 100;
   const refuse = (code) => {
     throw Object.assign(new Error("refused"), { stderr: `gh: Refused (HTTP ${code})` });
   };
+  const branchOf = { push: "main", merge_group: "gh-readonly-queue/main/pr-1-0123abc", pull_request_target: "a-change" };
   const gh = (method, route, body) => {
     calls.push(`${method} ${route}`);
+    if (method !== "GET") bodies.push({ call: `${method} ${route}`, body: structuredClone(body) });
     if (route === "/apps/github-actions") return { id: 15368 };
     const file = route.match(/^contents\/(.+)$/);
     if (file) return files.includes(file[1]) ? { path: file[1] } : refuse(404);
-    const runs = route.match(/^actions\/workflows\/([^/]+)\/runs\?event=([a-z_]+)&status=success&per_page=1$/);
-    if (runs) return { total_count: passed.includes(`${runs[1]} ${runs[2]}`) ? 1 : 0, workflow_runs: [] };
+    const runs = route.match(/^actions\/workflows\/([^/?]+)\/runs\?(.*)$/);
+    if (runs) {
+      const q = new URLSearchParams(runs[2]);
+      const all = passed.map((p, i) => {
+        const [workflow, event, branch = branchOf[event]] = p.split(" ");
+        return { id: 1000 + i, workflow, event, head_branch: branch, status: "completed", conclusion: "success", html_url: `https://example.invalid/runs/${1000 + i}` };
+      });
+      const fit = all.filter((r) => r.workflow === runs[1] && (!q.has("event") || r.event === q.get("event")) && (!q.has("branch") || r.head_branch === q.get("branch")) && (!q.has("status") || q.get("status") === "success")).reverse();
+      return { total_count: fit.length, workflow_runs: fit.slice(0, Number(q.get("per_page") || 30)).map(({ workflow, ...r }) => r) };
+    }
     const label = route.match(/^labels(?:\/(.+))?$/);
     if (label) {
       if (method === "POST" && !label[1]) return labels.set(body.name, { id: next++, ...body }).get(body.name);
@@ -932,16 +1199,16 @@ function forgeOf({ files = [], passed = [] } = {}) {
     const list = lists[name];
     if (method === "GET" && !id) return name === "rulesets" ? list.map((x) => ({ id: x.id, name: x.name })) : { policies: list };
     if (method === "POST") {
-      list.push({ id: next++, ...body });
-      return list.at(-1);
+      list.push({ id: next++, ...structuredClone(body) });
+      return structuredClone(list.at(-1));
     }
     const at = list.findIndex((x) => String(x.id) === id);
     if (at < 0) refuse(404);
-    if (method === "PUT") list[at] = { ...list[at], ...body };
-    return list[at];
+    if (method === "PUT") list[at] = { id: list[at].id, ...structuredClone(body) };
+    return structuredClone(list[at]);
   };
   const ruleset = (name) => lists.rulesets.find((r) => r.name === name) || null;
-  return { gh, calls, lists, labels, passed, repository: () => single.get(REPOSITORY), kept: () => ruleset("The main branch is kept"), queue: () => ruleset("The merge queue") };
+  return { gh, calls, bodies, lists, labels, passed, files, repository: () => single.get(REPOSITORY), kept: () => ruleset("The main branch is kept"), queue: () => ruleset("The merge queue") };
 }
 const WORKFLOWS = [WORKFLOW, ".github/workflows/ci.yml"];
 const settled = (mode, forge) => {
@@ -990,7 +1257,7 @@ test("the queue is set with `checks` alone once ci.yml has passed on a push to t
   const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push"] });
   const first = settled("apply", f);
   assert.equal(first.code, 1);
-  assert.equal(ofQueue(first.said), "queue: set, with `checks` alone. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
+  assert.equal(ofQueue(first.said), "queue: set, with `checks` alone. It rests on the run https://example.invalid/runs/1000. `ownership` waits: owners.yml has passed neither on pull_request_target nor on merge_group yet. Run this again after that.");
   assert.deepEqual(requiredIn(f.queue()), ["checks"]);
   assert.ok(f.queue().rules.some((r) => r.type === "merge_queue"));
   // Again, without a new proof: nothing is set, and the wait is said.
@@ -1012,7 +1279,7 @@ test("`ownership` joins the queue only after owners.yml has passed on pull_reque
   f.passed.push("owners.yml merge_group");
   const both = settled("apply", f);
   assert.equal(both.code, 0);
-  assert.equal(ofQueue(both.said), "queue: set, with `ownership` and `checks`.");
+  assert.equal(ofQueue(both.said), "queue: set, with `ownership` and `checks`. It rests on the runs https://example.invalid/runs/1001 and https://example.invalid/runs/1002.");
   assert.equal(both.said.at(-1), "Every setting is as tools/ci/settings.mjs says.");
   assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
   assert.equal(f.lists.rulesets.length, 2, "the ruleset of the queue is the same, changed");
@@ -1025,25 +1292,155 @@ test("`ownership` joins the queue only after owners.yml has passed on pull_reque
   assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
 });
 
-test("--suspend switches the queue off and leaves the ruleset that keeps the main branch on, and --apply switches the queue on again", () => {
-  const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push", "owners.yml pull_request_target", "owners.yml merge_group"] });
+const RESUMES = "`node tools/ci/settings.mjs --resume` switches the queue on again. `--apply` leaves it switched off.";
+const ALL_PROOFS = ["ci.yml push", "owners.yml pull_request_target", "owners.yml merge_group"];
+
+test("--suspend switches the queue off and leaves the ruleset that keeps the main branch on, --apply leaves it off, and --resume switches it on again", () => {
+  const f = forgeOf({ files: WORKFLOWS, passed: [...ALL_PROOFS] });
   assert.equal(settled("apply", f).code, 0);
+  const before = structuredClone(f.queue());
   f.calls.length = 0;
+  f.bodies.length = 0;
   const off = settled("suspend", f);
   assert.equal(off.code, 0);
   assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PUT rulesets/${f.queue().id}`], "the queue alone is touched");
   assert.equal(f.queue().enforcement, "disabled");
   assert.equal(f.kept().enforcement, "active");
-  assert.deepEqual(off.said, ['The ruleset "The merge queue" is switched off. The main branch is no longer held by the merge queue and its required checks. The ruleset "The main branch is kept" stays on, so the main branch is still not deleted and not force-pushed.', "`node tools/ci/settings.mjs --apply` switches the queue on again."]);
+  // The request names the whole ruleset, its rules included, so that a forge which replaces what it is sent keeps them.
+  const { id, ...whole } = before;
+  assert.equal(f.bodies[0].call, `PUT rulesets/${id}`);
+  assert.deepEqual(f.bodies[0].body, { ...whole, enforcement: "disabled" });
+  assert.ok(f.bodies[0].body.rules.some((r) => r.type === "required_status_checks"));
+  assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
+  assert.deepEqual(f.queue().rules, before.rules);
+  assert.deepEqual(off.said, ['The ruleset "The merge queue" is switched off. The main branch is no longer held by the merge queue and its required checks. The ruleset "The main branch is kept" stays on, so the main branch is still not deleted and not force-pushed.', RESUMES]);
   const read = settled("", f);
   assert.equal(read.code, 1);
   assert.ok(read.said.includes("kept: as wanted."), read.said.join("\n"));
-  assert.ok(read.said.includes("queue: differs. It is switched off."), read.said.join("\n"));
-  assert.equal(settled("apply", f).code, 0);
+  assert.ok(read.said.includes(`queue: differs. It is switched off. ${RESUMES}`), read.said.join("\n"));
+  // --apply sets everything else and leaves the queue as --suspend left it.
+  f.labels.set(APPROVED, { ...f.labels.get(APPROVED), color: "ffffff" });
+  f.calls.length = 0;
+  const apply = settled("apply", f);
+  assert.equal(apply.code, 1);
+  assert.equal(ofQueue(apply.said), `queue: switched off by --suspend, and left so. The main branch is not held by the merge queue and its required checks. ${RESUMES}`);
+  assert.equal(apply.said.at(-1), "1 setting differs from what tools/ci/settings.mjs says.");
+  assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PATCH labels/${APPROVED}`], "the label is set, and the queue is not touched");
+  assert.equal(f.queue().enforcement, "disabled");
+  const on = settled("resume", f);
+  assert.equal(on.code, 0);
+  assert.equal(ofQueue(on.said), "queue: set, with `ownership` and `checks`.");
   assert.equal(f.lists.rulesets.length, 2);
   assert.equal(f.queue().enforcement, "active");
+  assert.ok(holds(f.queue(), wanted(15368).at(-1).body), "the queue is as wanted, its rules sent whole");
+  assert.equal(settled("apply", f).code, 0, "and --apply then finds it as wanted");
   // Where there is no queue, that is said.
   assert.deepEqual(settled("suspend", forgeOf()).said, ['There is no ruleset named "The merge queue". No merge queue holds the main branch.']);
+});
+
+test("--suspend leaves a ruleset whose rules it cannot read as it is", () => {
+  const f = forgeOf({ files: WORKFLOWS, passed: [...ALL_PROOFS] });
+  settled("apply", f);
+  const gh = (method, route, body) => (method === "GET" && route === `rulesets/${f.queue().id}` ? { ...f.gh(method, route, body), rules: undefined } : f.gh(method, route, body));
+  const said = [];
+  assert.equal(settle("suspend", gh, (line) => said.push(line)), 2);
+  assert.equal(f.queue().enforcement, "active");
+  assert.deepEqual(said, ['The rules of the ruleset "The merge queue" could not be read, so it is left as it is. A request without them would take them away.']);
+});
+
+test("a required check that is set stays after --suspend, also where its proofs are gone, for --resume and for --apply", () => {
+  const f = forgeOf({ files: WORKFLOWS, passed: [...ALL_PROOFS] });
+  settled("apply", f);
+  settled("suspend", f);
+  f.passed.length = 0;
+  assert.equal(settled("resume", f).code, 0);
+  assert.equal(f.queue().enforcement, "active");
+  assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
+  // The same where only the proof of `checks` is still there.
+  settled("suspend", f);
+  f.passed.push("ci.yml push");
+  settled("resume", f);
+  assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
+  // --apply reaches the same rule where the ruleset of the queue was changed by hand.
+  for (const proofs of [[], ["ci.yml push"]]) {
+    f.passed.length = 0;
+    f.passed.push(...proofs);
+    f.queue().rules.find((r) => r.type === "merge_queue").parameters.max_entries_to_merge = 50;
+    const apply = settled("apply", f);
+    assert.equal(apply.code, 0, apply.said.join("\n"));
+    assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"], proofs.join() || "no proofs");
+    assert.equal(f.queue().rules.find((r) => r.type === "merge_queue").parameters.max_entries_to_merge, 5);
+  }
+});
+
+test("a proof is a run on the main branch: ci.yml on a push there, and owners.yml in the queue of the main branch", () => {
+  // ci.yml passed on a push to another branch. That proves nothing for the main branch.
+  const f = forgeOf({ files: WORKFLOWS, passed: ["ci.yml push a-side-branch"] });
+  assert.match(ofQueue(settled("apply", f).said), /^queue: not set\. It waits: `checks` has not passed on a push to the main branch yet\./);
+  assert.ok(f.calls.includes("GET actions/workflows/ci.yml/runs?event=push&branch=main&status=success&per_page=1"), "the forge is asked with the branch");
+  f.passed.push("ci.yml push");
+  assert.match(ofQueue(settled("apply", f).said), /^queue: set, with `checks` alone\. It rests on the run https:\/\/example\.invalid\/runs\/1001\./);
+  // owners.yml passed in the queue of another branch: that proves nothing for the main branch.
+  f.passed.push("owners.yml pull_request_target", "owners.yml merge_group gh-readonly-queue/a-side-branch/pr-3-0123abc");
+  assert.equal(ofQueue(settled("apply", f).said), "queue: set as far as the proofs allow, with `checks` alone. `ownership` waits: owners.yml has not passed on merge_group yet. Run this again after that.");
+  f.passed.push("owners.yml merge_group");
+  assert.equal(ofQueue(settled("apply", f).said), "queue: set, with `ownership` and `checks`. It rests on the runs https://example.invalid/runs/1002 and https://example.invalid/runs/1004.");
+});
+
+test("neither ruleset has an actor that may pass it by", () => {
+  for (const item of wanted(15368).filter((x) => x.list === "rulesets")) assert.deepEqual(item.body.bypass_actors, [], item.name);
+  const f = forgeOf({ files: WORKFLOWS, passed: [...ALL_PROOFS] });
+  settled("apply", f);
+  assert.deepEqual(f.kept().bypass_actors, []);
+  assert.deepEqual(f.queue().bypass_actors, []);
+  // An actor added by hand is a difference, and --apply takes it away.
+  f.kept().bypass_actors = [{ actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" }];
+  assert.ok(settled("", f).said.includes("kept: differs. It is set otherwise."));
+});
+
+// The settings as steps in any order: what each sequence of up to four steps leaves behind, from
+// three starting points. No sequence drops a required check, requires one without its proof,
+// switches off the ruleset that keeps the main branch, or switches the queue on without --resume
+// or a first --apply.
+test("no sequence of --apply, --suspend, --resume and proofs breaks the rules that the settings keep", () => {
+  const STEPS = ["apply", "suspend", "resume", "read", "ci", "owners", "expire", "merge"];
+  const starts = [[], ["merge"], ["merge", "ci", "owners", "apply"]];
+  let walked = 0;
+  const replay = (steps) => {
+    const f = forgeOf();
+    const proven = new Set();
+    let required = [];
+    for (const [i, step] of steps.entries()) {
+      const where = steps.slice(0, i + 1).join(",");
+      const before = f.queue() && structuredClone(f.queue());
+      if (step === "merge") f.files.push(...WORKFLOWS.filter((w) => !f.files.includes(w)));
+      else if (step === "ci") f.passed.push("ci.yml push");
+      else if (step === "owners") f.passed.push("owners.yml pull_request_target", "owners.yml merge_group");
+      else if (step === "expire") f.passed.length = 0;
+      else settle(step === "read" ? "" : step, f.gh, () => {});
+      if (f.files.length) {
+        if (f.passed.includes("ci.yml push")) proven.add("checks");
+        if (f.passed.includes("owners.yml merge_group")) proven.add("ownership");
+      }
+      const q = f.queue();
+      const now = q ? requiredIn(q) : [];
+      for (const c of required) assert.ok(now.includes(c), `${where}: ${c} was dropped`);
+      for (const c of now) assert.ok(proven.has(c), `${where}: ${c} is required without its proof`);
+      required = [...new Set([...required, ...now])];
+      if (f.kept()) assert.equal(f.kept().enforcement, "active", where);
+      if (q && step === "suspend") assert.equal(q.enforcement, "disabled", where);
+      if (q && step === "resume") assert.equal(q.enforcement, "active", where);
+      if (q && step === "apply") assert.equal(q.enforcement, before?.enforcement === "disabled" ? "disabled" : "active", where);
+      if (q && !["apply", "resume", "suspend"].includes(step)) assert.equal(q.enforcement, before?.enforcement ?? "active", `${where}: only --apply, --suspend and --resume change the queue`);
+    }
+    walked++;
+  };
+  const walk = (start, steps) => {
+    replay([...start, ...steps]);
+    if (steps.length < 4) for (const s of STEPS) walk(start, [...steps, s]);
+  };
+  for (const start of starts) walk(start, []);
+  assert.ok(walked > 10000, `${walked} sequences`);
 });
 
 test("the label of the approval is a setting: made where it is missing, and corrected where it differs", () => {
@@ -1057,8 +1454,11 @@ test("the label of the approval is a setting: made where it is missing, and corr
   f.labels.set(APPROVED, { ...f.labels.get(APPROVED), color: "ffffff" });
   assert.ok(settled("", f).said.includes("label: differs. It is set otherwise."));
   f.calls.length = 0;
+  f.bodies.length = 0;
   settled("apply", f);
   assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PATCH labels/${APPROVED}`]);
+  // The route names the label. The body changes its colour and its description, and never its name.
+  assert.deepEqual(f.bodies, [{ call: `PATCH labels/${APPROVED}`, body: { color: LABEL.color, description: LABEL.description } }]);
   assert.equal(f.labels.get(APPROVED).color, LABEL.color);
   assert.equal(f.labels.get("block").color, "1d76db", "another label is left as it is");
 });
@@ -1074,7 +1474,7 @@ test("how a pull request lands is a setting: squashed and never rebased, with th
   assert.ok(settled("", f).said.includes("merges: differs. It is set otherwise."));
   settled("apply", f);
   assert.deepEqual(f.calls.filter((c) => c.endsWith(` ${REPOSITORY}`) && !c.startsWith("GET ")), [`PATCH ${REPOSITORY}`], "the repository is changed, and not replaced");
-  assert.deepEqual(f.repository(), { name: "a-repository", ...merges.body });
+  assert.deepEqual(f.repository(), { name: "a-repository", default_branch: "main", ...merges.body });
   f.calls.length = 0;
   assert.ok(settled("apply", f).said.includes("merges: as wanted."));
   assert.deepEqual(f.calls.filter((c) => c.endsWith(` ${REPOSITORY}`) && !c.startsWith("GET ")), []);
@@ -1107,6 +1507,15 @@ test("the checks that the merge queue requires are jobs of the workflows, and th
   assert.match(owners, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
   assert.match(owners, /persist-credentials: false/);
   assert.match(owners, /^permissions: \{\}$/m);
+  // The check runs again on an edit of the pull request: the failure text and the docs rely on it.
+  assert.match(owners, /^ {2}pull_request_target:.*\r?\n {4}types: \[opened, edited, reopened, synchronize\]\r?$/m);
+  // The job reads and writes nothing: the three rights it reads with, and no other.
+  const rights = owners.match(/^ {4}permissions:\r?\n((?: {6}\S.*\r?\n)+)/m);
+  assert.ok(rights, "the job `ownership` names its rights");
+  const lines = rights[1].split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
+  assert.deepEqual(lines.map((l) => l.replace(/\s*#.*$/, "")), ["contents: read", "issues: read", "pull-requests: read"]);
+  for (const l of lines) assert.match(l, / # \S/, `${l} says why`);
+  assert.equal((owners.match(/^ {4}permissions:/gm) || []).length, 1, "one job, with one list of rights");
   // Every action of every workflow is named by a commit.
   for (const file of ["ci.yml", "owners.yml", "nightly.yml"]) for (const m of fs.readFileSync(path.join(root, ".github", "workflows", file), "utf8").matchAll(/^\s*uses: (\S+)/gm)) assert.match(m[1], /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${file}: ${m[1]}`);
 });

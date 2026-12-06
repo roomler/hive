@@ -45,6 +45,8 @@ jobs:
     permissions:
       contents: read # the checkout of the main branch, and the fetch of the commits of the change
       issues: read # the ticket that the pull request names: its state, its labels and its text
+      # The permission of a ticket's author is read with the right `metadata: read`, which GitHub
+      # gives every token of a workflow. No key of this list names it, and the log of the job lists it.
       pull-requests: read # the pull request: its two lines, its author and where its branch lies
     steps:
       - name: Check out the main branch, whose scripts judge the change

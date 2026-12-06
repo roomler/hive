@@ -1,4 +1,4 @@
-// Usage: node tools/ci/settings.mjs [--apply | --suspend]
+// Usage: node tools/ci/settings.mjs [--apply | --suspend | --resume]
 //
 // The settings of the repository that the checks stand on, written down here so that they can be
 // read, reviewed and set again. Without an argument nothing is changed: each setting is read and
@@ -20,18 +20,22 @@
 //
 // The ruleset of the queue comes last, and in steps. A required check that cannot pass stops every
 // merge, the one that would repair it included. So each required check waits for its own proof on
-// the runners. The ruleset is set once `ci.yml` has passed on a push to the main branch, and then
-// requires `checks`. `ownership` joins it once `owners.yml` has passed on `pull_request_target` and
-// on `merge_group`, which it does in the queue even while it is not required. Each --apply moves
-// the repository as far as the proofs allow and says for each step that waits which proof it waits
-// for. A required check that is set stays, whatever the proofs say later.
+// the runners, and a proof is a run on the main branch. The ruleset is set once `ci.yml` has passed
+// on a push to the main branch, and then requires `checks`. `ownership` joins it once `owners.yml`
+// has passed on `pull_request_target`, and on `merge_group` in a queue of the main branch, which it
+// does even while it is not required. Each --apply moves the repository as far as the proofs allow,
+// names by its address the run that moved it a step, and says for each step that waits which proof
+// it waits for. A required check that is set stays, whatever the proofs say later.
 //
 // --suspend switches the ruleset of the queue off and changes nothing else. It is the way out where
-// the queue holds every change back. The ruleset that keeps the main branch stays on. --apply
-// switches the queue on again.
+// the queue holds every change back. The ruleset that keeps the main branch stays on. After it,
+// --apply sets everything else, leaves the queue switched off, says so and ends with 1. --resume
+// does what --apply does and switches the queue on again.
 //
 // It asks the tracker through `gh`, as the person. Ends with 0 where nothing differs, with 1 where
-// something does, with 2 where it could not ask.
+// something does, a queue left switched off by --apply included, and with 2 where it could not ask.
+// --suspend ends with 0 once the queue is off or there is none, and with 2 where it could not read
+// the rules of the queue that it would send back.
 import { execFileSync } from "node:child_process";
 import { APPROVED } from "./gate.mjs";
 import { CHECK, WORKFLOW } from "./genuine.mjs";
@@ -118,10 +122,10 @@ export function stageOf({ onMain, ciPush, ownersPR, ownersQueue, already = [] })
   return { required: REQUIRED.filter((c) => c !== CHECK), waits: `\`${CHECK}\` waits: owners.yml ${yet}.` };
 }
 
-// Reads the settings and, by `mode`, sets them ("apply") or switches the ruleset of the queue off
-// ("suspend"). `gh(method, route, body)` asks the forge, and throws an error with the text of the
-// refusal as `stderr`. `say` is told each line as it happens, so that what was set before a refusal
-// is not lost. Returns the code to end with.
+// Reads the settings and, by `mode`, sets them ("apply"), switches the ruleset of the queue off
+// ("suspend") or sets them and switches it on again ("resume"). `gh(method, route, body)` asks the
+// forge, and throws an error with the text of the refusal as `stderr`. `say` is told each line as it
+// happens, so that what was set before a refusal is not lost. Returns the code to end with.
 export function settle(mode, gh, say) {
   const read = (route) => {
     try {
@@ -140,16 +144,39 @@ export function settle(mode, gh, say) {
     const found = read(list)?.find((x) => x.name === body.name);
     if (!found) say(`There is no ruleset named "${body.name}". No merge queue holds the main branch.`);
     else {
-      gh("PUT", `${list}/${found.id}`, { enforcement: "disabled" });
+      // The ruleset goes back whole, as the forge holds it, with its enforcement changed. GitHub does
+      // not say that a field left out of the request stays, and the required checks of a suspended
+      // ruleset are what --resume reads back.
+      const held = gh("GET", `${list}/${found.id}`);
+      if (!Array.isArray(held?.rules) || held.rules.length === 0) {
+        say(`The rules of the ruleset "${body.name}" could not be read, so it is left as it is. A request without them would take them away.`);
+        return 2;
+      }
+      const rules = held.rules.map(({ type, parameters }) => (parameters === undefined ? { type } : { type, parameters }));
+      gh("PUT", `${list}/${found.id}`, { name: held.name, target: held.target, enforcement: "disabled", bypass_actors: held.bypass_actors ?? [], conditions: held.conditions, rules });
       say(`The ruleset "${body.name}" is switched off. The main branch is no longer held by the merge queue and its required checks. The ruleset "${kept}" stays on, so the main branch is still not deleted and not force-pushed.`);
-      say("`node tools/ci/settings.mjs --apply` switches the queue on again.");
+      say(RESUME);
     }
     return 0;
   }
-  const passed = (file, event) => (read(`actions/workflows/${file.split("/").pop()}/runs?event=${event}&status=success&per_page=1`)?.total_count ?? 0) > 0;
+  const sets = mode === "apply" || mode === "resume";
+  const main = gh("GET", "/repos/{owner}/{repo}").default_branch;
+  // The newest successful runs of a workflow that fit, as the forge lists them.
+  const runs = (file, query, count, fits) => (read(`actions/workflows/${file.split("/").pop()}/runs?${query}&status=success&per_page=${count}`)?.workflow_runs ?? []).filter(fits);
   const onMain = [WORKFLOW, CI].every((file) => read(`contents/${file}`) !== null);
-  // ci.yml runs on a push to the main branch alone, so a run on that event is a run on that branch.
-  const proofs = { onMain, ciPush: onMain && passed(CI, "push"), ownersPR: onMain && passed(WORKFLOW, "pull_request_target"), ownersQueue: onMain && passed(WORKFLOW, "merge_group") };
+  // A proof is a run on the main branch. A copy of ci.yml on another branch can run on a push there,
+  // so the push is asked for with the branch. In the queue the workflow file is the entry's, and the
+  // queue of the main branch builds on branches that start with gh-readonly-queue/<main branch>/.
+  const proof = !onMain
+    ? { checks: [], ownership: [] }
+    : {
+        checks: runs(CI, `event=push&branch=${encodeURIComponent(main)}`, 1, (r) => r.event === "push" && r.head_branch === main).slice(0, 1),
+        ownership: [
+          runs(WORKFLOW, "event=pull_request_target", 1, (r) => r.event === "pull_request_target")[0] ?? null,
+          runs(WORKFLOW, "event=merge_group", 100, (r) => r.event === "merge_group" && String(r.head_branch).startsWith(`gh-readonly-queue/${main}/`))[0] ?? null,
+        ],
+      };
+  const proofs = { onMain, ciPush: proof.checks.length > 0, ownersPR: !!proof.ownership[0], ownersQueue: !!proof.ownership[1] };
   let differs = 0;
   for (const item of all) {
     let there = null;
@@ -169,12 +196,14 @@ export function settle(mode, gh, say) {
     differs++;
     const put = (body) => {
       if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, body);
-      else if (item.label) gh(there === null ? "POST" : "PATCH", there === null ? "labels" : `labels/${item.body.name}`, body);
+      // A label is named by its route. Its body changes the colour and the description alone.
+      else if (item.label) there === null ? gh("POST", "labels", body) : gh("PATCH", `labels/${encodeURIComponent(body.name)}`, { color: body.color, description: body.description });
       else gh(item.method || "PUT", item.route, body);
     };
-    const now = there === null ? "It is not set." : there.enforcement === "disabled" ? "It is switched off." : item.staged && requiredIn(there).length ? `It requires ${named(requiredIn(there))}.` : "It is set otherwise.";
+    const suspended = item.staged && there !== null && there.enforcement === "disabled";
+    const now = there === null ? "It is not set." : suspended ? `It is switched off. ${RESUME}` : there.enforcement === "disabled" ? "It is switched off." : item.staged && requiredIn(there).length ? `It requires ${named(requiredIn(there))}.` : "It is set otherwise.";
     if (!item.staged) {
-      if (mode !== "apply") say(`${item.name}: differs. ${now}`);
+      if (!sets) say(`${item.name}: differs. ${now}`);
       else {
         put(item.body);
         say(`${item.name}: set.`);
@@ -183,30 +212,38 @@ export function settle(mode, gh, say) {
       continue;
     }
     // The ruleset of the queue goes as far as the proofs allow.
+    const already = there === null ? [] : requiredIn(there);
     const stage = stageOf({ ...proofs, already: there === null ? [] : requiredIn(there) });
     const waits = stage.waits ? ` ${stage.waits}` : "";
     const want = stage.required && wanted(app, stage.required).find((x) => x.staged).body;
-    if (mode !== "apply") say(`${item.name}: differs. ${now}${waits}`);
+    // The runs on which the checks rest that this step adds.
+    const added = (stage.required || []).filter((c) => !already.includes(c));
+    const on = [...new Set(added.flatMap((c) => proof[c] || []).filter(Boolean).map((r) => r.html_url))];
+    const rests = on.length ? ` It rests on the ${on.length === 1 ? "run" : "runs"} ${on.join(" and ")}.` : "";
+    if (!sets) say(`${item.name}: differs. ${now}${waits}`);
+    else if (mode === "apply" && suspended) say(`${item.name}: switched off by --suspend, and left so. The main branch is not held by the merge queue and its required checks. ${RESUME}`);
     else if (!want) say(`${item.name}: not set.${waits} A required check that cannot pass would stop every merge, the one that repairs it included. Run this again after that.`);
     else if (holds(there, want)) say(`${item.name}: set as far as the proofs allow, with ${named(stage.required)} alone.${waits} Run this again after that.`);
     else {
       put(want);
-      if (stage.waits) say(`${item.name}: set, with ${named(stage.required)} alone.${waits} Run this again after that.`);
+      if (stage.waits) say(`${item.name}: set, with ${named(stage.required)} alone.${rests}${waits} Run this again after that.`);
       else {
-        say(`${item.name}: set, with ${named(stage.required)}.`);
+        say(`${item.name}: set, with ${named(stage.required)}.${rests}`);
         differs--;
       }
     }
   }
   say("");
-  say(differs ? `${differs} ${differs === 1 ? "setting differs" : "settings differ"} from what tools/ci/settings.mjs says.${mode === "apply" ? "" : " `node tools/ci/settings.mjs --apply` sets them, and that is the person's step."}` : "Every setting is as tools/ci/settings.mjs says.");
+  say(differs ? `${differs} ${differs === 1 ? "setting differs" : "settings differ"} from what tools/ci/settings.mjs says.${sets ? "" : " `node tools/ci/settings.mjs --apply` sets them, and that is the person's step."}` : "Every setting is as tools/ci/settings.mjs says.");
   return differs ? 1 : 0;
 }
 
+const RESUME = "`node tools/ci/settings.mjs --resume` switches the queue on again. `--apply` leaves it switched off.";
+
 if (isMain(import.meta.url)) {
   const args = process.argv.slice(2);
-  if (args.length > 1 || args.some((a) => a !== "--apply" && a !== "--suspend")) {
-    console.error("Usage: node tools/ci/settings.mjs [--apply | --suspend]");
+  if (args.length > 1 || args.some((a) => !["--apply", "--suspend", "--resume"].includes(a))) {
+    console.error("Usage: node tools/ci/settings.mjs [--apply | --suspend | --resume]");
     process.exit(2);
   }
   // gh fills {owner} and {repo} from the repository of the current folder, also in a route that
