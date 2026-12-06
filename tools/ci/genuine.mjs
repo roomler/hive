@@ -97,7 +97,7 @@ export function verdict({ number, head, run, job, judged, into = null, main = nu
   if (judged.block === MAP_HOLDER) {
     text.push(`${MAP_HOLDER} holds the ownership map. The change was therefore held against the map as the change itself wrote it, and the check is no guard for such a change: the reader reads the change.`);
   }
-  if (ok) text.push(`Queue it at the head that was judged, so that a push after this answer does not reach the queue: \`${queueCommand(number, head)}\``);
+  if (ok) text.push(`Once every required check of the pull request has passed, queue it at the head that was judged, so that a push after this answer does not reach the queue: \`${queueCommand(number, head)}\``);
   return { ok, text };
 }
 

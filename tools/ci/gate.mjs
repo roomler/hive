@@ -28,9 +28,11 @@
 // ticket and the person's merge are the guard.
 //
 // The person approves a ticket as it shows, and the gate reads its text. The two can differ, and
-// the text can be changed after the label. So a contract-change ticket counts only where its author
-// may write to the repository, as the forge answers for that author now, and only where it names
-// its block under one heading. Anyone else's proposal is filed again by someone who may write.
+// the text can be changed after the label. So a contract-change ticket counts only where a person
+// who may write to the repository wrote it, as the forge answers for that author now. A ticket of a
+// bot does not count, because a bot can pass on a text of someone else. Anyone else's proposal is
+// filed again by someone who may write. The gate also refuses a ticket that names its block under
+// more than one heading. That catches a mistake, and it does not make a text read as it shows.
 //
 // Every request to the forge is for this repository. A redirection is not followed: a ticket that
 // moved to another repository is no ticket of this one, and a pull request that moved stops the
@@ -68,11 +70,13 @@ function lineOf(body, name, value, example) {
   return m ? { value: m[1] } : { problem: `The line \`${name}: ${found[0]}\` is not read. It is written as \`${example}\`.` };
 }
 
-// The block and the ticket that a pull request names: { block, ticket, problems }.
+// The block and the ticket that a pull request names: { block, ticket, problems }. There is no
+// problem exactly where both were read. A ticket has a number from 1 on, written without a zero in
+// front, so `#0` names none.
 export function namesOf(body) {
   const block = lineOf(body, "Block", /^(B\d\d)$/, "Block: B02");
-  const ticket = lineOf(body, "Ticket", /^#(\d+)$/, "Ticket: #2");
-  return { block: block.value ?? null, ticket: ticket.value ? Number(ticket.value) : null, problems: [block.problem, ticket.problem].filter(Boolean) };
+  const ticket = lineOf(body, "Ticket", /^#([1-9]\d{0,8})$/, "Ticket: #2");
+  return { block: block.value ?? null, ticket: ticket.value === undefined ? null : Number(ticket.value), problems: [block.problem, ticket.problem].filter(Boolean) };
 }
 
 // What a contract-change ticket says under one of its headings, as the form writes it.
@@ -82,11 +86,15 @@ const headingsOf = (body, heading) => ((body || "").match(new RegExp(`^[ \\t]*#+
 
 const labelsOf = (ticket) => (ticket.labels || []).map((l) => (typeof l === "string" ? l : l.name));
 
+// The kind of account that a person has, as the forge names it. A bot has another.
+export const PERSON = "User";
+
 // The author of a contract-change ticket, whose permission the answer turns on, or null where the
-// answer does not turn on an author. `ticket` is what the forge answered.
+// answer does not turn on a permission: no contract-change ticket, no author that can be read, or
+// an author that is no person. `ticket` is what the forge answered.
 export function authorToAsk(ticket) {
   if (!ticket || typeof ticket !== "object" || ticket.pull_request || !labelsOf(ticket).includes("contract-change")) return null;
-  return typeof ticket.user?.login === "string" ? ticket.user.login : null;
+  return ticket.user?.type === PERSON && typeof ticket.user.login === "string" ? ticket.user.login : null;
 }
 
 // Holds the ticket against the block. `tickets` is the record of the plan, block to { number }, and
@@ -95,6 +103,7 @@ export function authorToAsk(ticket) {
 // stands behind a change of that block.
 export function ticketFits(block, number, ticket, tickets, permission = null) {
   if (!Object.hasOwn(tickets, block)) return [`${block} is no block of the plan.`];
+  if (!Number.isSafeInteger(number) || number < 1) return [`\`#${number}\` is no number of a ticket.`];
   if (ticket === null) return [`Ticket #${number} does not exist in this repository.`];
   if (ticket === MOVED) return [`Ticket #${number} has moved to another repository, so it is no ticket of this one. A change stands on a ticket of this repository.`];
   if (ticket.pull_request) return [`#${number} is a pull request. The \`Ticket:\` line names a ticket.`];
@@ -108,9 +117,12 @@ export function ticketFits(block, number, ticket, tickets, permission = null) {
     if (named !== block) return [`The contract change #${number} is made in the name of ${named ?? "no block that can be read"}, and the pull request names ${block}.`];
   }
   if (ticket.state !== "open") return [`Ticket #${number} is closed. A change stands on an open ticket: for a block whose ticket is closed, a contract-change ticket.`];
-  if (!own && !WRITERS.includes(permission)) {
-    const author = authorToAsk(ticket);
-    return [`The contract change #${number} was written by ${author ?? "an author who cannot be read"}, who may not write to this repository. A contract change stands behind a change only where its author may write, because the text of a ticket can read otherwise than it shows, and can be changed after the label. Such a proposal gets in when someone who may write files it again as a ticket of their own.`];
+  if (!own) {
+    const author = typeof ticket.user?.login === "string" ? ticket.user.login : null;
+    const again = "Such a proposal gets in when someone who may write files it again as a ticket of their own.";
+    // A bot can pass on a text that someone else wrote, whatever the bot itself may do.
+    if (author !== null && ticket.user.type !== PERSON) return [`The contract change #${number} was written by ${author}, which is not the account of a person. A contract change stands behind a change only where a person who may write wrote it, because a bot can pass on a text of someone else. ${again}`];
+    if (!WRITERS.includes(permission)) return [`The contract change #${number} was written by ${author ?? "an author who cannot be read"}, who may not write to this repository. A contract change stands behind a change only where its author may write, because the text of a ticket can read otherwise than it shows, and can be changed after the label. ${again}`];
   }
   if (!own && !labels.includes(APPROVED)) {
     return [`The contract change #${number} does not carry the label \`${APPROVED}\`, so the person has not approved it. The person puts that label on the ticket. The check does not start by itself when a ticket changes, so it is run again after that: a new run of this job, or an edit of the text of the pull request.`];
@@ -215,14 +227,16 @@ if (isMain(import.meta.url)) {
 
   const problems = [...names.problems];
   const tickets = JSON.parse(fs.readFileSync(path.join(root, "plan", "tickets.json"), "utf8")).tickets;
-  if (names.block && names.ticket) {
+  // Where the two lines were read without a problem, the ticket is asked for and held against the
+  // block, whatever the two values are. Nothing but that answer lets a change pass.
+  if (!problems.length) {
     const ticket = await ask(`issues/${names.ticket}`, MOVED);
     // The permission of the author as the forge answers it now. A 404 for that author is no permission.
     const author = authorToAsk(ticket);
     const permission = author === null ? null : ((await ask(`collaborators/${encodeURIComponent(author)}/permission`))?.permission ?? "none");
     problems.push(...ticketFits(names.block, names.ticket, ticket, tickets, permission));
   }
-  else if (names.block && !Object.hasOwn(tickets, names.block)) problems.push(`${names.block} is no block of the plan.`);
+  else if (names.block !== null && !Object.hasOwn(tickets, names.block)) problems.push(`${names.block} is no block of the plan.`);
   if (problems.length) {
     for (const p of problems) say(p);
     say("The check holds a change against the paths of the block it names, so it starts from these two lines. They are in the text of the pull request, as the template writes them.");

@@ -13,7 +13,7 @@ import { scopeOf, decide, outputOf } from "./scope.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
-import { APPROVED, MOVED, WRITERS, namesOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine } from "./gate.mjs";
+import { APPROVED, MOVED, WRITERS, PERSON, namesOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine } from "./gate.mjs";
 import { CHECK, WORKFLOW, EVENT, newest, judgedIn, verdict, genuine, queueCommand } from "./genuine.mjs";
 import { REQUIRED, LABEL, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
 
@@ -602,7 +602,7 @@ test("the patterns that the spelling check passes over are literal strings, and 
 
 const TICKETS = { B01: { number: 1 }, B02: { number: 2 }, B03: { number: 3 } };
 const ticket = (over = {}) => ({ state: "open", labels: [{ name: "block" }], body: "", ...over });
-const change = (inTheNameOf, ...labels) => ticket({ user: { login: "a-writer" }, labels: ["contract-change", ...labels].map((name) => ({ name })), body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
+const change = (inTheNameOf, ...labels) => ticket({ user: { login: "a-writer", type: PERSON }, labels: ["contract-change", ...labels].map((name) => ({ name })), body: `### Asked for by\n\nB02\n\n### Made in the name of\n\n${inTheNameOf}\n\n### What changes\n\nThe ownership map\n` });
 
 test("the block and the ticket are read from one line each of the pull request", () => {
   assert.deepEqual(namesOf("## What changed\n\nText.\n\nBlock: B02\nTicket: #2\n"), { block: "B02", ticket: 2, problems: [] });
@@ -616,6 +616,21 @@ test("the block and the ticket are read from one line each of the pull request",
   assert.deepEqual(ticketFits("B00", 2, ticket(), TICKETS), ["B00 is no block of the plan."]);
   for (const bad of ["Block: b02", "Block: B2", "Block: B02 and B03", "Block: `B02`", "  Block: B02", "> Block: B02"]) assert.equal(namesOf(`${bad}\nTicket: #2\n`).block, null, bad);
   for (const bad of ["Ticket: 2", "Ticket: #2a", "Ticket: roomler/other#2", "Ticket: https://example.invalid/2"]) assert.equal(namesOf(`Block: B02\n${bad}\n`).ticket, null, bad);
+});
+
+test("a ticket has a number from 1 on, and a line that names none is a problem and never an empty answer", () => {
+  // `#0` once read as the number 0, which the gate took for no ticket to check.
+  for (const bad of ["Ticket: #0", "Ticket: #00", "Ticket: #000", "Ticket: #007", "Ticket: #-1", "Ticket: #1234567890"]) {
+    assert.deepEqual(namesOf(`Block: B02\n${bad}\n`), { block: "B02", ticket: null, problems: [`The line \`${bad}\` is not read. It is written as \`Ticket: #2\`.`] }, bad);
+  }
+  assert.deepEqual(namesOf("Block: B02\nTicket: #123456789\n"), { block: "B02", ticket: 123456789, problems: [] });
+  // There is no problem exactly where both were read, so the gate asks for the ticket whenever there is none.
+  for (const body of ["Block: B02\nTicket: #2\n", "Block: B02\nTicket: #0\n", "Block: B02\n", "Ticket: #2\n", "Block: B00\nTicket: #\n", "", null]) {
+    const read = namesOf(body);
+    assert.equal(read.problems.length === 0, read.block !== null && read.ticket !== null, String(body));
+  }
+  // And what holds the ticket against the block takes no number that a ticket cannot have.
+  for (const none of [0, -1, 1.5, "2", null, undefined, NaN]) assert.deepEqual(ticketFits("B02", none, ticket(), TICKETS), [`\`#${none}\` is no number of a ticket.`], String(none));
 });
 
 test("the ticket stands behind a change of the block: its own open ticket, or an open contract change in its name that the person approved", () => {
@@ -658,6 +673,18 @@ test("a contract change stands behind a change only where its author may write t
   for (const none of [ticket({ user: { login: "a-writer" } }), { ...change("B01"), pull_request: {} }, { ...change("B01"), user: null }, null, MOVED]) assert.equal(authorToAsk(none), null);
   // The block's own ticket does not turn on its author.
   assert.deepEqual(ticketFits("B02", 2, ticket({ user: { login: "a-stranger" } }), TICKETS, "none"), []);
+});
+
+test("a contract change of a bot does not count, whatever the forge answers for the bot", () => {
+  assert.equal(PERSON, "User");
+  // A bot can pass on a text that someone else wrote. An author whose kind the forge does not say is no person either.
+  for (const user of [{ login: "an-app[bot]", type: "Bot" }, { login: "a-team", type: "Organization" }, { login: "a-writer" }, { login: "a-writer", type: "user" }]) {
+    const written = { ...change("B01", APPROVED), user };
+    for (const permission of ["admin", "write", "none", null]) {
+      assert.deepEqual(ticketFits("B01", 71, written, TICKETS, permission), [`The contract change #71 was written by ${user.login}, which is not the account of a person. A contract change stands behind a change only where a person who may write wrote it, because a bot can pass on a text of someone else. Such a proposal gets in when someone who may write files it again as a ticket of their own.`], `${user.type} ${permission}`);
+    }
+    assert.equal(authorToAsk(written), null, "and its permission is not asked for");
+  }
 });
 
 test("a contract change names its block under one heading, hidden or not", () => {
@@ -732,7 +759,7 @@ async function forge(t) {
   const permissions = new Map([["a-writer", "write"]]);
   // Routes that the forge answers with a redirection to a ticket of another repository.
   const moved = new Set();
-  const elsewhere = { number: 1, state: "open", user: { login: "a-writer" }, labels: ["contract-change", APPROVED].map((name) => ({ name })), body: "### Made in the name of\n\nB01\n" };
+  const elsewhere = { number: 1, state: "open", user: { login: "a-writer", type: PERSON }, labels: ["contract-change", APPROVED].map((name) => ({ name })), body: "### Made in the name of\n\nB01\n" };
   const asked = [];
   const server = http.createServer((req, res) => {
     asked.push(`${req.headers.authorization} ${req.url}`);
@@ -829,6 +856,15 @@ test("the gate fetches a change as data and holds it against the map, in the nam
   assert.equal(noTicket.status, 1, noTicket.out);
   assert.match(noTicket.out, /Ticket #99999 does not exist in this repository\./);
 
+  // `#0` names no ticket. The change keeps to the paths of its block, so only the ticket stops it.
+  for (const zero of ["#0", "#00"]) {
+    const unticketed = await f.propose(head, `Block: B03\nTicket: ${zero}\n`);
+    assert.equal(unticketed.status, 1, unticketed.out);
+    assert.ok(unticketed.out.includes(`The line \`Ticket: ${zero}\` is not read.`), unticketed.out);
+    assert.ok(!unticketed.out.includes("stands behind a change"), unticketed.out);
+    assert.equal(judgedIn(unticketed.out).ticket, null);
+  }
+
   // The change is data in the trusted checkout: its commit is there, and no file of it is checked out.
   assert.equal(f.git("rev-parse", "refs/gate/head"), head);
   assert.equal(f.git("rev-parse", "--abbrev-ref", "HEAD"), "main");
@@ -874,7 +910,7 @@ test("a contract change of someone who may not write is refused, with the label 
   const head = f.commit("contract", "main", { "plan/rates.mjs": `${fs.readFileSync(path.join(f.trusted, "plan", "rates.mjs"), "utf8")}// A note of B01.\n` });
   f.permissions.set("a-reader", "read");
   for (const [author, number] of [["a-reader", 501], ["a-stranger", 502]]) {
-    f.issues.set(number, { number, ...change("B01", APPROVED), user: { login: author } });
+    f.issues.set(number, { number, ...change("B01", APPROVED), user: { login: author, type: PERSON } });
     const r = await f.propose(head, f.named("B01", number));
     assert.equal(r.status, 1, r.out);
     assert.match(r.out, new RegExp(`The contract change #${number} was written by ${author}, who may not write to this repository\\. .* someone who may write files it again as a ticket of their own\\.`), author);
@@ -884,6 +920,13 @@ test("a contract change of someone who may not write is refused, with the label 
   const hidden = await f.propose(head, f.named("B01", 503));
   assert.equal(hidden.status, 1, hidden.out);
   assert.match(hidden.out, /The contract change #503 has 2 headings/);
+  // A bot for which the forge would answer that it may write: its ticket does not count, and the forge is not asked.
+  f.permissions.set("an-app[bot]", "write");
+  f.issues.set(504, { number: 504, ...change("B01", APPROVED), user: { login: "an-app[bot]", type: "Bot" } });
+  const bot = await f.propose(head, f.named("B01", 504));
+  assert.equal(bot.status, 1, bot.out);
+  assert.match(bot.out, /The contract change #504 was written by an-app\[bot\], which is not the account of a person\./);
+  assert.ok(!f.asked.some((a) => a.includes("an-app")), "the permission of a bot is not asked for");
 });
 
 test("the gate follows no redirection: a moved ticket is refused, and a moved pull request stops the check", async (t) => {
@@ -1048,7 +1091,7 @@ function trackerOf({ head = "h1", base = { ref: "main", repo: { default_branch: 
 
 test("genuine.mjs says what the run of the main branch judged, and passes only a run that judged this pull request at its head", () => {
   const passed = trackerOf().ask();
-  assert.deepEqual(passed, { head: "h1", ok: true, text: ["The ownership check passed: https://example.invalid/runs/11", "It judged pull request #7 on pull_request_target: block B03, ticket #3, opened by someone, to be merged into `main`, the head h1 against the base b10000000.", "Queue it at the head that was judged, so that a push after this answer does not reach the queue: `gh pr merge 7 --squash --match-head-commit h1`"] });
+  assert.deepEqual(passed, { head: "h1", ok: true, text: ["The ownership check passed: https://example.invalid/runs/11", "It judged pull request #7 on pull_request_target: block B03, ticket #3, opened by someone, to be merged into `main`, the head h1 against the base b10000000.", "Once every required check of the pull request has passed, queue it at the head that was judged, so that a push after this answer does not reach the queue: `gh pr merge 7 --squash --match-head-commit h1`"] });
   const failed = trackerOf({ jobs: { 11: [{ id: 21, name: CHECK, conclusion: "failure" }] } }).ask();
   assert.equal(failed.ok, false);
   assert.equal(failed.text[0], "The ownership check did not pass, it ended as failure: https://example.invalid/runs/11");
