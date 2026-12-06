@@ -26,6 +26,7 @@
 
 pub mod account;
 pub mod actor;
+pub mod body;
 mod check;
 pub mod clock;
 pub mod cost;
