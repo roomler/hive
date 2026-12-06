@@ -4,18 +4,21 @@ use proptest::prelude::*;
 
 use super::{
     account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
-    any_raised_item_fields, body_ref, checker, dial, every, evidence, exit_status, external_id,
-    handle, id, limit, money, name, random_bytes, secret_ref, shape, timestamp, token_counts,
+    any_proposed_plan_fields, any_raised_item_fields, body_ref, checker, dial, every, evidence,
+    exit_status, external_id, handle, id, limit, money, name, random_bytes, secret_ref, shape,
+    shape_source, timestamp, token_counts,
 };
 use crate::actor::Actor;
+use crate::needs::NeedsYouOption;
+use crate::plan::ProposedPlan;
 use crate::task::{ChecklistItemId, TaskId};
 
 use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    account, agent, model_request, needs, permission, placement, route, run, schedule, secret,
-    session, task, tool, turn,
+    account, agent, model_request, needs, permission, placement, plan, route, run, schedule,
+    secret, session, task, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -551,6 +554,60 @@ fn task_kinds() -> Vec<BoxedStrategy<Data>> {
     vec![kind(created), kind(updated), kind(checked), kind(failed)]
 }
 
+/// The generators of the data of the plan family. A matched shape names its version where it
+/// has one, and a question recommends one of its options.
+fn plan_kinds() -> Vec<BoxedStrategy<Data>> {
+    let matched = (shape(), shape_source())
+        .prop_map(|(shape, source)| plan::Matched { shape, source })
+        .prop_filter("a version that does not fit the shape", |matched| {
+            !matches!(&matched.source, crate::plan::ShapeSource::Matched { version }
+                if version.is_some() == matches!(matched.shape, crate::spine::Shape::OneAgent {}))
+        });
+    let checked = any_proposed_plan_fields().prop_filter_map("a plan breaks a rule", |fields| {
+        ProposedPlan::new(fields).ok()
+    });
+    let option = (body_ref(), body_ref()).prop_map(|(text, then)| NeedsYouOption { text, then });
+    let asked = (
+        (1..8_u32, every(), body_ref()),
+        proptest::collection::vec(option, 1..4),
+        0..4_u32,
+    )
+        .prop_filter("a recommendation past the options", |(_, options, at)| {
+            (*at as usize) < options.len()
+        })
+        .prop_map(
+            |((number, part, question), options, recommended)| plan::QuestionAsked {
+                number,
+                part,
+                question,
+                options,
+                recommended,
+            },
+        );
+    let answered = (
+        1..8_u32,
+        proptest::option::of(0..4_u32),
+        proptest::option::of(body_ref()),
+    )
+        .prop_filter("an answer says nothing", |(_, choice, text)| {
+            choice.is_some() || text.is_some()
+        })
+        .prop_map(|(number, choice, text)| plan::QuestionAnswered {
+            number,
+            choice,
+            text,
+        });
+    let approved = any::<bool>().prop_map(|edited| plan::Approved { edited });
+    vec![
+        kind(matched),
+        kind(checked),
+        kind(asked),
+        kind(answered),
+        kind(approved),
+        kind(Just(plan::Rejected {})),
+    ]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
@@ -565,6 +622,7 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.extend(secret_kinds());
     kinds.extend(needs_kinds());
     kinds.extend(task_kinds());
+    kinds.extend(plan_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 
