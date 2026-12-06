@@ -1,10 +1,17 @@
 //! Ids: unique everywhere, never a counter.
 //!
-//! The ids defined here are UUIDs of version 7 (RFC 9562): 48 bits of milliseconds since 1970, the
-//! version and the variant, and 74 bits taken from ten random bytes. They are random and ordered by
-//! time, so ids made on different nodes never collide, and history can be merged and the home can
-//! move (`docs/later.md`). An id made in a later millisecond sorts after one made in an earlier
-//! millisecond. Ids made in one millisecond have no order that means anything.
+//! An id is made or derived. An id of something that Hive originates is made: a UUID of version 7
+//! (RFC 9562), 48 bits of milliseconds since 1970, the version and the variant, and 74 bits taken
+//! from ten random bytes. Made ids are random and ordered by time, so ids made on different nodes
+//! never collide, and history can be merged and the home can move (`docs/later.md`). An id made in
+//! a later millisecond sorts after one made in an earlier millisecond. Ids made in one millisecond
+//! have no order that means anything.
+//!
+//! An id that Hive gives to something a harness reported is derived from what was reported: a UUID
+//! of version 8, the same wherever and whenever it is derived, so that one transcript read twice,
+//! into two stores or after a store was lost, gives the same ids. The layout of the bytes it is
+//! derived from is in the module `derive`, and each type that may be derived says from what. A
+//! derived id has no time.
 //!
 //! Of the ten bytes passed in, the high four bits of the first and the high two bits of the third
 //! give way to the version and the variant. The other 74 bits are used as they are, so two arrays
@@ -27,6 +34,11 @@ use uuid::{Builder, Uuid, Variant};
 
 use crate::time::Timestamp;
 
+mod derive;
+mod digest;
+pub(crate) use derive::derive_uuid;
+pub(crate) use digest::sha256;
+
 /// The number of random bytes that go into an id.
 pub const RANDOM_BYTES: usize = 10;
 
@@ -36,16 +48,20 @@ pub(crate) fn make_uuid(at: Timestamp, random: [u8; RANDOM_BYTES]) -> Uuid {
     Builder::from_unix_timestamp_millis(at.unix_millis().unsigned_abs(), &random).into_uuid()
 }
 
-/// Reads the text of an id: a version 7 UUID in its canonical spelling, and nothing else.
+/// Reads the text of an id: a UUID of version 7 or of version 8 in its canonical spelling, and
+/// nothing else.
 pub(crate) fn read_uuid(text: &str) -> Result<Uuid, IdError> {
     let uuid = Uuid::try_parse(text).map_err(|_| IdError::NotUuid)?;
-    if uuid.get_version_num() != 7 || uuid.get_variant() != Variant::RFC4122 {
-        return Err(IdError::NotVersion7);
+    let version = uuid.get_version_num();
+    if !matches!(version, 7 | 8) || uuid.get_variant() != Variant::RFC4122 {
+        return Err(IdError::Version);
     }
     if uuid.hyphenated().to_string() != text {
         return Err(IdError::NotCanonical);
     }
-    time_of(uuid).map_err(|_| IdError::NotVersion7)?;
+    if version == 7 {
+        time_of(uuid).map_err(|_| IdError::Version)?;
+    }
     Ok(uuid)
 }
 
@@ -135,9 +151,21 @@ macro_rules! define_id {
                 Self($crate::id::make_uuid(at, random))
             }
 
-            /// When the id was made, to the millisecond.
-            pub fn made_at(&self) -> $crate::time::Timestamp {
-                $crate::id::uuid_made_at(self.0)
+            /// When the id was made, to the millisecond, or `None` for a derived id, which has no
+            /// time.
+            pub fn made_at(&self) -> Option<$crate::time::Timestamp> {
+                (!self.is_derived()).then(|| $crate::id::uuid_made_at(self.0))
+            }
+
+            /// Whether the id was derived from what a harness reported, and not made.
+            pub fn is_derived(&self) -> bool {
+                self.0.get_version_num() == 8
+            }
+
+            /// The sixteen bytes of the id's UUID, as the bytes that an id is derived from lay them
+            /// out.
+            pub fn as_bytes(&self) -> &[u8; 16] {
+                self.0.as_bytes()
             }
         }
 
@@ -549,8 +577,9 @@ impl From<AccountFingerprint> for String {
 pub enum IdError {
     /// The text is not a UUID.
     NotUuid,
-    /// The UUID is not of version 7, or its time lies past 9999.
-    NotVersion7,
+    /// The UUID is neither of version 7 nor of version 8, or the time of a version 7 lies past
+    /// 9999.
+    Version,
     /// The UUID is not written lowercase with hyphens.
     NotCanonical,
     /// The text is empty, too long, or holds a character that is not printable ASCII.
@@ -563,7 +592,9 @@ impl fmt::Display for IdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NotUuid => "an id is a UUID",
-            Self::NotVersion7 => "an id is a UUID of version 7",
+            Self::Version => {
+                "an id is a UUID of version 7, or of version 8 derived from what was reported"
+            }
             Self::NotCanonical => "an id is written lowercase, with hyphens",
             Self::NotExternal => "an external id is 1 to 256 printable ASCII characters, ! to ~",
             Self::NotFingerprint => "a fingerprint is 8 to 64 lowercase hexadecimal digits",
@@ -596,18 +627,26 @@ mod tests {
             serde_json::from_str::<RunId>(&format!("\"{TEXT}\"")).unwrap(),
             id
         );
-        assert_eq!(id.made_at(), at("2026-12-06T15:25:00.123Z"));
+        assert_eq!(id.made_at(), Some(at("2026-12-06T15:25:00.123Z")));
         assert_eq!(format!("{id:?}"), format!("RunId({TEXT})"));
     }
 
     #[test]
-    fn only_a_canonical_version_7_uuid_is_an_id() {
+    fn only_a_canonical_uuid_of_version_7_or_8_is_an_id() {
+        for text in [TEXT, "3741fecd-7378-81c8-a440-b84af62066a3"] {
+            assert_eq!(text.parse::<AgentId>().unwrap().to_string(), text);
+        }
         for (text, error) in [
             ("run-1", IdError::NotUuid),
             ("17", IdError::NotUuid),
-            ("6ba7b810-9dad-41d1-80b4-00c04fd430c8", IdError::NotVersion7),
-            ("00000000-0000-0000-0000-000000000000", IdError::NotVersion7),
-            ("019af463-8f9b-7001-c203-040506070809", IdError::NotVersion7),
+            ("6ba7b810-9dad-41d1-80b4-00c04fd430c8", IdError::Version),
+            ("00000000-0000-0000-0000-000000000000", IdError::Version),
+            ("019af463-8f9b-7001-c203-040506070809", IdError::Version),
+            ("3741fecd-7378-81c8-c440-b84af62066a3", IdError::Version),
+            (
+                "3741FECD-7378-81C8-A440-B84AF62066A3",
+                IdError::NotCanonical,
+            ),
             (
                 "019AF463-8F9B-7001-8203-040506070809",
                 IdError::NotCanonical,
@@ -617,7 +656,7 @@ mod tests {
                 "{019af463-8f9b-7001-8203-040506070809}",
                 IdError::NotCanonical,
             ),
-            ("ffffffff-ffff-7fff-bfff-ffffffffffff", IdError::NotVersion7),
+            ("ffffffff-ffff-7fff-bfff-ffffffffffff", IdError::Version),
         ] {
             assert_eq!(text.parse::<AgentId>(), Err(error), "{text}");
         }
@@ -954,7 +993,7 @@ mod tests {
         #[test]
         fn an_id_survives_its_text(at in timestamp(), random in random_bytes()) {
             let id = AccountId::new(at, random);
-            prop_assert_eq!(id.made_at(), at);
+            prop_assert_eq!(id.made_at(), Some(at));
             let text = serde_json::to_string(&id).unwrap();
             prop_assert_eq!(serde_json::from_str::<AccountId>(&text).unwrap(), id);
         }

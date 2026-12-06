@@ -42,6 +42,32 @@ define_id! {
     ChecklistItemId
 }
 
+impl TaskId {
+    /// Derives the id of a task that a harness's own tool reported, from its session and the
+    /// harness's id of the task. Type `task`, belonging to the session, the text the harness's id,
+    /// as `crate::id` lays the bytes out.
+    pub fn derived(session: crate::id::SessionId, harness_id: &ExternalId) -> Self {
+        Self(crate::id::derive_uuid(
+            "task",
+            session.as_bytes(),
+            &[harness_id.as_str()],
+        ))
+    }
+}
+
+impl ChecklistItemId {
+    /// Derives the id of an item that a harness's own tool reported on a task, from the task and
+    /// the harness's id of the item. Type `checklist_item`, belonging to the task, the text the
+    /// harness's id.
+    pub fn derived(task: TaskId, harness_id: &ExternalId) -> Self {
+        Self(crate::id::derive_uuid(
+            "checklist_item",
+            task.as_bytes(),
+            &[harness_id.as_str()],
+        ))
+    }
+}
+
 checked_by! {
     /// A unit of work inside a run, with an owner and a status. The record, as the module says.
     ///

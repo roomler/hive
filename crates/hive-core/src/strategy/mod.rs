@@ -227,9 +227,13 @@ pub fn every<T: DeserializeOwned + Clone + Debug + 'static>() -> impl Strategy<V
     proptest::sample::select(all)
 }
 
-/// Any external id.
+/// Any external id, short most of the time and up to the longest, 256 characters, now and then.
 pub fn external_id() -> impl Strategy<Value = ExternalId> {
-    "[!-~]{1,32}".prop_map(|text| ExternalId::try_from(text).unwrap())
+    prop_oneof![
+        4 => "[!-~]{1,32}",
+        1 => "[!-~]{240,256}",
+    ]
+    .prop_map(|text| ExternalId::try_from(text).unwrap())
 }
 
 /// Any shape of a run.
