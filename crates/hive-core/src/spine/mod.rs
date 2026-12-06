@@ -69,6 +69,14 @@ pub enum SpineError {
     /// An in-session worker without a parent. Its sessions are hosted inside its parent's
     /// harness session, so it has a parent.
     InSessionRoot,
+    /// A chosen placement whose account is not one the person listed, while the source of the
+    /// account can only choose a listed one.
+    AccountNotListed,
+    /// A chosen placement that names its own tier as the tier it was lowered from.
+    DowngradedToSame,
+    /// A chosen placement at the tier `max` that names a tier it was lowered from. Nothing is
+    /// lowered to `max`.
+    DowngradedToMax,
 }
 
 impl fmt::Display for SpineError {
@@ -87,6 +95,9 @@ impl fmt::Display for SpineError {
             Self::ParentAndStep => "an agent names a parent or a step, not both",
             Self::OtherRun => "an agent works on another run",
             Self::InSessionRoot => "an in-session worker has a parent",
+            Self::AccountNotListed => "this source of an account chooses a listed account",
+            Self::DowngradedToSame => "a tier is not lowered to itself",
+            Self::DowngradedToMax => "no tier is lowered to max",
         })
     }
 }

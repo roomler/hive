@@ -24,7 +24,13 @@ use serde::de::{self, DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::actor::Actor;
-use crate::id::{AgentId, ExternalId, PersonId, ProjectId, RANDOM_BYTES, ReportedName, RunId};
+use crate::id::{
+    AccountFingerprint, AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES,
+    ReportedName, RunId, WorkspaceId,
+};
+use crate::placement::{
+    AccountRef, AccountSource, DialSetting, PlacementFields, Reason, TierSource,
+};
 use crate::spine::{AgentEnd, AgentFields, AgentRole, ProjectFields, RunEnd, RunFields, Shape};
 use crate::time::Timestamp;
 
@@ -281,4 +287,86 @@ pub fn any_agent_fields() -> impl Strategy<Value = AgentFields> {
             end,
         },
     )
+}
+
+/// Any setting of a dial, the model or the effort.
+pub fn dial() -> impl Strategy<Value = DialSetting> {
+    "[!-~]{1,32}".prop_map(|text| DialSetting::try_from(text).unwrap())
+}
+
+/// Any account of a placement: one the person listed, or only its fingerprint.
+pub fn account_ref() -> impl Strategy<Value = AccountRef> {
+    prop_oneof![
+        id(AccountId::new).prop_map(|account| AccountRef::Listed { account }),
+        "[0-9a-f]{8,64}".prop_map(|text| AccountRef::Fingerprint {
+            fingerprint: AccountFingerprint::try_from(text).unwrap(),
+        }),
+    ]
+}
+
+/// Any source of a tier.
+pub fn tier_source() -> impl Strategy<Value = TierSource> {
+    prop_oneof![
+        name().prop_map(|rule| TierSource::Rule { rule }),
+        name().prop_map(|role| TierSource::Role { role }),
+        name().prop_map(|template| TierSource::Template { template }),
+        (name(), name()).prop_map(|(workflow, step)| TierSource::Workflow { workflow, step }),
+        Just(TierSource::Default {}),
+        name().prop_map(|rule| TierSource::Escalation { rule }),
+        id(PersonId::new).prop_map(|person| TierSource::Person { person }),
+    ]
+}
+
+/// Any source of an account.
+pub fn account_source() -> impl Strategy<Value = AccountSource> {
+    prop_oneof![
+        Just(AccountSource::Priority {}),
+        Just(AccountSource::MostHeadroom {}),
+        Just(AccountSource::Kept {}),
+        Just(AccountSource::Parent {}),
+        id(PersonId::new).prop_map(|person| AccountSource::Person { person }),
+    ]
+}
+
+/// The fields of a placement of either kind, which may break the rules of a chosen one.
+pub fn any_placement_fields() -> impl Strategy<Value = PlacementFields> {
+    let place = || (name(), id(NodeId::new), id(WorkspaceId::new));
+    let account = || proptest::option::of(account_ref());
+    let model_and_effort = (dial(), proptest::option::of(dial()));
+    let reason = (
+        tier_source(),
+        proptest::option::of(every()),
+        account_source(),
+    );
+    let chosen = (place(), every(), model_and_effort, account(), reason).prop_map(
+        |((harness, node, workspace), tier, (model, effort), account, reason)| {
+            let (tier_source, downgraded_from, account_source) = reason;
+            PlacementFields::Chosen {
+                harness,
+                node,
+                workspace,
+                tier,
+                model,
+                effort,
+                account,
+                reason: Reason {
+                    tier: tier_source,
+                    downgraded_from,
+                    account: account_source,
+                },
+            }
+        },
+    );
+    let dials = (proptest::option::of(dial()), proptest::option::of(dial()));
+    let observed = (place(), dials, account()).prop_map(
+        |((harness, node, workspace), (model, effort), account)| PlacementFields::Observed {
+            harness,
+            node,
+            workspace,
+            model,
+            effort,
+            account,
+        },
+    );
+    prop_oneof![chosen, observed]
 }
