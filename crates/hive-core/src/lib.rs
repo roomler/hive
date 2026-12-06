@@ -44,6 +44,7 @@ pub mod name;
 pub mod needs;
 pub mod place;
 pub mod placement;
+pub mod plan;
 pub mod spine;
 #[cfg(test)]
 mod strategy;
