@@ -2,11 +2,24 @@
 //!
 //! Every property test runs from a fixed seed and keeps no file of failures, so a failure in CI is
 //! the same failure on every machine. The steps that follow add their generators here.
+//!
+//! A generator of an enum with fields is held against the variants that serde reads for that enum,
+//! by [`assert_covers`], so that a variant added to the enum cannot be left out unseen.
+
+use core::fmt::{self, Debug, Display};
+use core::str::FromStr;
+use std::collections::BTreeSet;
 
 use proptest::prelude::*;
-use proptest::test_runner::{Config, RngAlgorithm, RngSeed};
+use proptest::strategy::ValueTree;
+use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRunner};
+use serde::Serialize;
+use serde::de::value::{MapDeserializer, StrDeserializer};
+use serde::de::{self, DeserializeOwned};
+use serde_json::{Value, json};
 
-use crate::id::RANDOM_BYTES;
+use crate::actor::Actor;
+use crate::id::{AgentId, PersonId, RANDOM_BYTES};
 use crate::time::Timestamp;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
@@ -47,4 +60,102 @@ pub fn reported_text() -> impl Strategy<Value = String> {
     ]);
     proptest::collection::vec(prop_oneof![any::<char>(), often], 0..200)
         .prop_map(|chars| chars.into_iter().collect())
+}
+
+/// Any id of one type, given its constructor.
+pub fn id<T: Debug>(make: fn(Timestamp, [u8; RANDOM_BYTES]) -> T) -> impl Strategy<Value = T> {
+    (timestamp(), random_bytes()).prop_map(move |(at, random)| make(at, random))
+}
+
+/// The text of any valid name.
+pub fn name_text() -> impl Strategy<Value = String> {
+    "[a-z0-9][a-z0-9_-]{0,63}"
+        .prop_filter("a reserved name", |text| crate::name::check(text).is_ok())
+}
+
+/// Any valid name of one type.
+pub fn name<T: FromStr<Err: Debug> + Debug>() -> impl Strategy<Value = T> {
+    name_text().prop_map(|text| text.parse().unwrap())
+}
+
+/// Any actor.
+pub fn actor() -> impl Strategy<Value = Actor> {
+    prop_oneof![
+        id(PersonId::new).prop_map(|person| Actor::Person { person }),
+        id(AgentId::new).prop_map(|agent| Actor::Agent { agent }),
+        name().prop_map(|schedule| Actor::Schedule { schedule }),
+        name().prop_map(|rule| Actor::Rule { rule }),
+    ]
+}
+
+/// The error of a probe that asks serde which variants an enum reads.
+#[derive(Debug)]
+struct Probe(Option<&'static [&'static str]>);
+
+impl Display for Probe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("probe")
+    }
+}
+
+impl std::error::Error for Probe {}
+
+impl de::Error for Probe {
+    fn custom<T: Display>(_: T) -> Self {
+        Self(None)
+    }
+
+    fn unknown_variant(_: &str, expected: &'static [&'static str]) -> Self {
+        Self(Some(expected))
+    }
+}
+
+/// The names of every variant of an enum, as serde reads them: a unit enum by its text, an enum
+/// with a `kind` field by that field.
+pub fn variants<T: DeserializeOwned>() -> BTreeSet<&'static str> {
+    const UNKNOWN: &str = "\u{0}";
+    let as_text = T::deserialize(StrDeserializer::<Probe>::new(UNKNOWN));
+    let as_kind = || {
+        T::deserialize(MapDeserializer::<_, Probe>::new(
+            [("kind", UNKNOWN)].into_iter(),
+        ))
+    };
+    match (as_text, as_kind()) {
+        (Err(Probe(Some(names))), _) | (_, Err(Probe(Some(names)))) => {
+            names.iter().copied().collect()
+        }
+        _ => panic!("{} reads no variant by name", core::any::type_name::<T>()),
+    }
+}
+
+/// The kinds of an enum that read with no field beside the kind. Asserts that each of them refuses
+/// an unknown field, as every kind with fields does.
+pub fn kinds_without_fields<T: DeserializeOwned>() -> BTreeSet<&'static str> {
+    let reads = |value: Value| serde_json::from_value::<T>(value).is_ok();
+    let bare: BTreeSet<_> = variants::<T>()
+        .into_iter()
+        .filter(|kind| reads(json!({ "kind": kind })))
+        .collect();
+    for kind in &bare {
+        let extra = json!({ "kind": kind, "note": "x" });
+        assert!(!reads(extra), "{} {kind}", core::any::type_name::<T>());
+    }
+    bare
+}
+
+/// Asserts that a generator makes every variant of its enum, from a fixed seed.
+pub fn assert_covers<T: Serialize + DeserializeOwned + Debug>(strategy: impl Strategy<Value = T>) {
+    let mut runner = TestRunner::new(config());
+    let made: BTreeSet<String> = (0..256)
+        .map(|_| {
+            let value = strategy.new_tree(&mut runner).unwrap().current();
+            match serde_json::to_value(&value).unwrap() {
+                Value::String(name) => name,
+                Value::Object(fields) => fields["kind"].as_str().unwrap().to_owned(),
+                other => panic!("{other} names no variant"),
+            }
+        })
+        .collect();
+    let all: BTreeSet<String> = variants::<T>().into_iter().map(str::to_owned).collect();
+    assert_eq!(made, all, "{}", core::any::type_name::<T>());
 }
