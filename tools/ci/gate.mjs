@@ -29,14 +29,18 @@
 //
 // The person approves a ticket as it shows, and the gate reads its text. The two can differ, and
 // the text can be changed after the label. So a contract-change ticket counts only where a person
-// who may write to the repository wrote it, as the forge answers for that author now. A ticket of a
-// bot does not count, because a bot can pass on a text of someone else. Anyone else's proposal is
-// filed again by someone who may write. The gate also refuses a ticket that names its block under
-// more than one heading. That catches a mistake, and it does not make a text read as it shows.
+// who may write to the repository wrote it, as the forge answers for that author now. The guard is
+// the account: the gate does not know who typed a text, so a ticket filed under the account of the
+// person counts as the person's. A ticket of a bot does not count, because a bot can pass on a text
+// of someone else, and neither does one whose author cannot be read. Anyone else's proposal is
+// filed again by someone who may write. The permission is asked for only where it decides, once
+// everything else about the ticket fits. The gate also refuses a ticket that names its block under
+// more than one heading. That catches a mistake, and it does not make a text read as it shows. The
+// text of a ticket is read with its line ends as LF, whatever the forge stored.
 //
 // Every request to the forge is for this repository. A redirection is not followed: a ticket that
 // moved to another repository is no ticket of this one, and a pull request that moved stops the
-// check.
+// check. A ticket that was deleted is gone, which is an answer like a ticket that is not there.
 //
 // Once the pull request, its two lines and the two commits are known, the gate prints one line
 // `judged: <JSON>` with what it judged, the branch that the pull request is to be merged into among
@@ -58,6 +62,8 @@ import { isMain } from "./main.mjs";
 export const APPROVED = "approved";
 // What the gate holds in place of a ticket that the forge answers with a redirection.
 export const MOVED = "moved";
+// What the gate holds in place of a ticket that was deleted, which the forge answers with 410.
+export const GONE = "gone";
 // The permissions of someone who may write to the repository, as the forge names them. The forge
 // reports the role `maintain` as `write`.
 export const WRITERS = ["admin", "write"];
@@ -79,65 +85,83 @@ export function namesOf(body) {
   return { block: block.value ?? null, ticket: ticket.value === undefined ? null : Number(ticket.value), problems: [block.problem, ticket.problem].filter(Boolean) };
 }
 
+// The text of a ticket with every line ending as LF. The text is read only through this, so a
+// ticket whose text was stored with CRLF reads as the same ticket with LF.
+export const textOf = (body) => (typeof body === "string" ? body : "").replace(/\r\n?/g, "\n");
+
 // What a contract-change ticket says under one of its headings, as the form writes it.
-const under = (body, heading) => ((body || "").match(new RegExp(`^### ${heading}[ \\t]*\\r?\\n+[ \\t]*(.*?)[ \\t]*\\r?$`, "m")) || [])[1] ?? null;
+const under = (text, heading) => (text.match(new RegExp(`^### ${heading}[ \\t]*\\n+[ \\t]*(.*?)[ \\t]*$`, "m")) || [])[1] ?? null;
 // How many headings of that name the text holds, of any level, hidden or not.
-const headingsOf = (body, heading) => ((body || "").match(new RegExp(`^[ \\t]*#+[ \\t]*${heading}\\b`, "gim")) || []).length;
+const headingsOf = (text, heading) => (text.match(new RegExp(`^[ \\t]*#+[ \\t]*${heading}\\b`, "gim")) || []).length;
 
 const labelsOf = (ticket) => (ticket.labels || []).map((l) => (typeof l === "string" ? l : l.name));
 
 // The kind of account that a person has, as the forge names it. A bot has another.
 export const PERSON = "User";
 
-// The author of a contract-change ticket, whose permission the answer turns on, or null where the
-// answer does not turn on a permission: no contract-change ticket, no author that can be read, or
-// an author that is no person. `ticket` is what the forge answered.
-export function authorToAsk(ticket) {
-  if (!ticket || typeof ticket !== "object" || ticket.pull_request || !labelsOf(ticket).includes("contract-change")) return null;
-  return ticket.user?.type === PERSON && typeof ticket.user.login === "string" ? ticket.user.login : null;
+// The login of the author of a ticket, or null where none can be read: no `user`, or a login that
+// is no string or is empty.
+const loginOf = (ticket) => (typeof ticket?.user?.login === "string" && ticket.user.login !== "" ? ticket.user.login : null);
+
+// The author of a contract-change ticket whose permission the answer turns on, or null where it
+// does not. The permission can decide only where everything else about the ticket fits: a
+// contract-change ticket in the name of the block, open, approved, written by a person whose login
+// can be read. So the author is named exactly where the ticket would stand with the permission of a
+// writer. `ticket` is what the forge answered, and the rest is as for `ticketFits`.
+export function authorToAsk(block, number, ticket, tickets) {
+  if (!ticket || typeof ticket !== "object" || ticket.pull_request || !Object.hasOwn(tickets, block) || tickets[block].number === number) return null;
+  const author = loginOf(ticket);
+  if (author === null || ticket.user.type !== PERSON) return null;
+  return ticketFits(block, number, ticket, tickets, WRITERS[0]).length === 0 ? author : null;
 }
 
 // Holds the ticket against the block. `tickets` is the record of the plan, block to { number }, and
 // `permission` what the forge answered for the author of a contract-change ticket: `admin`, `write`,
-// `read` or `none`, or null where it was not asked. Returns the problems, and none where the ticket
-// stands behind a change of that block.
+// `read` or `none`, or null where it was not asked. The permission is looked at last, so that a
+// ticket that fails on anything else is refused for that whatever the permission. Returns the
+// problems, and none where the ticket stands behind a change of that block.
 export function ticketFits(block, number, ticket, tickets, permission = null) {
   if (!Object.hasOwn(tickets, block)) return [`${block} is no block of the plan.`];
   if (!Number.isSafeInteger(number) || number < 1) return [`\`#${number}\` is no number of a ticket.`];
   if (ticket === null) return [`Ticket #${number} does not exist in this repository.`];
+  if (ticket === GONE) return [`Ticket #${number} has been deleted, so it is gone. A change stands on an open ticket of this repository.`];
   if (ticket === MOVED) return [`Ticket #${number} has moved to another repository, so it is no ticket of this one. A change stands on a ticket of this repository.`];
   if (ticket.pull_request) return [`#${number} is a pull request. The \`Ticket:\` line names a ticket.`];
   const own = tickets[block].number === number;
   const labels = labelsOf(ticket);
   if (!own && !labels.includes("contract-change")) return [`#${number} is not the ticket of ${block}, which is #${tickets[block].number}, and it is no contract-change ticket.`];
+  const text = textOf(ticket.body);
   if (!own) {
-    const headings = headingsOf(ticket.body, "Made in the name of");
+    const headings = headingsOf(text, "Made in the name of");
     if (headings > 1) return [`The contract change #${number} has ${headings} headings \`### Made in the name of\`. A contract change names its block once, as the form writes it.`];
-    const named = under(ticket.body, "Made in the name of");
+    const named = under(text, "Made in the name of");
     if (named !== block) return [`The contract change #${number} is made in the name of ${named ?? "no block that can be read"}, and the pull request names ${block}.`];
   }
   if (ticket.state !== "open") return [`Ticket #${number} is closed. A change stands on an open ticket: for a block whose ticket is closed, a contract-change ticket.`];
-  if (!own) {
-    const author = typeof ticket.user?.login === "string" ? ticket.user.login : null;
-    const again = "Such a proposal gets in when someone who may write files it again as a ticket of their own.";
-    // A bot can pass on a text that someone else wrote, whatever the bot itself may do.
-    if (author !== null && ticket.user.type !== PERSON) return [`The contract change #${number} was written by ${author}, which is not the account of a person. A contract change stands behind a change only where a person who may write wrote it, because a bot can pass on a text of someone else. ${again}`];
-    if (!WRITERS.includes(permission)) return [`The contract change #${number} was written by ${author ?? "an author who cannot be read"}, who may not write to this repository. A contract change stands behind a change only where its author may write, because the text of a ticket can read otherwise than it shows, and can be changed after the label. ${again}`];
-  }
-  if (!own && !labels.includes(APPROVED)) {
+  if (own) return [];
+  const author = loginOf(ticket);
+  const again = "Such a proposal gets in when someone who may write files it again as a ticket of their own.";
+  // Whose permission would be asked for is not known, so no permission can stand for it.
+  if (author === null) return [`The contract change #${number} names no author that can be read. A contract change stands behind a change only where a person who may write wrote it. ${again}`];
+  // A bot can pass on a text that someone else wrote, whatever the bot itself may do.
+  if (ticket.user.type !== PERSON) return [`The contract change #${number} was written by ${author}, which is not the account of a person. A contract change stands behind a change only where a person who may write wrote it, because a bot can pass on a text of someone else. ${again}`];
+  if (!labels.includes(APPROVED)) {
     return [`The contract change #${number} does not carry the label \`${APPROVED}\`, so the person has not approved it. The person puts that label on the ticket. The check does not start by itself when a ticket changes, so it is run again after that: a new run of this job, or an edit of the text of the pull request.`];
   }
+  if (!WRITERS.includes(permission)) return [`The contract change #${number} was written by ${author}, who may not write to this repository. A contract change stands behind a change only where its author may write, because the text of a ticket can read otherwise than it shows, and can be changed after the label. ${again}`];
   return [];
 }
 
 // Is the branch of the pull request in this repository? Returns the problem, or null where it is.
-// Only someone who may write can push a branch here, and a fork is anybody's.
+// Only someone who may write can push a branch here, and a fork is anybody's. The two repositories
+// are the same only where the forge names both by an id, and the two ids are equal.
 export function fromHere(pull) {
   const head = pull.head?.repo;
   const base = pull.base?.repo;
   const how = "Such a change gets in when someone who may write pushes its commits to a branch of this repository and opens the pull request from there.";
   if (!head) return `The branch of pull request #${pull.number} lies in a repository that is gone. The check answers only for a change whose branch is in this repository. ${how}`;
-  if (!base || head.id !== base.id) return `Pull request #${pull.number} comes from a branch of another repository. The check answers only for a change whose branch is in this repository, where only someone who may write can push. ${how}`;
+  if (!Number.isInteger(head.id) || !Number.isInteger(base?.id)) return `The forge does not name both repositories of pull request #${pull.number} by an id, so it cannot be said that its branch is in this repository. The check answers only for a change whose branch is in this repository. ${how}`;
+  if (head.id !== base.id) return `Pull request #${pull.number} comes from a branch of another repository. The check answers only for a change whose branch is in this repository, where only someone who may write can push. ${how}`;
   return null;
 }
 
@@ -178,14 +202,20 @@ if (isMain(import.meta.url)) {
   const queue = event === "merge_group";
 
   // Asks the tracker about this repository, and follows no redirection. A 404 is an answer, and so
-  // is a redirection where `moved` says what stands for it. Anything else that is no success stops
-  // the check.
-  const ask = async (what, moved = undefined) => {
+  // are a redirection and a 410 where `moved` and `gone` say what stands for them. Anything else
+  // that is no success stops the check, and so does a success that is no JSON.
+  const ask = async (what, { moved, gone } = {}) => {
     const r = await fetch(`${api}/repos/${repo}/${what}`, { redirect: "manual", headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } });
     if (r.status === 404) return null;
     if (r.status >= 300 && r.status < 400 && moved !== undefined) return moved;
+    if (r.status === 410 && gone !== undefined) return gone;
     if (!r.ok) stop(`The tracker answered ${r.status} for ${what}.`);
-    return r.json();
+    const body = await r.text();
+    try {
+      return JSON.parse(body);
+    } catch {
+      return stop(`The tracker answered ${r.status} for ${what}, with a text that is no JSON.`);
+    }
   };
   const pull = await ask(`pulls/${run.number}`);
   if (!pull) stop(`Pull request #${run.number} was not found.`);
@@ -230,9 +260,10 @@ if (isMain(import.meta.url)) {
   // Where the two lines were read without a problem, the ticket is asked for and held against the
   // block, whatever the two values are. Nothing but that answer lets a change pass.
   if (!problems.length) {
-    const ticket = await ask(`issues/${names.ticket}`, MOVED);
-    // The permission of the author as the forge answers it now. A 404 for that author is no permission.
-    const author = authorToAsk(ticket);
+    const ticket = await ask(`issues/${names.ticket}`, { moved: MOVED, gone: GONE });
+    // The permission of the author as the forge answers it now, asked for only where it decides. A
+    // 404 for that author is no permission.
+    const author = authorToAsk(names.block, names.ticket, ticket, tickets);
     const permission = author === null ? null : ((await ask(`collaborators/${encodeURIComponent(author)}/permission`))?.permission ?? "none");
     problems.push(...ticketFits(names.block, names.ticket, ticket, tickets, permission));
   }
