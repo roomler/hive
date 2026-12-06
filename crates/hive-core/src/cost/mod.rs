@@ -27,8 +27,10 @@ use core::fmt;
 
 use serde::{Deserialize, Serialize};
 
+mod billing;
 mod tokens;
 
+pub use billing::{Billing, BillingFields, Condition, UseCount};
 pub use tokens::{CacheLifetime, CacheWrite, TokenClass, TokenCountFields, TokenCounts};
 
 /// The largest amount and the largest count: 2^53 - 1.
@@ -164,6 +166,11 @@ pub enum CostError {
     NoLifetime,
     /// Cache writes that are not one entry per lifetime, the shortest first, none of zero tokens.
     CacheWrites,
+    /// Conditions that are not sorted with each name once, or a table's neutral conditions that
+    /// are not sorted with each pair once.
+    Conditions,
+    /// Uses that are not sorted with each unit once, or a use counted as none.
+    Uses,
 }
 
 impl fmt::Display for CostError {
@@ -175,6 +182,8 @@ impl fmt::Display for CostError {
             Self::CacheWrites => {
                 f.write_str("cache writes are listed once per lifetime, the shortest first")
             }
+            Self::Conditions => f.write_str("conditions are sorted by name, each name once"),
+            Self::Uses => f.write_str("uses are sorted by unit, each unit once and above zero"),
         }
     }
 }

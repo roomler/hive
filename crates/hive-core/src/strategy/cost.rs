@@ -3,8 +3,10 @@
 use proptest::prelude::*;
 
 use crate::cost::{
-    CacheLifetime, CacheWrite, MAX_EXACT, Money, TokenClass, TokenCountFields, TokenCounts,
+    BillingFields, CacheLifetime, CacheWrite, Condition, MAX_EXACT, Money, TokenClass,
+    TokenCountFields, TokenCounts, UseCount,
 };
+use crate::id::ExternalId;
 use crate::time::Duration;
 
 /// Any amount of money.
@@ -62,4 +64,25 @@ pub fn token_counts() -> impl Strategy<Value = TokenCounts> {
         };
         TokenCounts::new(fields).unwrap()
     })
+}
+
+/// A word of a billing, from a few, so that two of them are often the same.
+fn billing_word() -> impl Strategy<Value = ExternalId> {
+    prop::sample::select(vec!["speed", "service_tier", "inference_geo", "fast", "us"])
+        .prop_map(|word| ExternalId::try_from(word.to_owned()).unwrap())
+}
+
+/// Any condition, from a few names and settings.
+fn condition() -> impl Strategy<Value = Condition> {
+    (billing_word(), billing_word()).prop_map(|(name, setting)| Condition { name, setting })
+}
+
+/// The fields of a billing, which may break its rules: conditions or uses out of order or twice,
+/// a use of none, and a count past the largest.
+pub fn any_billing_fields() -> impl Strategy<Value = BillingFields> {
+    let count = prop_oneof![1 => Just(0), 8 => 1..1000_u64, 1 => Just(MAX_EXACT + 1)];
+    let used = (billing_word(), count).prop_map(|(unit, count)| UseCount { unit, count });
+    let conditions = proptest::collection::vec(condition(), 0..3);
+    (conditions, proptest::collection::vec(used, 0..3))
+        .prop_map(|(conditions, uses)| BillingFields { conditions, uses })
 }
