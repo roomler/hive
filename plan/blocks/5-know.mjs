@@ -37,7 +37,6 @@ export default [
     needs: ["B27, B30 and B41. Gate: phase 3 accepted (B52). Joins with B35."],
     open: [["What counts as a decision?", "What a handoff or a plan lists under that heading, and a gate's answer. Nothing is inferred."]],
     refs: ["docs/concepts/knowledge-base.md", "docs/concepts/tool.md (the toolbelt)", "docs/architecture.md, decision D17"],
-    owns: ["crates/hive-kb/src/entries/**", "crates/hive-kb/src/index/**", "crates/hive-kb/src/search/**"],
   },
   {
     id: "B64",
@@ -67,7 +66,6 @@ export default [
     needs: ["B63. Joins with B54 and B55, which record nodes, routes and connectors."],
     open: [["How many steps out may an agent ask for?", "One, through `kb_get`. More steps are a person's view."]],
     refs: ["docs/concepts/knowledge-base.md (relations and the knowledge graph)", "docs/concepts/storage.md", "docs/architecture.md, decision D22"],
-    owns: ["crates/hive-kb/src/relations/**", "crates/hive-kb/src/graph/**"],
   },
   {
     id: "B65",
@@ -97,7 +95,6 @@ export default [
     needs: ["B37 and B63."],
     open: [["How large is the bound?", "Set from what phase 2 measured as the cost of each layer of the opening block."]],
     refs: ["docs/concepts/knowledge-base.md (memory)", "docs/concepts/prompt.md", "docs/concepts/optimizer.md"],
-    owns: ["crates/hive-kb/src/memory/**"],
   },
   {
     id: "B66",
@@ -135,7 +132,6 @@ export default [
     needs: ["B29, B30, B41 and B55."],
     open: [["Does the gateway run at the home or on the node of the server?", "On the node of the server, where the secret already is."]],
     refs: ["docs/concepts/vault.md (how a secret is delivered, scope and audit)", "docs/concepts/mcp-and-connector.md (the gateway)", "docs/concepts/sanitizer.md (the doors)"],
-    owns: ["crates/hive-mcp/src/gateway/**", "crates/hive-vault/src/broker/**"],
   },
   {
     id: "B67",
@@ -166,7 +162,6 @@ export default [
     needs: ["B18. Joins with B63, B64 and B66."],
     open: [["Does the secrets view show which sessions used a handle?", "Yes, by run and agent, from the use events."]],
     refs: ["docs/concepts/knowledge-base.md (how it is shown)", "docs/concepts/vault.md (the secrets view)", "docs/concepts/cockpit.md (the tabs of the web UI)"],
-    owns: ["ui/src/tabs/knowledge/**", "ui/tests/knowledge/**", "crates/hive/src/cli/search/**"],
   },
   {
     id: "B68",
@@ -194,6 +189,5 @@ export default [
     needs: ["Every block of phase 5, and phase 4 accepted."],
     open: [["What follows?", "What the page on later work lists, each when the phase it depends on is in daily use."]],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/later.md", "docs/testing.md (acceptance)"],
-    owns: ["nothing of its own"],
   },
 ];

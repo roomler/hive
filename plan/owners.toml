@@ -1,0 +1,425 @@
+# The ownership map of the build plan. See docs/plan.md, section 4, and CONTRIBUTING.md.
+#
+# Every path of the repository belongs to a block or is shared. A change names one block. It may touch
+# the paths of that block and the shared ones, and `node plan/owners.mjs check` fails it on any other
+# path. That is what lets blocks be built side by side.
+#
+# A pattern is a file, or `folder/**` for everything under a folder. A `*` stands for one whole name.
+# Where two patterns fit a path, the more exact one decides: a file before a folder, a deep folder
+# before a shallow one. Letters are compared without their case.
+#
+# A file and a folder of one name are one module: x.rs and x/ in Rust, and `./x` in the web UI,
+# where x.ts, x.d.ts and x.test.ts all stand beside the folder x. So a file in a folder of this map
+# goes with the folder beside it that bears its name up to a dot, where a pattern names that folder.
+# In the folder of one block, x.rs beside the x/** of another block belongs to that other block. A
+# pattern that names the file itself decides before that. The root of a crate, src/lib.rs or
+# src/main.rs, and a mod.rs are no module named lib, main or mod, and go with no folder.
+#
+# This file says of a path whether it is a file or a folder, and a change cannot make it the other.
+# A file where this file has a folder belongs to nobody, and so does a path under one of its files.
+# Either would shut a block out of its own paths. A folder above a path of this file is a folder,
+# and so is a folder that is open for new ground. A `*` stands for a name that this file does not
+# know, so a pattern says this only of a path whose last name it spells out.
+#
+# Nothing under the name node_modules is a part of the repository, wherever it stands. That is the
+# folder an install fills, and the tools take their packages from the nearest one.
+#
+# A pattern that stands under two blocks is theirs in turn, one after the other and never side by side.
+# The plan has to put one of the two first: the later block starts after the earlier one is merged,
+# or it joins the earlier one. A block that joins another cannot finish before the other is merged,
+# and it leaves such a path alone until then. A word in brackets after a pattern says which part of
+# a file is meant.
+#
+# This file is the one place where ownership is written. The tickets show what it says. It belongs to
+# B01, with the plan, and a change to it is asked for with a contract-change ticket. The one
+# exception is new ground, below: a block adds paths to its own list, and changes no other line of
+# this file. Check the map itself with `node plan/owners.mjs lint`.
+
+# The block that made the skeleton. It may add the files of an empty crate or an empty module under a
+# path that is not its own: a file named Cargo.toml, lib.rs, main.rs or mod.rs, and no other. The
+# check reads such a file. A Rust file holds comments and the lines that name its modules, and a
+# manifest holds no dependency. That is how every block had its folder before it started, and how a
+# block gets a folder later, through a contract change. A file that is there is changed only by the
+# block it belongs to. A path that is shared within a crate is shared with this block as well, so
+# that it can name the empty module in the file above it.
+#
+# This block holds this file too, so the check does not stand between it and the paths of other
+# blocks: a change in its name could give itself any path. What stands there is the person, who
+# approves every change that names this block. CONTRIBUTING.md says how.
+scaffold = "B01"
+
+# New ground. A block may add a path that nobody had to its own list in this file, as a part of its
+# own change and without a ticket. The path lies in one of the folders below, at least one name
+# deeper, in a crate where the block owns a path already, or in ui/ where it does. Its names are
+# ones that Windows, macOS and Linux hold alike. No pattern of this file reaches it, and it reaches
+# around no pattern of this file. It is no file beside a folder that bears its name up to a dot and
+# holds a path of another block, as x.rs and x.d.ts stand beside x/, and no folder beside such a
+# file of another block. The root of a crate and a mod.rs stand beside no folder in this way. The
+# change writes inside the list of its block and leaves every other line of this file as it is, the
+# comments included. Everything else is asked for.
+#
+# The lists of two blocks never stand on neighbouring lines, so that two blocks which add new ground
+# side by side merge without a conflict.
+open = ["crates/*/src", "crates/*/tests", "crates/*/fixtures", "ui/src", "ui/tests"]
+
+# New ground is a module of the code or a folder of the block's own, and nothing that a tool reads
+# by its name. Its names are plain: letters, digits, - and _, with a letter or a digit first. A file
+# has one ending more, and that is one of the endings below, those of source code. So a settings
+# file, as package.json, tsconfig.json and .npmrc are, is no new ground: in a folder that several
+# blocks fill it would decide for the code of all of them. In a folder of its own a block writes
+# what it needs, and what else it wants beside the folders of others is asked for.
+endings = ["rs", "ts", "vue", "css"]
+
+# A shared path with `within` is shared among the blocks that own a path in that folder, and not
+# among all blocks. The check fails any other block on it, but the block that made the skeleton.
+
+[[shared]]
+rule = "The manifest of one crate, for the blocks that own a path in that crate. A block adds or removes the dependency lines and the features of its own code and changes no other line. A crate from outside is named as `name.workspace = true`, and its version is set once, in the workspace manifest. Another crate of Hive is named by its path, `name = { path = \"../name\" }`, and the test kit under `[dev-dependencies]` only. The lines of `[package]` and `[lints]` are the same in every crate, and B01 changes them. `node plan/owners.mjs lint` reads every line of the file. It refuses a table or a line it does not know, and a manifest without one of the lines that every crate has."
+paths = ["crates/*/Cargo.toml"]
+within = "crates/*"
+
+[[shared]]
+rule = "The manifest of the web UI, for the blocks that own a path under ui/. A block adds or removes the dependencies of its own code and changes no other line. No check of the repository runs a script or a program that this file names: `just ui` installs without scripts and calls the type check and the build by their files in that install. The packages come from that install alone, because nothing under the name node_modules is a part of the repository. No script reads which packages this file names, so the reviewer reads every line of a change to it."
+paths = ["ui/package.json"]
+within = "ui"
+
+[[shared]]
+rule = "Written by cargo and by npm from the manifests. Never edited by hand. No script reads them: the reviewer sees that a change to one follows from a change to its manifest."
+paths = ["Cargo.lock", "ui/package-lock.json"]
+
+[[shared]]
+rule = "A file that names the modules of a folder which several blocks fill: the root of a crate, or the mod.rs of a folder. It is for the blocks that own a path in that crate. A block adds or changes the lines that name and plug in its own module, and no other line. Where one block owns the folder around the file, that block writes the rest of it. B01 names a module here in the change that adds it empty."
+paths = [
+  # the roots of the crates that no one block owns
+  "crates/hive/src/lib.rs",
+  "crates/hive/src/main.rs",
+  "crates/hive-analyse/src/lib.rs",
+  "crates/hive-api/src/lib.rs",
+  "crates/hive-claude/src/lib.rs",
+  "crates/hive-kb/src/lib.rs",
+  "crates/hive-orch/src/lib.rs",
+  "crates/hive-router/src/lib.rs",
+  "crates/hive-rules/src/lib.rs",
+  "crates/hive-store/src/lib.rs",
+  "crates/hive-store/src/projections/mod.rs",
+  "crates/hive-vault/src/lib.rs",
+  # files in the folder of one block that name the modules of others
+  "crates/hive/src/cli/mod.rs",
+  "crates/hive/src/doctor/mod.rs",
+  "crates/hive/src/setup/mod.rs",
+  "crates/hive-analyse/src/detectors/mod.rs",
+  "crates/hive-core/src/lib.rs",
+  "crates/hive-mcp/src/lib.rs",
+  "crates/hive-orch/src/routes/mod.rs",
+  "crates/hive-registry/src/lib.rs",
+  "crates/hive-registry/src/kinds/mod.rs",
+  "crates/hive-testkit/src/lib.rs",
+  "crates/hive-tui/src/lib.rs",
+]
+within = "crates/*"
+
+[[shared]]
+rule = "A block adds the lines its own tools need."
+paths = [".gitignore"]
+
+[[shared]]
+rule = "The design. A block corrects the pages of what it built: an open question it settled, a sketch whose syntax it fixed. The tables between generated markers are written by `node plan/render.mjs`."
+paths = ["docs/**", "README.md", "GLOSSARY.md"]
+
+[blocks]
+
+# 0 · Foundations
+
+B01 = [
+  "Cargo.toml",
+  "rust-toolchain.toml",
+  "justfile",
+  # The plan: its blocks, its constants, its scripts and this map. It changes when the plan changes,
+  # on a decision of the person, and never as a part of the work of another block. The check loads
+  # these scripts, so no other block may change them. One file under plan/ is to be written by
+  # another block, `plan/next.mjs` of B51, and the check does not load it.
+  "plan/**",
+  ".github/ISSUE_TEMPLATE/**",
+  ".github/pull_request_template.md",
+  "CONTRIBUTING.md",
+  "LICENSE",
+  ".gitattributes",
+  ".editorconfig",
+  # the frame of the web UI, empty until B17 builds the web shell
+  "ui/index.html",
+  "ui/vite.config.ts",
+  "ui/tsconfig.json",
+  "ui/src/main.ts",
+  "ui/src/App.vue",
+]
+
+# The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B25 the check of the
+# nodes and B51 the landing of a block. `.config/` is for the settings of the tools that CI runs: the
+# test runner reads its file there, and the others are told where theirs is.
+B02 = [".github/workflows/ci.yml", ".github/workflows/nightly.yml", "tools/docs-check/**", "coverage.toml", "justfile (the checks that CI runs)", ".config/**"]
+
+B03 = ["crates/hive-core/**"]
+
+B04 = [
+  "crates/hive-adapter/**",
+  "crates/hive-store/src/contract/**",
+  "crates/hive-rules/src/contract/**",
+  "crates/hive-router/src/contract/**",
+  "crates/hive-core/src/clock/**",
+]
+
+B05 = ["crates/hive-api/src/contract/**", "crates/hive-api/openapi.json", "crates/hive-testkit/src/mock_api/**"]
+
+B06 = ["crates/hive-testkit/**"]
+
+# B07 joins the foundations in one thin path and then declares the freeze. Every path here belongs
+# to another block as well: to an earlier one that B07 corrects, or to a later one that fills it in.
+B07 = [
+  # the thin path from a hook to a printed tree
+  "crates/hive-claude/src/hooks/**",
+  "crates/hive-api/src/server/**",
+  "crates/hive/src/daemon/**",
+  "crates/hive/src/cli/**",
+  "crates/hive-store/src/ingest/**",
+  "crates/hive-store/src/projections/tree/**",
+  # the first fixtures, recorded through the scrubber
+  "crates/hive-claude/fixtures/hooks/**",
+  "crates/hive-claude/fixtures/transcripts/**",
+  # the same path in CI on the three systems
+  ".github/workflows/ci.yml",
+  # the corrections to the contracts that the skeleton forces
+  "crates/hive-core/**",
+  "crates/hive-core/src/clock/**",
+  "crates/hive-adapter/**",
+  "crates/hive-store/src/contract/**",
+  "crates/hive-rules/src/contract/**",
+  "crates/hive-router/src/contract/**",
+  "crates/hive-api/src/contract/**",
+  "crates/hive-api/openapi.json",
+  "crates/hive-testkit/**",
+  "crates/hive-testkit/src/mock_api/**",
+  "crates/hive/src/cli/hook/**",
+]
+
+# 1 · See
+
+B08 = ["crates/hive-store/src/sqlite/**", "crates/hive-store/src/log/**", "crates/hive-store/src/blobs/**", "crates/hive-store/migrations/**", "crates/hive/src/cli/db/**"]
+
+B09 = ["crates/hive-store/src/ingest/**", "crates/hive-store/src/projections/tree/**", "crates/hive-core/src/place/**"]
+
+B10 = [
+  "crates/hive-store/src/projections/cost/**",
+  "crates/hive-store/src/projections/cache/**",
+  "crates/hive-store/src/projections/limits/**",
+  "crates/hive-store/src/projections/time/**",
+]
+
+B11 = ["crates/hive-registry/**", "tools/docs-check/definitions/**", "crates/hive/src/cli/check/**"]
+
+B12 = [
+  "crates/hive-claude/src/hooks/**",
+  "crates/hive-claude/src/statusline/**",
+  "crates/hive-claude/src/setup/**",
+  "crates/hive-claude/src/versions/**",
+  "crates/hive-claude/fixtures/hooks/**",
+  "crates/hive/src/cli/hook/**",
+  "crates/hive/src/cli/statusline/**",
+  "crates/hive/src/setup/claude/**",
+]
+
+B13 = [
+  "crates/hive-claude/src/telemetry/**",
+  "crates/hive-claude/src/transcript/**",
+  "crates/hive-claude/src/background/**",
+  "crates/hive-claude/fixtures/transcripts/**",
+  "crates/hive/src/import/**",
+]
+
+B14 = ["crates/hive-api/src/server/**", "crates/hive/src/daemon/**"]
+
+# The commands of the binary are under crates/hive/src/cli/. A command that a task of a block names is
+# a folder there, named after the command, and it belongs to that block. Where one block writes a
+# command and a second completes it, and the plan puts one of the two first, the folder is theirs in
+# turn: the block that builds what the command does writes it, and the cockpit block completes it.
+# Those are run (B43, then B50), plan (B45, then B50), nodes (B54, then B59), search (B63, then B67)
+# and secrets (B29, then B67). B15 owns the rest of the folder: the client, the output and the
+# commands of phase 1, each where B15 puts it. B38 adds the commands of the cockpit for steering in
+# steer/. A block whose command is a mode of the binary has its folder beside cli/: daemon, node,
+# setup, doctor, import.
+#
+# What a later block changes in a command of B15 is not settled here, because the plan does not put
+# B15 before those blocks. The open points of B31, B33 and B38 say how it is asked for.
+B15 = ["crates/hive/src/cli/**"]
+
+B16 = ["crates/hive-tui/**", "crates/hive/src/cli/tui/**"]
+
+# B17 builds the web shell, so the frame of the web UI that B01 left empty is its own from then on,
+# and so is every other file at the top of ui/: `ui/*` is the settings of the tools of the web UI.
+# No file of the web UI is shared but its manifest and the lock file that npm writes from it. How
+# the tab of another block reaches the shell, and a part of another block its tab, is an open point
+# of B17. Its recommendation is a glob import of the folders, so that a block which adds a tab or a
+# part writes into its own folder only. B18 joins the shell of B17, and its tests run on the set-up
+# that B17 merges.
+B17 = [
+  "ui/src/shell/**",
+  "ui/src/api/**",
+  "ui/src/tabs/cockpit/**",
+  "ui/tests/cockpit/**",
+  "ui/index.html",
+  "ui/vite.config.ts",
+  "ui/tsconfig.json",
+  "ui/src/main.ts",
+  "ui/src/App.vue",
+  "ui/*",
+  "ui/public/**",
+  "crates/hive/src/cli/open/**",
+]
+
+B18 = ["ui/src/tabs/graph/**", "ui/tests/graph/**"]
+
+B19 = ["crates/hive-router/src/rules/**", "crates/hive-router/src/shadow/**", "crates/hive-router/src/tiers/**", "crates/hive/src/cli/router/**"]
+
+B20 = ["crates/hive-analyse/src/detectors/**", "crates/hive-analyse/src/findings/**", "crates/hive-analyse/src/norms/**", "crates/hive/src/cli/detect/**"]
+
+B21 = ["crates/hive-api/src/export/**"]
+
+B22 = [".github/workflows/release.yml", "crates/hive/src/setup/**", "crates/hive/src/doctor/**", "packaging/archive/**"]
+
+B23 = [".github/workflows/nightly.yml (lanes)", "tools/ledger/**", "tools/budgets/**", "fuzz/**"]
+
+B24 = [".github/workflows/canary.yml", "tools/canary/**"]
+
+B25 = [
+  "crates/hive-testkit/src/nodes/**",
+  "crates/hive/src/selftest/**",
+  "tools/nodes-check/**",
+  "docs/testing/landscape.example.toml",
+  "justfile (nodes-check)",
+]
+
+B26 = ["tools/recount/**"]
+
+# 2 · Steer
+
+B27 = ["crates/hive-registry/src/tree/**", "crates/hive/src/cli/project/**"]
+
+B28 = ["crates/hive-rules/src/list/**", "crates/hive-rules/src/points/**", "crates/hive-rules/src/guard/**", "crates/hive/src/cli/rules/**"]
+
+B29 = [
+  "crates/hive-vault/src/handles/**",
+  "crates/hive-vault/src/backends/**",
+  "crates/hive-vault/src/matcher/**",
+  "crates/hive-vault/src/scope/**",
+  "crates/hive-testkit/src/canary/**",
+  "crates/hive/src/cli/secrets/**",
+]
+
+B30 = ["crates/hive-rules/src/sanitizer/**", "crates/hive-registry/src/kinds/sanitizer/**", "crates/hive/src/cli/sanitize/**"]
+
+B31 = ["crates/hive-router/src/accounts/**", "crates/hive-registry/src/kinds/accounts/**", "tools/lint/no-credential-reads/**"]
+
+B32 = [
+  "crates/hive-claude/src/launch/**",
+  "crates/hive-claude/src/steer/**",
+  "crates/hive-claude/src/carry/**",
+  "crates/hive-claude/src/render/**",
+  "crates/hive-claude/fixtures/stream/**",
+]
+
+B33 = ["crates/hive-orch/src/inbox/**", "crates/hive/src/cli/answer/**"]
+
+B34 = ["crates/hive-orch/src/timers/**", "crates/hive-orch/src/jobs/**", "crates/hive/src/cli/jobs/**"]
+
+B35 = ["crates/hive-orch/src/rotation/**", "crates/hive-orch/src/handoff/**", "crates/hive-orch/src/pack/**", "crates/hive/src/cli/rotate/**"]
+
+B36 = ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", "crates/hive-router/src/escalate/**", "crates/hive/src/cli/why/**"]
+
+B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**"]
+
+B38 = ["ui/src/tabs/cockpit/actions/**", "crates/hive-tui/src/actions/**", "crates/hive/src/cli/steer/**", "ui/tests/steer/**"]
+
+B39 = ["crates/hive/src/import/**", "docs/switching-off.md", "crates/hive/src/doctor/leftover/**"]
+
+B40 = []
+
+# 3 · Launch
+
+B41 = ["crates/hive-mcp/**", "crates/hive/src/setup/toolbelt/**"]
+
+B42 = ["crates/hive-orch/src/tasks/**", "crates/hive-orch/src/messages/**", "crates/hive/src/cli/tasks/**"]
+
+B43 = [
+  "crates/hive-orch/src/runs/**",
+  "crates/hive-orch/src/swarm/**",
+  "crates/hive-orch/src/worktree/**",
+  "crates/hive-registry/src/kinds/swarm/**",
+  "crates/hive/src/cli/run/**",
+]
+
+B44 = ["crates/hive-orch/src/workflow/**", "crates/hive-registry/src/kinds/workflow/**", "crates/hive/src/cli/workflow/**"]
+
+B45 = ["crates/hive-orch/src/planner/**", "crates/hive/src/cli/preflight/**", "crates/hive/src/cli/plan/**"]
+
+B46 = ["crates/hive-orch/src/templates/**", "crates/hive-registry/src/kinds/template/**", "templates/**", "crates/hive/src/cli/templates/**"]
+
+B47 = ["crates/hive-orch/src/schedules/**", "crates/hive-orch/src/loops/**", "crates/hive-registry/src/kinds/schedule/**", "crates/hive/src/cli/schedule/**"]
+
+B48 = ["crates/hive-orch/src/tracker/**"]
+
+B49 = ["crates/hive-analyse/src/diagnosis/**", "crates/hive-analyse/src/detectors/launch/**"]
+
+B50 = [
+  "ui/src/tabs/templates/**",
+  "ui/src/tabs/cockpit/launch/**",
+  "ui/src/tabs/graph/cards/**",
+  "crates/hive-tui/src/launch/**",
+  "crates/hive/src/cli/run/**",
+  "crates/hive/src/cli/plan/**",
+  "ui/tests/launch/**",
+]
+
+B51 = [".hive/**", "plan/next.mjs", "justfile (land)"]
+
+B52 = []
+
+# 4 · Spread
+
+B53 = ["crates/hive/src/node/**", "crates/hive-api/src/node_link/**", "crates/hive-store/src/queue/**"]
+
+B54 = ["crates/hive-registry/src/kinds/landscape/**", "crates/hive-orch/src/routes/**", "crates/hive-orch/src/turns/**", "crates/hive/src/cli/route/**", "crates/hive/src/cli/nodes/**"]
+
+B55 = ["crates/hive-mcp/src/connectors/**", "crates/hive-registry/src/kinds/connector/**"]
+
+B56 = ["crates/hive-acp/**", "crates/hive-testkit/src/acp/**"]
+
+B57 = ["crates/hive-omp/**"]
+
+B58 = ["crates/hive-orch/src/routes/roomler/**"]
+
+B59 = ["ui/src/tabs/landscape/**", "ui/tests/landscape/**", "crates/hive/src/cli/nodes/**"]
+
+B60 = [
+  "packaging/windows/**",
+  "packaging/macos/**",
+  "packaging/linux/**",
+  "crates/hive/src/update/**",
+  ".github/workflows/release.yml (packages)",
+]
+
+B61 = ["crates/hive-router/src/nodes/**", "crates/hive-router/src/family/**"]
+
+B62 = []
+
+# 5 · Know
+
+B63 = ["crates/hive-kb/src/entries/**", "crates/hive-kb/src/index/**", "crates/hive-kb/src/search/**", "crates/hive/src/cli/search/**"]
+
+B64 = ["crates/hive-kb/src/relations/**", "crates/hive-kb/src/graph/**"]
+
+B65 = ["crates/hive-kb/src/memory/**"]
+
+B66 = ["crates/hive-mcp/src/gateway/**", "crates/hive-vault/src/broker/**"]
+
+B67 = ["ui/src/tabs/knowledge/**", "ui/tests/knowledge/**", "crates/hive/src/cli/search/**", "crates/hive/src/cli/secrets/**"]
+
+B68 = []

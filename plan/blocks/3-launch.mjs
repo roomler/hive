@@ -29,7 +29,6 @@ export default [
     needs: ["B14. Joins with B32, B33, B42 and B43."],
     open: [["Which transport shape is the default?", "The newer one, with the older offered to harnesses that have not moved."]],
     refs: ["docs/concepts/tool.md (the toolbelt)", "docs/concepts/mcp-and-connector.md (three rules)"],
-    owns: ["crates/hive-mcp/**"],
   },
   {
     id: "B42",
@@ -59,7 +58,6 @@ export default [
     needs: ["B08. Joins with B14 and B33."],
     open: [["May a worker create tasks?", "Yes, for itself. Tasks for others go through the coordinator."]],
     refs: ["docs/concepts/task-and-checklist.md", "docs/concepts/agent.md (messages)"],
-    owns: ["crates/hive-orch/src/tasks/**", "crates/hive-orch/src/messages/**"],
   },
   {
     id: "B43",
@@ -106,7 +104,6 @@ export default [
       ["May a worker start workers?", "Yes, to the depth the swarm sets, two by default."],
     ],
     refs: ["docs/concepts/swarm.md", "docs/concepts/agent.md (two ways to host a worker)", "docs/concepts/run.md", "docs/concepts/project.md"],
-    owns: ["crates/hive-orch/src/runs/**", "crates/hive-orch/src/swarm/**", "crates/hive-orch/src/worktree/**", "crates/hive-registry/src/kinds/swarm/**"],
   },
   {
     id: "B44",
@@ -147,7 +144,6 @@ export default [
     needs: ["B11 and B34. Joins with B33, B43 and B46."],
     open: [["Is a loop a seventh step kind?", "No. One mechanism, shown as a mode of `foreach` and of a schedule (B47)."]],
     refs: ["docs/concepts/workflow.md (the engine, step kinds)", "docs/examples/engineering-program.md", "docs/examples/content-production.md", "docs/architecture.md, decision D8"],
-    owns: ["crates/hive-orch/src/workflow/**", "crates/hive-registry/src/kinds/workflow/**"],
   },
   {
     id: "B45",
@@ -184,7 +180,6 @@ export default [
     needs: ["B11 and B31. Joins with B33, B43, B44 and B46."],
     open: [["How many questions may an interview ask?", "Seven, as the sketch has it. A question past the limit turns into an assumption that the plan lists."]],
     refs: ["docs/concepts/planner.md", "docs/concepts/run.md (from the trigger to the first agent)", "docs/architecture.md, decision D19"],
-    owns: ["crates/hive-orch/src/planner/**"],
   },
   {
     id: "B46",
@@ -221,7 +216,6 @@ export default [
     platforms: ["A script's command is run without a shell unless the definition asks for one, since the default shell differs on the three systems."],
     open: [["Is the ladder always a strict order?", "Yes, in the first version."]],
     refs: ["docs/concepts/template.md", "docs/concepts/interceptor.md (what may stand on a point)", "docs/architecture.md, decision D21"],
-    owns: ["crates/hive-orch/src/templates/**", "crates/hive-registry/src/kinds/template/**", "templates/**"],
   },
   {
     id: "B47",
@@ -259,7 +253,6 @@ export default [
     ],
     open: [["How is no progress judged for work without a diff?", "By a verifier's verdict, with its cost shown. Off by default."]],
     refs: ["docs/concepts/scheduler.md", "docs/concepts/loop.md"],
-    owns: ["crates/hive-orch/src/schedules/**", "crates/hive-orch/src/loops/**", "crates/hive-registry/src/kinds/schedule/**"],
   },
   {
     id: "B48",
@@ -292,7 +285,6 @@ export default [
     needs: ["B29 and B30. Joins with B42, B44 and B45.", "A sandbox repository and a token, from the person."],
     open: [["Polling, or a relay for webhooks?", "Polling. A minute's delay does not matter, and the home needs no inbound port."]],
     refs: ["docs/concepts/project.md (tracker)", "docs/concepts/task-and-checklist.md", "docs/concepts/sanitizer.md (the doors)"],
-    owns: ["crates/hive-orch/src/tracker/**"],
   },
   {
     id: "B49",
@@ -323,7 +315,6 @@ export default [
     needs: ["B20 and B37. Joins with B44, B45 and B46."],
     open: [["When does the diagnosing agent run?", "After a failed run, and after a run that cost more than twice its estimate. Otherwise the detectors are enough."]],
     refs: ["docs/concepts/analyser.md", "docs/concepts/workflow.md (getting better)", "docs/architecture.md, decision D18"],
-    owns: ["crates/hive-analyse/src/diagnosis/**", "crates/hive-analyse/src/detectors/launch/**"],
   },
   {
     id: "B50",
@@ -355,7 +346,6 @@ export default [
     needs: ["B38. Joins with B43, B44, B45, B46, B47 and B49."],
     open: [["Does a drafted workflow get an editor?", "No. It is shown as text, and saved as a file to be edited where files are edited."]],
     refs: ["docs/concepts/cockpit.md", "docs/concepts/run.md (cards that are not agents)", "docs/concepts/template.md", "docs/concepts/planner.md (approval)"],
-    owns: ["ui/src/tabs/templates/**", "ui/src/tabs/cockpit/launch/**", "ui/src/tabs/graph/cards/**", "crates/hive-tui/src/launch/**", "crates/hive/src/cli/run/**", "ui/tests/launch/**"],
   },
   {
     id: "B51",
@@ -386,7 +376,6 @@ export default [
     needs: ["B11. Joins with B43, B44, B45, B46 and B48."],
     open: [["Which gates may a standing rule take here?", "The merge of a block whose checklist has no person line, after green checks and a review with no severe finding. Everything else is asked."]],
     refs: ["docs/plan.md, section 2 (Hive builds Hive)", "docs/concepts/workflow.md", "docs/concepts/swarm.md", "docs/concepts/needs-you.md (standing rules)"],
-    owns: [".hive/**", "plan/next.mjs"],
   },
   {
     id: "B52",
@@ -416,6 +405,5 @@ export default [
     needs: ["Every block of phase 3, and phase 2 accepted."],
     open: [["Which ticket is the first?", "A small block of phase 4 with no person line in its checklist."]],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/testing.md (acceptance)", "docs/plan.md, section 2 (Hive builds Hive)"],
-    owns: ["nothing of its own"],
   },
 ];

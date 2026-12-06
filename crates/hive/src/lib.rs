@@ -1,0 +1,13 @@
+//! The binary: the daemon, the node agent, the terminal UI and the command line, as modes of one program.
+//!
+//! Not built yet. Each module named below is a folder that belongs to one block of the build plan.
+//! `plan/owners.toml` says which.
+
+pub mod cli;
+pub mod daemon;
+pub mod doctor;
+pub mod import;
+pub mod node;
+pub mod selftest;
+pub mod setup;
+pub mod update;

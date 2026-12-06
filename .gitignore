@@ -1,0 +1,10 @@
+# What cargo builds
+/target/
+
+# What npm installs and what the web UI builds
+node_modules/
+/ui/dist/
+
+# What a coding agent keeps beside the work: the worktrees of its workers, and one person's own settings
+/.claude/worktrees/
+/.claude/settings.local.json

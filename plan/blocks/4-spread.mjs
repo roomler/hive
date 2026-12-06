@@ -50,7 +50,6 @@ export default [
       ["Does the home ever move?", "No. One home per installation."],
     ],
     refs: ["docs/concepts/node-and-landscape.md", "docs/architecture.md, section 6 (nodes)", "docs/concepts/interceptor.md (thin on the harness side)", "docs/concepts/storage.md (the database)"],
-    owns: ["crates/hive/src/node/**", "crates/hive-api/src/node_link/**", "crates/hive-store/src/queue/**"],
   },
   {
     id: "B54",
@@ -84,7 +83,6 @@ export default [
     needs: ["B11 and B27. Joins with B45 and B53."],
     open: [["How often is a route checked when nobody asks?", "Never. A VPN that is probed every minute may be noticed by whoever runs it."]],
     refs: ["docs/concepts/node-and-landscape.md", "docs/concepts/scheduler.md (turns)", "docs/concepts/planner.md (preflight)"],
-    owns: ["crates/hive-registry/src/kinds/landscape/**", "crates/hive-orch/src/routes/**", "crates/hive-orch/src/turns/**"],
   },
   {
     id: "B55",
@@ -121,7 +119,6 @@ export default [
     needs: ["B29, B41 and B53. Joins with B54."],
     open: [["Through the node agent, or an SSH session per call?", "The node agent. It is already there and already authenticated."]],
     refs: ["docs/concepts/mcp-and-connector.md", "docs/concepts/vault.md (how a secret is delivered)", "docs/concepts/run.md (inside a card)"],
-    owns: ["crates/hive-mcp/src/connectors/**", "crates/hive-registry/src/kinds/connector/**"],
   },
   {
     id: "B56",
@@ -158,7 +155,6 @@ export default [
     platforms: ["Agents are started as child processes with pipes. On Windows some of them are scripts behind a launcher, and the adapter starts the launcher the vendor documents."],
     open: [["Which two agents are first?", "The ones the person already uses. The plan does not name them."]],
     refs: ["docs/concepts/harness.md (three ways to reach a harness, the order of adapters, capabilities)", "docs/architecture.md, decision D5"],
-    owns: ["crates/hive-acp/**", "crates/hive-testkit/src/acp/**"],
   },
   {
     id: "B57",
@@ -188,7 +184,6 @@ export default [
     needs: ["B56.", "A profile for the harness, signed in by the person."],
     open: [["Is the list long enough to justify an adapter?", "Decided by the first task. If the list is empty, the block is closed with that finding."]],
     refs: ["docs/concepts/harness.md (the order of adapters, capabilities)", "docs/architecture.md, decision D5"],
-    owns: ["crates/hive-omp/**"],
   },
   {
     id: "B58",
@@ -218,7 +213,6 @@ export default [
     ],
     needs: ["B53 and B54.", "Nodes of the person's own on the overlay."],
     refs: ["docs/later.md (Roomler as a carrier)", "docs/architecture.md, decision D12", "docs/concepts/node-and-landscape.md"],
-    owns: ["crates/hive-orch/src/routes/roomler/**"],
   },
   {
     id: "B59",
@@ -249,7 +243,6 @@ export default [
     needs: ["B17. Joins with B53, B54 and B55."],
     open: [["Is a landscape laid out by hand or by the library?", "By the library, with groups fixed. A hand layout would be one more file to keep true."]],
     refs: ["docs/concepts/node-and-landscape.md (the landscape view)", "docs/concepts/cockpit.md (the tabs of the web UI)"],
-    owns: ["ui/src/tabs/landscape/**", "ui/tests/landscape/**", "crates/hive/src/cli/nodes/**"],
   },
   {
     id: "B60",
@@ -299,7 +292,6 @@ export default [
       ["Does a node update while a session runs?", "Yes. That is what the rule \"an update never ends a session\" is for, and its test."],
     ],
     refs: ["docs/testing.md (the three systems, real machines)", "docs/architecture.md, decisions D3 and D23"],
-    owns: ["packaging/windows/**", "packaging/macos/**", "packaging/linux/**", "crates/hive/src/update/**", ".github/workflows/release.yml (packages)"],
   },
   {
     id: "B61",
@@ -329,7 +321,6 @@ export default [
     needs: ["B36 and B53. Joins with B54 and B56."],
     open: [["What is a harness family?", "The model provider behind the harness. Two harnesses on the same provider's models are one family for the purpose of an independent review."]],
     refs: ["docs/concepts/router.md", "docs/concepts/rotation.md", "docs/concepts/swarm.md (sketch)"],
-    owns: ["crates/hive-router/src/nodes/**", "crates/hive-router/src/family/**"],
   },
   {
     id: "B62",
@@ -359,6 +350,5 @@ export default [
     needs: ["Every block of phase 4, and phase 3 accepted.", "The person's nodes, among them a locked-down laptop and one behind a VPN that carries all traffic."],
     open: [["Which cells must be green for the phase to be accepted?", "All that the person's own nodes can provide. A cell nobody can provide is listed as untested, in the docs."]],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/testing.md (real machines, acceptance)"],
-    owns: ["nothing of its own"],
   },
 ];

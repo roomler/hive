@@ -45,7 +45,6 @@ export default [
       ["Does event data stay JSON?", "Yes, unless the measurement in this block shows more than a few hundred megabytes a month or a slow query."],
     ],
     refs: ["docs/concepts/storage.md", "docs/concepts/event.md", "docs/architecture.md, decision D1"],
-    owns: ["crates/hive-store/src/sqlite/**", "crates/hive-store/src/log/**", "crates/hive-store/src/blobs/**", "crates/hive-store/migrations/**"],
   },
   {
     id: "B09",
@@ -89,7 +88,6 @@ export default [
       ["When is a hand-started session a new agent, and when the next generation of an old one?", "The harness's own report of a continued session decides. Where it is silent, a new agent. Heuristics over directories and times are not used."],
     ],
     refs: ["docs/concepts/event.md (from many sources to one log)", "docs/concepts/run.md (adopted runs)", "docs/concepts/session.md (states)", "docs/concepts/agent.md", "docs/architecture.md, decision D7"],
-    owns: ["crates/hive-store/src/ingest/**", "crates/hive-store/src/projections/tree/**", "crates/hive-core/src/place/**"],
   },
   {
     id: "B10",
@@ -128,7 +126,6 @@ export default [
       ["Which numbers are shown when the harness's estimate and Hive's price differ?", "Hive's, with the harness's beside it when the difference is over 2 %."],
     ],
     refs: ["docs/concepts/cost.md", "docs/concepts/cache.md", "docs/concepts/account.md", "docs/concepts/run.md (durations)", "docs/examples/content-production.md (the measured day)"],
-    owns: ["crates/hive-store/src/projections/cost/**", "crates/hive-store/src/projections/cache/**", "crates/hive-store/src/projections/limits/**", "crates/hive-store/src/projections/time/**"],
   },
   {
     id: "B11",
@@ -165,7 +162,6 @@ export default [
     ],
     needs: ["B03. Gate: the contract freeze (B07)."],
     refs: ["docs/concepts/storage.md (the split)", "docs/concepts/project.md", "docs/concepts/router.md (rules)", "docs/concepts/agent.md (sketch)", "docs/architecture.md, decision D4"],
-    owns: ["crates/hive-registry/**", "tools/docs-check/definitions/**"],
   },
   {
     id: "B12",
@@ -213,7 +209,6 @@ export default [
     ],
     open: [["The HTTP handler type or the command shim?", "HTTP wherever the harness offers it for the event, the command shim as the fallback. This block measures both."]],
     refs: ["docs/concepts/harness.md (what the Claude Code adapter stands on)", "docs/concepts/interceptor.md (thin on the harness side)", "docs/concepts/observability.md (where the facts come from)", "docs/concepts/tool.md (tool classes)", "docs/architecture.md, section 5 (adopted)"],
-    owns: ["crates/hive-claude/src/hooks/**", "crates/hive-claude/src/statusline/**", "crates/hive-claude/src/setup/**", "crates/hive-claude/src/versions/**", "crates/hive-claude/fixtures/hooks/**"],
   },
   {
     id: "B13",
@@ -256,7 +251,6 @@ export default [
       ["How far back does the first import go?", "Everything the person points it at. It is the corpus that the detectors and the estimates learn from."],
     ],
     refs: ["docs/concepts/session.md (the transcript)", "docs/concepts/harness.md", "docs/concepts/observability.md", "docs/architecture.md, decisions D6 and D7"],
-    owns: ["crates/hive-claude/src/telemetry/**", "crates/hive-claude/src/transcript/**", "crates/hive-claude/src/background/**", "crates/hive-claude/fixtures/transcripts/**"],
   },
   {
     id: "B14",
@@ -299,9 +293,9 @@ export default [
     ],
     open: [
       ["Where do data and logs live?", "`~/.hive/` on the three systems, as every docs page says. One place to back up and one to look in."],
+      ["How does the route of another block reach the server, and its part the daemon?", "By one list. Each crate that serves a resource has a function that returns its routes, and each part that runs in the daemon has one that starts it. The daemon names them in one file, and a block adds its line there. When this block has settled the shape of that file, it asks for it as a shared path in the ownership map, with a contract change."],
     ],
     refs: ["docs/architecture.md, sections 3 and 7", "docs/later.md (the API is the only door)", "docs/concepts/storage.md (the database)"],
-    owns: ["crates/hive-api/src/server/**", "crates/hive/src/daemon/**"],
   },
   {
     id: "B15",
@@ -331,7 +325,6 @@ export default [
     needs: ["B05. Joins with B14."],
     open: [["Which library parses the arguments?", "`clap`, with generated completions and help."]],
     refs: ["docs/architecture.md, section 7 (surfaces)", "docs/concepts/cockpit.md (one model, three renderings)"],
-    owns: ["crates/hive/src/cli/**"],
   },
   {
     id: "B16",
@@ -367,7 +360,6 @@ export default [
     ],
     open: [["Mouse support?", "Not in the first version. Keys only."]],
     refs: ["docs/concepts/cockpit.md (the terminal layout)", "docs/concepts/needs-you.md", "docs/concepts/run.md (durations)"],
-    owns: ["crates/hive-tui/**"],
   },
   {
     id: "B17",
@@ -404,9 +396,10 @@ export default [
     open: [
       ["Does the reviewed mock come into the repository as the reference?", "Yes, as a static page under `docs/mock/`, after a check that its sample data holds no real name."],
       ["Which component library?", "None beyond what the mock uses. The cockpit is tables, trees and numbers."],
+      ["How does the tab of another block reach the shell, and a part of another block its tab?", "By its folder. The shell reads the folders under `ui/src/tabs/` with a glob import, and a tab reads the folders under its own in the same way. A block then writes into its own folder only, and no file of the web UI is shared in the ownership map. A list to which every block adds a line is the fallback, and it needs a shared path in the map."],
+      ["How do the tests of the web UI get into `just ci` and into CI?", "With a contract change. The `ui` recipe of the `justfile` calls the tools by their files in the install, so that no check runs a script or a program out of the manifest that the blocks of the web UI share. The lines that run the tests are written in the same way. They are in files of other blocks, as is the job that installs the three browser engines, and this block asks for them."],
     ],
     refs: ["docs/concepts/cockpit.md (the tabs of the web UI, panels, narrowing to projects)", "docs/architecture.md, decision D2"],
-    owns: ["ui/src/shell/**", "ui/src/api/**", "ui/src/tabs/cockpit/**", "ui/tests/cockpit/**"],
   },
   {
     id: "B18",
@@ -436,9 +429,11 @@ export default [
       ["snapshot", "One picture per sample run."],
     ],
     needs: ["B05. Joins with B14 and with the shell of B17.", "The person's choice after the spike."],
-    open: [["Which library draws the graph?", "Decided by the spike, on the real sample. The Knowledge tab (B67) uses the same one."]],
+    open: [
+      ["Which library draws the graph?", "Decided by the spike, on the real sample. The Knowledge tab (B67) uses the same one."],
+      ["How do the cards of another block reach the graph?", "As B17 settles it for the tabs of the shell: by their folder. The graph reads the folders under `ui/src/tabs/graph/cards/` with a glob import, so that the block which adds a card writes into its own folder only."],
+    ],
     refs: ["docs/concepts/run.md (the execution graph, inside a card, durations)", "docs/concepts/cockpit.md", "docs/examples/content-production.md (the tree as it ran)"],
-    owns: ["ui/src/tabs/graph/**", "ui/tests/graph/**"],
   },
   {
     id: "B19",
@@ -470,7 +465,6 @@ export default [
     needs: ["B04. Joins with B10 for measured cost and with B11 for routes read from files."],
     open: [["How is the predicted saving kept honest?", "It is shown as a prediction, and phase 2 checks it against the measured one. That check is part of the phase's acceptance."]],
     refs: ["docs/concepts/router.md", "docs/concepts/model-and-effort.md", "docs/concepts/cost.md (the levers, in order)"],
-    owns: ["crates/hive-router/src/rules/**", "crates/hive-router/src/shadow/**", "crates/hive-router/src/tiers/**"],
   },
   {
     id: "B20",
@@ -502,7 +496,6 @@ export default [
     needs: ["B06. Joins with B09, B10 and B19."],
     open: [["Which detectors are on by default?", "Those the person rated right at least four times in five."]],
     refs: ["docs/concepts/analyser.md (what detectors look for)", "docs/examples/content-production.md (what the picture shows)", "docs/concepts/cost.md"],
-    owns: ["crates/hive-analyse/src/detectors/**", "crates/hive-analyse/src/findings/**", "crates/hive-analyse/src/norms/**"],
   },
   {
     id: "B21",
@@ -528,7 +521,6 @@ export default [
     needs: ["B04. Joins with B09."],
     open: [["Which semantic conventions?", "The OpenTelemetry conventions for generative AI as published when the block starts, with the version written into the export."]],
     refs: ["docs/concepts/observability.md (out, as a standard, and privacy)", "docs/concepts/event.md (a standard on the way out)"],
-    owns: ["crates/hive-api/src/export/**"],
   },
   {
     id: "B22",
@@ -572,7 +564,6 @@ export default [
       ["Which system versions are the floor?", "Windows 10 22H2, macOS 14 on Apple silicon, and Linux with glibc 2.35. To be confirmed against what the person's nodes run."],
     ],
     refs: ["docs/testing.md (the three systems)", "docs/architecture.md, decisions D3 and D23"],
-    owns: [".github/workflows/release.yml", "crates/hive/src/setup/**", "crates/hive/src/doctor/**", "packaging/archive/**"],
   },
   {
     id: "B23",
@@ -598,9 +589,11 @@ export default [
       ["integration", "Each lane against its seeded fault, on a branch."],
     ],
     needs: ["B02 and B06. Gate: the contract freeze (B07)."],
-    open: [["How long may the night take?", "Two hours on hosted runners. What does not fit moves to a weekly lane."]],
+    open: [
+      ["How long may the night take?", "Two hours on hosted runners. What does not fit moves to a weekly lane."],
+      ["How does another block add its target to a lane?", "By its folder. A lane runs what it finds under a folder that every crate may have, so that a block adds a file of its own and no line of the workflow. Where a tool wants one file that names every target, as the manifest of a fuzzing package does, that file is asked for as a shared path in the ownership map, with a contract change."],
+    ],
     refs: ["docs/testing.md (what runs when, the coverage ledger)"],
-    owns: [".github/workflows/nightly.yml (lanes)", "tools/ledger/**", "tools/budgets/**", "fuzz/**"],
   },
   {
     id: "B24",
@@ -633,7 +626,6 @@ export default [
     needs: ["B12 and B13.", "An API account with a budget, and its key as a repository secret, from the person."],
     open: [["How large is the nightly cap?", "One US dollar. The smoke is a single short session."]],
     refs: ["docs/testing.md (no model in a test)", "docs/concepts/harness.md (capabilities)"],
-    owns: [".github/workflows/canary.yml", "tools/canary/**"],
   },
   {
     id: "B25",
@@ -682,7 +674,6 @@ export default [
       ["Does the selftest stay in the release binary?", "Yes, as a hidden mode. It is the same check a person can run when something is wrong."],
     ],
     refs: ["docs/testing.md (real machines)", "docs/architecture.md, decisions D23 and D24", "docs/later.md (Roomler as a carrier)"],
-    owns: ["crates/hive-testkit/src/nodes/**", "crates/hive/src/selftest/**", "tools/nodes-check/**", "docs/testing/landscape.example.toml"],
   },
   {
     id: "B26",
@@ -712,6 +703,5 @@ export default [
     ],
     needs: ["Every block of phase 1.", "A day of real work with a coordinator and its workers, which is the person's ordinary day."],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/testing.md (acceptance)", "docs/examples/content-production.md"],
-    owns: ["tools/recount/**"],
   },
 ];

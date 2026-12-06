@@ -1,0 +1,6 @@
+# The Rust release that Hive is built with, on every machine and in CI. It is the floor as well:
+# `rust-version` in Cargo.toml names the same release. It is raised on purpose, in a change of its own.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

@@ -1,0 +1,14 @@
+[package]
+name = "hive-testkit"
+description = "Tests only: a scripted fake harness, golden logs, the scenario runner. Never linked into the release binary."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

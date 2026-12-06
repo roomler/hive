@@ -59,13 +59,13 @@ How many of each the blocks of the plan name. Each stands for a suite, not for a
 <!-- generated:tests -->
 | Phase | static | unit | property | contract | replay | snapshot | component | integration | end to end | node | live | soak | fuzz | mutation | all |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 2 | 1 |  | 1 |  |  |  | 15 |
+| **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 3 | 1 |  | 1 |  |  |  | 16 |
 | **1 · See** | 2 | 7 | 9 | 2 | 3 | 3 | 2 | 16 | 9 | 3 | 2 | 2 | 2 | 2 | 64 |
 | **2 · Steer** |  | 10 | 11 | 1 | 1 | 1 | 1 | 12 | 9 | 1 | 2 |  |  | 3 | 52 |
 | **3 · Launch** | 1 | 6 | 6 | 1 | 2 | 1 | 1 | 9 | 10 | 1 | 1 |  |  | 1 | 40 |
 | **4 · Spread** |  | 3 | 4 | 2 | 1 | 1 | 1 | 8 | 5 | 6 | 3 |  |  |  | 34 |
 | **5 · Know** |  | 4 | 4 |  |  | 1 | 1 | 4 | 4 | 1 | 1 |  |  | 1 | 21 |
-| **All** | **7** | **32** | **37** | **8** | **7** | **7** | **6** | **51** | **38** | **12** | **10** | **2** | **2** | **7** | **226** |
+| **All** | **7** | **32** | **37** | **8** | **7** | **7** | **6** | **52** | **38** | **12** | **10** | **2** | **2** | **7** | **227** |
 <!-- /generated:tests -->
 
 ## The test kit

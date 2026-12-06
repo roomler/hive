@@ -1,7 +1,9 @@
-// Loads the blocks, checks them, and computes what the plan page and the tickets show:
+// Loads the blocks and the ownership map, checks them, and computes what the plan page and the tickets show:
 // size, agent-hours by tier, cost, wall clock, waves, and a calendar for a given width.
 // No dependencies. Nothing here calls a model or a network.
+import fs from "node:fs";
 import { UNIT_HOURS, RATES, TIERS, MIXES, CLASSES, FINDINGS_SHARE, WALL, DAY_HOURS, PHASES } from "./rates.mjs";
+import { parseMap, ownsOf } from "./owner.mjs";
 import foundations from "./blocks/0-foundations.mjs";
 import see from "./blocks/1-see.mjs";
 import steer from "./blocks/2-steer.mjs";
@@ -16,12 +18,20 @@ export const LAYERS = ["static", "unit", "property", "contract", "replay", "snap
 const CHECKERS = ["script", "verifier", "person", "node"];
 const LONG_DASH = new RegExp("[" + String.fromCharCode(0x2013, 0x2014) + "]");
 
+// The paths of every block are written in one place, plan/owners.toml, and nowhere in the block files.
+export const readOwners = () => parseMap(fs.readFileSync(new URL("./owners.toml", import.meta.url), "utf8"));
+
 export function load() {
-  const blocks = [...foundations, ...see, ...steer, ...launch, ...spread, ...know].map((b) => ({
-    after: [], labels: [], out: [], constraints: [], needs: [], platforms: [], open: [], refs: [], owns: [], tests: [], ...b,
+  const owners = readOwners();
+  const source = [...foundations, ...see, ...steer, ...launch, ...spread, ...know];
+  const blocks = source.map((b) => ({
+    after: [], labels: [], out: [], constraints: [], needs: [], platforms: [], open: [], refs: [], tests: [], ...b, owns: ownsOf(owners, b.id),
   }));
   const byId = Object.fromEntries(blocks.map((b) => [b.id, b]));
   const problems = [];
+  for (const b of source) if (Object.hasOwn(b, "owns")) problems.push(`${b.id}: the paths of a block are written in plan/owners.toml, not in the block`);
+  for (const id of Object.keys(owners.blocks)) if (!byId[id]) problems.push(`plan/owners.toml: ${id} is not a block`);
+  if (!byId[owners.scaffold]) problems.push(`plan/owners.toml: scaffold names ${owners.scaffold}, which is not a block`);
   const seen = new Set();
   blocks.forEach((b, i) => {
     if (seen.has(b.id)) problems.push(`${b.id}: id used twice`);
@@ -34,7 +44,7 @@ export function load() {
     for (const [n] of b.tasks || []) if (!(n > 0) || (n * 2) % 1 !== 0) problems.push(`${b.id}: a task size has to be a multiple of 0.5`);
     if (!b.done || !b.done.length) problems.push(`${b.id}: no checklist`);
     if (!b.tests.length) problems.push(`${b.id}: no tests`);
-    if (!b.owns.length) problems.push(`${b.id}: owns no path`);
+    if (!b.owns.length && !b.accept) problems.push(`${b.id}: owns no path in plan/owners.toml`);
     if (!b.refs.length) problems.push(`${b.id}: no references`);
     if (!(b.lanes >= 1)) problems.push(`${b.id}: no lanes`);
     if (!(b.person >= 0)) problems.push(`${b.id}: no person time`);
@@ -78,7 +88,7 @@ export function load() {
   };
   for (const b of blocks) visit(b.id, []);
   if (problems.length) throw new Error("The plan does not hold together:\n  " + problems.join("\n  "));
-  return { blocks, byId, accept, freeze };
+  return { blocks, byId, accept, freeze, owners };
 }
 
 // Size, hours, cost and wall clock of every block.
@@ -128,6 +138,19 @@ export function gateOf(plan, b, rule = "ahead") {
 export function before(plan, b, rule = "ahead") {
   const g = gateOf(plan, b, rule);
   return g && !b.deps.includes(g) ? [...b.deps, g] : [...b.deps];
+}
+
+// Every block that is merged before a block is: what it starts after, and what those start after.
+// With `joins`, what the block joins counts as well: it may start before such a block is merged, and
+// cannot finish before it.
+export function earlier(plan, id, joins = false, seen = new Set()) {
+  const b = plan.byId[id];
+  for (const d of [...before(plan, b), ...(joins ? b.after : [])]) {
+    if (seen.has(d)) continue;
+    seen.add(d);
+    earlier(plan, d, joins, seen);
+  }
+  return seen;
 }
 
 export function waves(plan, rule = "ahead") {

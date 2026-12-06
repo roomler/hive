@@ -28,7 +28,6 @@ export default [
     needs: ["B11."],
     open: [["Should a grouping be able to seal all its children?", "Yes. It makes the safe case the default for client work."]],
     refs: ["docs/concepts/project.md (the project tree, sealed projects)", "docs/concepts/cockpit.md (narrowing to projects)", "docs/architecture.md, decision D16"],
-    owns: ["crates/hive-registry/src/tree/**"],
   },
   {
     id: "B28",
@@ -65,7 +64,6 @@ export default [
     needs: ["B04. Joins with B12, whose handler asks the list, and with B14."],
     open: [["May a script stand on a hot point?", "No, code only, in the first version."]],
     refs: ["docs/concepts/interceptor.md", "docs/concepts/cache.md (cache guard)", "docs/architecture.md, section 2 (code before models)"],
-    owns: ["crates/hive-rules/src/list/**", "crates/hive-rules/src/points/**", "crates/hive-rules/src/guard/**"],
   },
   {
     id: "B29",
@@ -110,7 +108,6 @@ export default [
       ["Which key unlocks the encrypted file on a headless node?", "A key file only its user can read, made when the node is set up."],
     ],
     refs: ["docs/concepts/vault.md", "docs/concepts/sanitizer.md (how a secret is recognised)"],
-    owns: ["crates/hive-vault/src/handles/**", "crates/hive-vault/src/backends/**", "crates/hive-vault/src/matcher/**", "crates/hive-vault/src/scope/**", "crates/hive-testkit/src/canary/**"],
   },
   {
     id: "B30",
@@ -154,7 +151,6 @@ export default [
       ["Which patterns ship in the built-in set?", "Forms with a fixed shape only: provider key prefixes, private key blocks, signed tokens, connection strings with a password."],
     ],
     refs: ["docs/concepts/sanitizer.md", "docs/concepts/vault.md (the net under it)", "docs/concepts/storage.md", "docs/architecture.md, decision D20"],
-    owns: ["crates/hive-rules/src/sanitizer/**", "crates/hive-registry/src/kinds/sanitizer/**", "crates/hive/src/cli/sanitize/**"],
   },
   {
     id: "B31",
@@ -190,9 +186,11 @@ export default [
       ["integration", "A daemon with three fake accounts and a simulated week of limits."],
     ],
     needs: ["B11. Joins with B10 for observed limits and with B12 for profiles.", "The person's accounts file, and the terms read again."],
-    open: [["Where do the two thresholds start?", "At 90 % and 96 %, and they are set from the limits phase 1 observed."]],
+    open: [
+      ["Where do the two thresholds start?", "At 90 % and 96 %, and they are set from the limits phase 1 observed."],
+      ["Who writes what this block adds to `hive accounts`?", "B38. The command is B15's, and the plan does not put B15 before this block, so the two cannot hold its folder in turn. This block merges the order, the limits and the actions to reorder and to skip behind the API. B38 lists the same actions for the three surfaces and joins this block."],
+    ],
     refs: ["docs/concepts/account.md (the order, between subscriptions, what Hive does not do)", "docs/architecture.md, decisions D11 and D15"],
-    owns: ["crates/hive-router/src/accounts/**", "crates/hive-registry/src/kinds/accounts/**", "tools/lint/no-credential-reads/**"],
   },
   {
     id: "B32",
@@ -236,7 +234,6 @@ export default [
     ],
     open: [["Can a turn be steered in the middle?", "To be confirmed in this block. If not, a prompt waits for the turn to end and the cockpit says so."]],
     refs: ["docs/concepts/harness.md", "docs/architecture.md, section 5 (launched, rotated)", "docs/concepts/router.md (where enforcement actually happens)"],
-    owns: ["crates/hive-claude/src/launch/**", "crates/hive-claude/src/steer/**", "crates/hive-claude/src/carry/**", "crates/hive-claude/src/render/**", "crates/hive-claude/fixtures/stream/**"],
   },
   {
     id: "B33",
@@ -266,9 +263,11 @@ export default [
       ["end to end", "A scenario with a permission, a rule that answers it, and a second that waits for the command line."],
     ],
     needs: ["B04. Joins with B14, B28 and B32."],
-    open: [["How is the cost of a late answer estimated?", "From the session's context size and the price of writing it again, as the cache projection already computes it."]],
+    open: [
+      ["How is the cost of a late answer estimated?", "From the session's context size and the price of writing it again, as the cache projection already computes it."],
+      ["Does this block change `hive inbox`?", "No. B15 writes it as a list of what the API returns, in the order the API gives, so the ranking of this block shows without a change to the command. This block writes `hive answer`, with defer, in a folder of its own. The line that says what a wait costs is B38's."],
+    ],
     refs: ["docs/concepts/needs-you.md", "docs/concepts/cache.md (inbox order)"],
-    owns: ["crates/hive-orch/src/inbox/**"],
   },
   {
     id: "B34",
@@ -297,7 +296,6 @@ export default [
     needs: ["B04. Joins with B08."],
     open: [["A table of Hive's own, or a job-queue crate?", "A table of Hive's own. It is small, and the event log already orders it."]],
     refs: ["docs/concepts/scheduler.md (what the scheduler also runs)", "docs/concepts/cache.md", "docs/concepts/storage.md (retention)"],
-    owns: ["crates/hive-orch/src/timers/**", "crates/hive-orch/src/jobs/**"],
   },
   {
     id: "B35",
@@ -340,7 +338,6 @@ export default [
       ["At which share of the context window does policy rotate?", "Set from what phase 1 measured for cost per turn against context size."],
     ],
     refs: ["docs/concepts/rotation.md", "docs/concepts/cache.md", "docs/concepts/account.md (the order)", "docs/architecture.md, section 10 (what this replaces)"],
-    owns: ["crates/hive-orch/src/rotation/**", "crates/hive-orch/src/handoff/**", "crates/hive-orch/src/pack/**"],
   },
   {
     id: "B36",
@@ -375,7 +372,6 @@ export default [
     ],
     needs: ["B19. Joins with B27, B28, B31 and B32."],
     refs: ["docs/concepts/router.md (three levels of control, where enforcement actually happens, escalation)", "docs/concepts/cost.md", "docs/architecture.md, decision D9"],
-    owns: ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", "crates/hive-router/src/escalate/**"],
   },
   {
     id: "B37",
@@ -412,7 +408,6 @@ export default [
     needs: ["B11. Joins with B20, B27, B30 and B32."],
     open: [["How often does the optimizer's pass run?", "Weekly, and when the person asks. Small batches need time between them to show an effect."]],
     refs: ["docs/concepts/optimizer.md", "docs/concepts/prompt.md", "docs/concepts/analyser.md (from a run to a change)", "docs/architecture.md, decision D18"],
-    owns: ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**"],
   },
   {
     id: "B38",
@@ -442,9 +437,11 @@ export default [
       ["end to end", "Browser, terminal and command-line flows against a real daemon with fake sessions, on the three systems for the terminal and the command line."],
     ],
     needs: ["B15, B16 and B17. Joins with B31, B33, B35, B36 and B37, each of which merges its API resource first."],
-    open: [["Does the terminal UI get every action?", "Answer, defer, rotate and stop. Reordering accounts and accepting proposals stay in the browser and the command line."]],
+    open: [
+      ["Does the terminal UI get every action?", "Answer, defer, rotate and stop. Reordering accounts and accepting proposals stay in the browser and the command line."],
+      ["Which commands of B15 does this block change, and how?", "Those its tasks extend: `hive accounts` and `hive inbox` at the least. B15 is merged before this block starts, so the two can hold a folder in turn. This block asks for the folders with a contract change when it starts, when the folders are known. Its own commands are in `crates/hive/src/cli/steer/`."],
+    ],
     refs: ["docs/concepts/cockpit.md (panels)", "docs/concepts/needs-you.md", "docs/concepts/rotation.md"],
-    owns: ["ui/src/tabs/cockpit/actions/**", "crates/hive-tui/src/actions/**", "crates/hive/src/cli/steer/**", "ui/tests/steer/**"],
   },
   {
     id: "B39",
@@ -474,7 +471,6 @@ export default [
     needs: ["B35. Joins with B30 and B38.", "The person's own archives, read in place on their node."],
     open: [["How many side-by-side days per tool?", "Three working days, or one full rotation of each cause, whichever is later."]],
     refs: ["docs/architecture.md, section 10 (what this replaces)", "docs/concepts/rotation.md (what this replaces)"],
-    owns: ["crates/hive/src/import/**", "docs/switching-off.md"],
   },
   {
     id: "B40",
@@ -505,6 +501,5 @@ export default [
     needs: ["Every block of phase 2, and phase 1 accepted.", "A week of the person's real work."],
     open: [["What if the measured saving is far from the predicted one?", "The routes are changed, not the report. The phase is accepted on the check having been made, and the difference is a finding."]],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/testing.md (acceptance)"],
-    owns: ["nothing of its own"],
   },
 ];
