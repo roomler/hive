@@ -30,10 +30,15 @@ use std::collections::BTreeMap;
 mod agent;
 mod project;
 mod run;
+mod session;
 
 pub use agent::{Agent, AgentEnd, AgentFields, AgentOutcome, AgentRole, Hosting, check_agents};
 pub use project::{Project, ProjectFields, check_projects};
 pub use run::{Run, RunEnd, RunFields, RunOutcome, Shape, Trigger, check_runs};
+pub use session::{
+    EndCause, Generation, RotationCause, Session, SessionEnd, SessionFields, check_generations,
+    current_session,
+};
 
 /// A rule of the spine that a value breaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -77,6 +82,23 @@ pub enum SpineError {
     /// A chosen placement at the tier `max` that names a tier it was lowered from. Nothing is
     /// lowered to `max`.
     DowngradedToMax,
+    /// A session of another agent among the sessions of one.
+    OtherAgent,
+    /// A generation of 0. The first generation is 1.
+    GenerationZero,
+    /// Generations of one agent that do not run 1, 2, 3 without a gap.
+    GenerationGap,
+    /// More than one session of one agent that has not ended, whichever generations they are. An
+    /// agent has at most one live session.
+    TwoLiveSessions,
+    /// A first session that names the cause of a rotation, or a later one that names none.
+    RotationCause,
+    /// A first session whose account was kept from the generation before it, which it does not
+    /// have.
+    KeptOnFirst,
+    /// A generation after one that crashed, was killed or was lost, that names a rotation cause
+    /// other than `loss`.
+    LossNotNamed,
 }
 
 impl fmt::Display for SpineError {
@@ -98,6 +120,13 @@ impl fmt::Display for SpineError {
             Self::AccountNotListed => "this source of an account chooses a listed account",
             Self::DowngradedToSame => "a tier is not lowered to itself",
             Self::DowngradedToMax => "no tier is lowered to max",
+            Self::OtherAgent => "a session belongs to another agent",
+            Self::GenerationZero => "a generation is 1 or more",
+            Self::GenerationGap => "generations run 1, 2, 3 without a gap",
+            Self::TwoLiveSessions => "an agent has at most one session that has not ended",
+            Self::RotationCause => "a session names a rotation's cause exactly when it is not g1",
+            Self::KeptOnFirst => "g1 has no generation before it whose account it kept",
+            Self::LossNotNamed => "a generation after a crash, a kill or a loss names the loss",
         })
     }
 }
