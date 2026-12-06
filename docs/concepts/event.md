@@ -36,7 +36,7 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 
 | Family | Kinds | Carries |
 |---|---|---|
-| run | started, ended | trigger, goal, outcome |
+| run | started, ended | the project, the name, the trigger, the parent run, the shape, the ticket, the owner, the outcome. The goal is the plan's. An end is taken back when a session of the run goes on |
 | plan | matched, checked, question asked, question answered, approved, rejected | the definition and its version, what the preflight found, the estimate, what was assumed, who approved |
 | agent | started, finished, message sent | role, brief, parent, hosting |
 | session | started, ended, compacted, rotated | placement, generation, cause |

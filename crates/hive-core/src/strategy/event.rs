@@ -2,13 +2,41 @@
 
 use proptest::prelude::*;
 
-use super::{actor, every, id, random_bytes, timestamp};
+use super::{actor, every, external_id, id, name, random_bytes, shape, timestamp};
 use crate::actor::Actor;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
     run,
 };
-use crate::id::{AgentId, NodeId, RunId, SessionId, TurnId};
+use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId};
+use crate::spine::Trigger;
+
+/// The data of any `run.started`, which may name a parent and a ticket that its trigger does not
+/// fit.
+pub fn run_started() -> impl Strategy<Value = run::Started> {
+    let who = (
+        id(ProjectId::new),
+        name(),
+        every::<Trigger>(),
+        id(PersonId::new),
+    );
+    let rest = (
+        proptest::option::of(id(RunId::new)),
+        shape(),
+        proptest::option::of(external_id()),
+    );
+    (who, rest).prop_map(
+        |((project, name, trigger, owner), (parent, shape, ticket))| run::Started {
+            project,
+            name,
+            trigger,
+            parent,
+            shape,
+            ticket,
+            owner,
+        },
+    )
+}
 
 /// The data of any `run.ended`.
 pub fn run_ended() -> impl Strategy<Value = run::Ended> {
@@ -17,7 +45,10 @@ pub fn run_ended() -> impl Strategy<Value = run::Ended> {
 
 /// The data of any kind.
 pub fn data() -> impl Strategy<Value = Data> {
-    prop_oneof![run_ended().prop_map(Data::from),]
+    prop_oneof![
+        run_started().prop_map(Data::from),
+        run_ended().prop_map(Data::from),
+    ]
 }
 
 /// Any source: one that this build names, or now and then one that a later build may name.

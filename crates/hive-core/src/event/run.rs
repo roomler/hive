@@ -9,7 +9,70 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
-use crate::spine::RunOutcome;
+use crate::id::{ExternalId, PersonId, ProjectId, RunId};
+use crate::name::RunName;
+use crate::spine::{Run, RunFields, RunOutcome, Shape, Trigger};
+
+/// `run.started`: a trigger fired and a run began.
+///
+/// The actor is who pulled the trigger, and it fits the trigger. The run names a parent run
+/// exactly when another run started it, and a run that a ticket event started names the ticket.
+///
+/// The kind has no key. Hive writes the start of a run that it launched. The start of a run that
+/// Hive made up around a session started by hand, whose id is derived from that session, is
+/// written by one source for its occurrence: the one that the adapter of the harness names.
+/// Serialised as
+/// `{"project":"<id>","name":"export-214","trigger":"person","parent":null,"shape":{"kind":"one_agent"},"ticket":null,"owner":"<id>"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Started {
+    /// The project the run belongs to.
+    pub project: ProjectId,
+    /// The run's name within its project, never given to another run of that project.
+    pub name: RunName,
+    /// What started the run.
+    pub trigger: Trigger,
+    /// The run that started this one, exactly when the trigger is a run.
+    pub parent: Option<RunId>,
+    /// The formation the run takes.
+    pub shape: Shape,
+    /// The ticket the run is linked to, by its id in the project's tracker.
+    pub ticket: Option<ExternalId>,
+    /// The person who owns the run: its needs-you items go to that person first
+    /// (`docs/later.md`, every run has an owner). A schedule or a rule may start a run that a
+    /// person owns, so the owner is not the actor. With one person it is that person.
+    pub owner: PersonId,
+}
+
+impl Kind for Started {
+    const NAME: &'static str = "run.started";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Run);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The rules of a run that one event carries: the parent run, the actor that fits the
+    /// trigger, and the ticket. They are the rules of [`Run`], held by making the run that this
+    /// event starts.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        let (Some(id), Some(actor)) = (event.run, &event.actor) else {
+            return Err(EventError::NoActor);
+        };
+        Run::new(RunFields {
+            id,
+            project: self.project,
+            name: self.name.clone(),
+            trigger: self.trigger,
+            parent: self.parent,
+            started_by: actor.clone(),
+            shape: self.shape.clone(),
+            ticket: self.ticket.clone(),
+            started_at: event.at,
+            end: None,
+        })?;
+        Ok(())
+    }
+}
 
 /// `run.ended`: a run reached its outcome.
 ///
@@ -51,14 +114,57 @@ impl Kind for Ended {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{EVENT, PERSON, read, round_trip, text};
+    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, RUN, read, round_trip, text};
+    use crate::spine::SpineError;
+
+    fn started(trigger: &str, parent: &str, ticket: &str, actor: &str) -> Result<(), EventError> {
+        let data = format!(
+            r#"{{"project":"{OTHER}","name":"export-214","trigger":"{trigger}","parent":{parent},"shape":{{"kind":"swarm","swarm":"feature-delivery"}},"ticket":{ticket},"owner":"{OTHER}"}}"#
+        );
+        read(&text(EVENT, "run.started", &data, actor, Depth::Run)).map(|_| ())
+    }
 
     #[test]
-    fn a_run_ended_is_written_with_its_outcome() {
+    fn a_run_started_is_written_with_its_trigger_shape_and_owner() {
+        let agent = format!(r#"{{"kind":"agent","agent":"{AGENT}"}}"#);
+        let data = format!(
+            r#"{{"project":"{OTHER}","name":"export-215","trigger":"run","parent":"{OTHER}","shape":{{"kind":"workflow","workflow":"daily-import"}},"ticket":"PROJ-123","owner":"{OTHER}"}}"#
+        );
+        round_trip(&text(EVENT, "run.started", &data, &agent, Depth::Run));
         for outcome in ["met", "given_up", "failed", "closed"] {
             let data = format!(r#"{{"outcome":"{outcome}"}}"#);
             round_trip(&text(EVENT, "run.ended", &data, "null", Depth::Run));
         }
+    }
+
+    #[test]
+    fn a_run_started_keeps_the_rules_of_the_run_it_starts() {
+        assert_eq!(started("person", "null", "null", PERSON), Ok(()));
+        let schedule = r#"{"kind":"schedule","schedule":"nightly-import"}"#;
+        let spine = |error| Err(EventError::Spine(error));
+        assert_eq!(
+            started("person", "null", "null", schedule),
+            spine(SpineError::StartedBy)
+        );
+        let own = format!(r#""{RUN}""#);
+        let rule = r#"{"kind":"rule","rule":"until-green"}"#;
+        assert_eq!(
+            started("run", &own, "null", rule),
+            spine(SpineError::RunParent)
+        );
+        assert_eq!(
+            started("run", "null", "null", rule),
+            spine(SpineError::RunParent)
+        );
+        assert_eq!(
+            started("ticket", "null", "null", rule),
+            spine(SpineError::NoTicket)
+        );
+        assert_eq!(started("ticket", "null", r#""214""#, rule), Ok(()));
+        assert_eq!(
+            started("person", "null", "null", "null"),
+            Err(EventError::NoActor)
+        );
     }
 
     #[test]

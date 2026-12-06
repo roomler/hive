@@ -164,6 +164,8 @@ macro_rules! kinds {
 }
 
 kinds! {
+    /// `run.started`
+    RunStarted(run::Started),
     /// `run.ended`
     RunEnded(run::Ended),
 }
