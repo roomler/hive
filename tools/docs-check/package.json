@@ -1,0 +1,12 @@
+{
+  "name": "hive-docs-check",
+  "version": "0.0.0",
+  "description": "The packages that the docs check loads to parse a Mermaid diagram. Installed from the lock file, without scripts.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "dependencies": {
+    "jsdom": "31.0.1",
+    "mermaid": "12.4.1"
+  }
+}
