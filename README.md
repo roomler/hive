@@ -2,7 +2,7 @@
 
 Hive is a control plane for coding agents. It decides where each agent runs, on which account and at which model tier. It records what every agent does, and it shows the person the few places where they are needed. The agents themselves keep running inside existing harnesses, reached through adapters: Claude Code first, then every agent that speaks ACP, then oh-my-pi, with Codex, pi and OpenCode to follow.
 
-**Status: design.** There is no code yet. This repository holds the vocabulary, the concepts and the architecture to agree on before any is written, and the [plan](docs/plan.md) for building it.
+**Status: design, with an empty skeleton.** No part of Hive runs yet. This repository holds the vocabulary, the concepts and the architecture, the [plan](docs/plan.md) for building it, and the skeleton that the plan builds into: a Cargo workspace in which every crate is still empty, an empty web UI, and the map of which block of the plan owns which path. [CONTRIBUTING.md](CONTRIBUTING.md) says how a change is made.
 
 ## The problem
 
@@ -46,6 +46,7 @@ flowchart TB
 | [Build plan](docs/plan.md) | 68 blocks of work in waves, each a ticket with its own estimate, written as if Hive were building Hive |
 | [Testing](docs/testing.md) | the layers, the test kit, the three operating systems, real nodes, and what no test covers |
 | [Later](docs/later.md) | designed for and not built: several people, teleport, remote control |
+| [Contributing](CONTRIBUTING.md) | how a change is made: the commands, one change for one block, and who owns which path |
 | [Example: an engineering programme](docs/examples/engineering-program.md) | a month-long, eighteen-phase rework tracked in one ticket, mapped onto Hive |
 | [Example: a content production run](docs/examples/content-production.md) | one cartoon episode from script to finished film, with a measured day: 35 sessions, 3,049 requests |
 

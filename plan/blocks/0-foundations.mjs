@@ -28,7 +28,6 @@ export default [
     needs: ["Nothing from another block."],
     open: [["Which Rust version is the floor?", "The current stable release, pinned in `rust-toolchain.toml` and raised on purpose."]],
     refs: ["docs/architecture.md, section 8 (code layout)", "docs/plan.md, section 4 (lanes and ownership)"],
-    owns: ["Cargo.toml", "rust-toolchain.toml", "justfile", "plan/owners.toml", ".github/ISSUE_TEMPLATE/**", ".github/pull_request_template.md", "CONTRIBUTING.md"],
   },
   {
     id: "B02",
@@ -48,6 +47,10 @@ export default [
       "Hosted runners only. No secret is needed for a pull request.",
       "A change to one crate is checked in fifteen minutes when the caches are warm.",
       "The shell of every step is stated, not left to a system's default.",
+      "The ownership check runs from the scripts of the main branch, on the change as git holds it, in a workflow that is itself taken from the main branch. A change is never checked by its own copy of the check. The check is told the branch that the change is to be merged into, and takes the ownership map from there.",
+      "The ownership check is a required check of the merge queue as well. On a pull request it answers for one merge of the change into the branch. In the queue it is run on the commit that the queue is about to land, against the tip that the commit lands on, so that its answer holds for what lands, whichever way the queue builds that commit.",
+      "The ownership check takes the block from the `Block:` line of the pull request and holds it against the ticket that the pull request names: the open ticket of that block, or a contract-change ticket that names the block. For B01 this is the guard of the plan. B01 holds the ownership map, so the check holds a change in its name against the map as that change made it, and only the ticket and the person's merge stand behind it.",
+      "The other checks may run from the change itself. What they run is written in the `justfile`, the workflows, the plan and the settings of the tools, and the ownership check passes a change to those only in the name of a block that owns the path. Of the two manifests that blocks share, `node plan/owners.mjs lint` reads every line of the manifest of a crate. No recipe runs a script or a program that the manifest of the web UI names. The install of `just ui` runs no script, and a recipe calls a tool of the web UI by its file in that install, never through `npm exec`, `npx` or `npm run`, which would run what a block wrote into that manifest. A test of the plan holds the `justfile` to that. No script reads which packages that manifest and its lock file name, and that is left to the reviewer. The settings of a tool that CI runs are kept in `.config/`, and not under `[package.metadata]` of a crate.",
     ],
     done: [
       ["script", "A change that breaks a test on one system only is stopped, shown with one seeded failure per system."],
@@ -58,6 +61,7 @@ export default [
     tests: [
       ["static", "The workflows are linted."],
       ["integration", "Three seeded failures on a branch, one per system, and one docs-only change that skips the heavy jobs."],
+      ["integration", "Three seeded changes are stopped: one that edits the ownership check so that it would pass itself, one that writes the map file into the list of its own block, and one that takes back the merged change of another block in a merge commit of its own."],
     ],
     needs: ["The repository's Actions settings, and the merge queue, switched on by the person."],
     platforms: [
@@ -71,7 +75,6 @@ export default [
       ["Merge queue on or off?", "On. With ten changes in flight it keeps the main branch green."],
     ],
     refs: ["docs/testing.md (the three systems, what runs when)", "docs/architecture.md, decision D23"],
-    owns: [".github/workflows/ci.yml", ".github/workflows/nightly.yml", "tools/docs-check/**", "coverage.toml"],
   },
   {
     id: "B03",
@@ -110,7 +113,6 @@ export default [
       ["How is event data stored: JSON or a binary form?", "JSON first. It is readable and SQLite can query it. B08 measures whether that holds."],
     ],
     refs: ["docs/concepts/event.md", "docs/architecture.md, section 4 (the spine)", "docs/later.md (what has to stay true now)", "docs/concepts/cost.md", "docs/concepts/needs-you.md", "docs/concepts/planner.md", "docs/concepts/task-and-checklist.md"],
-    owns: ["crates/hive-core/**"],
   },
   {
     id: "B04",
@@ -141,7 +143,6 @@ export default [
     needs: ["B03."],
     open: [["A synchronous or an asynchronous store interface?", "A synchronous core on one writer thread, with an asynchronous face: one writer, simple transactions."]],
     refs: ["docs/concepts/storage.md", "docs/concepts/harness.md", "docs/concepts/interceptor.md", "docs/concepts/router.md"],
-    owns: ["crates/hive-adapter/**", "crates/hive-store/src/contract/**", "crates/hive-rules/src/contract/**", "crates/hive-router/src/contract/**", "crates/hive-core/src/clock/**"],
   },
   {
     id: "B05",
@@ -176,7 +177,6 @@ export default [
       ["How is the API versioned?", "A version in the path, from the first release."],
     ],
     refs: ["docs/architecture.md, section 7 (surfaces)", "docs/later.md (what has to stay true now)", "docs/concepts/cockpit.md (narrowing to projects)"],
-    owns: ["crates/hive-api/src/contract/**", "crates/hive-api/openapi.json", "crates/hive-testkit/src/mock_api/**"],
   },
   {
     id: "B06",
@@ -218,7 +218,6 @@ export default [
       ["Which snapshot library?", "`insta`."],
     ],
     refs: ["docs/testing.md (the test kit)", "docs/concepts/harness.md", "docs/concepts/run.md (the sample run)", "docs/examples/content-production.md"],
-    owns: ["crates/hive-testkit/**"],
   },
   {
     id: "B07",
@@ -244,6 +243,5 @@ export default [
     needs: ["B02, B04, B05 and B06.", "A machine with the harness installed and a profile signed in, for the one live observation."],
     open: [["May a block start on a contract before the freeze?", "No. The freeze is what makes the wide wave safe."]],
     refs: ["docs/architecture.md, section 5 (how a session reaches Hive)", "docs/plan.md, section 4 (contracts first)"],
-    owns: ["shared: a thin slice in hive-store, hive-claude, hive-api and hive, agreed in the ownership map"],
   },
 ];

@@ -1,6 +1,7 @@
 // Renders a block of the plan as the text of its ticket, and the "Build plan" ticket that holds them all.
 // Pure functions: nothing here reads a file or calls the tracker.
-import { gateOf, totals, schedule, money, hours, size, dur, personTime, percent } from "./lib.mjs";
+import { earlier, gateOf, totals, schedule, money, hours, size, dur, personTime, percent } from "./lib.mjs";
+import { MAP, ownerOf } from "./owner.mjs";
 import { MIXES, TIERS, CLASSES, PHASES, RATES, UNIT_HOURS, FINDINGS_SHARE, WIDTHS, PROFILES, PROFILE, DAY_HOURS, REPO, TRIGGER_LABEL } from "./rates.mjs";
 
 export const TRACKING_TITLE = "Build plan";
@@ -21,6 +22,7 @@ export function allLabels(plan) {
     ["platform", "c5def5", "Has work or tests that differ on Windows, macOS and Linux"],
     ["nodes", "fbca04", "A line of its checklist is ticked by a script on a real node"],
     [TRIGGER_LABEL, "0e8a16", "Everything this ticket starts after is closed. The trigger label of the project"],
+    ["contract-change", "d93f0b", "Asks for a change to a contract, a workspace dependency, a command or the ownership map"],
   ];
   for (const area of [...new Set(plan.blocks.filter((b) => !b.accept).map((b) => b.area))].sort()) out.push([`area:${area}`, "ededed", `Part of Hive: ${area}`]);
   for (let w = 0; w <= Math.max(...plan.blocks.map((b) => b.wave)); w++) out.push([`wave:${w}`, "bfd4f2", `Wave ${w} of the build plan: blocks of one wave can run side by side`]);
@@ -50,15 +52,16 @@ const table = (head, rows) => [`| ${head.join(" | ")} |`, `|${head.map(() => "--
 const cell = (s) => String(s).replace(/\|/g, "\\|");
 const mixText = (name) => TIERS.filter((k) => MIXES[name][k]).map((k) => `\`${k}\` ${percent(MIXES[name][k])}`).join(", ");
 
-// A reference to a page of the docs: a path, or a link once the docs are in the repository's main branch.
+// A reference to a page of the docs or to the ownership map: a path, or a link once the file is in the
+// repository's main branch.
 function docRef(text, links) {
-  const m = /^((?:docs\/[\w\-./]+\.md)|GLOSSARY\.md|README\.md)(.*)$/.exec(text);
+  const m = /^((?:docs\/[\w\-./]+\.md)|GLOSSARY\.md|README\.md|CONTRIBUTING\.md|plan\/owners\.toml)(.*)$/.exec(text);
   if (!m) return text;
   return links ? `[\`${m[1]}\`](https://github.com/${REPO}/blob/main/${m[1]})${m[2]}` : `\`${m[1]}\`${m[2]}`;
 }
 
 // A needs line that only repeats which blocks come first says nothing the lists do not say.
-const repeatsOnly = (s) => s.replace(/B\d\d/g, "").replace(/Joins with|Gate:|the contract freeze|phase \d accepted|Every block of phase \d|Nothing from another block|\band\b/g, "").replace(/[\s.,()]/g, "") === "";
+export const repeatsOnly = (s) => s.replace(/B\d\d/g, "").replace(/Joins with|Gate:|the contract freeze|phase \d accepted|Every block of phase \d|Nothing from another block|\band\b/g, "").replace(/[\s.,()]/g, "") === "";
 
 export function ticketBody(plan, b, { numberOf = () => null, links = false } = {}) {
   const ph = PHASES[b.phase];
@@ -89,9 +92,47 @@ export function ticketBody(plan, b, { numberOf = () => null, links = false } = {
     out.push(`- **Swarm** \`block-delivery\`: a coordinator on \`deep\` and up to ${b.lanes} workers at once. Developers run on \`standard\`, each in a worktree of its own, with one tester beside them. A reviewer in a fresh session reads each developer's change.`);
   }
   out.push(`- **Tiers** are chosen by route. The planning share of the agent-hours is ${mixText(b.mix)}.${b.mix === "critical" ? " The paths of this block that are under a pin run at `max`." : ""}`);
-  const owned = b.owns.map((x) => /^([\w.\-/*]+)( \(.+\))?$/.exec(x));
-  if (owned.every(Boolean)) out.push(`- **Owns** ${owned.map((m) => `\`${m[1]}\`${m[2] || ""}`).join(", ")}. No other block changes these paths.`);
-  else out.push(`- **Owns** ${b.owns.join(", ")}.`);
+  if (!b.owns.length) out.push("- **Owns** nothing of its own.");
+  else {
+    // The paths come from plan/owners.toml. A path that stands under two blocks is theirs in turn.
+    const turns = b.owns.filter((o) => o.with.length);
+    // What lies in a folder of the block and is not its own: a folder of another block, or a shared file.
+    const inside = new Map();
+    for (const o of b.owns) for (const x of o.inside) inside.set(x.pattern, x.blocks);
+    const byName = ([x], [y]) => (x < y ? -1 : x > y ? 1 : 0);
+    const theirs = [...inside].filter(([, blocks]) => blocks.length).sort(byName);
+    const shared = [...inside].filter(([, blocks]) => !blocks.length).sort(byName);
+    const and = (xs) => (xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+    const apart = inside.size ? ", apart from what the next line names" : "";
+    // The block that made the skeleton may still add an empty crate or module under a path of another block.
+    const skeleton = plan.owners.scaffold;
+    const empty = b.id !== skeleton && b.owns.some((o) => o.pattern.startsWith("crates/")) ? ` The exception is a contract change, which may add an empty module there in the name of ${skeleton}.` : "";
+    out.push(`- **Owns** ${b.owns.map((o) => `\`${o.pattern}\`${o.note ? ` (${o.note})` : ""}`).join(", ")}. ${turns.length ? "No block that is built beside this one changes these paths" : "No other block changes these paths"}${apart}.${empty}`);
+    if (inside.size) {
+      const parts = [];
+      if (theirs.length) parts.push(theirs.map(([x, blocks]) => `\`${x}\` (${and(blocks)})`).join(", "));
+      if (shared.length) parts.push(`shared, each under the rule the map gives for it, ${shared.map(([x]) => `\`${x}\``).join(", ")}`);
+      // A file beside such a folder goes with the folder: see `ownerOf`.
+      const folders = [...inside.keys()].some((x) => x.endsWith("/**"));
+      out.push(`- **Inside them, and not its own**: ${parts.join("; ")}.${folders ? " A file that stands beside one of these folders and bears its name, as `x.rs` or `x.ts` beside `x/`, goes with that folder." : ""}`);
+    }
+    // Paths that are held with the same blocks stand together.
+    const groups = new Map();
+    for (const o of turns) {
+      const key = [...o.with].sort().join(" ");
+      groups.set(key, [...(groups.get(key) || []), o.pattern]);
+    }
+    if (turns.length) {
+      // Where the plan puts two holders in order only by a join, the block that joins waits for the other.
+      const byStart = (x) => earlier(plan, b.id).has(x) || earlier(plan, x).has(b.id);
+      const waits = turns.flatMap((o) => o.with.filter((x) => !byStart(x)).map((x) => (earlier(plan, b.id, true).has(x) ? `This block joins ${x}, and \`${o.pattern}\` is ${x}'s until ${x} is merged.` : `${x} joins this block, and leaves \`${o.pattern}\` alone until this block is merged.`)));
+      out.push(`- **In turn**, one block after the other and never side by side: ${[...groups].map(([key, paths]) => `with ${and(key.split(" "))} ${paths.map((x) => `\`${x}\``).join(", ")}`).join("; ")}.${waits.length ? ` ${waits.join(" ")}` : ""}`);
+    }
+    // The map is a file of the block that holds it, and every block writes one thing into it.
+    const holder = ownerOf(plan.owners, MAP);
+    if (holder.kind === "block" && holder.blocks.includes(b.id)) out.push(`- **The map** \`${MAP}\` is among these paths, with one exception: a block may add new ground to its own list in it, as a part of its own change. ${docRef("CONTRIBUTING.md", links)} says where.`);
+    out.push(`- **Check** \`just owners ${b.id}\` holds a change against the ownership map, ${docRef("plan/owners.toml", links)}, which also lists the shared paths with their rules. ${docRef("CONTRIBUTING.md", links)} says what a change may touch.`);
+  }
 
   out.push("", "## Steps", "");
   const steps = b.tasks.map(([n, text], i) => [i + 1, cell(text), size(n)]);

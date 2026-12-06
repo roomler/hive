@@ -26,7 +26,7 @@ Nothing is built yet, and every number on this page is an estimate. [Section 5](
 
 ## 1. What a block is
 
-A block is the amount of work that one coordinator with a few workers finishes in about a day. It is one ticket and one run, and it ends in one merged change or a short series of them. It owns paths in the repository, and no other block changes those paths.
+A block is the amount of work that one coordinator with a few workers finishes in about a day. It is one ticket and one run, and it ends in one merged change or a short series of them. It owns paths in the repository, and no block that is built beside it changes those paths.
 
 | Part of the ticket | Holds |
 |---|---|
@@ -388,7 +388,28 @@ After the freeze a path under `contract/` changes only through a ticket of its o
 
 ### Lanes and ownership
 
-Every block owns paths, written down in one file, and a script fails a change that touches a path its block does not own. This is what lets blocks run side by side without meeting in a manifest or a shared module. Inside a block the same holds one level down: each worker has a worktree and a step of its own.
+Every block owns paths, written down in one file, and a script fails a change that touches a path its block does not own. This is what lets blocks run side by side: two of them meet only in the paths that the map shares, each under a rule of its own. Inside a block the same holds one level down: each worker has a worktree and a step of its own.
+
+The file is [`plan/owners.toml`](../plan/owners.toml), the ownership map. A ticket shows its block's part of it.
+
+| A path | May be changed by |
+|---|---|
+| of one block | that block |
+| held in turn by two blocks or more | each of them, one after the other and never side by side. The plan has to put one of them first: the later block starts after the earlier one, or it joins the earlier one and leaves the path alone until that one is merged. The map is refused where the plan does neither |
+| shared among all, such as a page of these docs or a lock file | any block, under the rule the map gives for it |
+| shared within a crate: its manifest, and the files that name the modules of a folder which several blocks fill | the blocks that own a path in that crate, under the rule the map gives for it, and B01 for what holds for every crate |
+| that nobody owns, under a folder the map opens for new ground | the block that adds it to its own list in the map, as a part of its own change. It has to own a path in that crate already, or under `ui/` for a path of the web UI |
+| of the plan: `plan/`, with the map and the scripts of the checks | B01, on a decision of the person. One script there is another block's: `plan/next.mjs` of B51, which the checks do not load |
+
+A module that a block fills is a folder, and the file that names it is shared or belongs to the same block. The map is refused where that does not hold, because a block could then not plug its module in without a file of another block. A file beside a folder of its name is one module with that folder, so it goes with the folder and not with the block around the two.
+
+What several blocks build on changes through a contract-change ticket and a change of its own: a contract after the freeze, a dependency of the workspace, a new crate, a command of the `justfile` for a block that does not hold that file in turn, and the map itself where a change is more than new ground for one block. Such a change is made in the name of the block that owns the path. For the workspace manifest, the `justfile`, the plan and the map that is B01. [`CONTRIBUTING.md`](../CONTRIBUTING.md) has the rules.
+
+A command of the binary is a folder under `crates/hive/src/cli/`, and it belongs to the block whose task builds it. Five commands are written by one block and completed by another, and their folders are held in turn: `run`, `plan`, `nodes`, `search` and `secrets`. The block that builds what the command does writes it, and a cockpit block completes it. The commands of phase 1 are B15's, in a folder that B07 holds before it for the first of them, `tree`. Two of them, `accounts` and `inbox`, show more from phase 2 on, and the tasks of B31 and B33 name them. B38 makes that change to the commands and asks for the folders with a contract change when it starts. The open points of B31, B33 and B38 say so.
+
+What a change touches is what merging it does to the branch that it is to be merged into, as that branch stands now. Git works that merge out without touching the checkout. Who owns a path is decided by the map of that branch, and not by the map as the change has it. A change can therefore not give itself the path of another block. A change that left the branch a while ago is held against the branch of today, and a change that takes back what another block merged is seen to touch those paths. B01 is the exception. It holds the map, so a change in its name is held against the map as that change wrote it, and its guard is the person, who approves every change that names B01.
+
+The check runs the scripts of the checkout it is started in, so a change could pass by changing the check. CI is therefore to run it from a checkout of the main branch. The check answers for a change that lands as one merge, as a merge commit or as one commit with the same result. In the merge queue it is to run once more on the commit that is about to land, against the tip that the commit lands on, so that its answer holds for what lands. Both are the work of block B02, which brings CI. Until then the check runs on the machine of the author, and the person reads the change.
 
 A block's **workers** figure is the number of steps it can keep busy at once. It is a property of the work, not a wish.
 
@@ -644,13 +665,13 @@ Every block brings its tests, and a block of phase 1 or later is not accepted in
 <!-- generated:tests -->
 | Phase | static | unit | property | contract | replay | snapshot | component | integration | end to end | node | live | soak | fuzz | mutation | all |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 2 | 1 |  | 1 |  |  |  | 15 |
+| **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 3 | 1 |  | 1 |  |  |  | 16 |
 | **1 · See** | 2 | 7 | 9 | 2 | 3 | 3 | 2 | 16 | 9 | 3 | 2 | 2 | 2 | 2 | 64 |
 | **2 · Steer** |  | 10 | 11 | 1 | 1 | 1 | 1 | 12 | 9 | 1 | 2 |  |  | 3 | 52 |
 | **3 · Launch** | 1 | 6 | 6 | 1 | 2 | 1 | 1 | 9 | 10 | 1 | 1 |  |  | 1 | 40 |
 | **4 · Spread** |  | 3 | 4 | 2 | 1 | 1 | 1 | 8 | 5 | 6 | 3 |  |  |  | 34 |
 | **5 · Know** |  | 4 | 4 |  |  | 1 | 1 | 4 | 4 | 1 | 1 |  |  | 1 | 21 |
-| **All** | **7** | **32** | **37** | **8** | **7** | **7** | **6** | **51** | **38** | **12** | **10** | **2** | **2** | **7** | **226** |
+| **All** | **7** | **32** | **37** | **8** | **7** | **7** | **6** | **52** | **38** | **12** | **10** | **2** | **2** | **7** | **227** |
 <!-- /generated:tests -->
 
 The numbers count the tests each block names in its ticket, by layer. Each stands for a suite, not for a single case.
@@ -703,7 +724,11 @@ The plan lives in the repository, next to what it plans.
 plan/
   rates.mjs        the planning constants: the unit, the rates, the mixes, the ranges
   blocks/          the blocks, one file per phase
+  owners.toml      the ownership map: the paths of every block, and the shared paths with their rules
   lib.mjs          checks the blocks and computes sizes, cost, waves and the calendar
+  owner.mjs        the rules of the ownership map
+  owners.mjs       holds a change against the map, and the map against the plan, the tree and the manifests
+  ready.mjs        says whether a block may start
   render.mjs       writes the generated tables of this page and of the testing page
   ticket.mjs       renders a block as the text of its ticket
   tickets.mjs      creates and updates the tickets, labels and milestones in the tracker
@@ -713,7 +738,10 @@ plan/
 | To | Run |
 |---|---|
 | check the plan and write the tables | `node plan/render.mjs` |
-| fail when a page is out of date | `node plan/render.mjs --check` |
+| fail when a page is out of date | `node plan/render.mjs --check`, or `just docs-check` |
+| hold a change against the ownership map | `node plan/owners.mjs check B08`, or `just owners B08` |
+| check the map against the plan and the tree, and every line of the manifests of the crates | `node plan/owners.mjs lint` |
+| see whether a block may start | `node plan/ready.mjs B08`, or `just ready B08` |
 | see the tickets as text, without touching the tracker | `node plan/tickets.mjs --dry <folder>` |
 | create or update labels, milestones, tickets and their relations | `node plan/tickets.mjs --all` |
 
@@ -729,6 +757,7 @@ The tracker is GitHub, where a ticket is an issue.
 | the label `area:<name>` | the part of Hive |
 | the labels `platform` and `nodes` | as in [section 3](#3-the-blocks) |
 | the label `ready-for-agent` | the trigger label of the project. It is set on a ticket when everything under "starts after" and "not before" is closed, by the person, and from block B51 on by the script that runs after a merge. No ticket carries it yet |
+| the label `contract-change` | a ticket that asks for a change to what several blocks build on. See [Lanes and ownership](#lanes-and-ownership) |
 | "blocked by" | the tickets a block starts after, and its gate |
 | the ticket named "Build plan" | all blocks as its sub-tickets, listed by wave |
 

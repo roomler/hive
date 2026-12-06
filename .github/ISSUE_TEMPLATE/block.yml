@@ -1,0 +1,82 @@
+name: Block
+description: Ask for a block of work to be added to the build plan.
+title: "Block: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A block is the amount of work that one coordinator with a few workers finishes in about a day. It is one ticket and one run, it ends in one merged change or a short series of them, and it owns paths that no block built beside it changes. [The build plan](https://github.com/roomler/hive/blob/main/docs/plan.md#1-what-a-block-is) says what a block holds.
+
+        The tickets of the plan are not written by hand. A script renders them from the blocks under `plan/blocks/`. This form asks for a new block. When it is accepted, the block is written into its source file, a ticket is rendered for it, and this ticket is closed with a pointer to that one.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: One sentence. What is true when the block is done?
+    validations:
+      required: true
+  - type: dropdown
+    id: phase
+    attributes:
+      label: Phase
+      description: The phase the block belongs to. A phase is switched on only when the one before it is in daily use.
+      options:
+        - 0 · Foundations
+        - 1 · See
+        - 2 · Steer
+        - 3 · Launch
+        - 4 · Spread
+        - 5 · Know
+    validations:
+      required: true
+  - type: textarea
+    id: out
+    attributes:
+      label: Not in this block
+      description: What a reader could expect here and will not find, and the block that has it.
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: What the work has to keep to, with the decision of the architecture it comes from where there is one.
+  - type: textarea
+    id: checklist
+    attributes:
+      label: Checklist
+      description: One line for each thing that has to hold before the block is done. Each line starts with who may tick it.
+      placeholder: |
+        script: a command decides, in CI or where the work runs
+        verifier: a reviewer in a fresh session decides
+        node: a script decides on a real node of the test landscape
+        person: only the person can say so
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: The work, cut into steps of reviewable size, each with its size. Size 1 is one change of reviewable size, about 350 added lines with its tests.
+    validations:
+      required: true
+  - type: textarea
+    id: paths
+    attributes:
+      label: Paths
+      description: The files and folders the block would own. `node plan/owners.mjs who <path>` names the owner a path has today.
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: Tests
+      description: The tests the block brings, by layer, and what differs on Windows, macOS and Linux. The layers are on the testing page, `docs/testing.md`.
+  - type: textarea
+    id: needs
+    attributes:
+      label: Needs
+      description: The blocks that have to be merged before this one starts, the ones it is joined with later, and what only the person can provide.
+  - type: textarea
+    id: open
+    attributes:
+      label: Open points
+      description: Questions, each with a recommendation. The recommendation is taken when the block starts, unless the person answered otherwise.

@@ -1,0 +1,57 @@
+# The workspace of Hive. docs/architecture.md, section 8, says what each crate is.
+#
+# This file belongs to block B01. The list of crates is set here, and so is the version of every
+# crate from outside, once. A new crate or a new dependency is asked for with a contract-change
+# ticket: see CONTRIBUTING.md.
+
+[workspace]
+resolver = "3"
+members = [
+  "crates/hive-core",
+  "crates/hive-registry",
+  "crates/hive-store",
+  "crates/hive-adapter",
+  "crates/hive-claude",
+  "crates/hive-acp",
+  "crates/hive-omp",
+  "crates/hive-router",
+  "crates/hive-orch",
+  "crates/hive-rules",
+  "crates/hive-analyse",
+  "crates/hive-vault",
+  "crates/hive-kb",
+  "crates/hive-mcp",
+  "crates/hive-api",
+  "crates/hive-tui",
+  "crates/hive-testkit",
+  "crates/hive",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/roomler/hive"
+publish = false
+
+# Crates from outside: one line each, in the order of the alphabet. A crate's own manifest then says
+# `name.workspace = true`, in the change that brings the code which uses it.
+#
+# Hive's own crates are not listed. A crate names another by its path: `hive-core = { path = "../hive-core" }`.
+[workspace.dependencies]
+
+# Lints that hold for every crate. `just ci` runs clippy with every warning as an error.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+# Cargo's own lint on this file. A line under [workspace.dependencies] is added by a contract change,
+# before the block that asked for it has merged the code that uses it. Until then the line is unused,
+# so this stays a warning and is never made an error.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "warn"

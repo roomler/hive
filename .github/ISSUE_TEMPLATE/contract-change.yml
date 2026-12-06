@@ -1,0 +1,66 @@
+name: Contract change
+description: Ask for a change to something that more than one block builds on.
+title: "Contract change: "
+labels: ["contract-change"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A block changes its own paths and the paths that are shared with it. What several blocks build on changes through a ticket of its own, which the person approves. The change is then made in a pull request of its own, in the name of the block that owns the path.
+
+        This form is for
+        - a contract: a path under `contract/`, the core types, the description of the API
+        - a line under `[workspace.dependencies]`, or a new crate in the Cargo workspace
+        - a command of the `justfile`, for a block that does not hold that file in turn
+        - the build plan: a block, a planning constant, a script under `plan/`
+        - the ownership map, where the change is more than new ground for the block that asks.
+
+        A new module or a new test file in a crate where the block works already needs no ticket. The block adds the path to its own list in `plan/owners.toml`, as a part of its own change. [The contribution notes](https://github.com/roomler/hive/blob/main/CONTRIBUTING.md#new-ground) say where that is allowed.
+  - type: input
+    id: block
+    attributes:
+      label: Asked for by
+      description: The block that needs the change.
+      placeholder: B00
+    validations:
+      required: true
+  - type: input
+    id: owner
+    attributes:
+      label: Made in the name of
+      description: The block that owns the path. The pull request of the change names this block and this ticket. `node plan/owners.mjs who <path>` names the owner of a path. For the workspace manifest, the `justfile`, the plan and the map it is B01.
+      placeholder: B00
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What changes
+      options:
+        - A contract
+        - A dependency or a crate of the Cargo workspace
+        - A command of the justfile
+        - The build plan
+        - The ownership map
+        - Something else that more than one block builds on
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: The change
+      description: The paths, and what changes in each. For a dependency, the crate with its version, its features and its licence.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What the block cannot do without it, and what was tried inside its own paths first.
+    validations:
+      required: true
+  - type: textarea
+    id: touches
+    attributes:
+      label: Who else it touches
+      description: The blocks that compile against the paths, and every other block that holds one of them in turn.
