@@ -48,6 +48,7 @@ use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use crate::spine::SpineError;
 use crate::time::Timestamp;
 
+pub mod account;
 pub mod agent;
 mod id;
 mod kind;
@@ -233,6 +234,10 @@ kinds! {
     ModelRequestFellBack(model_request::FellBack),
     /// `model_request.reported`
     ModelRequestReported(model_request::Reported),
+    /// `account.limit_observed`
+    AccountLimitObserved(crate::account::Limit),
+    /// `account.profile_changed`
+    AccountProfileChanged(account::ProfileChanged),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).

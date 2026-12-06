@@ -27,6 +27,7 @@ use crate::name::{HarnessName, define_name};
 use crate::placement::{AccountRef, AccountSource, PlacementFields};
 use crate::spine::{Generation, Session};
 
+mod fingerprint;
 mod limit;
 
 pub use limit::{Limit, LimitWindow, Share};

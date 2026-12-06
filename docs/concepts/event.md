@@ -46,7 +46,7 @@ An event of a harness's source may carry an id that Hive made, such as the run a
 | permission | requested, decided, reported, mode set | the harness's id of the call, the tool and its class; what the harness then did. Who answered, where the decision went through Hive, is the answer of the needs-you item raised for the request, so a decision names no actor and no item. Reported, each source's report on a request or a decision: what was asked, and how far a decision reaches in the harness's word. The permission mode of a session, as the harness names it |
 | needs-you | raised, answered, expired | kind, question, answer |
 | task | created, updated, item checked | status, evidence |
-| account | limit observed, profile changed | used share, reset time |
+| account | limit observed, profile changed | the account and the window, used share, reset time; the harness and the account now signed in to it, or none |
 | placement | decided | the chosen placement and its reason, and whether it was reported (shadow), shown (advise) or applied (enforce). What the router decided may differ from what the session runs with |
 | schedule, loop, workflow | fired, iteration, step started, step finished | when a firing was due and what came of it: started, queued, skipped, deferred, held or missed; the step, its kind, which visit of it, and the place of its item at each level of `foreach`. The inputs are the plan's and the outputs are bodies |
 | artifact | produced | what and where |
