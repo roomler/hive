@@ -84,7 +84,7 @@ paths = ["ui/package.json"]
 within = "ui"
 
 [[shared]]
-rule = "Written by cargo and by npm from the manifests. Never edited by hand. No script reads them: the reviewer sees that a change to one follows from a change to its manifest."
+rule = "Written by cargo and by npm from the manifests. Never edited by hand. `cargo deny` reads `Cargo.lock` in CI: `just deny` holds the crates that it names against the licences, the bans and the sources of `.config/deny.toml`, and `just advisories` holds them against the advisories when a change touches the dependencies and every night. No script reads `ui/package-lock.json` for the packages that it names, and none reads either file for whether it follows from its manifest. So the reviewer sees that a change to one follows from a change to its manifest."
 paths = ["Cargo.lock", "ui/package-lock.json"]
 
 [[shared]]
@@ -156,6 +156,15 @@ B01 = [
 # The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B25 the check of the
 # nodes and B51 the landing of a block. `.config/` is for the settings of the tools that CI runs: the
 # test runner reads its file there, and the others are told where theirs is.
+#
+# The workflow of the ownership check, `.github/workflows/owners.yml`, is B02's alone: no other block
+# holds it, not even in turn. On a pull request GitHub runs it as the main branch holds it,
+# on `pull_request_target`, so a change is never judged by its own copy of the check. In the merge
+# queue GitHub runs it as the commit that is about to land holds it, and the queue knows the
+# required check `ownership` by the name of its job alone. A change to this file could therefore
+# show a green `ownership` of its own making in the queue, and the ownership check passes such a
+# change only in the name of B02. The answer that counts is the run on `pull_request_target`, which
+# `node tools/ci/genuine.mjs <pull request>` reads.
 B02 = [
   ".github/workflows/ci.yml",
   ".github/workflows/nightly.yml",

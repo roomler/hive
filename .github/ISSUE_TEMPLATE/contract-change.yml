@@ -8,6 +8,8 @@ body:
       value: |
         A block changes its own paths and the paths that are shared with it. What several blocks build on changes through a ticket of its own, which the person approves. The change is then made in a pull request of its own, in the name of the block that owns the path.
 
+        The person approves the ticket by putting the label `approved` on it. No form of the repository adds that label. The ownership check counts the ticket only where a person's account wrote it that may write to the repository, with the permission `admin` or `write`, as the forge answers for that account each time the check runs. A ticket of a bot, of someone who may not write, or of an author that cannot be read does not count, with the label or without it. A proposal from someone who may not write gets in when someone who may write files it again as a ticket of their own. The check does not start by itself when the label is put on, so it is run again after: a new run of its job, or an edit of the text of the pull request.
+
         This form is for
         - a contract: a path under `contract/`, the core types, the description of the API
         - a line under `[workspace.dependencies]`, or a new crate in the Cargo workspace
@@ -28,7 +30,7 @@ body:
     id: owner
     attributes:
       label: Made in the name of
-      description: The block that owns the path. The pull request of the change names this block and this ticket. `node plan/owners.mjs who <path>` names the owner of a path. For the workspace manifest, the `justfile`, the plan and the map it is B01.
+      description: The block that owns the path, written as its id alone, such as `B01`. The pull request of the change names this block and this ticket. `node plan/owners.mjs who <path>` names the owner of a path. For the workspace manifest, the `justfile`, the plan and the map it is B01. This heading stands once in the ticket and names one block. The ownership check counts every heading of that name, a hidden one too, and refuses the ticket when it finds more than one or when the block is not the one that the pull request names, so no other part of the ticket holds such a heading.
       placeholder: B00
     validations:
       required: true
