@@ -7,8 +7,9 @@
 //! they make the fields of a value that keeps rules of its own, and break those rules often, so
 //! that a test can hold reading against the rules.
 //!
-//! A generator of an enum with fields is held against the variants that serde reads for that enum,
-//! by [`assert_covers`], so that a variant added to the enum cannot be left out unseen.
+//! A generator of an enum without fields is [`every`], which takes its variants from serde. A
+//! generator of an enum with fields is held against the variants that serde reads for that enum,
+//! by [`assert_covers`]. Either way a variant added to the enum cannot be left out unseen.
 
 use core::fmt::{self, Debug, Display};
 use core::str::FromStr;
@@ -23,8 +24,8 @@ use serde::de::{self, DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::actor::Actor;
-use crate::id::{AgentId, PersonId, ProjectId, RANDOM_BYTES};
-use crate::spine::ProjectFields;
+use crate::id::{AgentId, ExternalId, PersonId, ProjectId, RANDOM_BYTES, RunId};
+use crate::spine::{ProjectFields, RunEnd, RunFields, Shape};
 use crate::time::Timestamp;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
@@ -181,6 +182,63 @@ pub fn any_project_fields() -> impl Strategy<Value = ProjectFields> {
             name,
             parent,
             sealed,
+        },
+    )
+}
+
+/// Any variant of an enum whose variants have no fields, from the variants that serde reads for
+/// it: a unit enum by its text, a kind enum by its kind.
+pub fn every<T: DeserializeOwned + Clone + Debug + 'static>() -> impl Strategy<Value = T> {
+    let all: Vec<T> = variants::<T>()
+        .into_iter()
+        .map(|name| {
+            serde_json::from_value(Value::from(name))
+                .or_else(|_| serde_json::from_value(json!({ "kind": name })))
+                .unwrap()
+        })
+        .collect();
+    proptest::sample::select(all)
+}
+
+/// Any external id.
+pub fn external_id() -> impl Strategy<Value = ExternalId> {
+    "[!-~]{1,32}".prop_map(|text| ExternalId::try_from(text).unwrap())
+}
+
+/// Any shape of a run.
+pub fn shape() -> impl Strategy<Value = Shape> {
+    prop_oneof![
+        Just(Shape::OneAgent {}),
+        name().prop_map(|swarm| Shape::Swarm { swarm }),
+        name().prop_map(|workflow| Shape::Workflow { workflow }),
+    ]
+}
+
+/// The fields of a run, which may break its rules.
+pub fn any_run_fields() -> impl Strategy<Value = RunFields> {
+    let end = (timestamp(), every()).prop_map(|(at, outcome)| RunEnd { at, outcome });
+    let start = (
+        id_and_parent(RunId::new),
+        id(ProjectId::new),
+        name(),
+        every(),
+        actor(),
+    );
+    let rest = (shape(), proptest::option::of(external_id()), timestamp());
+    (start, rest, proptest::option::of(end)).prop_map(
+        |(((id, parent), project, name, trigger, started_by), (shape, ticket, started_at), end)| {
+            RunFields {
+                id,
+                project,
+                name,
+                trigger,
+                parent,
+                started_by,
+                shape,
+                ticket,
+                started_at,
+                end,
+            }
         },
     )
 }
