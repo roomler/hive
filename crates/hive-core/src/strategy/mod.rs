@@ -37,6 +37,10 @@ use crate::spine::{
 };
 use crate::time::Timestamp;
 
+mod cost;
+
+pub use cost::*;
+
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
 /// that the environment could change pinned to proptest's own default, so that a variable such as
 /// `PROPTEST_RNG_ALGORITHM` on a runner changes no case.

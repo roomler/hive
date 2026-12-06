@@ -26,6 +26,7 @@
 
 pub mod actor;
 pub mod clock;
+pub mod cost;
 pub mod id;
 pub mod name;
 pub mod place;
