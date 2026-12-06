@@ -5,9 +5,14 @@ use core::num::NonZeroU32;
 use proptest::option::of;
 use proptest::prelude::*;
 
-use crate::task::{CheckFields, Checker, Evidence, ExitStatus};
+use crate::actor::Actor;
+use crate::id::{AgentId, PersonId, RunId};
+use crate::task::{
+    Check, CheckFields, Checker, ChecklistItem, ChecklistItemId, Evidence, ExitStatus, TaskFields,
+    TaskId,
+};
 
-use super::{actor, body_ref, external_id, name, timestamp};
+use super::{actor, body_ref, every, external_id, id, name, timestamp};
 
 /// Anyone who may check an item.
 pub fn checker() -> impl Strategy<Value = Checker> {
@@ -48,4 +53,60 @@ pub fn any_check_fields() -> impl Strategy<Value = CheckFields> {
         by,
         evidence,
     })
+}
+
+/// Any check that keeps its rules: an agent's, a script's that passed, a verifier's or a person's.
+pub fn check() -> impl Strategy<Value = Check> {
+    let agent = || id(AgentId::new).prop_map(|agent| Some(Actor::Agent { agent }));
+    let by_and_evidence = prop_oneof![
+        (agent(), of(external_id())).prop_map(|(by, commit)| (by, Evidence::Agent { commit })),
+        of(body_ref()).prop_map(|output| {
+            let exit = ExitStatus::Code { code: 0 };
+            (None, Evidence::Script { exit, output })
+        }),
+        (agent(), body_ref()).prop_map(|(by, review)| (by, Evidence::Verifier { review })),
+        id(PersonId::new).prop_map(|person| (Some(Actor::Person { person }), Evidence::Person {})),
+    ];
+    (timestamp(), by_and_evidence)
+        .prop_map(|(at, (by, evidence))| Check::new(CheckFields { at, by, evidence }).unwrap())
+}
+
+/// Any item of a checklist, whose evidence may not fit who may check it.
+fn any_item() -> impl Strategy<Value = ChecklistItem> {
+    (id(ChecklistItemId::new), body_ref(), checker(), of(check())).prop_map(
+        |(id, text, by, check)| ChecklistItem {
+            id,
+            text,
+            by,
+            check,
+        },
+    )
+}
+
+/// The fields of a task, which may list an item twice.
+pub fn any_task_fields() -> impl Strategy<Value = TaskFields> {
+    let items = proptest::collection::vec(any_item(), 0..3).prop_flat_map(|items| {
+        // Now and then an item appears twice.
+        let twice = items.first().cloned();
+        (Just(items), proptest::option::weighted(0.2, Just(twice))).prop_map(
+            |(mut items, twice)| {
+                items.extend(twice.flatten());
+                items
+            },
+        )
+    });
+    let head = (id(TaskId::new), id(RunId::new), body_ref(), of(body_ref()));
+    let rest = (of(id(AgentId::new)), every(), of(external_id()));
+    (head, rest, items).prop_map(
+        |((id, run, title, description), (owner, status, ticket), checklist)| TaskFields {
+            id,
+            run,
+            title,
+            description,
+            owner,
+            status,
+            checklist,
+            ticket,
+        },
+    )
 }
