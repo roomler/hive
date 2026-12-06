@@ -14,7 +14,10 @@
 //   label        `approved`, with which the person approves a contract-change ticket
 //   merges       a pull request may be squashed and may not be rebased, and a squash takes its title
 //                and its message from the commits of the pull request. The merge queue asks nobody
-//                for a message, so a pull request of one commit lands with the message of that commit
+//                for a message, so a pull request of one commit lands with the message of that commit.
+//                Auto-merge is off. With it a pull request can be set to be queued later, and the
+//                forge does not say whether it holds the head until then. Without it the only way
+//                into the queue is at a named head, now: tools/ci/genuine.mjs --queue does that
 //   kept         a ruleset that is always on: the main branch is not deleted and not force-pushed
 //   queue        a ruleset with the merge queue and its required checks, `checks` and `ownership`
 //
@@ -30,12 +33,18 @@
 // --suspend switches the ruleset of the queue off and changes nothing else. It is the way out where
 // the queue holds every change back. The ruleset that keeps the main branch stays on. After it,
 // --apply sets everything else, leaves the queue switched off, says so and ends with 1. --resume
-// does what --apply does and switches the queue on again.
+// does what --apply does and switches the queue on again. Where the forge refuses to switch the
+// queue off, the last way out is by hand, on the Rules page of the repository.
+//
+// The lists of rulesets and of policies are read page by page, and only what this repository sets
+// itself: a ruleset or a policy that an organisation lays over it is not this file's to change.
 //
 // It asks the tracker through `gh`, as the person. Ends with 0 where nothing differs, with 1 where
-// something does, a queue left switched off by --apply included, and with 2 where it could not ask.
-// --suspend ends with 0 once the queue is off or there is none, and with 2 where it could not read
-// the rules of the queue that it would send back.
+// something does, a queue left switched off by --apply included, and with 2 where it could not ask,
+// where the forge refused a change, or where it could not read the id of GitHub Actions, to which
+// the required checks are bound. --suspend ends with 0 once the queue is off or there is none, and
+// with 2 where it could not read the rules of the queue that it would send back or the forge
+// refused to switch it off.
 import { execFileSync } from "node:child_process";
 import { APPROVED } from "./gate.mjs";
 import { CHECK, WORKFLOW } from "./genuine.mjs";
@@ -44,7 +53,7 @@ import { isMain } from "./main.mjs";
 export const REQUIRED = [CHECK, "checks"];
 const CI = ".github/workflows/ci.yml";
 const QUEUE = { check_response_timeout_minutes: 60, grouping_strategy: "ALLGREEN", max_entries_to_build: 5, max_entries_to_merge: 5, merge_method: "SQUASH", min_entries_to_merge: 1, min_entries_to_merge_wait_minutes: 0 };
-export const LABEL = { name: APPROVED, color: "1a7f37", description: "The person approves this contract change. Only someone who may triage the repository sets it." };
+export const LABEL = { name: APPROVED, color: "1a7f37", description: "The person's approval of this contract change. No form and no workflow of this repository sets it." };
 const onMainBranch = { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } };
 
 // What is wanted, in the order it is set. `app` is the id of GitHub Actions, which reports the
@@ -62,7 +71,7 @@ export const wanted = (app, required = REQUIRED) => [
   },
   { name: "label", label: true, body: LABEL },
   // The repository itself: a route from the root of the API, changed with PATCH.
-  { name: "merges", route: "/repos/{owner}/{repo}", method: "PATCH", body: { allow_squash_merge: true, allow_rebase_merge: false, squash_merge_commit_title: "COMMIT_OR_PR_TITLE", squash_merge_commit_message: "COMMIT_MESSAGES" } },
+  { name: "merges", route: "/repos/{owner}/{repo}", method: "PATCH", body: { allow_squash_merge: true, allow_rebase_merge: false, squash_merge_commit_title: "COMMIT_OR_PR_TITLE", squash_merge_commit_message: "COMMIT_MESSAGES", allow_auto_merge: false } },
   {
     name: "kept",
     list: "rulesets",
@@ -122,10 +131,24 @@ export function stageOf({ onMain, ciPush, ownersPR, ownersQueue, already = [] })
   return { required: REQUIRED.filter((c) => c !== CHECK), waits: `\`${CHECK}\` waits: owners.yml ${yet}.` };
 }
 
+// The words of the forge in a refusal, as gh says them.
+const wordsOf = (e) => {
+  const lines = String(e?.stderr || e?.message || e).trim().split(/\r?\n/).filter((l) => l.trim());
+  return (lines.filter((l) => l.startsWith("gh: ")).join(" ") || lines[0] || "no words").trim();
+};
+
+// Each list is read with a filter that leaves out what is laid over the repository from above, as
+// GitHub names it for that list ("Get all repository rulesets", "List repository Actions policies").
+const OWN = { rulesets: "includes_parents=false", "actions/policies": "has_parents=false" };
+export const PAGE = 100;
+// A guard against a forge that never answers with a short page.
+const PAGES = 100;
+
 // Reads the settings and, by `mode`, sets them ("apply"), switches the ruleset of the queue off
 // ("suspend") or sets them and switches it on again ("resume"). `gh(method, route, body)` asks the
 // forge, and throws an error with the text of the refusal as `stderr`. `say` is told each line as it
-// happens, so that what was set before a refusal is not lost. Returns the code to end with.
+// happens, so that what was set before a refusal is not lost. A refused change is said, with the
+// words of the forge, and ends the run. Returns the code to end with.
 export function settle(mode, gh, say) {
   const read = (route) => {
     try {
@@ -136,12 +159,26 @@ export function settle(mode, gh, say) {
       throw e;
     }
   };
-  const app = gh("GET", "/apps/github-actions").id;
-  const all = wanted(app);
-  const kept = all.find((item) => item.name === "kept").body.name;
+  // A list that the forge gives page by page, whole: the pages are read until one is short. Returns
+  // null where the forge has no such list.
+  const listed = (list, key) => {
+    const all = [];
+    for (let page = 1; page <= PAGES; page++) {
+      const answer = read(`${list}?${OWN[list]}&per_page=${PAGE}&page=${page}`);
+      if (answer === null && page === 1) return null;
+      const items = key ? answer?.[key] : answer;
+      if (!Array.isArray(items)) throw Object.assign(new Error("no list"), { stderr: `The forge answered page ${page} of ${list} without a list.` });
+      all.push(...items);
+      if (items.length < PAGE) return all;
+    }
+    throw Object.assign(new Error("no end"), { stderr: `The forge answered more than ${PAGES} full pages of ${list}.` });
+  };
+  const foundIn = (item) => listed(item.list, item.key)?.find((x) => x.name === item.body.name) ?? null;
   if (mode === "suspend") {
-    const { list, body } = all.find((item) => item.staged);
-    const found = read(list)?.find((x) => x.name === body.name);
+    const item = wanted(null).find((x) => x.staged);
+    const { list, body } = item;
+    const kept = wanted(null).find((x) => x.name === "kept").body.name;
+    const found = foundIn(item);
     if (!found) say(`There is no ruleset named "${body.name}". No merge queue holds the main branch.`);
     else {
       // The ruleset goes back whole, as the forge holds it, with its enforcement changed. GitHub does
@@ -153,12 +190,26 @@ export function settle(mode, gh, say) {
         return 2;
       }
       const rules = held.rules.map(({ type, parameters }) => (parameters === undefined ? { type } : { type, parameters }));
-      gh("PUT", `${list}/${found.id}`, { name: held.name, target: held.target, enforcement: "disabled", bypass_actors: held.bypass_actors ?? [], conditions: held.conditions, rules });
+      try {
+        gh("PUT", `${list}/${found.id}`, { name: held.name, target: held.target, enforcement: "disabled", bypass_actors: held.bypass_actors ?? [], conditions: held.conditions, rules });
+      } catch (e) {
+        say(`The forge refused to switch the ruleset "${body.name}" off: ${wordsOf(e)}.`);
+        say(`The merge queue is still on. The last way out is by hand: on the page of the repository, Settings, Rules, Rulesets, the ruleset "${body.name}", enforcement Disabled.`);
+        return 2;
+      }
       say(`The ruleset "${body.name}" is switched off. The main branch is no longer held by the merge queue and its required checks. The ruleset "${kept}" stays on, so the main branch is still not deleted and not force-pushed.`);
       say(RESUME);
     }
     return 0;
   }
+  // The required checks are bound to the app that reports them. Without its id they would be bound
+  // to none, and any app could report them.
+  const app = gh("GET", "/apps/github-actions")?.id;
+  if (!Number.isInteger(app)) {
+    say("The id of GitHub Actions could not be read from /apps/github-actions, so nothing is held or set. A required check that is bound to no app may be reported by any app.");
+    return 2;
+  }
+  const all = wanted(app);
   const sets = mode === "apply" || mode === "resume";
   const main = gh("GET", "/repos/{owner}/{repo}").default_branch;
   // The newest successful runs of a workflow that fit, as the forge lists them.
@@ -182,10 +233,8 @@ export function settle(mode, gh, say) {
     let there = null;
     let id = null;
     if (item.list) {
-      const listed = read(item.list);
-      const found = (item.key ? listed?.[item.key] : listed)?.find((x) => x.name === item.body.name);
       // A list of rulesets names them only. The rules are read from the ruleset itself.
-      id = found?.id ?? null;
+      id = foundIn(item)?.id ?? null;
       there = id === null ? null : read(`${item.list}/${id}`);
     } else if (item.label) there = read(`labels/${item.body.name}`);
     else there = read(item.route);
@@ -194,18 +243,31 @@ export function settle(mode, gh, say) {
       continue;
     }
     differs++;
+    // A change that the forge refuses ends the run: it is said with the words of the forge, and
+    // nothing after it is set.
+    let refused = null;
     const put = (body) => {
-      if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, body);
-      // A label is named by its route. Its body changes the colour and the description alone.
-      else if (item.label) there === null ? gh("POST", "labels", body) : gh("PATCH", `labels/${encodeURIComponent(body.name)}`, { color: body.color, description: body.description });
-      else gh(item.method || "PUT", item.route, body);
+      try {
+        if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, body);
+        // A label is named by its route. Its body changes the colour and the description alone.
+        else if (item.label) there === null ? gh("POST", "labels", body) : gh("PATCH", `labels/${encodeURIComponent(body.name)}`, { color: body.color, description: body.description });
+        else gh(item.method || "PUT", item.route, body);
+        return true;
+      } catch (e) {
+        refused = `${item.name}: refused. The forge did not take the change: ${wordsOf(e)}. Nothing after it is set.`;
+        return false;
+      }
+    };
+    const stop = () => {
+      say(refused);
+      return 2;
     };
     const suspended = item.staged && there !== null && there.enforcement === "disabled";
     const now = there === null ? "It is not set." : suspended ? `It is switched off. ${RESUME}` : there.enforcement === "disabled" ? "It is switched off." : item.staged && requiredIn(there).length ? `It requires ${named(requiredIn(there))}.` : "It is set otherwise.";
     if (!item.staged) {
       if (!sets) say(`${item.name}: differs. ${now}`);
       else {
-        put(item.body);
+        if (!put(item.body)) return stop();
         say(`${item.name}: set.`);
         differs--;
       }
@@ -221,11 +283,11 @@ export function settle(mode, gh, say) {
     const on = [...new Set(added.flatMap((c) => proof[c] || []).filter(Boolean).map((r) => r.html_url))];
     const rests = on.length ? ` It rests on the ${on.length === 1 ? "run" : "runs"} ${on.join(" and ")}.` : "";
     if (!sets) say(`${item.name}: differs. ${now}${waits}`);
-    else if (mode === "apply" && suspended) say(`${item.name}: switched off by --suspend, and left so. The main branch is not held by the merge queue and its required checks. ${RESUME}`);
+    else if (mode === "apply" && suspended) say(`${item.name}: switched off, and left so. The main branch is not held by the merge queue and its required checks. ${RESUME}`);
     else if (!want) say(`${item.name}: not set.${waits} A required check that cannot pass would stop every merge, the one that repairs it included. Run this again after that.`);
     else if (holds(there, want)) say(`${item.name}: set as far as the proofs allow, with ${named(stage.required)} alone.${waits} Run this again after that.`);
     else {
-      put(want);
+      if (!put(want)) return stop();
       if (stage.waits) say(`${item.name}: set, with ${named(stage.required)} alone.${rests}${waits} Run this again after that.`);
       else {
         say(`${item.name}: set, with ${named(stage.required)}.${rests}`);
