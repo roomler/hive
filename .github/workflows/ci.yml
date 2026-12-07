@@ -10,8 +10,14 @@
 # passed or was rightly left out. The ownership check is a workflow of its own, owners.yml.
 #
 # An action is named by its commit, with the version beside it, and a tool by its version.
-# The number of shards stands in three places of this file: the matrix of `test`, the call of
-# `just cover`, and the number of reports that `coverage` expects, four systems times the shards.
+# The number of shards stands in two places of this file: the matrix of `test`, which hands it to
+# `just cover`, and the number of reports that `coverage` expects, two for each system but macOS
+# and one for macOS.
+#
+# A run waits for one runner of macOS and no more. The runners of macOS come one after the other
+# and can take many minutes each, and a job that has waited fifteen minutes for one is cancelled
+# before its first step. So macOS has one job in a run: its test job, which also checks the plan
+# and the docs, or the job `plan and docs (macos)` where the change is light and no test runs.
 
 name: ci
 
@@ -106,13 +112,15 @@ jobs:
 
   plan:
     name: plan and docs (${{ matrix.system }})
+    needs: scope
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { system: linux, runner: ubuntu-24.04 }
-          - { system: windows, runner: windows-2025 }
-          - { system: macos, runner: macos-26 }
+        # Linux and Windows always. macOS here where no test runs, and in its test job otherwise.
+        include: >-
+          ${{ fromJSON(needs.scope.outputs.rust == 'none'
+          && '[{"system":"linux","runner":"ubuntu-24.04"},{"system":"windows","runner":"windows-2025"},{"system":"macos","runner":"macos-26"}]'
+          || '[{"system":"linux","runner":"ubuntu-24.04"},{"system":"windows","runner":"windows-2025"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
@@ -138,13 +146,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system: [linux-x86_64, linux-aarch64, windows-x86_64, macos-arm64]
+        system: [linux-x86_64, linux-aarch64, windows-x86_64]
         shard: [1, 2]
+        shards: [2]
         include:
           - { system: linux-x86_64, runner: ubuntu-24.04 }
           - { system: linux-aarch64, runner: ubuntu-24.04-arm }
           - { system: windows-x86_64, runner: windows-2025 }
-          - { system: macos-arm64, runner: macos-26 }
+          # The one job of macOS: all of its tests in one shard, and the plan and the docs after them.
+          - { system: macos-arm64, runner: macos-26, shard: 1, shards: 1 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -178,10 +188,11 @@ jobs:
       - name: The tests of this shard, with coverage measured
         env:
           SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
           FLAGS: ${{ steps.crates.outputs.flags }}
         run: |
           read -r -a flags <<<"$FLAGS"
-          just cover "$SHARD" 2 "${flags[@]}"
+          just cover "$SHARD" "$SHARDS" "${flags[@]}"
       - name: The examples in the documentation
         if: matrix.shard == 1 && steps.crates.outputs.doc != ''
         env:
@@ -203,6 +214,11 @@ jobs:
           path: coverage/
           if-no-files-found: error
           retention-days: 7
+      # What the job `plan and docs` checks on Linux and Windows. It runs whatever became of the
+      # tests, so that one run says both.
+      - name: The plan, the docs and the tests of the scripts, on macOS
+        if: ${{ !cancelled() && matrix.system == 'macos-arm64' }}
+        run: just plan tools
 
   coverage:
     name: coverage
@@ -225,7 +241,7 @@ jobs:
           pattern: coverage-*
           path: coverage
       - name: Merge the reports and hold each measured crate against its floor
-        run: node tools/ci/coverage.mjs merge coverage --expect 8 --out merged/lcov.info
+        run: node tools/ci/coverage.mjs merge coverage --expect 7 --out merged/lcov.info
       - name: Keep the merged report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

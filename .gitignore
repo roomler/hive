@@ -5,6 +5,9 @@
 node_modules/
 /ui/dist/
 
+# What the measurement of coverage writes
+/coverage/
+
 # What a coding agent keeps beside the work: the worktrees of its workers, and one person's own settings
 /.claude/worktrees/
 /.claude/settings.local.json
