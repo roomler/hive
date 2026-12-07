@@ -19,7 +19,7 @@ use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
     account, agent, analysis, model_request, needs, permission, placement, plan, route, run,
-    schedule, secret, session, task, tool, turn,
+    schedule, secret, session, task, template, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -630,6 +630,91 @@ fn analysis_kinds() -> Vec<BoxedStrategy<Data>> {
     vec![kind(finding()), kind(made), kind(decided)]
 }
 
+/// The generators of the data of the loop and step ends and of the template. A step's end and an
+/// iteration fit their exit, and an end names an answer only for a gate.
+fn loop_kinds() -> Vec<BoxedStrategy<Data>> {
+    let output = (name(), body_ref()).prop_map(|(name, body)| schedule::Output { name, body });
+    let outputs = proptest::collection::vec(output, 0..3).prop_map(|mut outputs| {
+        outputs.sort_by(|a, b| a.name.cmp(&b.name));
+        outputs.dedup_by(|a, b| a.name == b.name);
+        outputs
+    });
+    let finished = (
+        (name(), every(), visit(), item(), every()),
+        (
+            proptest::option::of(exit_status()),
+            proptest::option::of(id(RunId::new)),
+            proptest::option::of(id(NeedsYouId::new)),
+            outputs,
+        ),
+    )
+        .prop_map(
+            |((step, kind, visit, item, outcome), (exit, run, answered, outputs))| {
+                schedule::StepFinished {
+                    step,
+                    kind,
+                    visit,
+                    item,
+                    outcome,
+                    exit,
+                    run,
+                    answered,
+                    outputs,
+                }
+            },
+        )
+        .prop_filter("an end that does not fit its kind", |end| {
+            let script = end.kind == schedule::WorkflowStepKind::Script;
+            let passed = end.outcome == schedule::StepOutcome::Passed;
+            end.exit
+                .is_none_or(|exit| script && exit.passed() == passed)
+                && (end.run.is_none() || end.kind == schedule::WorkflowStepKind::Swarm)
+                && (end.answered.is_none() || end.kind == schedule::WorkflowStepKind::Gate)
+        });
+    let iteration = (
+        (1..20_u32, every(), proptest::option::of(exit_status())),
+        (
+            proptest::option::of(body_ref()),
+            proptest::option::of(every()),
+        ),
+    )
+        .prop_map(
+            |((number, condition, exit), (output, stopped))| schedule::Iteration {
+                number,
+                condition,
+                exit,
+                output,
+                stopped,
+            },
+        )
+        .prop_filter("an iteration that does not fit its condition", |it| {
+            let held = it.condition == schedule::ConditionResult::Held;
+            it.exit.is_none_or(|exit| exit.passed() == held) && !(held && it.stopped.is_some())
+        });
+    let version = (1..40_u32).prop_map(|n| serde_json::from_value(n.to_string().into()).unwrap());
+    let point = "[a-z][a-z0-9_]{0,12}\\.[a-z][a-z0-9_]{0,12}"
+        .prop_map(|point| template::Point::try_from(point).unwrap());
+    let ran = (
+        (name(), version, point),
+        (every(), proptest::option::of(id(AgentId::new)), duration()),
+    )
+        .prop_map(
+            |((template, version, point), (rung, agent, took))| template::Ran {
+                template,
+                version,
+                point,
+                rung,
+                agent: if rung == template::Rung::Agent {
+                    agent
+                } else {
+                    None
+                },
+                took,
+            },
+        );
+    vec![kind(finished), kind(iteration), kind(ran)]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
@@ -646,6 +731,7 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.extend(task_kinds());
     kinds.extend(plan_kinds());
     kinds.extend(analysis_kinds());
+    kinds.extend(loop_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 

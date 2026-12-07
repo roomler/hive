@@ -69,6 +69,7 @@ pub mod schedule;
 pub mod secret;
 pub mod session;
 pub mod task;
+pub mod template;
 pub mod tool;
 pub mod turn;
 
@@ -287,6 +288,12 @@ kinds! {
     AnalysisProposalMade(crate::finding::ProposedChange),
     /// `analysis.proposal_decided`
     AnalysisProposalDecided(analysis::ProposalDecided),
+    /// `loop.iteration`
+    LoopIteration(schedule::Iteration),
+    /// `workflow.step_finished`
+    WorkflowStepFinished(schedule::StepFinished),
+    /// `template.ran`
+    TemplateRan(template::Ran),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -670,6 +677,14 @@ pub enum EventError {
     Question,
     /// Facts of the event that break a rule of a proposal or of a decision on it.
     Finding(FindingError),
+    /// The end of a step that does not fit its kind: an exit that is not a script's or does not
+    /// fit the outcome, a child run that is not a swarm step's or is the run itself, an answer
+    /// that is not a gate's, or outputs out of order or named twice.
+    Step,
+    /// An iteration numbered 0, a script's exit that does not fit the condition, or a stop rule after a condition that held.
+    Iteration,
+    /// An agent named by a template whose answering rung is no agent.
+    Rung,
 }
 
 impl fmt::Display for EventError {
@@ -692,6 +707,13 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Iteration => {
+                f.write_str("an iteration is numbered from 1 and its condition fits its script")
+            }
+            Self::Rung => f.write_str("only the agent rung of a template names an agent"),
+            Self::Step => f.write_str(
+                "a step ends as its kind does: a script by its exit, a swarm in a child run",
+            ),
             Self::Finding(error) => fmt::Display::fmt(error, f),
             Self::Question => {
                 f.write_str("a question is numbered from 1 and recommends an option it offers")
