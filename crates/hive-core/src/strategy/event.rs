@@ -4,17 +4,18 @@ use proptest::prelude::*;
 
 use super::{
     account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
-    any_raised_item_fields, body_ref, dial, every, external_id, handle, id, limit, money, name,
-    random_bytes, secret_ref, shape, timestamp, token_counts,
+    any_raised_item_fields, body_ref, checker, dial, every, evidence, exit_status, external_id,
+    handle, id, limit, money, name, random_bytes, secret_ref, shape, timestamp, token_counts,
 };
 use crate::actor::Actor;
+use crate::task::{ChecklistItemId, TaskId};
 
 use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
     account, agent, model_request, needs, permission, placement, route, run, schedule, secret,
-    session, tool, turn,
+    session, task, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -482,6 +483,74 @@ fn needs_kinds() -> Vec<BoxedStrategy<Data>> {
     vec![kind(raised), kind(answered), kind(expired)]
 }
 
+/// The generators of the data of the task family. A checklist names each item once, and a
+/// failed script did not pass.
+fn task_kinds() -> Vec<BoxedStrategy<Data>> {
+    let once = |list: &Vec<crate::task::ChecklistItemSpec>| {
+        let mut ids = std::collections::BTreeSet::new();
+        list.iter().all(|item| ids.insert(item.id))
+    };
+    let spec = || {
+        (id(ChecklistItemId::new), body_ref(), checker())
+            .prop_map(|(id, text, by)| crate::task::ChecklistItemSpec { id, text, by })
+    };
+    let list = move || proptest::collection::vec(spec(), 0..3).prop_filter("an item twice", once);
+    let created = (
+        (
+            id(TaskId::new),
+            body_ref(),
+            proptest::option::of(body_ref()),
+        ),
+        (
+            proptest::option::of(id(AgentId::new)),
+            list(),
+            proptest::option::of(external_id()),
+        ),
+    )
+        .prop_map(
+            |((id, title, description), (owner, checklist, ticket))| task::Created {
+                id,
+                title,
+                description,
+                owner,
+                checklist,
+                ticket,
+            },
+        );
+    let updated = (
+        id(TaskId::new),
+        every(),
+        proptest::option::of(id(AgentId::new)),
+        proptest::option::of(list()),
+    )
+        .prop_map(|(task, status, owner, checklist)| task::Updated {
+            task,
+            status,
+            owner,
+            checklist,
+        });
+    let checked = (id(TaskId::new), id(ChecklistItemId::new), evidence()).prop_map(
+        |(task, item, evidence)| task::ItemChecked {
+            task,
+            item,
+            evidence,
+        },
+    );
+    let failed = (
+        id(TaskId::new),
+        id(ChecklistItemId::new),
+        exit_status().prop_filter("a script that passed", |exit| !exit.passed()),
+        proptest::option::of(body_ref()),
+    )
+        .prop_map(|(task, item, exit, output)| task::CheckFailed {
+            task,
+            item,
+            exit,
+            output,
+        });
+    vec![kind(created), kind(updated), kind(checked), kind(failed)]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
@@ -495,6 +564,7 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.push(kind(profile));
     kinds.extend(secret_kinds());
     kinds.extend(needs_kinds());
+    kinds.extend(task_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 
