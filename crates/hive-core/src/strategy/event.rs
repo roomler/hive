@@ -3,20 +3,22 @@
 use proptest::prelude::*;
 
 use super::{
-    account_ref, actor, agent_role, any_billing_fields, any_placement_fields, body_ref, dial,
-    every, external_id, handle, id, limit, money, name, random_bytes, secret_ref, shape, timestamp,
-    token_counts,
+    account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
+    any_raised_item_fields, body_ref, dial, every, external_id, handle, id, limit, money, name,
+    random_bytes, secret_ref, shape, timestamp, token_counts,
 };
 use crate::actor::Actor;
+
 use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    account, agent, model_request, permission, placement, route, run, schedule, secret, session,
-    tool, turn,
+    account, agent, model_request, needs, permission, placement, route, run, schedule, secret,
+    session, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
+use crate::needs::{NeedsYouId, RaisedItem};
 use crate::placement::{Placement, PlacementFields};
 use crate::spine::Trigger;
 use crate::time::Duration;
@@ -461,6 +463,25 @@ fn secret_kinds() -> Vec<BoxedStrategy<Data>> {
     vec![kind(used), kind(denied), kind(caught), kind(exposed)]
 }
 
+/// The generators of the data of the needs-you family. An answer chooses or says something.
+fn needs_kinds() -> Vec<BoxedStrategy<Data>> {
+    let raised = any_raised_item_fields()
+        .prop_filter_map("a raised item breaks a rule", |fields| {
+            RaisedItem::new(fields).ok()
+        });
+    let answered = (
+        id(NeedsYouId::new),
+        proptest::option::of(0..4_u32),
+        proptest::option::of(body_ref()),
+    )
+        .prop_filter("an answer says nothing", |(_, choice, text)| {
+            choice.is_some() || text.is_some()
+        })
+        .prop_map(|(item, choice, text)| needs::Answered { item, choice, text });
+    let expired = id(NeedsYouId::new).prop_map(|item| needs::Expired { item });
+    vec![kind(raised), kind(answered), kind(expired)]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
@@ -473,6 +494,7 @@ pub fn data() -> BoxedStrategy<Data> {
         .prop_map(|(harness, account)| account::ProfileChanged { harness, account });
     kinds.push(kind(profile));
     kinds.extend(secret_kinds());
+    kinds.extend(needs_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 

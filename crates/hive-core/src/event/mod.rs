@@ -45,6 +45,7 @@ use serde_json::value::RawValue;
 
 use crate::actor::Actor;
 use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
+use crate::needs::NeedsError;
 use crate::spine::SpineError;
 use crate::time::Timestamp;
 
@@ -53,6 +54,7 @@ pub mod agent;
 mod id;
 mod kind;
 pub mod model_request;
+pub mod needs;
 pub mod permission;
 pub mod placement;
 mod read;
@@ -247,6 +249,12 @@ kinds! {
     SecretCaught(secret::Caught),
     /// `secret.exposed`
     SecretExposed(secret::Exposed),
+    /// `needs_you.raised`
+    NeedsYouRaised(crate::needs::RaisedItem),
+    /// `needs_you.answered`
+    NeedsYouAnswered(needs::Answered),
+    /// `needs_you.expired`
+    NeedsYouExpired(needs::Expired),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -618,6 +626,8 @@ pub enum EventError {
     Door,
     /// A rewrite that does not fit what matched: a known value masked, or a pattern's replaced.
     Match,
+    /// Facts of the event that break a rule of a needs-you item or an answer.
+    Needs(NeedsError),
 }
 
 impl fmt::Display for EventError {
@@ -640,6 +650,7 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Needs(error) => fmt::Display::fmt(error, f),
             Self::Duplicate => f.write_str("a list names each thing once"),
             Self::SessionId => f.write_str(
                 "a session that the harness named has the id derived from the harness's name and id",

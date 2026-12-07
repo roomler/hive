@@ -4,7 +4,8 @@
 //! The ask is an act of the envelope's agent and names no actor. A permission is answered once:
 //! where it went through Hive, the answer is `needs_you.answered` of the needs-you item raised for
 //! the request, which names who answered, a person or a rule that answers for the person
-//! (`docs/concepts/needs-you.md`). `permission.decided` is what the harness then did, alike for
+//! (`docs/concepts/needs-you.md`). The item names the event of the request it is about.
+//! `permission.decided` is what the harness then did, alike for
 //! every source of it: it names no actor and no item, so that a source that never saw Hive's item
 //! writes the same event. That the decision went through Hive is said by Hive's own kinds, and the
 //! absence of an item means nothing by itself. So no decision is said in two places.
