@@ -2,11 +2,12 @@
 
 use proptest::prelude::*;
 
-use super::{actor, every, external_id, id, name, random_bytes, shape, timestamp};
+use super::body_ref;
+use super::{actor, agent_role, every, external_id, id, name, random_bytes, shape, timestamp};
 use crate::actor::Actor;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    run,
+    agent, run, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId};
 use crate::spine::Trigger;
@@ -43,12 +44,66 @@ pub fn run_ended() -> impl Strategy<Value = run::Ended> {
     every().prop_map(|outcome| run::Ended { outcome })
 }
 
-/// The data of any kind.
-pub fn data() -> impl Strategy<Value = Data> {
+/// The data of any `agent.started`, which may break the rules of an agent.
+pub fn agent_started() -> impl Strategy<Value = agent::Started> {
+    let parent = proptest::option::of(id(AgentId::new));
+    let step = proptest::option::of(name());
+    let role = proptest::option::of(agent_role());
+    let brief = proptest::option::of(body_ref());
+    (parent, step, name(), role, every(), brief).prop_map(
+        |(parent, step, name, role, hosting, brief)| agent::Started {
+            parent,
+            step,
+            name,
+            role,
+            hosting,
+            brief,
+        },
+    )
+}
+
+/// One generator of the data of a kind, boxed, so that a union of fifty stays small on the stack.
+fn kind<K: Into<Data> + core::fmt::Debug + 'static>(
+    strategy: impl Strategy<Value = K> + 'static,
+) -> BoxedStrategy<Data> {
+    strategy.prop_map(Into::into).boxed()
+}
+
+/// Any id of an event, made or derived, as a report names the event it is about.
+pub fn event_id() -> impl Strategy<Value = EventId> {
     prop_oneof![
-        run_started().prop_map(Data::from),
-        run_ended().prop_map(Data::from),
+        (timestamp(), random_bytes()).prop_map(|(at, random)| EventId::new(at, random)),
+        (id(SessionId::new), external_id()).prop_map(|(session, harness_id)| {
+            EventId::derived(&EventKey {
+                session,
+                kind: KindName::known("turn.started"),
+                harness_id,
+            })
+        }),
     ]
+}
+
+/// The generators of the data of the families of the spine: agent and turn.
+fn spine_kinds() -> Vec<BoxedStrategy<Data>> {
+    vec![
+        kind(agent_started()),
+        kind(every().prop_map(|outcome| agent::Finished { outcome })),
+        kind(
+            proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
+        ),
+        kind(every().prop_map(|cause| turn::Ended { cause })),
+        kind(event_id().prop_map(|about| turn::Reported {
+            about,
+            on: turn::ReportOn::Started {},
+        })),
+    ]
+}
+
+/// The data of any kind, each kind as likely as the next.
+pub fn data() -> BoxedStrategy<Data> {
+    let mut kinds = vec![kind(run_started()), kind(run_ended())];
+    kinds.extend(spine_kinds());
+    proptest::strategy::Union::new(kinds).boxed()
 }
 
 /// Any source: one that this build names, or now and then one that a later build may name.

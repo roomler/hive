@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::id::{AgentId, ExternalId, PersonId, SessionId, StepId, TurnId};
-use crate::name::ScheduleName;
+use crate::name::{RuleName, ScheduleName};
 use crate::time::{Duration, Timestamp};
 
 /// One prompt to an agent and everything it does until it stops.
@@ -66,10 +66,11 @@ pub enum TurnEndCause {
     SessionEnded {},
 }
 
-/// Where the prompt of a turn came from: a person, another agent, a schedule or the system.
+/// Where the prompt of a turn came from: a person, another agent, a schedule, a rule or the system.
 ///
 /// Serialised with its kind: `{"kind":"person","person":"<id>"}`,
-/// `{"kind":"agent","agent":"<id>"}`, `{"kind":"schedule","schedule":"<name>"}` or
+/// `{"kind":"agent","agent":"<id>"}`, `{"kind":"schedule","schedule":"<name>"}`,
+/// `{"kind":"rule","rule":"<name>"}` or
 /// `{"kind":"system"}`. A kind without fields is an empty struct variant, so that it refuses an
 /// unknown field as the others do.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -89,6 +90,11 @@ pub enum Prompter {
     Schedule {
         /// The schedule.
         schedule: ScheduleName,
+    },
+    /// A rule sent it, such as a loop that prompts its agent again until a check holds.
+    Rule {
+        /// The rule.
+        rule: RuleName,
     },
     /// The harness or Hive sent it, such as the note that a background worker finished.
     System {},
