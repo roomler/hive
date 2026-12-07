@@ -112,9 +112,12 @@ impl TaskFields {
 }
 
 impl Task {
-    /// The progress shown on a card: the items checked, and all items.
+    /// The progress shown on a card: the items checked, and all items. An item counts as checked
+    /// only where its tick is of the kind that the item names, as [`Task::admits_status`] counts
+    /// it: an item of the person's that holds an agent's tick is still open. So a card shows every
+    /// item checked exactly when the task may be set to done.
     pub fn progress(&self) -> (usize, usize) {
-        let checked = self.checklist.iter().filter(|i| i.check.is_some()).count();
+        let checked = self.checklist.iter().filter(|i| i.is_checked()).count();
         (checked, self.checklist.len())
     }
 
@@ -158,12 +161,7 @@ impl Task {
         if status == TaskStatus::Doing && owner.is_none() {
             return Err(TaskError::NoOwner);
         }
-        let checked = |item: &ChecklistItem| {
-            item.check
-                .as_ref()
-                .is_some_and(|check| item.by.gives(&check.evidence))
-        };
-        if status == TaskStatus::Done && !self.checklist.iter().all(checked) {
+        if status == TaskStatus::Done && !self.checklist.iter().all(ChecklistItem::is_checked) {
             return Err(TaskError::OpenItems);
         }
         Ok(())
@@ -236,7 +234,8 @@ pub struct ChecklistItem {
     /// Who may check it.
     pub by: Checker,
     /// The check, or `None` while nobody has ticked the item. A tick of another kind than the
-    /// item names leaves it open as well, as [`Task::admits_status`] says.
+    /// item names leaves it open as well, as [`Task::progress`] and [`Task::admits_status`] count
+    /// it.
     pub check: Option<Check>,
 }
 
@@ -259,6 +258,14 @@ impl ChecklistItem {
             text: self.text.clone(),
             by: self.by.clone(),
         }
+    }
+
+    /// Whether the item is checked: it holds a tick, and the tick is of the kind that the item
+    /// names. The one rule by which [`Task::progress`] and [`Task::admits_status`] count an item.
+    fn is_checked(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_some_and(|check| self.by.gives(&check.evidence))
     }
 }
 
@@ -445,6 +452,7 @@ mod tests {
                 TaskContradiction::WrongEvidence { item: item_id(2) },
             ]
         );
+        assert_eq!(task.progress(), (1, 3));
         let first = &task.checklist[0];
         let check = first.check.as_ref().unwrap();
         assert_eq!(first.by.admits(task.owner, check), Err(TaskError::Evidence));
@@ -466,6 +474,20 @@ mod tests {
         let persons_tick = Some((BY_PERSON, PERSON));
         let ticked = read(&task(&owner, "in_review", &[item(1, PERSON, persons_tick)])).unwrap();
         assert_eq!(ticked.admits_status(TaskStatus::Done, ticked.owner), Ok(()));
+    }
+
+    #[test]
+    fn an_item_of_the_person_with_an_agents_tick_is_not_counted_as_checked() {
+        let owner = format!(r#""{AGENT}""#);
+        let agents_tick = Some((BY_AGENT, r#"{"kind":"agent","commit":null}"#));
+        let persons_tick = Some((BY_PERSON, PERSON));
+        let wrong = read(&task(&owner, "in_review", &[item(1, PERSON, agents_tick)])).unwrap();
+        assert_eq!(wrong.progress(), (0, 1));
+        let ticked = read(&task(&owner, "in_review", &[item(1, PERSON, persons_tick)])).unwrap();
+        assert_eq!(ticked.progress(), (1, 1));
+        let both = [item(1, PERSON, agents_tick), item(2, PERSON, persons_tick)];
+        let half = read(&task(&owner, "in_review", &both)).unwrap();
+        assert_eq!(half.progress(), (1, 2));
     }
 
     #[test]
@@ -515,6 +537,27 @@ mod tests {
                 Ok(task) => prop_assert_eq!(read.unwrap(), task),
                 Err(_) => prop_assert!(read.is_err()),
             }
+        }
+
+        /// The card and the check before done count alike: every item is checked exactly when the
+        /// task may be set to done, and an item with a tick is either counted or listed as a tick
+        /// of another kind.
+        #[test]
+        fn the_progress_counts_as_the_check_before_done(fields in any_task_fields()) {
+            let Ok(task) = Task::new(fields) else {
+                return Ok(());
+            };
+            let (checked, all) = task.progress();
+            prop_assert_eq!(all, task.checklist.len());
+            let done = task.admits_status(TaskStatus::Done, task.owner);
+            prop_assert_eq!(checked == all, done.is_ok(), "{:?}", done);
+            let ticked = task.checklist.iter().filter(|i| i.check.is_some()).count();
+            let wrong = task
+                .contradictions()
+                .into_iter()
+                .filter(|found| matches!(found, TaskContradiction::WrongEvidence { .. }))
+                .count();
+            prop_assert_eq!(checked + wrong, ticked);
         }
     }
 }
