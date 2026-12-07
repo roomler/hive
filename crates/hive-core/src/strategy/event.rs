@@ -10,7 +10,7 @@ use crate::actor::Actor;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    agent, permission, placement, run, session, tool, turn,
+    agent, permission, placement, route, run, schedule, session, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -317,11 +317,63 @@ fn work_kinds() -> Vec<BoxedStrategy<Data>> {
     ]
 }
 
+/// The data of any `route.checked`, which may name no part.
+pub fn route_checked() -> impl Strategy<Value = route::Checked> {
+    let part = (every(), name(), every(), proptest::option::of(duration())).prop_map(
+        |(kind, name, answer, round_trip)| route::RoutePart {
+            kind,
+            name,
+            answer,
+            round_trip,
+        },
+    );
+    (
+        name(),
+        name(),
+        proptest::collection::vec(part, 0..4),
+        duration(),
+    )
+        .prop_map(|(landscape, to, parts, took)| route::Checked {
+            landscape,
+            to,
+            parts,
+            took,
+        })
+}
+
+/// Which visit of a step it is: the first most of the time.
+pub fn visit() -> impl Strategy<Value = core::num::NonZeroU32> {
+    prop_oneof![3 => Just(1_u32), 1 => 2..9_u32].prop_map(|visit| visit.try_into().unwrap())
+}
+
+/// The place of an item of a `foreach` at each level, outside any of them, inside one, or two.
+pub fn item() -> impl Strategy<Value = Vec<u32>> {
+    proptest::collection::vec(0..64_u32, 0..3)
+}
+
+/// The generators of the data of the row of schedule, loop and workflow, and of the route.
+fn rest_kinds() -> Vec<BoxedStrategy<Data>> {
+    let step = (name(), every(), visit(), item()).prop_map(|(step, kind, visit, item)| {
+        schedule::StepStarted {
+            step,
+            kind,
+            visit,
+            item,
+        }
+    });
+    vec![
+        kind((timestamp(), every()).prop_map(|(due, outcome)| schedule::Fired { due, outcome })),
+        kind(step),
+        kind(route_checked()),
+    ]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
     kinds.extend(spine_kinds());
     kinds.extend(work_kinds());
+    kinds.extend(rest_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 
