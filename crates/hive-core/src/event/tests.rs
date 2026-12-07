@@ -15,6 +15,7 @@ pub const AGENT: &str = "019af463-8f9b-7002-8203-040506070809";
 pub const SESSION: &str = "019af463-8f9b-7003-8203-040506070809";
 pub const TURN: &str = "019af463-8f9b-7004-8203-040506070809";
 pub const NODE: &str = "019af463-8f9b-7005-8203-040506070809";
+pub const OTHER: &str = "019af463-8f9b-7006-8203-040506070809";
 pub const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
 pub const PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7006-8203-040506070809"}"#;
 
