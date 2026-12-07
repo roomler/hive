@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { scopeOf, decide, outputOf } from "./scope.mjs";
+import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
@@ -104,14 +104,229 @@ test("what the checks themselves are made of needs everything, and so does a pat
 
 test("a pull request is checked by its paths, the merge queue in full, and anything else in full as well", () => {
   const crate = ["crates/hive-core/src/lib.rs"];
-  assert.deepEqual(outputOf(decide("pull_request", crate)), { rust: "hive-core", ui: "false", deps: "false", heavy: "true" });
-  assert.deepEqual(outputOf(decide("merge_group", crate)), { rust: "all", ui: "true", deps: "false", heavy: "true" });
+  assert.deepEqual(outputOf(decide("pull_request", crate)), { rust: "hive-core", ui: "false", deps: "false", heavy: "true", macos: "false" });
+  assert.deepEqual(outputOf(decide("merge_group", crate)), { rust: "all", ui: "true", deps: "false", heavy: "true", macos: "true" });
   assert.deepEqual(outputOf(decide("merge_group", ["crates/hive-core/Cargo.toml"])).deps, "true");
-  for (const event of ["pull_request", "merge_group"]) {
-    assert.deepEqual(outputOf(decide(event, ["docs/plan.md"])), { rust: "none", ui: "false", deps: "false", heavy: "false" }, event);
-    assert.deepEqual(outputOf(decide(event, null)), { rust: "all", ui: "true", deps: "true", heavy: "true" }, `${event}, with a change that could not be read`);
+  for (const [event, macos] of [["pull_request", "false"], ["merge_group", "true"]]) {
+    assert.deepEqual(outputOf(decide(event, ["docs/plan.md"])), { rust: "none", ui: "false", deps: "false", heavy: "false", macos }, event);
+    assert.deepEqual(outputOf(decide(event, null)), { rust: "all", ui: "true", deps: "true", heavy: "true", macos }, `${event}, with a change that could not be read`);
   }
   for (const event of ["push", "schedule", "workflow_dispatch", ""]) assert.equal(outputOf(decide(event, ["docs/plan.md"])).rust, "all", event);
+});
+
+// ---- macOS
+
+// What the merge queue can have found on macOS for the commit of a push, and anything else that
+// could be handed over in its place.
+const FOUND = ["whole", "light", "partly"];
+const NOT_FOUND = [null, undefined, "", "WHOLE", "nonsense", true, 1];
+
+test("a pull request is checked without macOS, and the merge queue checks every change on it", () => {
+  const changes = [null, [], ["docs/plan.md"], ["crates/hive-core/src/lib.rs"], ["Cargo.lock"], [".github/workflows/ci.yml"], ["ui/src/App.vue"]];
+  for (const paths of changes) {
+    for (const queued of [...FOUND, ...NOT_FOUND]) {
+      const change = `${JSON.stringify(paths)}, with ${JSON.stringify(queued)}`;
+      assert.equal(decide("pull_request", paths, queued).macos, false, `a pull request that changes ${change}`);
+      assert.equal(decide("merge_group", paths, queued).macos, true, `the merge queue, for ${change}`);
+      for (const event of ["schedule", "workflow_dispatch", ""]) assert.equal(decide(event, paths, queued).macos, true, `a run on ${event}, for ${change}`);
+      // A run says it in one of two words, so that no later job reads a third.
+      for (const event of ["pull_request", "merge_group", "push", "schedule", "workflow_dispatch", ""]) assert.match(outputOf(decide(event, paths, queued)).macos, /^(true|false)$/, event);
+    }
+  }
+  // The scope of a list of paths alone says nothing about macOS.
+  assert.equal("macos" in outputOf(scopeOf(["Cargo.lock"])), false);
+});
+
+test("a push to the main branch has macOS unless the merge queue checked its commit there and left nothing to keep", () => {
+  assert.deepEqual(macosOf("push", "whole"), { macos: false, said: "The merge queue checked this commit on macOS and restored the kept build whole, so macOS is left out." });
+  assert.deepEqual(macosOf("push", "light"), { macos: false, said: "The merge queue checked this commit on macOS and built nothing there, so macOS is left out." });
+  assert.deepEqual(macosOf("push", "partly"), { macos: true, said: "The merge queue checked this commit on macOS and does not say that it restored the kept build whole, so macOS runs, to keep the build anew." });
+  // Anything else has macOS: a job too many costs a runner, and a job too few leaves a commit
+  // unchecked on macOS or a build that no later run restores.
+  for (const queued of NOT_FOUND) assert.deepEqual(macosOf("push", queued), { macos: true, said: "No run of the merge queue is known to have checked this commit on macOS, so macOS runs." }, JSON.stringify(queued));
+  assert.equal(decide("push", null).macos, true, "a push that says nothing of the merge queue");
+  // Whatever becomes of macOS, a push checks everything else as before.
+  for (const queued of [...FOUND, ...NOT_FOUND]) {
+    const { macos, ...rest } = outputOf(decide("push", null, queued));
+    assert.deepEqual(rest, { rust: "all", ui: "true", deps: "true", heavy: "true" });
+    assert.equal(macos, String(queued === "partly" || !FOUND.includes(queued)));
+  }
+});
+
+// The jobs of a run as the forge lists them, with the steps of each as [name, conclusion].
+const jobOf = (name, conclusion, steps = []) => ({ name, conclusion, steps: steps.map(([step, ended]) => ({ name: step, conclusion: ended })) });
+const OTHER_JOBS = [
+  jobOf("scope", "success"),
+  jobOf("plan and docs (linux)", "success"),
+  jobOf("plan and docs (windows)", "success"),
+  // The kept build of another system says nothing of macOS.
+  jobOf("test (linux-x86_64, shard 1)", "success", [["Check out the change", "success"], [RESTORED_WHOLE, "success"]]),
+  jobOf("test (windows-x86_64, shard 2)", "success", [[RESTORED_WHOLE, "skipped"]]),
+  jobOf("checks", "success"),
+];
+
+test("what the merge queue found on macOS is read from the jobs of its run: a job that passed there, and the step that says the kept build was whole", () => {
+  const tests = (conclusion, ...steps) => [...OTHER_JOBS, jobOf(MACOS_TEST, conclusion, [["Check out the change", "success"], ...steps])];
+  assert.equal(foundOnMacos(tests("success", [RESTORED_WHOLE, "success"])), "whole");
+  assert.equal(foundOnMacos(tests("success", [RESTORED_WHOLE, "skipped"])), "partly", "the step was passed over: the kept build was missing or another one");
+  assert.equal(foundOnMacos(tests("success")), "partly", "a run of a workflow that had no such step");
+  assert.equal(foundOnMacos(tests("success", [RESTORED_WHOLE, "failure"])), "partly");
+  assert.equal(foundOnMacos(tests("success", [`${RESTORED_WHOLE}, or not`, "success"])), "partly", "a step of another name");
+  // A job that did not pass checked nothing, whatever its steps say.
+  for (const conclusion of ["failure", "cancelled", "skipped", "timed_out", null, undefined]) {
+    assert.equal(foundOnMacos(tests(conclusion, [RESTORED_WHOLE, "success"])), null, String(conclusion));
+    assert.equal(foundOnMacos([...OTHER_JOBS, jobOf(MACOS_PLAN, conclusion)]), null, String(conclusion));
+  }
+  // A light change: no test ran, and the plan and the docs were checked on macOS.
+  assert.equal(foundOnMacos([...OTHER_JOBS, jobOf(MACOS_PLAN, "success")]), "light");
+  // Where both jobs are there, the tests are the ones that built something.
+  assert.equal(foundOnMacos([...tests("success"), jobOf(MACOS_PLAN, "success")]), "partly");
+  assert.equal(foundOnMacos(OTHER_JOBS), null, "a run without a job on macOS");
+  assert.equal(foundOnMacos([]), null);
+  assert.equal(foundOnMacos([{ name: MACOS_TEST, conclusion: "success" }]), "partly", "a job whose steps the forge left out");
+  // A job of a similar name is another job.
+  assert.equal(foundOnMacos([jobOf("test (macos-arm64, shard 2)", "success", [[RESTORED_WHOLE, "success"]]), jobOf("plan and docs (macos) ", "success")]), null);
+});
+
+test("a push asks the forge for the run of the merge queue with its commit, and anything it cannot learn leaves macOS in", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const other = "f".repeat(40);
+  const whole = [...OTHER_JOBS, jobOf(MACOS_TEST, "success", [[RESTORED_WHOLE, "success"]])];
+  // The forge as a table of answers by route. A route that the table lacks is an error of the forge.
+  const forge = (runs, jobs = {}) => {
+    const asked = [];
+    const said = [];
+    const ask = (route) => {
+      asked.push(route);
+      if (route === `repos/roomler/hive/actions/workflows/${CI_WORKFLOW}/runs?event=merge_group&head_sha=${sha}&per_page=20`) return runs;
+      const id = route.match(/^repos\/roomler\/hive\/actions\/runs\/(\d+)\/jobs\?per_page=100$/)?.[1];
+      if (id && jobs[id]) return { jobs: jobs[id] };
+      throw Object.assign(new Error("Command failed: gh api"), { stderr: "gh: Not Found (HTTP 404)\nsecond line\n" });
+    };
+    return { asked, said, found: askQueue("roomler/hive", sha, ask, (line) => said.push(line)) };
+  };
+  const run = (id, more = {}) => ({ id, event: "merge_group", head_sha: sha, ...more });
+
+  const one = forge({ workflow_runs: [run(7)] }, { 7: whole });
+  assert.equal(one.found, "whole");
+  assert.deepEqual(one.asked, [`repos/roomler/hive/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${sha}&per_page=20`, "repos/roomler/hive/actions/runs/7/jobs?per_page=100"]);
+  assert.deepEqual(one.said, []);
+  assert.equal(forge({ workflow_runs: [run(7)] }, { 7: [...OTHER_JOBS, jobOf(MACOS_PLAN, "success")] }).found, "light");
+  assert.equal(forge({ workflow_runs: [run(7)] }, { 7: [...OTHER_JOBS, jobOf(MACOS_TEST, "success")] }).found, "partly");
+
+  // An entry that the queue dropped and built again: the run that checked the commit on macOS counts.
+  const two = forge({ workflow_runs: [run(9), run(8)] }, { 9: [...OTHER_JOBS, jobOf(MACOS_TEST, "cancelled")], 8: whole });
+  assert.equal(two.found, "whole");
+  assert.equal(two.asked.length, 3);
+
+  // No run of the merge queue for the commit: it reached the branch another way.
+  const none = forge({ workflow_runs: [] });
+  assert.equal(none.found, null);
+  assert.equal(none.asked.length, 1);
+  assert.deepEqual(none.said, []);
+  assert.equal(forge({ workflow_runs: [run(7)] }, { 7: OTHER_JOBS }).found, null, "a run that had no job on macOS");
+
+  // A run that the forge returns for another commit or another event than the question named is no answer.
+  for (const wrong of [run(7, { head_sha: other }), run(7, { event: "push" }), run(7, { event: "pull_request" }), run("7"), run(7.5), { event: "merge_group", head_sha: sha }]) {
+    const answer = forge({ workflow_runs: [wrong] }, { 7: whole });
+    assert.equal(answer.found, null, JSON.stringify(wrong));
+    assert.equal(answer.asked.length, 1, "its jobs are not asked for");
+  }
+
+  // The forge cannot be asked, or answers something else: said in one line, and macOS stays in.
+  const down = forge({ workflow_runs: [run(7)] });
+  assert.equal(down.found, null);
+  assert.deepEqual(down.said, ["The forge could not be asked what the merge queue found: gh: Not Found (HTTP 404)"]);
+  for (const answer of [{}, { workflow_runs: null }, null, "text", { workflow_runs: [null] }]) {
+    const odd = forge(answer, { 7: whole });
+    assert.equal(odd.found, null, JSON.stringify(answer));
+    assert.equal(odd.said.length, 1);
+    assert.match(odd.said[0], /^The forge could not be asked what the merge queue found: \S/);
+  }
+  assert.equal(forge({ workflow_runs: [run(7)] }, { 7: null }).found, null, "a list of jobs that is none");
+
+  // Without a repository and a commit that read as such, nothing is asked.
+  for (const [repo, commit] of [["", sha], [undefined, sha], ["roomler", sha], ["roomler/hive/more", sha], ["roomler/hive?x=1", sha], ["roomler/hive", ""], ["roomler/hive", undefined], ["roomler/hive", sha.slice(1)], ["roomler/hive", sha.toUpperCase()], ["roomler/hive", `${sha}&event=push`]]) {
+    const asked = [];
+    const said = [];
+    assert.equal(askQueue(repo, commit, (route) => asked.push(route), (line) => said.push(line)), null, `${repo} at ${commit}`);
+    assert.deepEqual(asked, []);
+    assert.deepEqual(said, ["The repository and the commit of the run are not named, so the forge is not asked."]);
+  }
+  // The line for the log is optional.
+  assert.equal(askQueue("roomler/hive", sha, () => { throw new Error("no network"); }), null);
+});
+
+test("the script reads the change for a pull request and the merge queue, and asks the forge for a push alone", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const named = { GITHUB_REPOSITORY: "roomler/hive", GITHUB_SHA: sha };
+  const whole = [...OTHER_JOBS, jobOf(MACOS_TEST, "success", [[RESTORED_WHOLE, "success"]])];
+  // The script with what it reads handed in. `reads` and `asks` hold what it read and what it asked.
+  const script = (event, { paths = ["crates/hive-core/src/lib.rs"], jobs = whole, env = named } = {}) => {
+    const reads = [];
+    const asks = [];
+    const payload = { after: sha };
+    const read = (...args) => {
+      reads.push(args);
+      return paths;
+    };
+    const ask = (route) => {
+      asks.push(route);
+      return /\/jobs\?/.test(route) ? { jobs } : { workflow_runs: [{ id: 7, event: "merge_group", head_sha: sha }] };
+    };
+    return { ...scopeMain({ ...env, GITHUB_EVENT_NAME: event }, payload, read, ask), reads, asks, payload };
+  };
+  const everything = ["rust=all", "ui=true", "deps=true", "heavy=true"];
+  const indented = (written) => written.map((line) => `  ${line}`);
+
+  const push = script("push");
+  assert.deepEqual(push.written, [...everything, "macos=false"]);
+  assert.deepEqual(push.said, ["A run on push checks everything.", "The merge queue checked this commit on macOS and restored the kept build whole, so macOS is left out.", ...indented(push.written)]);
+  assert.deepEqual(push.asks, [`repos/roomler/hive/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${sha}&per_page=20`, "repos/roomler/hive/actions/runs/7/jobs?per_page=100"]);
+  assert.deepEqual(push.reads, [], "the change of a push is not read");
+  const light = script("push", { jobs: [...OTHER_JOBS, jobOf(MACOS_PLAN, "success")] });
+  assert.deepEqual(light.written, [...everything, "macos=false"]);
+  assert.equal(light.said[1], "The merge queue checked this commit on macOS and built nothing there, so macOS is left out.");
+  const partly = script("push", { jobs: [...OTHER_JOBS, jobOf(MACOS_TEST, "success", [[RESTORED_WHOLE, "skipped"]])] });
+  assert.deepEqual(partly.written, [...everything, "macos=true"]);
+  assert.equal(partly.said[1], "The merge queue checked this commit on macOS and does not say that it restored the kept build whole, so macOS runs, to keep the build anew.");
+  const unchecked = script("push", { jobs: OTHER_JOBS });
+  assert.deepEqual(unchecked.written, [...everything, "macos=true"]);
+  assert.equal(unchecked.said[1], "No run of the merge queue is known to have checked this commit on macOS, so macOS runs.");
+
+  // The forge cannot be asked: the log says so in a line of its own, and macOS stays in.
+  const down = scopeMain({ ...named, GITHUB_EVENT_NAME: "push" }, {}, () => assert.fail("the change of a push is not read"), () => { throw new Error("no network"); });
+  assert.deepEqual(down.written, [...everything, "macos=true"]);
+  assert.deepEqual(down.said, ["A run on push checks everything.", "The forge could not be asked what the merge queue found: no network", "No run of the merge queue is known to have checked this commit on macOS, so macOS runs.", ...indented(down.written)]);
+  // The run names no repository or no commit: nothing is asked.
+  for (const env of [{}, { GITHUB_REPOSITORY: "roomler/hive" }, { GITHUB_SHA: sha }]) {
+    const unnamed = script("push", { env });
+    assert.deepEqual(unnamed.asks, [], JSON.stringify(env));
+    assert.deepEqual(unnamed.written, [...everything, "macos=true"]);
+    assert.equal(unnamed.said[1], "The repository and the commit of the run are not named, so the forge is not asked.");
+  }
+
+  // A pull request and the merge queue read the change and ask nothing, whatever the forge would say.
+  const pr = script("pull_request");
+  assert.deepEqual(pr.asks, []);
+  assert.deepEqual(pr.reads, [["pull_request", pr.payload]]);
+  assert.deepEqual(pr.written, ["rust=hive-core", "ui=false", "deps=false", "heavy=true", "macos=false"]);
+  assert.deepEqual(pr.said, ["1 path changed. The checks follow the paths of the change.", "A pull request is checked without macOS, which the merge queue checks.", ...indented(pr.written)]);
+  const queue = script("merge_group");
+  assert.deepEqual(queue.asks, []);
+  assert.deepEqual(queue.reads, [["merge_group", queue.payload]]);
+  assert.deepEqual(queue.written, ["rust=all", "ui=true", "deps=false", "heavy=true", "macos=true"]);
+  assert.deepEqual(queue.said, ["1 path changed. The merge queue checks the whole workspace.", "The merge queue checks every change on macOS.", ...indented(queue.written)]);
+  const unread = script("merge_group", { paths: null });
+  assert.deepEqual(unread.written, [...everything, "macos=true"]);
+  assert.equal(unread.said[0], "The change could not be read, so everything is checked.");
+  // A run on any other event reads nothing and asks nothing, and has macOS.
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    const other = script(event);
+    assert.deepEqual([other.reads, other.asks], [[], []], event);
+    assert.deepEqual(other.written, [...everything, "macos=true"], event);
+    assert.deepEqual(other.said.slice(0, 2), [`A run on ${event} checks everything.`, `A run on ${event} has macOS as well.`]);
+  }
 });
 
 test("the scope is read from the merge that git holds, and everything is checked where that is not the merge of the event", (t) => {
@@ -140,22 +355,153 @@ test("the scope is read from the merge that git holds, and everything is checked
     const eventPath = path.join(dir, "..", `${path.basename(dir)}.json`);
     fs.writeFileSync(eventPath, JSON.stringify(payload));
     t.after(() => fs.rmSync(eventPath, { force: true }));
-    const r = spawnSync(process.execPath, [path.join(here, "scope.mjs")], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: out } });
+    // The run names no repository, no commit and no token, so no test asks a forge.
+    const env = { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: out };
+    for (const name of Object.keys(env)) if (/^(GITHUB_REPOSITORY|GITHUB_SHA|GH_TOKEN|GITHUB_TOKEN)$/i.test(name)) delete env[name];
+    const r = spawnSync(process.execPath, [path.join(here, "scope.mjs")], { cwd: dir, encoding: "utf8", env });
     assert.equal(r.status, 0, r.stderr);
     return { said: r.stdout, out: fs.readFileSync(out, "utf8") };
   };
   // What the branch gained meanwhile, docs/other.md, is no part of the change.
   const pr = run("pull_request", { pull_request: { head: { sha: head } } });
-  assert.equal(pr.out, "rust=hive-core\nui=false\ndeps=false\nheavy=true\n");
-  assert.match(pr.said, /^2 paths changed\. The checks follow the paths of the change\.\n/);
-  assert.equal(run("pull_request", { pull_request: { head: { sha: base } } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the checkout is not the merge of that pull request");
+  assert.equal(pr.out, "rust=hive-core\nui=false\ndeps=false\nheavy=true\nmacos=false\n");
+  assert.match(pr.said, /^2 paths changed\. The checks follow the paths of the change\.\nA pull request is checked without macOS, which the merge queue checks\.\n/);
+  assert.equal(run("pull_request", { pull_request: { head: { sha: base } } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\nmacos=false\n", "the checkout is not the merge of that pull request");
   // In the queue the change is read against the first parent of the commit, whatever base the event names.
   const merged = git("rev-parse", "HEAD");
-  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: merged } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\n");
-  assert.equal(run("merge_group", { merge_group: { base_sha: head, head_sha: merged } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\n", "a base that is not the first parent is not used");
-  assert.match(run("merge_group", { merge_group: { base_sha: head, head_sha: merged } }).said, /^2 paths changed\./);
-  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: head } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\n", "the checkout is not the commit that the event names");
-  assert.equal(run("push", {}).out, "rust=all\nui=true\ndeps=true\nheavy=true\n");
+  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: merged } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\nmacos=true\n");
+  assert.equal(run("merge_group", { merge_group: { base_sha: head, head_sha: merged } }).out, "rust=all\nui=true\ndeps=false\nheavy=true\nmacos=true\n", "a base that is not the first parent is not used");
+  assert.match(run("merge_group", { merge_group: { base_sha: head, head_sha: merged } }).said, /^2 paths changed\. The merge queue checks the whole workspace\.\nThe merge queue checks every change on macOS\.\n/);
+  assert.equal(run("merge_group", { merge_group: { base_sha: base, head_sha: head } }).out, "rust=all\nui=true\ndeps=true\nheavy=true\nmacos=true\n", "the checkout is not the commit that the event names");
+  // A push checks everything, and its change is not read. Of macOS it asks the forge, and this run
+  // names no repository and no commit to ask about, so macOS stays in.
+  const everything = "rust=all\nui=true\ndeps=true\nheavy=true\nmacos=true\n";
+  const written = everything.replace(/^/gm, "  ").trimEnd();
+  const push = run("push", { before: base, after: merged });
+  assert.equal(push.out, everything);
+  assert.equal(push.said, `A run on push checks everything.\nThe repository and the commit of the run are not named, so the forge is not asked.\nNo run of the merge queue is known to have checked this commit on macOS, so macOS runs.\n${written}\n`);
+  // A run on another event reads nothing and asks nothing.
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    const other = run(event, {});
+    assert.equal(other.out, everything, event);
+    assert.equal(other.said, `A run on ${event} checks everything.\nA run on ${event} has macOS as well.\n${written}\n`);
+  }
+});
+
+// What the workflow makes of that answer. The file is read as text, as the test of the required
+// checks at the end of this file reads it.
+test("the workflow has macOS where the scope says so and nowhere else, and the merge queue does not pass without it", () => {
+  const text = fs.readFileSync(path.join(root, ".github", "workflows", CI_WORKFLOW), "utf8").replace(/\r\n/g, "\n");
+  const code = text.split("\n").filter((line) => !line.trimStart().startsWith("#"));
+  const job = (name) => {
+    const found = text.match(new RegExp(`^  ${name}:\\n((?:(?: {4}.*)?\\n)+)`, "m"));
+    assert.ok(found, `ci.yml has a job \`${name}\``);
+    return found[1];
+  };
+  // Every event that starts the workflow is one that the scope answers for. The workflow is not
+  // started by hand, so the check `checks` of a commit never comes from a run that a person chose.
+  const events = [...text.match(/^on:\n((?: {2}.*\n)+)/m)[1].matchAll(/^ {2}(\w+):/gm)].map((m) => m[1]);
+  assert.deepEqual(events, ["pull_request", "merge_group", "push"]);
+  for (const event of events) assert.equal(typeof decide(event, ["docs/plan.md"]).macos, "boolean", event);
+  const scope = job("scope");
+  assert.match(scope, /^ {6}macos: \$\{\{ steps\.scope\.outputs\.macos \}\}$/m);
+  // The job reads the runs of the repository, which no other job may, and its script is handed the
+  // token of the run on a push alone. On a pull request the script is the one of the change.
+  assert.match(scope, /^ {4}permissions:\n {6}contents: read # \S.*\n {6}actions: read # \S.*\n {4}outputs:$/m);
+  assert.equal(code.filter((line) => /^ *permissions:/.test(line)).length, 2, "the workflow names its rights, and one job names its own");
+  assert.match(text, /^permissions:\n {2}contents: read\n\n/m);
+  assert.match(scope, /^ {8}env:\n {10}GH_TOKEN: \$\{\{ github\.event_name == 'push' && github\.token \|\| '' \}\}\n {8}run: node tools\/ci\/scope\.mjs$/m);
+  // The question to the forge has a limit of its own, well inside the limit of the job that asks,
+  // so an answer that never comes leaves macOS in and does not fail the run.
+  assert.match(fs.readFileSync(path.join(here, "scope.mjs"), "utf8"), /execFileSync\("gh", \["api", route\], \{[^{}]*\btimeout: FORGE_LIMIT_MS\b[^{}]*\}\)/);
+  const minutes = Number(scope.match(/^ {4}timeout-minutes: (\d+)$/m)[1]);
+  assert.ok(FORGE_LIMIT_MS >= 10_000 && FORGE_LIMIT_MS * 3 <= minutes * 60_000, "an answer that never comes leaves the job time for the rest");
+  assert.equal(code.filter((line) => /TOKEN|github\.token|secrets\./.test(line)).length, 1, "no other step is handed a token");
+
+  // A matrix names its systems twice, with macOS and without it, and the answer of the scope chooses.
+  const lists = (body, when) => {
+    const found = body.match(/^ {8}include: >-\n {10}\$\{\{ fromJSON\((.+)\n {10}&& '(\[.+\])'\n {10}\|\| '(\[.+\])'\) \}\}$/m);
+    assert.ok(found, "the matrix chooses between two lists");
+    assert.equal(found[1], when);
+    return [JSON.parse(found[2]), JSON.parse(found[3])];
+  };
+  const [planWith, planWithout] = lists(job("plan"), "needs.scope.outputs.macos == 'true' && needs.scope.outputs.rust == 'none'");
+  assert.deepEqual(planWithout.map((entry) => entry.system), ["linux", "windows"]);
+  assert.deepEqual(planWith, [...planWithout, { system: "macos", runner: "macos-26" }]);
+  const tests = job("test");
+  const [testWith, testWithout] = lists(tests, "needs.scope.outputs.macos == 'true'");
+  const axis = (name) => tests.match(new RegExp(`^ {8}${name}: \\[(.+)\\]$`, "m"))[1].split(", ");
+  assert.deepEqual(testWithout.map((entry) => entry.system), axis("system"), "each system of the matrix has its runner");
+  assert.deepEqual(testWith, [...testWithout, { system: "macos-arm64", runner: "macos-26", shard: 1, shards: 1 }]);
+  assert.match(tests, /^ {4}if: needs\.scope\.outputs\.rust != 'none'$/m);
+  // The plan and the docs are checked on macOS in its test job, so a run with tests needs no second job there.
+  assert.match(tests, /^ {8}if: \$\{\{ !cancelled\(\) && matrix\.system == 'macos-arm64' \}\}\n {8}run: just plan tools$/m);
+
+  // A runner is named in those four lists and nowhere else, whatever it is called. A list without
+  // macOS names runners of Linux and Windows alone, and the two jobs with such lists are the only
+  // ones that take their runner from a matrix. So a run has at most one job on macOS, and none
+  // where the scope says no.
+  const runners = [...text.matchAll(/"runner":"([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout].map((entry) => entry.runner));
+  for (const entry of [...planWithout, ...testWithout]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
+  assert.deepEqual(code.filter((line) => /(^|[\s{,])runner:/.test(line)), [], "no matrix names a runner in another form");
+  const placed = [...text.matchAll(/^ {4}runs-on: (.+)$/gm)].map((found) => found[1]);
+  assert.equal(placed.length, code.filter((line) => /runs-on:/.test(line)).length, "every job names its runner in one form");
+  for (const runner of placed) assert.match(runner, /^(\$\{\{ matrix\.runner \}\}|ubuntu-24\.04)$/);
+  const jobs = [...text.slice(text.indexOf("\njobs:\n")).matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
+  assert.deepEqual(jobs, ["scope", "lint", "plan", "test", "coverage", "ui", "checks"]);
+  assert.deepEqual(jobs.filter((name) => /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m.test(job(name))), ["plan", "test"]);
+
+  // The run of a push finds the two jobs of macOS, and the step that says the kept build was
+  // restored whole, by the names that the script holds.
+  const nameOf = (body, entry) => body.match(/^ {4}name: (.+)$/m)[1].replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_, key) => entry[key]);
+  assert.equal(nameOf(job("plan"), planWith.at(-1)), MACOS_PLAN);
+  assert.equal(nameOf(tests, testWith.at(-1)), MACOS_TEST);
+  // The step that keeps a build is set in two lines and no more, and the step that says the build
+  // was restored whole follows it. The kept build has one name for each system, whatever event
+  // the run is on, so the merge queue restores what a push kept. A build is kept by a run on the
+  // main branch alone, which is why a push is asked to keep it. And the settings of the action
+  // itself stay as they come, so a build that was restored whole is the build of this state of
+  // the toolchain, the manifests and the lock file.
+  const keeps = [
+    "      - name: Keep what was built between runs",
+    "        id: kept",
+    "        uses: Swatinem/rust-cache@[0-9a-f]{40} # \\S+",
+    "        with:",
+    "          shared-key: test-\\$\\{\\{ matrix\\.system \\}\\}",
+    "          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main' && matrix\\.shard == 1 \\}\\}",
+    `(?:      # .*\\n)*      - name: ${RESTORED_WHOLE}`,
+    "        if: steps\\.kept\\.outputs\\.cache-hit == 'true'",
+    "        run: \\S.*",
+  ];
+  assert.match(tests, new RegExp(`^${keeps.join("\\n")}$`, "m"));
+  assert.equal(code.filter((line) => line.includes(RESTORED_WHOLE)).length, 1, "one step has that name");
+  assert.equal(code.filter((line) => /^ *id: kept$/.test(line)).length, 1, "one step has that id");
+  // The runs of the pushes to the main branch go one after the other, and a newer push does not
+  // cancel the one that runs, so a push that keeps a build finishes. Only the run of a pull
+  // request is cancelled for a newer one.
+  assert.match(text, /^concurrency:\n {2}group: ci-\$\{\{ github\.event\.pull_request\.number \|\| github\.ref \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}\n\n/m);
+  assert.equal(code.filter((line) => /concurrency:|cancel-in-progress:/.test(line)).length, 2, "no job has a group of its own");
+
+  // The merge of the coverage expects a report of every test job: one for each shard of each
+  // system of the matrix, and one more where the run has macOS.
+  const coverage = job("coverage");
+  const parts = coverage.match(/^ {10}PARTS: \$\{\{ needs\.scope\.outputs\.macos == 'true' && (\d+) \|\| (\d+) \}\}$/m);
+  assert.ok(parts, "the number of reports follows the answer of the scope");
+  assert.equal(Number(parts[2]), axis("system").length * axis("shard").length);
+  assert.equal(Number(parts[1]), Number(parts[2]) + 1);
+  assert.match(coverage, /--expect "\$PARTS" /);
+
+  // The required check holds the jobs that macOS is part of, and fails in the merge queue where
+  // the run left macOS out.
+  const gate = job("checks");
+  assert.match(gate, /^ {4}name: checks$/m);
+  assert.match(gate, /^ {4}if: always\(\)$/m);
+  assert.match(gate, /^ {4}needs: \[scope, lint, plan, test, coverage, ui\]$/m);
+  assert.match(gate, /^ {10}EVENT: \$\{\{ github\.event_name \}\}$/m);
+  assert.match(gate, /\.plan\.result == "success"\n +and all\(\.\[\]; \.result == "success" or \.result == "skipped"\)/);
+  assert.match(gate, /^ {10}macos=\$\(jq -r '\.scope\.outputs\.macos' <<<"\$RESULTS"\)$/m);
+  assert.match(gate, /^ {10}if \[ "\$EVENT" = merge_group \] && \[ "\$macos" != true \]; then\n(?: {12}.*\n)*? {12}exit 1\n {10}fi$/m);
 });
 
 // ---- crates
@@ -1927,6 +2273,10 @@ test("the checks that the merge queue requires are jobs of the workflows, and th
   assert.ok(jobNames("owners.yml").includes(CHECK), "the ownership check is a job of owners.yml");
   assert.ok(jobNames("ci.yml").includes("checks"), "and `checks` is a job of ci.yml");
   assert.ok(!jobNames("ci.yml").includes(CHECK) && !jobNames("nightly.yml").includes(CHECK), "no other workflow has a job named like the ownership check");
+  // The workflow of the night is started by hand on a branch, and reports under neither name.
+  assert.ok(!jobNames("nightly.yml").includes("checks") && !jobNames("owners.yml").includes("checks"), "no other workflow has a job named like the checks of a change");
+  // A required check is no check where a job or a step of its workflow may fail without failing the run.
+  for (const file of ["ci.yml", "owners.yml"]) assert.doesNotMatch(fs.readFileSync(path.join(root, ".github", "workflows", file), "utf8"), /continue-on-error/, file);
   assert.ok(fs.existsSync(path.join(root, WORKFLOW)));
   const owners = fs.readFileSync(path.join(root, WORKFLOW), "utf8");
   // The gate runs from the main branch and holds no credentials after the checkout.
