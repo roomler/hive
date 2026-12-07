@@ -35,6 +35,19 @@ define_id! {
     NeedsYouId
 }
 
+impl NeedsYouId {
+    /// Derives the id of an item that a harness reported, such as its own prompt for a permission,
+    /// from the session and the harness's id of what asked. Type `needs_you`, belonging to the
+    /// session, the text the harness's id, as `crate::id` lays the bytes out.
+    pub fn derived(session: crate::id::SessionId, harness_id: &crate::id::ExternalId) -> Self {
+        Self(crate::id::derive_uuid(
+            "needs_you",
+            session.as_bytes(),
+            &[harness_id.as_str()],
+        ))
+    }
+}
+
 /// What kind of point an item is, with the facts of that kind. A leaf type.
 ///
 /// Serialised with its kind, by the words of `needs-you.md`: `{"kind":"permission"}`,
