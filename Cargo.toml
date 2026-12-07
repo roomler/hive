@@ -62,3 +62,10 @@ unimplemented = "warn"
 # so this stays a warning and is never made an error.
 [workspace.lints.cargo]
 unused_workspace_dependencies = "warn"
+
+# How a debug build is made, and with it every test. Level 1 takes a little longer to compile and
+# runs the tests several times faster: most of their time goes into the property tests, which draw
+# and check thousands of events. The checks of a debug build stay on: an overflow and a failed
+# debug assertion still stop a test.
+[profile.dev]
+opt-level = 1
