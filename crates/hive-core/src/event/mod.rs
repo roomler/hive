@@ -59,6 +59,7 @@ mod read;
 pub mod route;
 pub mod run;
 pub mod schedule;
+pub mod secret;
 pub mod session;
 pub mod tool;
 pub mod turn;
@@ -238,6 +239,14 @@ kinds! {
     AccountLimitObserved(crate::account::Limit),
     /// `account.profile_changed`
     AccountProfileChanged(account::ProfileChanged),
+    /// `secret.used`
+    SecretUsed(secret::Used),
+    /// `secret.denied`
+    SecretDenied(secret::Denied),
+    /// `secret.caught`
+    SecretCaught(secret::Caught),
+    /// `secret.exposed`
+    SecretExposed(secret::Exposed),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -605,6 +614,10 @@ pub enum EventError {
     Attempt,
     /// A fallback to the model that was asked for.
     SameModel,
+    /// An action of the sanitizer that its door does not allow, such as a typed prompt rewritten.
+    Door,
+    /// A rewrite that does not fit what matched: a known value masked, or a pattern's replaced.
+    Match,
 }
 
 impl fmt::Display for EventError {
@@ -637,6 +650,8 @@ impl fmt::Display for EventError {
             Self::NoParts => f.write_str("the list names at least one thing"),
             Self::Attempt => f.write_str("a retry is attempt 2 or later"),
             Self::SameModel => f.write_str("a fallback moves to another model"),
+            Self::Door => f.write_str("the sanitizer does at a door what the door allows"),
+            Self::Match => f.write_str("a known value is replaced and a pattern's value masked"),
         }
     }
 }
