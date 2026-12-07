@@ -55,6 +55,7 @@ use crate::time::Timestamp;
 pub mod account;
 pub mod agent;
 pub mod analysis;
+pub mod artifact;
 mod id;
 mod kind;
 pub mod model_request;
@@ -294,6 +295,10 @@ kinds! {
     WorkflowStepFinished(schedule::StepFinished),
     /// `template.ran`
     TemplateRan(template::Ran),
+    /// `agent.message_sent`
+    AgentMessageSent(agent::MessageSent),
+    /// `artifact.produced`
+    ArtifactProduced(artifact::Produced),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -685,6 +690,11 @@ pub enum EventError {
     Iteration,
     /// An agent named by a template whose answering rung is no agent.
     Rung,
+    /// A message from an agent to itself.
+    Message,
+    /// An artifact that says neither where it is nor what it holds, or that names its tasks out of
+    /// order or twice.
+    Artifact,
 }
 
 impl fmt::Display for EventError {
@@ -707,6 +717,10 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Artifact => f.write_str(
+                "an artifact says where it is or holds a body, and names each task once, in order",
+            ),
+            Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => {
                 f.write_str("an iteration is numbered from 1 and its condition fits its script")
             }
