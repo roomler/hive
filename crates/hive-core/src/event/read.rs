@@ -33,7 +33,7 @@ use crate::time::Timestamp;
 pub enum ReadEvent {
     /// The envelope is understood, and the data is of a kind and a version that this build knows
     /// and that fits every rule of the kind.
-    Read(Event),
+    Read(Box<Event>),
     /// Everything else, kept whole.
     Unread(Unread),
 }
@@ -235,7 +235,7 @@ impl ReadEvent {
             .and_then(|id| Uuid::try_parse(&id).ok())
             .ok_or(NotAnEvent)?;
         match read(&fields) {
-            Ok(event) => Ok(Self::Read(event)),
+            Ok(event) => Ok(Self::Read(Box::new(event))),
             Err(error) => Ok(Self::Unread(Unread {
                 id,
                 at: fields.read("at"),

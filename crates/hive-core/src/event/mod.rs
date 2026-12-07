@@ -51,8 +51,10 @@ use crate::time::Timestamp;
 pub mod agent;
 mod id;
 mod kind;
+pub mod placement;
 mod read;
 pub mod run;
+pub mod session;
 pub mod turn;
 
 pub use id::{EventId, EventKey, ReportKey};
@@ -174,12 +176,26 @@ kinds! {
     AgentStarted(agent::Started),
     /// `agent.finished`
     AgentFinished(agent::Finished),
+    /// `session.started`
+    SessionStarted(session::Started),
+    /// `session.launched`
+    SessionLaunched(session::Launched),
+    /// `session.reported`
+    SessionReported(session::Reported),
+    /// `session.ended`
+    SessionEnded(session::Ended),
+    /// `session.compacted`
+    SessionCompacted(session::Compacted),
+    /// `session.resumed`
+    SessionResumed(session::Resumed),
     /// `turn.started`
     TurnStarted(turn::Started),
     /// `turn.ended`
     TurnEnded(turn::Ended),
     /// `turn.reported`
     TurnReported(turn::Reported),
+    /// `placement.decided`
+    PlacementDecided(placement::Decided),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -533,6 +549,14 @@ pub enum EventError {
     Id,
     /// Facts of the event that break a rule of the spine.
     Spine(SpineError),
+    /// A list that names one thing twice, such as an earlier session.
+    Duplicate,
+    /// A start of a session that the harness named, under a session other than the one derived
+    /// from the harness's name and id. Only a writer holds it.
+    SessionId,
+    /// A launch of a session with some but not all of a cause, a carry and the session it
+    /// continues, or that continues itself.
+    Launch,
 }
 
 impl fmt::Display for EventError {
@@ -555,6 +579,13 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Duplicate => f.write_str("a list names each thing once"),
+            Self::SessionId => f.write_str(
+                "a session that the harness named has the id derived from the harness's name and id",
+            ),
+            Self::Launch => f.write_str(
+                "a later generation names its cause, its carry and the session it continues, all three, and continues another session",
+            ),
         }
     }
 }
