@@ -3,8 +3,15 @@
 # word pass. The docs keep to the British one, which this check does not hold them to.
 
 [files]
-# What a tool writes, and what a spelling check cannot read.
-extend-exclude = ["Cargo.lock", "package-lock.json", "plan/tickets.json", "*.svg"]
+# What a tool writes, and what a spelling check cannot read. The golden files of `hive-core` are
+# events that a test wrote once from generated values, so their texts are random and no prose.
+extend-exclude = [
+  "Cargo.lock",
+  "package-lock.json",
+  "plan/tickets.json",
+  "*.svg",
+  "crates/hive-core/golden/",
+]
 
 [default]
 extend-ignore-re = [
