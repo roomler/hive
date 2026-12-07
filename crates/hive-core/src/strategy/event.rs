@@ -3,14 +3,15 @@
 use proptest::prelude::*;
 
 use super::{
-    account_ref, actor, agent_role, any_placement_fields, body_ref, dial, every, external_id, id,
-    name, random_bytes, shape, timestamp,
+    account_ref, actor, agent_role, any_billing_fields, any_placement_fields, body_ref, dial,
+    every, external_id, id, money, name, random_bytes, shape, timestamp, token_counts,
 };
 use crate::actor::Actor;
+use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    agent, permission, placement, route, run, schedule, session, tool, turn,
+    agent, model_request, permission, placement, route, run, schedule, session, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -368,12 +369,86 @@ fn rest_kinds() -> Vec<BoxedStrategy<Data>> {
     ]
 }
 
+/// A billing that keeps its rules.
+fn billing() -> impl Strategy<Value = Billing> {
+    any_billing_fields().prop_filter_map("a billing breaks a rule", |fields| {
+        Billing::new(fields).ok()
+    })
+}
+
+/// The generators of the data of the model request family. A retry is attempt 2 or later, and a
+/// fallback moves to another model.
+fn request_kinds() -> Vec<BoxedStrategy<Data>> {
+    let harness_id = || proptest::option::of(external_id());
+    let maybe = || proptest::option::of(dial());
+    let completed = (harness_id(), dial(), token_counts(), billing()).prop_map(
+        |(harness_id, model, tokens, billing)| model_request::Completed {
+            harness_id,
+            model,
+            tokens,
+            billing,
+        },
+    );
+    let failed = (harness_id(), external_id())
+        .prop_map(|(harness_id, error)| model_request::Failed { harness_id, error });
+    let retried =
+        (harness_id(), 2..10_u32).prop_map(|(harness_id, attempt)| model_request::Retried {
+            harness_id,
+            attempt,
+        });
+    let refused = external_id().prop_map(|harness_id| model_request::Refused { harness_id });
+    let fell_back = (harness_id(), dial(), dial())
+        .prop_filter("a fallback moves to another model", |(_, from, to)| {
+            from != to
+        })
+        .prop_map(|(harness_id, from, to)| model_request::FellBack {
+            harness_id,
+            from,
+            to,
+        });
+    let on_completed = (
+        maybe(),
+        maybe(),
+        proptest::option::of(duration()),
+        proptest::option::of(duration()),
+        proptest::option::of(money()),
+    )
+        .prop_map(|(asked, effort, first_token, duration, harness_cost)| {
+            model_request::ReportOn::Completed {
+                asked,
+                effort,
+                first_token,
+                duration,
+                harness_cost,
+            }
+        });
+    let on = prop_oneof![
+        on_completed,
+        (maybe(), proptest::option::of(100..600_u16))
+            .prop_map(|(asked, status)| model_request::ReportOn::Failed { asked, status }),
+        proptest::option::of(duration())
+            .prop_map(|waited| model_request::ReportOn::Retried { waited }),
+        proptest::option::of(external_id())
+            .prop_map(|cause| model_request::ReportOn::FellBack { cause }),
+    ];
+    let reported = (event_id(), on).prop_map(|(about, on)| model_request::Reported { about, on });
+    vec![
+        kind(completed),
+        kind(failed),
+        kind(retried),
+        kind(refused),
+        kind(fell_back),
+        kind(reported),
+    ]
+}
+
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
     kinds.extend(spine_kinds());
     kinds.extend(work_kinds());
     kinds.extend(rest_kinds());
+    kinds.extend(request_kinds());
     proptest::strategy::Union::new(kinds).boxed()
 }
 
