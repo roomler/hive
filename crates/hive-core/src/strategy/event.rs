@@ -1,6 +1,8 @@
 //! Generators of events: the data of every kind, and envelopes that fit a kind or break its rules.
 
 use proptest::prelude::*;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::{Config, RngSeed, TestRunner};
 
 use super::{
     account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
@@ -17,9 +19,9 @@ use crate::task::{ChecklistItemId, TaskId};
 use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
-    Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    account, agent, analysis, artifact, model_request, needs, permission, placement, plan, route,
-    run, schedule, secret, session, task, template, tool, turn,
+    Data, Depth, Event, EventFields, EventId, EventKey, Keying, Kind, KindName, ReportKey, Source,
+    Who, account, agent, analysis, artifact, model_request, needs, permission, placement, plan,
+    route, run, schedule, secret, session, task, template, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -185,11 +187,23 @@ fn context() -> impl Strategy<Value = Option<u64>> {
     proptest::option::of(0..2_000_000_u64)
 }
 
-/// One generator of the data of a kind, boxed, so that a union of fifty stays small on the stack.
-fn kind<K: Into<Data> + core::fmt::Debug + 'static>(
+/// One generator of the data of a kind, boxed, so that a union of fifty stays small on the stack,
+/// with the stored name of the kind.
+fn kind<K: Kind + Into<Data> + core::fmt::Debug + 'static>(
     strategy: impl Strategy<Value = K> + 'static,
-) -> BoxedStrategy<Data> {
-    strategy.prop_map(Into::into).boxed()
+) -> Generator {
+    Generator {
+        name: K::NAME,
+        data: strategy.prop_map(Into::into).boxed(),
+    }
+}
+
+/// The generator of the data of one kind, with the stored name of the kind.
+pub struct Generator {
+    /// The stored name of the kind.
+    pub name: &'static str,
+    /// The data of the kind.
+    pub data: BoxedStrategy<Data>,
 }
 
 /// Any id of an event, made or derived, as a report names the event it is about.
@@ -207,7 +221,7 @@ pub fn event_id() -> impl Strategy<Value = EventId> {
 }
 
 /// The generators of the data of the families of the spine: agent, session, turn and placement.
-fn spine_kinds() -> Vec<BoxedStrategy<Data>> {
+fn spine_kinds() -> Vec<Generator> {
     let resumed = (
         proptest::option::of(every()),
         proptest::option::of(placement()),
@@ -264,7 +278,7 @@ fn duration() -> impl Strategy<Value = Duration> {
 }
 
 /// The generators of the data of the families of the work in a turn: tool and permission.
-fn work_kinds() -> Vec<BoxedStrategy<Data>> {
+fn work_kinds() -> Vec<Generator> {
     let harness_id = || proptest::option::of(external_id());
     let class = || proptest::option::of(tool_class());
     let finished =
@@ -362,7 +376,7 @@ pub fn item() -> impl Strategy<Value = Vec<u32>> {
 }
 
 /// The generators of the data of the row of schedule, loop and workflow, and of the route.
-fn rest_kinds() -> Vec<BoxedStrategy<Data>> {
+fn rest_kinds() -> Vec<Generator> {
     let step = (name(), every(), visit(), item()).prop_map(|(step, kind, visit, item)| {
         schedule::StepStarted {
             step,
@@ -387,7 +401,7 @@ fn billing() -> impl Strategy<Value = Billing> {
 
 /// The generators of the data of the model request family. A retry is attempt 2 or later, and a
 /// fallback moves to another model.
-fn request_kinds() -> Vec<BoxedStrategy<Data>> {
+fn request_kinds() -> Vec<Generator> {
     let harness_id = || proptest::option::of(external_id());
     let maybe = || proptest::option::of(dial());
     let completed = (harness_id(), dial(), token_counts(), billing()).prop_map(
@@ -452,7 +466,7 @@ fn request_kinds() -> Vec<BoxedStrategy<Data>> {
 }
 
 /// The generators of the data of the secret family. A catch is one that its door allows.
-fn secret_kinds() -> Vec<BoxedStrategy<Data>> {
+fn secret_kinds() -> Vec<Generator> {
     let used = (handle(), every()).prop_map(|(handle, delivery)| secret::Used { handle, delivery });
     let caught = (secret_ref(), every(), every())
         .prop_map(|(secret, door, action)| secret::Caught {
@@ -469,7 +483,7 @@ fn secret_kinds() -> Vec<BoxedStrategy<Data>> {
 }
 
 /// The generators of the data of the needs-you family. An answer chooses or says something.
-fn needs_kinds() -> Vec<BoxedStrategy<Data>> {
+fn needs_kinds() -> Vec<Generator> {
     let raised = any_raised_item_fields()
         .prop_filter_map("a raised item breaks a rule", |fields| {
             RaisedItem::new(fields).ok()
@@ -489,7 +503,7 @@ fn needs_kinds() -> Vec<BoxedStrategy<Data>> {
 
 /// The generators of the data of the task family. A checklist names each item once, and a
 /// failed script did not pass.
-fn task_kinds() -> Vec<BoxedStrategy<Data>> {
+fn task_kinds() -> Vec<Generator> {
     let once = |list: &Vec<crate::task::ChecklistItemSpec>| {
         let mut ids = std::collections::BTreeSet::new();
         list.iter().all(|item| ids.insert(item.id))
@@ -557,7 +571,7 @@ fn task_kinds() -> Vec<BoxedStrategy<Data>> {
 
 /// The generators of the data of the plan family. A matched shape names its version where it
 /// has one, and a question recommends one of its options.
-fn plan_kinds() -> Vec<BoxedStrategy<Data>> {
+fn plan_kinds() -> Vec<Generator> {
     let matched = (shape(), shape_source())
         .prop_map(|(shape, source)| plan::Matched { shape, source })
         .prop_filter("a version that does not fit the shape", |matched| {
@@ -610,7 +624,7 @@ fn plan_kinds() -> Vec<BoxedStrategy<Data>> {
 }
 
 /// The generators of the data of the analysis family. A rejection has no commit.
-fn analysis_kinds() -> Vec<BoxedStrategy<Data>> {
+fn analysis_kinds() -> Vec<Generator> {
     let made = any_proposed_change_fields().prop_filter_map("a proposal breaks a rule", |fields| {
         ProposedChange::new(fields).ok()
     });
@@ -632,7 +646,7 @@ fn analysis_kinds() -> Vec<BoxedStrategy<Data>> {
 
 /// The generators of the data of the loop and step ends and of the template. A step's end and an
 /// iteration fit their exit, and an end names an answer only for a gate.
-fn loop_kinds() -> Vec<BoxedStrategy<Data>> {
+fn loop_kinds() -> Vec<Generator> {
     let output = (name(), body_ref()).prop_map(|(name, body)| schedule::Output { name, body });
     let outputs = proptest::collection::vec(output, 0..3).prop_map(|mut outputs| {
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -717,7 +731,7 @@ fn loop_kinds() -> Vec<BoxedStrategy<Data>> {
 
 /// The generators of the data of a message between agents and of an artifact. An artifact says
 /// where it is or holds a body, and names its tasks once each, in order.
-fn last_kinds() -> Vec<BoxedStrategy<Data>> {
+fn last_kinds() -> Vec<Generator> {
     let message = (id(AgentId::new), every(), proptest::option::of(body_ref()))
         .prop_map(|(to, message, body)| agent::MessageSent { to, message, body });
     let path = "[a-z0-9_]{1,8}(/[a-z0-9_.-]{0,6}[a-z0-9_]){0,3}"
@@ -754,6 +768,46 @@ fn last_kinds() -> Vec<BoxedStrategy<Data>> {
 
 /// The data of any kind, each kind as likely as the next.
 pub fn data() -> BoxedStrategy<Data> {
+    let kinds = generators().into_iter().map(|generator| generator.data);
+    proptest::strategy::Union::new(kinds).boxed()
+}
+
+/// One event of each kind, in the order of [`Data::KINDS`], the same on every run: the one place
+/// that lists every kind with a value that a test can write out.
+///
+/// Each is drawn from the generator of its kind by a runner of its own, seeded by the stored name
+/// of the kind, so an example changes only where the generator of its own kind changes, and never
+/// because a kind was added or moved in the list.
+pub fn examples() -> Vec<Event> {
+    let mut examples: Vec<(usize, Event)> = generators()
+        .into_iter()
+        .map(|generator| {
+            let place = Data::KINDS.iter().position(|name| *name == generator.name);
+            let event = event_of(generator.data)
+                .new_tree(&mut runner_of(generator.name))
+                .expect("every kind has an event that keeps every rule")
+                .current();
+            (place.expect("a generator of a kind in the list"), event)
+        })
+        .collect();
+    examples.sort_by_key(|(place, _)| *place);
+    examples.into_iter().map(|(_, event)| event).collect()
+}
+
+/// A runner seeded by a name: the FNV-1a hash of its bytes, with every other setting of
+/// [`config`](super::config).
+pub fn runner_of(name: &str) -> TestRunner {
+    let seed = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(seed),
+        ..super::config()
+    })
+}
+
+/// The generators of the data of every kind, one each.
+pub fn generators() -> Vec<Generator> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
     kinds.extend(spine_kinds());
     kinds.extend(work_kinds());
@@ -770,7 +824,7 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.extend(analysis_kinds());
     kinds.extend(loop_kinds());
     kinds.extend(last_kinds());
-    proptest::strategy::Union::new(kinds).boxed()
+    kinds
 }
 
 /// Any source: one that this build names, or now and then one that a later build may name.
