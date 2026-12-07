@@ -5,6 +5,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZeroU32;
 
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -18,8 +19,11 @@ use crate::id::ExternalId;
 /// Each part is 1 or more of `a` to `z`, `0` to `9` and `_`, with a letter first, and the whole is
 /// at most 64 characters. A name that this build does not know is kept as it came, so the rule is
 /// the rule of every name a later build may write. Serialised as the text.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "kind_name_schema")]
 pub struct KindName(String);
 
 impl KindName {
@@ -35,6 +39,19 @@ impl KindName {
     pub(crate) fn known(name: &'static str) -> Self {
         Self(name.to_owned())
     }
+
+    /// Whether a text is one word of a stored name, a family or a kind within it: 1 or more of `a`
+    /// to `z`, `0` to `9` and `_`, with a letter first. A stored name is two such words joined by a
+    /// dot, at most [`KindName::MAX_LEN`] characters in all, so the family of a kind is a word of
+    /// at most 62 characters, which a dot and a kind of one character or more follow. It is the
+    /// one rule of a word: reading a stored name holds it, and so does reading the name of a source
+    /// that this build does not know.
+    pub fn is_word(text: &str) -> bool {
+        text.starts_with(|c: char| c.is_ascii_lowercase())
+            && text
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    }
 }
 
 impl TryFrom<String> for KindName {
@@ -44,7 +61,7 @@ impl TryFrom<String> for KindName {
         let fits = text.len() <= Self::MAX_LEN
             && text
                 .split_once('.')
-                .is_some_and(|(family, kind)| is_word(family) && is_word(kind));
+                .is_some_and(|(family, kind)| Self::is_word(family) && Self::is_word(kind));
         if fits {
             Ok(Self(text))
         } else {
@@ -53,19 +70,23 @@ impl TryFrom<String> for KindName {
     }
 }
 
-/// Whether a text is one word of a stored name: 1 or more of `a` to `z`, `0` to `9` and `_`, with
-/// a letter first.
-pub(crate) fn is_word(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_lowercase())
-        && text
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
 impl From<KindName> for String {
     fn from(name: KindName) -> Self {
         name.0
     }
+}
+
+/// The pattern of one word of a stored name.
+pub(crate) const WORD_PATTERN: &str = "[a-z][a-z0-9_]*";
+
+/// The schema of a stored name of a kind, or of a name in its grammar: two words joined by a dot,
+/// at most 64 characters.
+pub(crate) fn kind_name_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::text(
+        &format!("^{WORD_PATTERN}\\.{WORD_PATTERN}$"),
+        3,
+        KindName::MAX_LEN,
+    )
 }
 
 impl fmt::Display for KindName {
@@ -79,8 +100,11 @@ impl fmt::Display for KindName {
 /// when they are read (an upcast).
 ///
 /// Serialised as the number.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "u32", into = "u32")]
+#[schemars(schema_with = "version_schema")]
 pub struct Version(NonZeroU32);
 
 impl Version {
@@ -115,6 +139,11 @@ impl From<Version> for u32 {
     }
 }
 
+/// The schema of a version: a whole number from 1.
+fn version_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(1, u32::MAX.into())
+}
+
 /// How deep in the tree an event sits: which of the ids `run`, `agent`, `session` and `turn` its
 /// envelope carries. An id implies the ids above it, so a depth is one of five.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -131,13 +160,17 @@ pub enum Depth {
     Turn,
 }
 
-/// Whether a kind is caused by someone, and so whether its envelope names an actor.
+/// Whether the envelope of a kind names who caused it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Who {
-    /// A command or an answer: someone gave it, and the envelope names who.
+    /// The envelope names who: who gave a command or an answer, such as an approval of a plan, or
+    /// who a source saw prompt a turn, which `turn.reported` says.
     Needed,
-    /// An observation that nobody caused, such as a crash, a model request or a limit that was
-    /// read. The envelope names no actor.
+    /// The envelope names no actor: an observation that nobody caused, such as a crash, a model
+    /// request or a limit that was read, and an occurrence that someone caused but that not every
+    /// source of it knows who, such as the start of a turn, a tool call, and a permission's
+    /// request and its decision. Who caused such an occurrence is said where it is known: by the
+    /// tree, by a source's report, or by a kind that Hive writes.
     Absent,
     /// Either: the data says which, as a session that a person stopped or that crashed. The kind's
     /// own check holds the case.
@@ -177,7 +210,7 @@ pub enum Keying {
 ///
 /// The data of a kind holds the facts of that kind and none of the fields that the envelope owns:
 /// the time, the node, the run, the agent, the session, the turn and the actor.
-pub trait Kind: Serialize + DeserializeOwned {
+pub trait Kind: Serialize + DeserializeOwned + JsonSchema {
     /// The stored name.
     const NAME: &'static str;
     /// The version this build writes.
@@ -224,13 +257,19 @@ pub trait Kind: Serialize + DeserializeOwned {
 
 /// Reads the data of a kind in a version that this build knows, from its text: the version it
 /// writes, or an older one through the upcast. The text is read once and as it came, so a key
-/// written twice is refused here. A later version is not read here: the envelope keeps it unread.
+/// written twice is refused here, and it is read only where everything it says is in what this
+/// build writes for the data again (`read_as_written`), so that a list in the place of an object
+/// or a number in the place of a tag is refused. An upcast reads the older version by the same
+/// rule, as the type of that version writes it. A later version is not read here: the envelope
+/// keeps it unread.
 pub(crate) fn read_kind<K: Kind>(version: Version, data: &RawValue) -> Result<K, EventError> {
     match version.cmp(&K::VERSION) {
-        Ordering::Equal => serde_json::from_str(data.get()).map_err(|error| EventError::Data {
-            kind: K::NAME,
-            reason: error.to_string(),
-        }),
+        Ordering::Equal => {
+            super::read::read_as_written(data.get()).map_err(|reason| EventError::Data {
+                kind: K::NAME,
+                reason,
+            })
+        }
         Ordering::Less => K::upcast(version, data),
         Ordering::Greater => Err(EventError::LaterVersion),
     }
@@ -271,6 +310,41 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The words of a stored name are the rule of `KindName::is_word`, and a name is read exactly
+    /// where its family and its kind are words and it is not too long. Every kind of this build is
+    /// named so.
+    #[test]
+    fn a_kind_name_is_two_words_of_the_one_rule() {
+        for name in super::super::Data::KINDS {
+            let (family, kind) = name.split_once('.').unwrap();
+            assert!(
+                KindName::is_word(family) && KindName::is_word(kind),
+                "{name}"
+            );
+        }
+        for word in ["a", "run", "model_request", "x9", "a_"] {
+            assert!(KindName::is_word(word), "{word}");
+        }
+        for text in [
+            "", "_a", "9a", "Run", "run-x", "run.x", "run x", "é", "a\u{0}",
+        ] {
+            assert!(!KindName::is_word(text), "{text:?}");
+        }
+        let mut runner = proptest::test_runner::TestRunner::new(crate::strategy::config());
+        let text = "[a-zA-Z0-9_ .-]{0,6}";
+        runner
+            .run(&(text, text), |(family, kind)| {
+                let name = format!("{family}.{kind}");
+                let words = KindName::is_word(&family) && KindName::is_word(&kind);
+                proptest::prop_assert_eq!(KindName::try_from(name).is_ok(), words);
+                Ok(())
+            })
+            .unwrap();
+        let long = |family: usize| format!("{}.b", "a".repeat(family));
+        assert!(KindName::try_from(long(62)).is_ok());
+        assert!(KindName::try_from(long(63)).is_err());
     }
 
     #[test]

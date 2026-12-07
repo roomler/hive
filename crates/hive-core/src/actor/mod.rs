@@ -4,6 +4,7 @@
 //! With one person the actor of a person's command is always that person. The field is there so
 //! that the record still reads true when there are several.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{AgentId, PersonId};
@@ -14,7 +15,7 @@ use crate::name::{RuleName, ScheduleName};
 /// Serialised with its kind beside what names it: `{"kind":"person","person":"<id>"}`,
 /// `{"kind":"agent","agent":"<id>"}`, `{"kind":"schedule","schedule":"<name>"}` or
 /// `{"kind":"rule","rule":"<name>"}`.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Actor {
     /// A person, through any surface of the API.

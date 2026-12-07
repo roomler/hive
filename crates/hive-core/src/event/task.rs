@@ -15,6 +15,7 @@
 
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -29,7 +30,7 @@ use crate::task::{
 ///
 /// Serialised as
 /// `{"id":"<id>","title":"sha256:...","description":null,"owner":null,"checklist":[...],"ticket":"214"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Created {
     /// The task's id.
@@ -63,7 +64,7 @@ impl Kind for Created {
 /// It carries the status and the owner as they are now, and the checklist where it changed. A
 /// changed checklist keeps the ids of the items that stay, and the checks of those items stand.
 /// Serialised as `{"task":"<id>","status":"in_review","owner":"<id>","checklist":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Updated {
     /// The task.
@@ -95,7 +96,7 @@ impl Kind for Updated {
 /// the node that ran it. The event is checked by making the check it carries, so who checked fits
 /// the evidence and a script's tick shows the exit code 0. Serialised as
 /// `{"task":"<id>","item":"<id>","evidence":{"kind":"script","exit":{"kind":"code","code":0},"output":null}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ItemChecked {
     /// The task.
@@ -135,7 +136,7 @@ impl Kind for ItemChecked {
 /// It is an observation of the node that ran the script and names no actor. How the script ended
 /// is the leaf type of a process's end. Serialised as
 /// `{"task":"<id>","item":"<id>","exit":{"kind":"code","code":1},"output":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckFailed {
     /// The task.

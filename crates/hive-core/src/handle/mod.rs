@@ -8,6 +8,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::name::define_name;
@@ -17,8 +18,11 @@ use crate::name::define_name;
 ///
 /// `vault:` and one or more names joined by `/`, each name as the name types spell them, 256
 /// characters at most in all. Serialised as the text.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "handle_schema")]
 pub struct Handle(String);
 
 impl Handle {
@@ -51,6 +55,17 @@ impl From<Handle> for String {
     }
 }
 
+/// The schema of a handle: `vault:` and names joined by `/`, 256 characters at most in all.
+fn handle_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    use crate::name::{NAME_PATTERN, RESERVED_PATTERN};
+    crate::schema::text_except(
+        &format!("^vault:{NAME_PATTERN}(?:/{NAME_PATTERN})*$"),
+        &format!("(?:^vault:|/){RESERVED_PATTERN}(?:/|$)"),
+        7,
+        Handle::MAX_LEN,
+    )
+}
+
 define_name! {
     /// The name of a pattern of the sanitizer, such as `aws-access-key`, by which it found a
     /// secret's value.
@@ -62,7 +77,7 @@ define_name! {
 ///
 /// Serialised with its kind: `{"kind":"handle","handle":"vault:client/reports-db"}` or
 /// `{"kind":"pattern","pattern":"aws-access-key"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SecretRef {
     /// The handle of the secret.

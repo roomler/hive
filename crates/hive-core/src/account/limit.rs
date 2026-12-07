@@ -1,5 +1,6 @@
 //! Limits: the usage windows of an account, observed as a used share and a reset time.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::AccountError;
@@ -11,9 +12,21 @@ use crate::time::Timestamp;
 /// reading of 96 % is 960,000, and the share of one request in a weekly window keeps its digits.
 /// Serialised as the number.
 #[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(try_from = "u32", into = "u32")]
+#[schemars(schema_with = "share_schema")]
 pub struct Share(u32);
 
 impl Share {
@@ -51,6 +64,11 @@ impl From<Share> for u32 {
     }
 }
 
+/// The schema of a share: a whole number of parts per million, up to the whole window.
+fn share_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(0, Share::WHOLE.0.into())
+}
+
 /// A usage window that a provider imposes on an account.
 ///
 /// Hive knows two by name, the five-hour window and the weekly one. Any other is kept as the
@@ -61,7 +79,9 @@ impl From<Share> for u32 {
 /// `{"kind":"five_hour"}`, `{"kind":"weekly"}` or `{"kind":"reported","name":"seven_day_opus"}`.
 /// A kind without fields is an empty struct variant, so that it refuses an unknown field as the
 /// others do.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LimitWindow {
     /// The rolling five-hour window of a subscription.
@@ -84,7 +104,7 @@ pub enum LimitWindow {
 ///
 /// Serialised as
 /// `{"account":{"kind":"listed","account":"<id>"},"window":{"kind":"five_hour"},"used":960000,"resets_at":"..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limit {
     /// The account, as the reading names it: listed, or by its fingerprint.

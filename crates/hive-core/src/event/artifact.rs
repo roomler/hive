@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -24,7 +25,7 @@ use crate::task::TaskId;
 /// envelope's and never the actor; a person who added it is. Hive records an artifact and writes
 /// the kind, which has no key. Serialised as
 /// `{"kind":{"kind":"commit","at":"3f9a0c1"},"body":null,"tasks":[]}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Produced {
     /// What kind of artifact it is, and where it is kept.
@@ -32,6 +33,7 @@ pub struct Produced {
     /// Its content, as a body, where Hive keeps it.
     pub body: Option<BodyRef>,
     /// The tasks it belongs to, sorted and each once.
+    #[schemars(extend("uniqueItems" = true))]
     pub tasks: Vec<TaskId>,
 }
 
@@ -66,7 +68,7 @@ impl Kind for Produced {
 /// kind: `{"kind":"commit","at":"3f9a0c1"}`, `{"kind":"pull_request","at":"412"}`,
 /// `{"kind":"file","workspace":"<id>","path":"out/report.pdf"}` or
 /// `{"kind":"reported","name":"video","at":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ArtifactKind {
     /// A commit.
@@ -106,14 +108,17 @@ define_name! {
 ///
 /// It names a place in the workspace and never a place on a machine: it refuses a drive or any
 /// `:`, a leading `/`, a `\`, and the segments `.` and `..`, and every segment is non-empty. The one
-/// separator is `/`, so a path has one spelling on every platform. At most 1024 bytes, with no
-/// control character. Serialised as the text.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+/// separator is `/`, so a path has one spelling on every platform. At most 1024 characters, as
+/// the exported schema counts them, with no control character. Serialised as the text.
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "workspace_path_schema")]
 pub struct WorkspacePath(String);
 
 impl WorkspacePath {
-    /// The longest path, in bytes.
+    /// The longest path, in characters.
     pub const MAX_LEN: usize = 1024;
 
     /// The path as text.
@@ -127,7 +132,7 @@ impl TryFrom<String> for WorkspacePath {
 
     fn try_from(text: String) -> Result<Self, PathError> {
         let fits = !text.is_empty()
-            && text.len() <= Self::MAX_LEN
+            && text.chars().count() <= Self::MAX_LEN
             && !text
                 .chars()
                 .any(|c| c == ':' || c == '\\' || c.is_control())
@@ -142,6 +147,19 @@ impl From<WorkspacePath> for String {
     fn from(path: WorkspacePath) -> Self {
         path.0
     }
+}
+
+/// The schema of a path inside a workspace: segments of any character but a control character,
+/// `/`, `:` and `\`, joined by `/`, none of them `.` or `..`, at most 1024 characters. The class
+/// names the control characters by their code points, so it needs no table of Unicode properties.
+fn workspace_path_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let segment = "[^\\u{0}-\\u{1f}\\u{7f}-\\u{9f}/:\\\\]+";
+    crate::schema::text_except(
+        &format!("^{segment}(?:/{segment})*$"),
+        "(?:^|/)\\.\\.?(?:/|$)",
+        1,
+        WorkspacePath::MAX_LEN,
+    )
 }
 
 /// A path that is not a path inside a workspace.
@@ -261,6 +279,11 @@ mod tests {
                 Ok(path.to_owned())
             );
         }
+        let accented = "é".repeat(WorkspacePath::MAX_LEN);
+        assert!(
+            WorkspacePath::try_from(accented).is_ok(),
+            "characters, not bytes"
+        );
         let long = "a".repeat(WorkspacePath::MAX_LEN + 1);
         for path in [
             "",

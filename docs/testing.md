@@ -54,6 +54,8 @@ A block names each of its tests by one of these layers.
 | `fuzz` | does a parser survive what another program wrote | every parser of input that Hive did not write | nightly |
 | `mutation` | would a test notice if the code were wrong | the pure cores | nightly |
 
+A property test of any crate runs from the one configuration of `hive-core`, `strategy::config()`: a fixed seed and no file of failures, so that a failure in CI is the same failure on every machine. The generators of `hive-core` make values of every type, events of every kind that keep every rule, and texts of events that a reader keeps unread. They are there for the tests of every crate behind the feature `testing` of `hive-core`, which a crate turns on under its `[dev-dependencies]` alone, so that the release binary is built without it, and a crate draws the events of its tests from them rather than making its own.
+
 How many of each the blocks of the plan name. Each stands for a suite, not for a single case.
 
 <!-- generated:tests -->
@@ -395,7 +397,7 @@ The ledger asks that question. It is made by code, from the source and from thes
 | capability an adapter declares | a line of the conformance suite | every adapter |
 | cell of an acceptance | a report from a node, or the word "untested" | every acceptance |
 
-A new event kind, command or route with neither a test nor a written reason fails CI. The ledger's first line is written in block B03: the event kinds in the docs equal the event kinds in the code.
+A new event kind, command or route with neither a test nor a written reason fails CI. The ledger's first line is written in block B03: the event kinds in the docs equal the event kinds in the code. It lives in `crates/hive-core/golden/ledger.txt`, a line for every version of every kind with its family, the hash of its schema and the hash of its golden file, beside the golden file of each in the same folder, `<kind>/v<version>.jsonl`. A golden file holds one event per line: a few of the kind's generated events that together fill every place of the kind, every field by its path and the variant that it sits under, and every variant, in the data and in the envelope, the fewest where the search for them ends within its limit and otherwise the greedy choice. What is missing of them is added by `HIVE_GOLDEN=add cargo test -p hive-core`, under `cargo test` and never under nextest. Tests of `hive-core` hold the tables of kinds in [the event page](concepts/event.md#kinds) equal to the kinds of the code, and every kind to its golden file and its line, as [the stored form](concepts/event.md#the-stored-form) says.
 
 Mutation testing adds the other half. On the pure cores it changes the code and expects a test to fail. The mutants that survive are listed, with a floor per crate.
 

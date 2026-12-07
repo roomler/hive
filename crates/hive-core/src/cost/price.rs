@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::billing::names_once;
@@ -38,7 +39,7 @@ checked_by! {
 }
 
 /// The fields of a price table, as they are written. [`PriceTable::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PriceTableFields {
     /// When the table was made: the date it carries, by which it is told from another table.
@@ -53,7 +54,7 @@ pub struct PriceTableFields {
 
 /// The price of one class of tokens of one model under a set of conditions, from a point in time
 /// on.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TokenRow {
     /// The model, as the harness wrote it, such as `claude-sonnet-4-5`.
@@ -73,7 +74,7 @@ pub struct TokenRow {
 }
 
 /// The price of a use that is no token, from a point in time on.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UseRow {
     /// The unit, as the harness names it, such as `web_search_requests`.
@@ -265,7 +266,7 @@ impl PriceTable {
                 .ok_or_else(|| CostError::NoUsePrice(used.unit.clone()))?;
             millionths = add(
                 millionths,
-                u128::from(used.count) * u128::from(row.per_million.micros()),
+                u128::from(used.count.get()) * u128::from(row.per_million.micros()),
             )?;
         }
         Money::from_millionths(millionths)
@@ -396,7 +397,7 @@ mod tests {
                 .iter()
                 .map(|(unit, count)| UseCount {
                     unit: text(unit),
-                    count: *count,
+                    count: (*count).try_into().unwrap(),
                 })
                 .collect(),
         })

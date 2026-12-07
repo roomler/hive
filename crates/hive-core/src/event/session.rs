@@ -21,10 +21,12 @@
 //! conversation under a new id of its own gives a new session, linked to the one it continues by
 //! the lineage of the sources that see both ids.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
 use crate::body::BodyRef;
+use crate::cost::Count;
 use crate::id::{ExternalId, SessionId, WorkspaceId};
 use crate::name::HarnessName;
 use crate::placement::{AccountRef, DialSetting, Placement};
@@ -41,9 +43,11 @@ use crate::spine::{EndCause, RotationCause};
 /// key, so that the start seen through a hook and through the launch stream is one event. A writer
 /// refuses a start whose session is not the one derived from the harness's id, with or without the
 /// node, which the adapter of the harness chooses. A session of a harness that gives no id keeps the
-/// id that Hive made, and one source writes its start. Serialised as
+/// id that Hive made, and one source writes its start: a writer refuses a start without the
+/// harness's id under a derived session, which would be a second start of a session that the
+/// harness named. A reader keeps either, as the rules are a writer's. Serialised as
 /// `{"harness":"claude-code","workspace":"<id>","harness_id":"..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Started {
     /// The harness the session runs in.
@@ -65,10 +69,14 @@ impl Kind for Started {
         self.harness_id.as_ref()
     }
 
-    /// A session that the harness named has the id derived from the harness's name and id.
+    /// A session that the harness named has the id derived from the harness's name and id, and a
+    /// session that it did not name has the id that Hive made.
     fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
         let Some(harness_id) = &self.harness_id else {
-            return Ok(());
+            return match event.session {
+                Some(session) if session.is_derived() => Err(EventError::SessionId),
+                _ => Ok(()),
+            };
         };
         let derived = |node| SessionId::derived(&self.harness, node, harness_id);
         match event.session {
@@ -96,7 +104,7 @@ impl Kind for Started {
 /// between records, which the projection reports and this event does not check. The kind has no
 /// key and a made id. Serialised as
 /// `{"rotation":"context","carry":{"how":"handoff","body":"sha256:..."},"continues":"<id>"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Launched {
     /// What made the rotation that started this session necessary, or `None` for a first
@@ -140,7 +148,7 @@ impl Kind for Launched {
 /// How the state of one generation was carried into the next, with that body.
 ///
 /// Serialised as `{"how":"handoff","body":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Carry {
     /// A handoff or a pack.
@@ -150,7 +158,7 @@ pub struct Carry {
 }
 
 /// The two ways to carry state into a new generation. Serialised as `"handoff"` or `"pack"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CarryHow {
     /// A document the agent wrote itself.
@@ -169,7 +177,7 @@ pub enum CarryHow {
 /// value of a fact that several sources report picks it by a precedence that the projection states.
 /// Serialised as
 /// `{"about":"<id>","on":{"kind":"started","model":"claude-opus-4-5","effort":"high","account":null,"derived_from":[]}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reported {
     /// The id of the event that this report adds to.
@@ -181,8 +189,9 @@ pub struct Reported {
 /// The kind of the event of the session family that a report is about, by the second word of its
 /// name, with the facts that fit it. A session's start is the one kind reported on. Serialised as
 /// `{"kind":"started","model":null,"effort":null,"account":null,"derived_from":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "SessionReportOn")]
 pub enum ReportOn {
     /// A `session.started`.
     Started {
@@ -233,7 +242,7 @@ impl Kind for Reported {
 /// An earlier session of the harness that a session was derived from, and how.
 ///
 /// Serialised as `{"how":"resumed","session":"<the harness's id>"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Derivation {
     /// How the session was derived from the earlier one.
@@ -246,7 +255,7 @@ pub struct Derivation {
 /// How a session of the harness was derived from an earlier one.
 ///
 /// Serialised as `"resumed"` or `"forked"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DerivedHow {
     /// The harness continued the earlier conversation under a new id of its own. It is a new
@@ -270,7 +279,7 @@ pub enum DerivedHow {
 /// The kind has no key: Hive writes an end that it caused, and one source writes any other end
 /// for its occurrence, the one that the adapter of the harness names. Serialised as
 /// `{"cause":{"kind":"rotated"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ended {
     /// Why the session ended.
@@ -300,13 +309,15 @@ impl Kind for Ended {
 /// asked for names who. What the compaction cost is the model request that made it, an event of
 /// its own. The kind has no key: one source writes it for its occurrence, the one that the adapter
 /// of the harness names. Serialised as `{"context_before":171000,"context_after":21000}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Compacted {
-    /// The tokens in the context before the compaction, as the harness reported them.
-    pub context_before: Option<u64>,
-    /// The tokens in the context after the compaction, as the harness reported them.
-    pub context_after: Option<u64>,
+    /// The tokens in the context before the compaction, as the harness reported them, from 0 to
+    /// 2^53 - 1.
+    pub context_before: Option<Count>,
+    /// The tokens in the context after the compaction, as the harness reported them, from 0 to
+    /// 2^53 - 1.
+    pub context_after: Option<Count>,
 }
 
 impl Kind for Compacted {
@@ -333,7 +344,7 @@ impl Kind for Compacted {
 /// The actor is who asked for the resume, where someone did. The kind has no key: Hive writes a
 /// resume that it made, and one source writes any other for its occurrence, the one that the
 /// adapter of the harness names. Serialised as `{"rotation":"context","placement":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Resumed {
     /// The cause that led to the resume, where one did, as the chart of a rotation ends in a resume
@@ -592,6 +603,22 @@ mod tests {
             Depth::Session,
         );
         assert!(made(&unnamed).is_ok());
+        // A start that names no id of the harness, under a session derived from one: a second
+        // start of a session that the harness named, under a made event id. A writer refuses it,
+        // and a reader keeps it.
+        for session in [
+            SessionId::derived(&harness, None, &harness_id),
+            SessionId::derived(&harness, Some(node), &harness_id),
+            other_node,
+        ] {
+            let second = unnamed.replace(SESSION, &session.to_string());
+            assert!(read(&second).is_ok(), "{session}");
+            assert_eq!(
+                made(&second).unwrap_err(),
+                EventError::SessionId,
+                "{session}"
+            );
+        }
     }
 
     #[test]

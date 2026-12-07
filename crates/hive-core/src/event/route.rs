@@ -1,5 +1,6 @@
 //! The route family: a route was checked (`docs/concepts/node-and-landscape.md`).
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -13,7 +14,7 @@ use crate::time::Duration;
 /// run, and when a connector fails, with no actor. The verdict follows from the parts: a route is
 /// reachable when every part answered. Serialised as
 /// `{"landscape":"office","to":"database","parts":[{"kind":"vpn","name":"corp","answer":"up","round_trip":null}],"took":400}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Checked {
     /// The landscape that declares the route, in which the node and the parts are named. A name is
@@ -22,6 +23,7 @@ pub struct Checked {
     /// The node at the route's end, by the name the person gave it in the landscape.
     pub to: LandscapeName,
     /// What each part of the route answered, in the order of the route from its start.
+    #[schemars(length(min = 1))]
     pub parts: Vec<RoutePart>,
     /// How long the check took.
     pub took: Duration,
@@ -57,7 +59,7 @@ impl Kind for Checked {
 /// One part of a route, and what it answered.
 ///
 /// Serialised as `{"kind":"tunnel","name":"app-vm","answer":"up","round_trip":38}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoutePart {
     /// What kind of part it is.
@@ -74,7 +76,7 @@ pub struct RoutePart {
 /// The kinds of part of a route.
 ///
 /// Serialised as `"direct"`, `"jump"`, `"vpn"` or `"tunnel"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PartKind {
     /// A node reached directly.
@@ -90,7 +92,7 @@ pub enum PartKind {
 /// What a part of a route answered.
 ///
 /// Serialised as `"up"`, `"down"` or `"no_answer"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PartAnswer {
     /// The VPN is up, the tunnel open, the node reached.

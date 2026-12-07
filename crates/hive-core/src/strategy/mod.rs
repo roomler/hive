@@ -3,9 +3,19 @@
 //! Every property test runs from a fixed seed and keeps no file of failures, so a failure in CI is
 //! the same failure on every machine. The steps that follow add their generators here.
 //!
-//! A generator makes values that keep their rules. The exceptions are named `any_..._fields`:
-//! they make the fields of a value that keeps rules of its own, and break those rules often, so
-//! that a test can hold reading against the rules.
+//! The tests of `hive-core` reach this module as `crate::strategy`, and the tests of every other
+//! crate as `hive_core::strategy`, through the feature `testing`, which a crate turns on under its
+//! `[dev-dependencies]` alone, so that the binary is built without it. A test of another crate
+//! makes every runner from [`config`], by `proptest_config` in the `proptest!` macro, by
+//! `TestRunner::new`, or by [`runner_of`], and draws its events from [`event_of`] over [`data`]
+//! or over one of [`generators`], so that its properties hold over events of every kind.
+//!
+//! A generator makes values that keep their rules: a value that the type's own constructor or
+//! reader takes. The exceptions are named `any_..._fields`: they make the fields of a value that
+//! keeps rules of its own, and break those rules often, so that a test can hold reading against
+//! the rules. A generator of the data of a kind keeps the rules of the types it is built from, and
+//! where its doc comment says so it may break a rule of the kind, which [`event_of`] then drops.
+//! [`unread_text`] makes the texts of events that a reader keeps unread.
 //!
 //! A generator of an enum without fields is [`every`], which takes its variants from serde. A
 //! generator of an enum with fields is held against the variants that serde reads for that enum,
@@ -58,9 +68,21 @@ mod event;
 pub use event::*;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
-/// that the environment could change pinned to proptest's own default, so that a variable such as
-/// `PROPTEST_RNG_ALGORITHM` on a runner changes no case.
+/// pinned to proptest's own default.
+///
+/// The `proptest!` macro applies every variable of the environment whose name starts with
+/// `PROPTEST_` over the configuration that it is given, and proptest's own default reads them too,
+/// so a pinned setting alone does not keep the environment out. Every runner of the tests is made
+/// from this configuration: the macro by `proptest_config`, the runner of a kind by
+/// [`runner_of`], and every other by `TestRunner::new`. So this refuses to run where such a
+/// variable is set, and no variable of the environment changes a case.
 pub fn config() -> Config {
+    let set = proptest_settings(std::env::vars_os().map(|(name, _)| name));
+    assert!(
+        set.is_empty(),
+        "{} set in the environment: the property tests run from a fixed seed with the settings of strategy::config(), and a variable of proptest would change their cases. Unset it",
+        set.join(", ")
+    );
     Config {
         cases: 256,
         rng_seed: RngSeed::Fixed(0x4849_5645_4233),
@@ -74,6 +96,18 @@ pub fn config() -> Config {
         max_shrink_iters: u32::MAX,
         ..Config::default()
     }
+}
+
+/// The names of the variables of the environment that proptest reads, in order: each whose name
+/// starts with `PROPTEST_`, in any case, since Windows reads the names of the environment so.
+fn proptest_settings(names: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
+    names
+        .into_iter()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name.to_ascii_uppercase().starts_with("PROPTEST_"))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Any timestamp in the range.
@@ -427,4 +461,20 @@ pub fn any_session_fields() -> impl Strategy<Value = SessionFields> {
                 }
             },
         )
+}
+
+/// The property tests refuse a setting of proptest from the environment, by its name in any case,
+/// and take every other variable as it is.
+#[test]
+fn a_setting_of_proptest_in_the_environment_is_refused() {
+    let names = |names: &[&str]| -> Vec<std::ffi::OsString> {
+        names.iter().map(std::ffi::OsString::from).collect()
+    };
+    let none = names(&["PATH", "HIVE_GOLDEN", "PROPTEST", "NOT_PROPTEST_CASES"]);
+    assert_eq!(proptest_settings(none), Vec::<String>::new());
+    let some = names(&["PROPTEST_MAX_GLOBAL_REJECTS", "PATH", "proptest_cases"]);
+    assert_eq!(
+        proptest_settings(some),
+        ["PROPTEST_MAX_GLOBAL_REJECTS", "proptest_cases"]
+    );
 }

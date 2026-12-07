@@ -7,8 +7,8 @@ use proptest::test_runner::{Config, RngSeed, TestRunner};
 use super::{
     account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
     any_proposed_change_fields, any_proposed_plan_fields, any_raised_item_fields, body_ref,
-    checker, dial, every, evidence, exit_status, external_id, finding, handle, id, limit, money,
-    name, random_bytes, secret_ref, shape, shape_source, timestamp, token_counts,
+    checker, count, dial, every, evidence, exit_status, external_id, finding, handle, id, limit,
+    money, name, random_bytes, secret_ref, shape, shape_source, timestamp, token_counts,
 };
 use crate::actor::Actor;
 use crate::finding::{ProposalId, ProposedChange};
@@ -16,12 +16,12 @@ use crate::needs::NeedsYouOption;
 use crate::plan::ProposedPlan;
 use crate::task::{ChecklistItemId, TaskId};
 
-use crate::cost::Billing;
+use crate::cost::{Billing, Count};
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, Kind, KindName, ReportKey, Source,
-    Who, account, agent, analysis, artifact, model_request, needs, permission, placement, plan,
-    route, run, schedule, secret, session, task, template, tool, turn,
+    Who, Why, account, agent, analysis, artifact, model_request, needs, permission, placement,
+    plan, route, run, schedule, secret, session, task, template, tool, turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -183,8 +183,8 @@ pub fn placement_decided() -> impl Strategy<Value = placement::Decided> {
 }
 
 /// A count of tokens in a context, as a harness reports one.
-fn context() -> impl Strategy<Value = Option<u64>> {
-    proptest::option::of(0..2_000_000_u64)
+fn context() -> impl Strategy<Value = Option<Count>> {
+    proptest::option::of((0..2_000_000_u64).prop_map(count))
 }
 
 /// One generator of the data of a kind, boxed, so that a union of fifty stays small on the stack,
@@ -198,7 +198,8 @@ fn kind<K: Kind + Into<Data> + core::fmt::Debug + 'static>(
     }
 }
 
-/// The generator of the data of one kind, with the stored name of the kind.
+/// The generator of the data of one kind, with the stored name of the kind. Its data keeps the
+/// rules of its types, and its events are drawn by [`event_of`].
 pub struct Generator {
     /// The stored name of the kind.
     pub name: &'static str,
@@ -291,7 +292,7 @@ fn work_kinds() -> Vec<Generator> {
         });
     let tool_reported = (
         event_id(),
-        proptest::option::of(any::<u32>().prop_map(u64::from)),
+        proptest::option::of(any::<u32>().prop_map(|size| count(u64::from(size)))),
         proptest::option::of(duration()),
     )
         .prop_map(|(about, result_size, duration)| tool::Reported {
@@ -417,7 +418,7 @@ fn request_kinds() -> Vec<Generator> {
     let retried =
         (harness_id(), 2..10_u32).prop_map(|(harness_id, attempt)| model_request::Retried {
             harness_id,
-            attempt,
+            attempt: model_request::Attempt::new(attempt).unwrap(),
         });
     let refused = external_id().prop_map(|harness_id| model_request::Refused { harness_id });
     let fell_back = (harness_id(), dial(), dial())
@@ -447,8 +448,12 @@ fn request_kinds() -> Vec<Generator> {
         });
     let on = prop_oneof![
         on_completed,
-        (maybe(), proptest::option::of(100..600_u16))
-            .prop_map(|(asked, status)| model_request::ReportOn::Failed { asked, status }),
+        (maybe(), proptest::option::of(100..600_u16)).prop_map(|(asked, status)| {
+            model_request::ReportOn::Failed {
+                asked,
+                status: status.map(|code| model_request::Status::new(code).unwrap()),
+            }
+        }),
         proptest::option::of(duration())
             .prop_map(|waited| model_request::ReportOn::Retried { waited }),
         proptest::option::of(external_id())
@@ -592,7 +597,7 @@ fn plan_kinds() -> Vec<Generator> {
         })
         .prop_map(
             |((number, part, question), options, recommended)| plan::QuestionAsked {
-                number,
+                number: number.try_into().unwrap(),
                 part,
                 question,
                 options,
@@ -608,7 +613,7 @@ fn plan_kinds() -> Vec<Generator> {
             choice.is_some() || text.is_some()
         })
         .prop_map(|(number, choice, text)| plan::QuestionAnswered {
-            number,
+            number: number.try_into().unwrap(),
             choice,
             text,
         });
@@ -694,7 +699,7 @@ fn loop_kinds() -> Vec<Generator> {
     )
         .prop_map(
             |((number, condition, exit), (output, stopped))| schedule::Iteration {
-                number,
+                number: number.try_into().unwrap(),
                 condition,
                 exit,
                 output,
@@ -766,7 +771,9 @@ fn last_kinds() -> Vec<Generator> {
     vec![kind(message), kind(produced)]
 }
 
-/// The data of any kind, each kind as likely as the next.
+/// The data of any kind of [`Data::KINDS`], each kind as likely as the next. The data keeps the
+/// rules of its types, and may break a rule of its kind where the generator of the kind says so;
+/// [`event_of`] keeps only the events that keep every rule.
 pub fn data() -> BoxedStrategy<Data> {
     let kinds = generators().into_iter().map(|generator| generator.data);
     proptest::strategy::Union::new(kinds).boxed()
@@ -806,7 +813,9 @@ pub fn runner_of(name: &str) -> TestRunner {
     })
 }
 
-/// The generators of the data of every kind, one each.
+/// The generators of the data of every kind of [`Data::KINDS`], one each, by the stored name of
+/// the kind, in an order of their families. A test that wants every kind in its run draws from each
+/// with [`event_of`] and a runner of its own, [`runner_of`] the name.
 pub fn generators() -> Vec<Generator> {
     let mut kinds = vec![kind(run_started()), kind(run_ended())];
     kinds.extend(spine_kinds());
@@ -825,6 +834,80 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(loop_kinds());
     kinds.extend(last_kinds());
     kinds
+}
+
+/// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
+/// say: the one place that names them. Such a kind has no key, and its events name the source
+/// `hive`. This is no check on a source when an event is made, since a source is an open name.
+pub const ONLY_HIVE: [&str; 26] = [
+    "session.launched",
+    "placement.decided",
+    "schedule.fired",
+    "workflow.step_started",
+    "route.checked",
+    "secret.used",
+    "secret.denied",
+    "secret.caught",
+    "secret.exposed",
+    "needs_you.answered",
+    "needs_you.expired",
+    "task.check_failed",
+    "plan.matched",
+    "plan.checked",
+    "plan.question_asked",
+    "plan.question_answered",
+    "plan.approved",
+    "plan.rejected",
+    "analysis.finding_recorded",
+    "analysis.proposal_made",
+    "analysis.proposal_decided",
+    "loop.iteration",
+    "workflow.step_finished",
+    "template.ran",
+    "agent.message_sent",
+    "artifact.produced",
+];
+
+/// The named sources of a harness: every named source but Hive.
+pub const HARNESS_SOURCES: [Source; 5] = [
+    Source::LaunchStream,
+    Source::Hook,
+    Source::Telemetry,
+    Source::StatusLine,
+    Source::TranscriptImport,
+];
+
+/// Who may write a kind, by which its source is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Writer {
+    /// Hive alone.
+    Hive,
+    /// A source of a harness, never Hive: a kind keyed by its occurrence, and a source's report.
+    Harness,
+    /// Any source.
+    Any,
+}
+
+impl Writer {
+    /// Who may write the kind of this data.
+    pub fn of(data: &Data) -> Self {
+        if ONLY_HIVE.contains(&data.name()) {
+            Self::Hive
+        } else if data.keying() == Keying::Unkeyed {
+            Self::Any
+        } else {
+            Self::Harness
+        }
+    }
+
+    /// Whether a source may write the kind.
+    pub fn admits(self, source: &Source) -> bool {
+        match self {
+            Self::Hive => *source == Source::Hive,
+            Self::Harness => *source != Source::Hive,
+            Self::Any => true,
+        }
+    }
 }
 
 /// Any source: one that this build names, or now and then one that a later build may name.
@@ -867,12 +950,21 @@ fn parts() -> impl Strategy<Value = Parts> {
     )
 }
 
-/// The fields of an event of this data. Where `fit` holds, the ids reach the kind's depth, the
-/// actor is there exactly when the kind admits one, and the id is derived as the kind's keying
-/// says: from the key where the data names one, and from the event a report is about. Otherwise
-/// each of them is left as drawn, so the fields often break a rule.
+/// The fields of an event of this data. The source is one that may write the kind ([`Writer`]):
+/// Hive for a kind that only Hive writes, and a source of a harness in the place of a drawn Hive
+/// for a keyed kind and a report. Where `fit` holds, the ids reach the kind's depth, the actor is
+/// there exactly when the kind admits one, and the id is derived as the kind's keying says: from
+/// the key where the data names one, and from the event a report is about. Otherwise each of them
+/// is left as drawn, so the fields often break a rule.
 fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
     let ((run, agent, session, turn), (at, node, random), mut actor, drawn) = parts;
+    let source = match Writer::of(&data) {
+        Writer::Hive => Source::Hive,
+        Writer::Harness if source == Source::Hive => {
+            HARNESS_SOURCES[usize::from(random[2]) % HARNESS_SOURCES.len()].clone()
+        }
+        Writer::Harness | Writer::Any => source,
+    };
     let depth = if fit {
         let (least, most) = data.depth();
         let span = most as usize - least as usize + 1;
@@ -938,14 +1030,56 @@ fn derive_id(event: &mut EventFields) {
     }
 }
 
-/// The fields of an event of any kind, which often break a rule of the envelope or of the kind.
+/// The fields of an event of any kind, which often break a rule of the envelope or of the kind:
+/// the ids of the tree at any depth, an actor or none whatever the kind says, and now and then an
+/// id that the kind's keying does not give. [`Event::new`] refuses such fields.
 pub fn any_event_fields() -> impl Strategy<Value = EventFields> {
     (data(), source(), parts()).prop_map(|(data, source, parts)| fields(data, source, parts, false))
 }
 
-/// Any event of the kinds of this generator of data, which keeps every rule.
+/// Any event of the kinds of this generator of data, which keeps every rule: [`Event::new`] takes
+/// its fields. Its ids reach the depth of its kind, it names an actor exactly where the kind
+/// admits one, its id is the one that the kind's keying gives, and its source is one that may
+/// write the kind ([`Writer`]). Data that breaks a rule of its kind is drawn again.
 pub fn event_of(data: impl Strategy<Value = Data>) -> impl Strategy<Value = Event> {
     (data, source(), parts()).prop_filter_map("a rule of the kind", |(data, source, parts)| {
         Event::new(fields(data, source, parts, true)).ok()
+    })
+}
+
+/// The text of an event that a reader keeps unread, with the part that keeps it unread: an event
+/// of any kind that keeps every rule ([`event_of`] over [`data`]), changed in one place. Its kind is
+/// renamed to one that this build does not know, in a family `later_...` that no kind of this
+/// build has ([`Why::Kind`]); or its version is raised past the one that this build writes
+/// ([`Why::Version`]); or its data gains a field `later_...` that the kind does not know
+/// ([`Why::Data`]). The text is compact JSON. A store keeps such a text byte for byte, and
+/// `ReadEvent::from_text` keeps it unread for that part and writes it back as it came.
+pub fn unread_text() -> impl Strategy<Value = (String, Why)> {
+    let kind = "later_[a-z0-9_]{0,8}\\.[a-z][a-z0-9_]{0,12}"
+        .prop_filter("a kind of this build", |kind| {
+            !Data::KINDS.contains(&kind.as_str())
+        });
+    let change = prop_oneof![
+        kind.prop_map(|kind| (Why::Kind, serde_json::Value::from(kind))),
+        (1..1000_u32).prop_map(|later| (Why::Version, serde_json::Value::from(later))),
+        "later_[a-z0-9_]{0,12}".prop_map(|name| (Why::Data, serde_json::Value::from(name))),
+    ];
+    (event_of(data()), change).prop_map(|(event, (why, value))| {
+        let mut text = serde_json::to_value(&event).expect("an event is written as JSON");
+        match why {
+            Why::Kind => text["kind"] = value,
+            Why::Version => {
+                let later = value.as_u64().expect("a number");
+                text["version"] = (u64::from(event.data.version().get()) + later).into();
+            }
+            _ => {
+                let name = value.as_str().expect("a name").to_owned();
+                text["data"]
+                    .as_object_mut()
+                    .expect("the data of every kind is a JSON object")
+                    .insert(name, serde_json::Value::from(1));
+            }
+        }
+        (text.to_string(), why)
     })
 }

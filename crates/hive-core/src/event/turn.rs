@@ -8,6 +8,7 @@
 //! prompter was prompted by the harness or by Hive itself, such as with the note that a background
 //! worker finished. [`prompter`] makes the prompter of the turn's record from that actor.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
@@ -23,7 +24,7 @@ use crate::spine::{Prompter, TurnEndCause};
 /// when it prompted, such as `loop.iteration`, `agent.message_sent`, `schedule.fired` or
 /// `session.launched`, and by `turn.reported` where a source saw a person or another agent prompt
 /// (see the module). Serialised as `{"harness_id":"..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Started {
     /// The harness's own id of the turn's prompt, where the harness gives one.
@@ -65,7 +66,7 @@ pub fn prompter(actor: Option<&Actor>) -> Prompter {
 /// actor here, and neither is the turn's own agent. It names the kind of the event it is about,
 /// a start, and carries no fact beside its actor. Serialised as
 /// `{"about":"<id>","on":{"kind":"started"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reported {
     /// The id of the event that this report adds to.
@@ -77,8 +78,9 @@ pub struct Reported {
 /// The kind of the event of the turn family that a report is about, by the second word of its
 /// name, with the facts that fit it. A turn's start is the one kind reported on, with no fact.
 /// Serialised as `{"kind":"started"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "TurnReportOn")]
 pub enum ReportOn {
     /// A `turn.started`.
     Started {},
@@ -111,7 +113,7 @@ impl Kind for Reported {
 /// names who interrupted it, where the harness says. The kind has no key: one source writes it for
 /// its occurrence, the one that the adapter of the harness names. Serialised as
 /// `{"cause":{"kind":"interrupted"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ended {
     /// Why the turn ended.

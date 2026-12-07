@@ -6,6 +6,7 @@
 //! planner, a scheduled run and a run that another run started among them (`docs/concepts/
 //! planner.md`). A run that Hive adopted from a session the person started by hand has no plan.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -23,7 +24,7 @@ use crate::spine::{Run, RunFields, RunOutcome, Shape, Trigger};
 /// written by one source for its occurrence: the one that the adapter of the harness names.
 /// Serialised as
 /// `{"project":"<id>","name":"export-214","trigger":"person","parent":null,"shape":{"kind":"one_agent"},"ticket":null,"owner":"<id>"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Started {
     /// The project the run belongs to.
@@ -88,7 +89,7 @@ impl Kind for Started {
 /// The end is what the record says now. No event takes it back on its own: a run's end is taken
 /// back when a session of one of its agents goes on, by `session.resumed` or by a later
 /// generation, whatever the outcome was. Serialised as `{"outcome":"met"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ended {
     /// What became of the run's goal, or that the run was closed without a word on it.

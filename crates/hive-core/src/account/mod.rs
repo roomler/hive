@@ -19,6 +19,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::check::checked_by;
@@ -62,7 +63,7 @@ checked_by! {
 }
 
 /// The fields of an account, as they are written. [`Account::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccountFields {
     /// The account's id. It is what refers to the account for good.
@@ -93,7 +94,7 @@ impl AccountFields {
 /// How an account is metered.
 ///
 /// Serialised as `"subscription"` or `"api"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountKind {
     /// A subscription with limits: usage windows that the provider enforces.
@@ -108,7 +109,9 @@ pub enum AccountKind {
 /// configuration lies on the node is the node's own business, kept in the person's accounts file
 /// beside the profile and never in it. Like an account, it is what Hive records. Serialised as
 /// `{"account":"<id>","node":"<id>","harness":"claude-code"}`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     /// The account signed in.

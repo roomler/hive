@@ -10,7 +10,7 @@
 macro_rules! checked_by {
     ($(#[$doc:meta])* $name:ident($fields:ident) = $text:tt, $error:ty) => {
         $(#[$doc])*
-        #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
         #[serde(try_from = $text, into = $text)]
         pub struct $name($fields);
 

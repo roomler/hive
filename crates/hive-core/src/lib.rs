@@ -47,8 +47,11 @@ pub mod needs;
 pub mod place;
 pub mod placement;
 pub mod plan;
-pub mod spine;
+pub mod schema;
 #[cfg(test)]
-mod strategy;
+mod seams;
+pub mod spine;
+#[cfg(any(test, feature = "testing"))]
+pub mod strategy;
 pub mod task;
 pub mod time;

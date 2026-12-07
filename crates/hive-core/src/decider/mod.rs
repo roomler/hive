@@ -9,6 +9,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
@@ -20,7 +21,7 @@ use crate::name::RuleName;
 ///
 /// Serialised as the actor it is: `{"kind":"person","person":"<id>"}` or
 /// `{"kind":"rule","rule":"<name>"}`.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Decider {
     /// A person decided.
@@ -67,7 +68,7 @@ impl From<Decider> for Actor {
 ///
 /// Serialised as the actor it is, in the shape of every other decision:
 /// `{"kind":"person","person":"<id>"}`.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PersonDecider {
     /// A person decided.

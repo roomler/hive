@@ -21,6 +21,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::body::BodyRef;
@@ -54,7 +55,7 @@ checked_by! {
 }
 
 /// The fields of a proposed plan, as they are written. [`ProposedPlan::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposedPlanFields {
     /// The brief, line by line. The open points of the plan are its lines assumed instead of asked.
@@ -126,7 +127,7 @@ impl ProposedPlan {
 /// it.
 ///
 /// Serialised as `{"run":"<id>","proposed":{...},"decision":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
     /// The run the plan is for.
@@ -181,7 +182,7 @@ pub enum Approver {
 /// type.
 ///
 /// Serialised as `{"part":"goal","origin":"request","text":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BriefLine {
     /// The heading.
@@ -194,7 +195,7 @@ pub struct BriefLine {
 
 /// The five headings of a brief. Serialised as `"goal"`, `"scope"`, `"constraint"`, `"done"` (the
 /// definition of done) or `"reference"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BriefPart {
     /// The goal.
@@ -211,7 +212,7 @@ pub enum BriefPart {
 
 /// Where a line of a brief came from. Serialised as `"request"`, `"file"`, `"knowledge_base"`,
 /// `"answer"` or `"assumption"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     /// The request.
@@ -237,7 +238,7 @@ impl Origin {
 ///
 /// Serialised as `{"kind":"matched","version":"14"}` or `{"kind":"drafted","draft":"sha256:..."}`.
 /// One agent has no definition, and is matched with `"version":null`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ShapeSource {
     /// Code matched a definition, as the request or the trigger named it.
@@ -259,7 +260,9 @@ pub enum ShapeSource {
 /// definitions decides what is written in it. It is no counter, which two homes or two branches
 /// could both give out. It is as strict as an [`ExternalId`]: 1 to 256 characters of printable
 /// text without spaces. Serialised as the text, `"14"`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(transparent)]
 pub struct DefinitionVersion(ExternalId);
 
@@ -278,7 +281,7 @@ impl DefinitionVersion {
 /// One input a run starts with: its name and its value, as a body. A leaf type.
 ///
 /// Serialised as `{"name":"episode","value":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     /// The name.
@@ -297,7 +300,7 @@ checked_by! {
 }
 
 /// The fields of a decision on a plan, as they are written. [`PlanDecision::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PlanDecisionFields {
     /// A person, or a standing rule.
@@ -321,7 +324,7 @@ impl PlanDecisionFields {
 
 /// What a decision on a plan was. A leaf type. Serialised as `"approved"`, `"edited"` (approved
 /// after an edit) or `"rejected"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// Approved as it is.

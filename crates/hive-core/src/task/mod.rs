@@ -21,6 +21,7 @@
 use core::fmt;
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::body::BodyRef;
@@ -78,7 +79,7 @@ checked_by! {
 }
 
 /// The fields of a task, as they are written. [`Task::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskFields {
     /// The task's id.
@@ -188,7 +189,7 @@ pub enum TaskContradiction {
 /// Where a task stands. A leaf type.
 ///
 /// Serialised as `"todo"`, `"doing"`, `"blocked"`, `"in_review"`, `"done"` or `"dropped"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     /// Not started.
@@ -210,7 +211,7 @@ pub enum TaskStatus {
 /// an event of its own.
 ///
 /// Serialised as `{"id":"<id>","text":"sha256:...","by":{"kind":"script","command":"sha256:..."}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChecklistItemSpec {
     /// The item's id.
@@ -224,7 +225,7 @@ pub struct ChecklistItemSpec {
 /// One item of the checklist of the record [`Task`]: its definition and, once checked, the check.
 ///
 /// Serialised as `{"id":"<id>","text":"sha256:...","by":{"kind":"script","command":"sha256:..."},"check":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChecklistItem {
     /// The item's id.

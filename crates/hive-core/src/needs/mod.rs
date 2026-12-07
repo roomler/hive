@@ -17,6 +17,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::account::LimitWindow;
@@ -60,7 +61,7 @@ impl NeedsYouId {
 /// `{"kind":"review","task":"<id>","item":"<id>"}` or
 /// `{"kind":"secret","secret":{"kind":"handle","handle":"vault:..."}}`. A kind without fields is an
 /// empty struct variant, so that it refuses an unknown field as the others do.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NeedsYouKind {
     /// A tool call needs a yes.
@@ -136,7 +137,7 @@ impl NeedsYouKind {
 ///
 /// Serialised as `"crashed"` (a session crashed), `"no_progress"` (a loop made no progress) or
 /// `"check_failed_twice"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureCause {
     /// A session crashed.
@@ -160,7 +161,7 @@ checked_by! {
 }
 
 /// The fields of a raised item, as they are written. [`RaisedItem::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RaisedItemFields {
     /// The item's id.
@@ -210,7 +211,7 @@ impl RaisedItem {
 /// A leaf type.
 ///
 /// Serialised as `{"text":"sha256:...","then":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NeedsYouOption {
     /// The option, such as "keep the retry".
@@ -235,7 +236,7 @@ checked_by! {
 }
 
 /// The fields of the record of an item, as they are written. [`NeedsYouItem::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NeedsYouItemFields {
     /// The run it came from, or `None` for an item of no run, as a held firing of a schedule or a
@@ -302,7 +303,7 @@ checked_by! {
 }
 
 /// The fields of an answer, as they are written. [`Answer::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnswerFields {
     /// Who answered: a person or a standing rule.

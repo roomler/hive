@@ -11,9 +11,10 @@
 //! agent or a person wrote is a body, stored apart and referred to.
 //!
 //! Each kind sits at a depth of the tree, from the installation down to a turn, and its envelope
-//! carries every id down to that depth. A kind is a command or an answer, which names its actor,
-//! or an observation that nobody caused, which names none, or either, as its data says. The
-//! envelope checks both for every kind in one place, [`EventFields::check`].
+//! carries every id down to that depth. A kind names its actor, as a command, an answer or a
+//! source's report of who prompted does; or names none, as an observation that nobody caused does,
+//! or an occurrence that not every source of it knows the cause of; or either, as its data says
+//! ([`Who`]). The envelope checks both for every kind in one place, [`EventFields::check`].
 //!
 //! What is written is strict, and what is read is kept. A node makes an event through
 //! [`Event::new`], which checks every rule and the id. A node that reads an event of another node
@@ -76,13 +77,21 @@ pub mod turn;
 
 pub use id::{EventId, EventKey, ReportKey};
 pub use kind::{Depth, Keying, Kind, KindName, Version, Who};
-pub use read::{NotAnEvent, ReadEvent, Unread, Why};
+pub use read::{NotAnEvent, ReadEvent, Stated, Unread, Why};
 
 use kind::read_kind;
 
 /// Lists every kind of event that this build reads and writes, and makes [`Data`] from them.
+///
+/// The kinds after `; tests:` are kinds of the tests of this crate alone, such as a kind in its
+/// second version with an upcast from its first, which no kind of the list has yet. The reader
+/// reads them in a build of the tests and in no other, and they are in neither [`Data::KINDS`] nor
+/// the exported schema, so no golden file, ledger or page names them.
 macro_rules! kinds {
-    ($($(#[$doc:meta])* $variant:ident($kind:ty),)*) => {
+    (
+        $($(#[$doc:meta])* $variant:ident($kind:ty),)*
+        ; tests: $($(#[$test_doc:meta])* $test_variant:ident($test_kind:ty),)*
+    ) => {
         /// The data of an event of a kind that this build knows, one variant per kind.
         ///
         /// Serialised as the data of its kind alone. The envelope writes the kind's stored name and
@@ -91,6 +100,8 @@ macro_rules! kinds {
         #[serde(untagged)]
         pub enum Data {
             $($(#[$doc])* $variant($kind),)*
+            // A kind of the tests is a type of the tests, which no other crate can name.
+            $(#[cfg(test)] #[allow(private_interfaces)] $(#[$test_doc])* $test_variant($test_kind),)*
         }
 
         impl Data {
@@ -101,6 +112,7 @@ macro_rules! kinds {
             pub fn name(&self) -> &'static str {
                 match self {
                     $(Self::$variant(_) => <$kind as Kind>::NAME,)*
+                    $(#[cfg(test)] Self::$test_variant(_) => <$test_kind as Kind>::NAME,)*
                 }
             }
 
@@ -108,6 +120,7 @@ macro_rules! kinds {
             pub fn version(&self) -> Version {
                 match self {
                     $(Self::$variant(_) => <$kind as Kind>::VERSION,)*
+                    $(#[cfg(test)] Self::$test_variant(_) => <$test_kind as Kind>::VERSION,)*
                 }
             }
 
@@ -115,6 +128,7 @@ macro_rules! kinds {
             pub fn depth(&self) -> (Depth, Depth) {
                 match self {
                     $(Self::$variant(_) => <$kind as Kind>::DEPTH,)*
+                    $(#[cfg(test)] Self::$test_variant(_) => <$test_kind as Kind>::DEPTH,)*
                 }
             }
 
@@ -122,6 +136,7 @@ macro_rules! kinds {
             pub fn who(&self) -> Who {
                 match self {
                     $(Self::$variant(_) => <$kind as Kind>::WHO,)*
+                    $(#[cfg(test)] Self::$test_variant(_) => <$test_kind as Kind>::WHO,)*
                 }
             }
 
@@ -129,6 +144,7 @@ macro_rules! kinds {
             pub fn keying(&self) -> Keying {
                 match self {
                     $(Self::$variant(_) => <$kind as Kind>::KEYING,)*
+                    $(#[cfg(test)] Self::$test_variant(_) => <$test_kind as Kind>::KEYING,)*
                 }
             }
 
@@ -136,6 +152,7 @@ macro_rules! kinds {
             pub fn key(&self) -> Option<&ExternalId> {
                 match self {
                     $(Self::$variant(data) => data.key(),)*
+                    $(#[cfg(test)] Self::$test_variant(data) => data.key(),)*
                 }
             }
 
@@ -143,18 +160,21 @@ macro_rules! kinds {
             pub fn about(&self) -> Option<EventId> {
                 match self {
                     $(Self::$variant(data) => data.about(),)*
+                    $(#[cfg(test)] Self::$test_variant(data) => data.about(),)*
                 }
             }
 
             fn check(&self, event: &EventFields) -> Result<(), EventError> {
                 match self {
                     $(Self::$variant(data) => data.check(event),)*
+                    $(#[cfg(test)] Self::$test_variant(data) => data.check(event),)*
                 }
             }
 
             fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
                 match self {
                     $(Self::$variant(data) => data.check_making(event),)*
+                    $(#[cfg(test)] Self::$test_variant(data) => data.check_making(event),)*
                 }
             }
 
@@ -164,13 +184,34 @@ macro_rules! kinds {
                 $(if name == <$kind as Kind>::NAME {
                     return Some(<$kind as Kind>::VERSION);
                 })*
+                $(#[cfg(test)]
+                if name == <$test_kind as Kind>::NAME {
+                    return Some(<$test_kind as Kind>::VERSION);
+                })*
                 None
+            }
+
+            /// What every kind declares, with the schema of its data, in the order of the list.
+            pub(crate) fn schemas(
+                generator: &mut schemars::SchemaGenerator,
+            ) -> Vec<KindSchema> {
+                vec![$(KindSchema {
+                    name: <$kind as Kind>::NAME,
+                    version: <$kind as Kind>::VERSION,
+                    depth: <$kind as Kind>::DEPTH,
+                    who: <$kind as Kind>::WHO,
+                    data: <$kind as schemars::JsonSchema>::json_schema(generator),
+                },)*]
             }
 
             /// Reads the data of a known kind in a version this build knows, from its text.
             fn read(name: &str, version: Version, data: &RawValue) -> Result<Self, EventError> {
                 $(if name == <$kind as Kind>::NAME {
                     return read_kind::<$kind>(version, data).map(Self::$variant);
+                })*
+                $(#[cfg(test)]
+                if name == <$test_kind as Kind>::NAME {
+                    return read_kind::<$test_kind>(version, data).map(Self::$test_variant);
                 })*
                 Err(EventError::KindName)
             }
@@ -299,6 +340,23 @@ kinds! {
     AgentMessageSent(agent::MessageSent),
     /// `artifact.produced`
     ArtifactProduced(artifact::Produced),
+    ; tests:
+    /// `probe.made`, in its second version, which the tests read from its first by its upcast.
+    Probe(tests::Probe),
+}
+
+/// What a kind declares, with the schema of its data: what the exported schema says of the kind.
+pub(crate) struct KindSchema {
+    /// The stored name.
+    pub name: &'static str,
+    /// The version this build writes.
+    pub version: Version,
+    /// The least and the most depth at which the kind sits.
+    pub depth: (Depth, Depth),
+    /// Whether the kind is caused by someone.
+    pub who: Who,
+    /// The schema of the data.
+    pub data: schemars::Schema,
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -307,8 +365,11 @@ kinds! {
 /// `"transcript_import"` or `"hive"`. A source is open: a later build may name a new one, such as
 /// a new surface of a harness, and this build keeps any name of the same grammar as it came
 /// ([`Source::Other`]): 1 to 64 of `a` to `z`, `0` to `9` and `_`, with a letter first.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, serde::Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, Hash, Debug, Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "source_schema")]
 pub enum Source {
     /// The event stream of a session that Hive launched.
     LaunchStream,
@@ -383,7 +444,7 @@ impl TryFrom<String> for Source {
         if let Some((source, _)) = Self::NAMED.iter().find(|(_, name)| *name == text) {
             return Ok(source.clone());
         }
-        if kind::is_word(&text) && text.len() <= KindName::MAX_LEN {
+        if KindName::is_word(&text) && text.len() <= KindName::MAX_LEN {
             Ok(Self::Other(SourceName(text)))
         } else {
             Err(NotSource(text))
@@ -398,6 +459,12 @@ impl From<Source> for String {
             known => known.as_str().to_owned(),
         }
     }
+}
+
+/// The schema of a source: a word of the grammar of a stored name, at most 64 characters, which
+/// the names of this build follow as well.
+fn source_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::text(&format!("^{}$", kind::WORD_PATTERN), 1, KindName::MAX_LEN)
 }
 
 /// An event that keeps the rules of its envelope and of its kind. [`Event::new`] makes one and
@@ -527,9 +594,9 @@ impl EventFields {
     }
 
     /// The rules of the envelope and of the kind, for every kind in one place: an id implies the
-    /// ids above it, the ids reach the depth of the kind and go no deeper, a command or an answer
-    /// names its actor and an observation names none, and then the kind's own rules. Reading holds
-    /// an event to these, and keeps it unread where it breaks one.
+    /// ids above it, the ids reach the depth of the kind and go no deeper, the envelope names an
+    /// actor where its kind names one and none where its kind names none ([`Who`]), and then the
+    /// kind's own rules. Reading holds an event to these, and keeps it unread where it breaks one.
     pub fn rules(&self) -> Result<(), EventError> {
         let depth = self.depth()?;
         let (least, most) = self.data.depth();
@@ -643,7 +710,7 @@ pub enum EventError {
     TooShallow,
     /// An envelope with an id deeper than the kind sits.
     TooDeep,
-    /// A command or an answer that names no actor.
+    /// No actor, where the kind, or the case of the kind that the data says, names one.
     NoActor,
     /// An actor that the kind does not admit, such as one on an observation that nobody caused.
     Actor,
@@ -655,15 +722,18 @@ pub enum EventError {
     /// A list that names one thing twice, such as an earlier session.
     Duplicate,
     /// A start of a session that the harness named, under a session other than the one derived
-    /// from the harness's name and id. Only a writer holds it.
+    /// from the harness's name and id, or a start that names no id of the harness under a derived
+    /// session. Only a writer holds it.
     SessionId,
     /// A launch of a session with some but not all of a cause, a carry and the session it
     /// continues, or that continues itself.
     Launch,
     /// A list that must name at least one thing and names none, such as the parts of a route.
     NoParts,
-    /// A retry that names the first attempt, which is no retry.
+    /// A retry that names the first attempt, which is no retry, or no attempt at all.
     Attempt,
+    /// A status code of an answer outside 100 to 599.
+    Status,
     /// A fallback to the model that was asked for.
     SameModel,
     /// An action of the sanitizer that its door does not allow, such as a typed prompt rewritten.
@@ -678,7 +748,7 @@ pub enum EventError {
     Passed,
     /// Facts of the event that break a rule of a plan or of a decision on it.
     Plan(PlanError),
-    /// A question of an interview numbered 0, or one that recommends no option it offers.
+    /// A question of an interview that recommends no option it offers.
     Question,
     /// Facts of the event that break a rule of a proposal or of a decision on it.
     Finding(FindingError),
@@ -686,7 +756,8 @@ pub enum EventError {
     /// fit the outcome, a child run that is not a swarm step's or is the run itself, an answer
     /// that is not a gate's, or outputs out of order or named twice.
     Step,
-    /// An iteration numbered 0, a script's exit that does not fit the condition, or a stop rule after a condition that held.
+    /// A script's exit that does not fit the condition of an iteration, or a stop rule after a
+    /// condition that held.
     Iteration,
     /// An agent named by a template whose answering rung is no agent.
     Rung,
@@ -711,7 +782,7 @@ impl fmt::Display for EventError {
             Self::TreeGap => f.write_str("an id of the tree comes with the ids above it"),
             Self::TooShallow => f.write_str("the envelope lacks an id that the kind needs"),
             Self::TooDeep => f.write_str("the envelope holds an id deeper than the kind sits"),
-            Self::NoActor => f.write_str("a command or an answer names its actor"),
+            Self::NoActor => f.write_str("the kind names its actor"),
             Self::Actor => f.write_str("the kind does not admit this actor"),
             Self::Id => f.write_str(
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
@@ -721,17 +792,15 @@ impl fmt::Display for EventError {
                 "an artifact says where it is or holds a body, and names each task once, in order",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
-            Self::Iteration => {
-                f.write_str("an iteration is numbered from 1 and its condition fits its script")
-            }
+            Self::Iteration => f.write_str(
+                "an iteration's condition fits its script, and a condition that held stops no loop by a rule",
+            ),
             Self::Rung => f.write_str("only the agent rung of a template names an agent"),
             Self::Step => f.write_str(
                 "a step ends as its kind does: a script by its exit, a swarm in a child run",
             ),
             Self::Finding(error) => fmt::Display::fmt(error, f),
-            Self::Question => {
-                f.write_str("a question is numbered from 1 and recommends an option it offers")
-            }
+            Self::Question => f.write_str("a question recommends an option it offers"),
             Self::Plan(error) => fmt::Display::fmt(error, f),
             Self::Passed => {
                 f.write_str("a failed script ended otherwise than with the exit code 0")
@@ -740,13 +809,14 @@ impl fmt::Display for EventError {
             Self::Needs(error) => fmt::Display::fmt(error, f),
             Self::Duplicate => f.write_str("a list names each thing once"),
             Self::SessionId => f.write_str(
-                "a session that the harness named has the id derived from the harness's name and id",
+                "a session that the harness named has the id derived from the harness's name and id, and any other session a made id",
             ),
             Self::Launch => f.write_str(
                 "a later generation names its cause, its carry and the session it continues, all three, and continues another session",
             ),
             Self::NoParts => f.write_str("the list names at least one thing"),
             Self::Attempt => f.write_str("a retry is attempt 2 or later"),
+            Self::Status => f.write_str("a status code of an answer is 100 to 599"),
             Self::SameModel => f.write_str("a fallback moves to another model"),
             Self::Door => f.write_str("the sanitizer does at a door what the door allows"),
             Self::Match => f.write_str("a known value is replaced and a pattern's value masked"),
@@ -762,5 +832,7 @@ impl From<SpineError> for EventError {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod golden;
 #[cfg(test)]
 pub(crate) mod tests;
