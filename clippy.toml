@@ -1,0 +1,17 @@
+# Rules of clippy for every crate of the Cargo workspace.
+#
+# No crate reads the real clock, and no code sleeps. Time comes in as a value or through the clock
+# of `hive-core` (`hive_core::clock`), so that a test moves it by hand and waits for nothing, and
+# so that the same input gives the same events on every run. `docs/testing.md` says it for tests:
+# "No test waits for real time." This file holds it for all code.
+#
+# The one place that reads the system's clock is the module of the binary that holds the system's
+# sources. It allows the lint there by name, with its reason:
+# `#[allow(clippy::disallowed_methods, reason = "...")]`.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "read the time through a `hive_core::clock::Clock`, which a test can move" },
+    { path = "std::time::SystemTime::elapsed", reason = "it reads the real clock: take two readings of a `hive_core::clock::Clock`" },
+    { path = "std::time::Instant::now", reason = "read the time through a `hive_core::clock::Clock`, which a test can move" },
+    { path = "std::time::Instant::elapsed", reason = "it reads the real clock: take two readings of a `hive_core::clock::Clock`" },
+    { path = "std::thread::sleep", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+]

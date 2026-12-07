@@ -134,6 +134,8 @@ B01 = [
   "Cargo.toml",
   "rust-toolchain.toml",
   "justfile",
+  # the rules of clippy for every crate: no crate reads the real clock or sleeps
+  "clippy.toml",
   # The plan: its blocks, its constants, its scripts and this map. It changes when the plan changes,
   # on a decision of the person, and never as a part of the work of another block. The check loads
   # these scripts, so no other block may change them. One file under plan/ is to be written by
