@@ -1,6 +1,7 @@
 //! The template family: a template acted (`docs/concepts/template.md`). Only Hive writes the
 //! kind, which has no key.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, KindName, Version, Who};
@@ -18,7 +19,7 @@ use crate::time::Duration;
 /// carry their own events under the agent it names, so no cost is stored here. A template is code,
 /// a script or an agent of its own, and names no actor. Serialised as
 /// `{"template":"second-opinion","version":"14","point":"agent.says_done","rung":"agent","agent":"<id>","took":1200}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ran {
     /// The template.
@@ -55,8 +56,9 @@ impl Kind for Ran {
 /// A point where a template acts, in Hive's own grammar of a stored name: what it is about and the
 /// moment, joined by a dot, such as `run.before_start` or `agent.says_done`. A checked name, never
 /// open text. Serialised as the text.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "super::kind::kind_name_schema")]
 pub struct Point(KindName);
 
 impl Point {
@@ -81,7 +83,7 @@ impl From<Point> for String {
 }
 
 /// The rungs of the ladder, code before models. Serialised as `"code"`, `"script"` or `"agent"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Rung {
     /// Code in the daemon.

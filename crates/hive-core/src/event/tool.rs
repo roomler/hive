@@ -9,6 +9,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventId, Keying, Kind, Version, Who};
@@ -19,8 +20,11 @@ use crate::plan::ConnectorName;
 ///
 /// Serialised as the text a role lists: `"read"`, `"write"`, `"execute"`, `"network"`,
 /// `"browser"`, `"delegate"`, or `"connector:<name>"` for the tools of one connector.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "tool_class_schema")]
 pub enum ToolClass {
     /// Reading and searching files.
     Read,
@@ -77,6 +81,17 @@ impl From<ToolClass> for String {
     }
 }
 
+/// The schema of a tool class: one of the six words, or `connector:` and a name.
+fn tool_class_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    use crate::name::{MAX_LEN, NAME_PATTERN, RESERVED_PATTERN};
+    crate::schema::text_except(
+        &format!("^(?:read|write|execute|network|browser|delegate|connector:{NAME_PATTERN})$"),
+        &format!("^connector:{RESERVED_PATTERN}$"),
+        4,
+        "connector:".len() + MAX_LEN,
+    )
+}
+
 /// Why a text is not a tool class.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NotToolClass;
@@ -96,7 +111,7 @@ impl std::error::Error for NotToolClass {}
 /// Where the harness gives its own id of the call, the event's id is derived from it. The class is
 /// what the adapter of the harness makes of the tool's name, alike for every source of one build.
 /// Serialised as `{"harness_id":"toolu_01","tool":"Bash","class":"execute"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Called {
     /// The harness's own id of the call.
@@ -123,7 +138,7 @@ impl Kind for Called {
 ///
 /// It names the tool again, so that a call is paired with its end where the harness gives no id of
 /// the call. Serialised as `{"harness_id":"toolu_01","tool":"Bash","outcome":"failed"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Finished {
     /// The harness's own id of the call.
@@ -154,7 +169,7 @@ impl Kind for Finished {
 /// does not say. A report whose kind differs from the kind of its event is a difference that a
 /// projection counts; no rule between two events is checked here. Serialised as
 /// `{"about":"<id>","on":{"kind":"finished","result_size":2048,"duration":1500}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reported {
     /// The id of the event that this report adds to.
@@ -166,13 +181,14 @@ pub struct Reported {
 /// The kind of the event of the tool family that a report is about, by the second word of its
 /// name, with the facts that fit it. A call's end is the one kind reported on. Serialised as
 /// `{"kind":"finished","result_size":null,"duration":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "ToolReportOn")]
 pub enum ReportOn {
     /// A `tool.finished`.
     Finished {
-        /// The size of the result in bytes, as it went into the context.
-        result_size: Option<u64>,
+        /// The size of the result in bytes, as it went into the context, from 0 to 2^53 - 1.
+        result_size: Option<crate::cost::Count>,
         /// How long the call took.
         duration: Option<crate::time::Duration>,
     },
@@ -193,7 +209,7 @@ impl Kind for Reported {
 /// How a tool call ended.
 ///
 /// Serialised as `"ok"`, `"failed"`, `"refused"` or `"interrupted"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolOutcome {
     /// The tool ran and returned its result.

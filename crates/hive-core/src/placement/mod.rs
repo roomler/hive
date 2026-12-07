@@ -8,6 +8,7 @@
 use core::fmt;
 use std::borrow::Cow;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{
@@ -26,7 +27,7 @@ use crate::spine::{SpineError, checked};
 /// the names and is kept here: nothing is downgraded to `max`.
 ///
 /// Serialised as its name: `"deep"`, `"standard"`, `"fast"`, `"bulk"` or `"max"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Tier {
     /// Planning, architecture, hard debugging, review of risky changes.
@@ -49,8 +50,9 @@ pub enum Tier {
 /// setting from what the harness reported with [`DialSetting::from_reported`] and with nothing
 /// else, so that two adapters cannot store one setting in two ways. `TryFrom` and serde read text
 /// that is stored already. Serialised as the stored text.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "dial_schema")]
 pub struct DialSetting(String);
 
 impl DialSetting {
@@ -99,6 +101,11 @@ impl From<DialSetting> for String {
     }
 }
 
+/// The schema of a setting of a dial: 1 to 128 characters of printable ASCII.
+fn dial_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::id::plain_schema(DialSetting::MAX_LEN)
+}
+
 /// Why a text is not the setting of a dial.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DialError;
@@ -123,7 +130,7 @@ checked! {
 
 /// The fields of a placement, as they are written, in one of two kinds. [`Placement::new`]
 /// checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlacementFields {
     /// Hive chose the placement before the session started, by its rules or as the person said.
@@ -221,7 +228,7 @@ impl PlacementFields {
 /// What decided a chosen placement: the tier, a downgrade by the budget, and the account.
 ///
 /// Serialised as `{"tier":{"kind":"rule","rule":"reviewers"},"downgraded_from":null,"account":{"kind":"priority"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reason {
     /// What gave the tier.
@@ -241,7 +248,7 @@ pub struct Reason {
 /// `{"kind":"workflow","workflow":"<name>","step":"<name>"}`, `{"kind":"default"}`,
 /// `{"kind":"escalation","rule":"<name>"}` or `{"kind":"person","person":"<id>"}`. A kind without
 /// fields is an empty struct variant, so that it refuses an unknown field as the others do.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TierSource {
     /// The first rule of the router that matched, a pin among them. The rule is named, so that
@@ -293,7 +300,7 @@ pub enum TierSource {
 /// move between two subscriptions is a needs-you item of its own, and no source here. A kind
 /// without fields is an empty struct variant, so that it refuses an unknown field as the others
 /// do.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountSource {
     /// The strategy `priority`, the person's account order: the first account with headroom and a
@@ -328,7 +335,7 @@ impl AccountSource {
 ///
 /// Serialised with its kind: `{"kind":"listed","account":"<id>"}` or
 /// `{"kind":"fingerprint","fingerprint":"3f9a0c12"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountRef {
     /// An account of the person's own list, as when the session ran under one of its profiles.

@@ -1,5 +1,6 @@
 //! The turn and the step: the two levels inside a session.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{AgentId, ExternalId, PersonId, SessionId, StepId, TurnId};
@@ -10,7 +11,7 @@ use crate::time::{Duration, Timestamp};
 ///
 /// Serialised as
 /// `{"id":"<id>","session":"<id>","prompted_by":{"kind":"person","person":"<id>"},"harness_id":null,"started_at":"...","end":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Turn {
     /// The turn's id.
@@ -41,7 +42,7 @@ impl Turn {
 /// How a turn ended: when, and why.
 ///
 /// Serialised as `{"at":"...","cause":{"kind":"finished"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TurnEnd {
     /// When the turn ended.
@@ -55,7 +56,7 @@ pub struct TurnEnd {
 /// Serialised with its kind: `{"kind":"finished"}`, `{"kind":"interrupted"}` or
 /// `{"kind":"session_ended"}`. Each kind is an empty struct variant, so that it refuses an unknown
 /// field, and a kind can gain a field in a later version.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TurnEndCause {
     /// The agent stopped of its own accord.
@@ -73,7 +74,7 @@ pub enum TurnEndCause {
 /// `{"kind":"rule","rule":"<name>"}` or
 /// `{"kind":"system"}`. A kind without fields is an empty struct variant, so that it refuses an
 /// unknown field as the others do.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Prompter {
     /// A person typed it.
@@ -106,7 +107,7 @@ pub enum Prompter {
 /// A step carries facts about what happened and never what was said: its text and output are
 /// bodies, stored apart. Serialised as
 /// `{"id":"<id>","turn":"<id>","kind":"tool_call","harness_id":"toolu_01","at":"...","duration":1500}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     /// The step's id.
@@ -128,7 +129,7 @@ pub struct Step {
 ///
 /// Serialised as `"model_request"`, `"tool_call"`, `"permission_decision"`, `"message"` or
 /// `"compaction"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
     /// A request to a model and its answer.

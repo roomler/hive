@@ -10,6 +10,9 @@
 //! [`ProposedPlan::admits`] and [`ProposedPlan::approver`] before it writes the decision. Only Hive
 //! writes these kinds, and none of them has a key.
 
+use core::num::NonZeroU32;
+
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -27,7 +30,7 @@ use crate::spine::Shape;
 /// A matched swarm or workflow names the version of its definition, and one agent names none, as
 /// in the plan. Serialised as
 /// `{"shape":{"kind":"workflow","workflow":"episode"},"source":{"kind":"matched","version":"14"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Matched {
     /// One agent, a swarm or a workflow.
@@ -74,18 +77,20 @@ impl Kind for ProposedPlan {
 /// its own, numbered from 1. The question and its options are bodies. A question can be answered
 /// with one click, so it offers options and recommends one of them. Serialised as
 /// `{"number":1,"part":"scope","question":"sha256:...","options":[...],"recommended":0}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionAsked {
-    /// Which question of the interview it is, from 1.
-    pub number: u32,
+    /// Which question of the interview it is, from 1 to 4294967295.
+    pub number: NonZeroU32,
     /// The heading of the brief it fills.
     pub part: BriefPart,
     /// The question, as a body.
     pub question: BodyRef,
     /// The options, among them "as recommended".
+    #[schemars(length(min = 1))]
     pub options: Vec<NeedsYouOption>,
-    /// The place in `options` of the recommended one.
+    /// The place in `options` of the recommended one, from 0 to one less than the number of
+    /// options.
     pub recommended: u32,
 }
 
@@ -96,9 +101,10 @@ impl Kind for QuestionAsked {
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
 
+    /// The recommended option is one that the question offers.
     fn check(&self, _: &EventFields) -> Result<(), EventError> {
         let offered = usize::try_from(self.recommended).is_ok_and(|at| at < self.options.len());
-        if self.number == 0 || !offered {
+        if !offered {
             return Err(EventError::Question);
         }
         Ok(())
@@ -110,12 +116,13 @@ impl Kind for QuestionAsked {
 /// Each answer is an event and a decision on record. Who answered and when are the envelope's
 /// actor and time, and the event is checked by making the answer, as for any needs-you item.
 /// Serialised as `{"number":1,"choice":0,"text":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionAnswered {
-    /// Which question of the interview it answers.
-    pub number: u32,
-    /// The place of the chosen option, or `None`.
+    /// Which question of the interview it answers, from 1 to 4294967295.
+    pub number: NonZeroU32,
+    /// The place of the chosen option, from 0 to 4294967295, or `None`. Whether the question
+    /// offers it is a rule between two events.
     pub choice: Option<u32>,
     /// The person's own words, as a body, or `None`.
     pub text: Option<BodyRef>,
@@ -141,10 +148,9 @@ impl Kind for QuestionAnswered {
     const WHO: Who = Who::Needed;
     const KEYING: Keying = Keying::Unkeyed;
 
+    /// The event is checked by making the answer, as for any needs-you item: it chooses an option,
+    /// says something, or both, and a rule chooses an option without words of its own.
     fn check(&self, event: &EventFields) -> Result<(), EventError> {
-        if self.number == 0 {
-            return Err(EventError::Question);
-        }
         self.answer(event).map(|_| ())
     }
 }
@@ -154,7 +160,7 @@ impl Kind for QuestionAnswered {
 /// The actor is who approved, a person or a rule, and only a person edits. A plan that nothing was
 /// asked, assumed or drafted for needs no approver: it gets no approval event, and the run starts
 /// on the checked plan. Serialised as `{"edited":false}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Approved {
     /// Whether the plan was edited before it was approved.
@@ -181,7 +187,7 @@ impl Kind for Approved {
 /// `plan.rejected`: the plan was rejected, and the run does not start.
 ///
 /// Serialised as `{}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rejected {}
 
@@ -252,7 +258,8 @@ mod tests {
             ))
         };
         round_trip(&serde_json::to_string(&asked(1, 0).unwrap()).unwrap());
-        assert_eq!(asked(0, 0).unwrap_err(), EventError::Question);
+        assert!(asked(u32::MAX, 0).is_ok());
+        assert!(matches!(asked(0, 0).unwrap_err(), EventError::Data { .. }));
         assert_eq!(asked(1, 1).unwrap_err(), EventError::Question);
     }
 
@@ -281,6 +288,6 @@ mod tests {
         let rule_words = answered(&words, RULE).unwrap_err();
         assert_eq!(rule_words, EventError::Needs(NeedsError::RuleWords));
         let zero = answered(r#"{"number":0,"choice":0,"text":null}"#, PERSON).unwrap_err();
-        assert_eq!(zero, EventError::Question);
+        assert!(matches!(zero, EventError::Data { .. }), "{zero:?}");
     }
 }

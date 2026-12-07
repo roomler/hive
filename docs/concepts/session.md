@@ -6,7 +6,7 @@ Cluster: who does the work · Related: [Agent](agent.md), [Rotation](rotation.md
 
 ## What it is
 
-A session is the harness's own unit. It has an id the harness gave it, a transcript the harness writes, a context window that fills up, and a prompt cache. Hive adds four facts the harness does not track: which [agent](agent.md) the session belongs to, and through its agent which [run](run.md) it serves; which **generation** of that agent it is; for every generation after the first, the cause of the [rotation](rotation.md) that started it; and the [placement](router.md) it was started with.
+A session is the harness's own unit. It has an id the harness gave it, a transcript the harness writes, a context window that fills up, and a prompt cache. Hive adds four facts the harness does not track: which [agent](agent.md) the session belongs to, and through its agent which [run](run.md) it serves; which **generation** of that agent it is; for a generation that a [rotation](rotation.md) started, the cause of that rotation; and the [placement](router.md) it was started with. The first generation names no cause, and neither does a generation that the harness started by continuing a conversation under a new id of its own, since no rotation started it.
 
 Inside a session:
 

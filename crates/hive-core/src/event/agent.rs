@@ -3,6 +3,7 @@
 //! The envelope's agent is the agent the event is about, and the envelope's run is the run it
 //! works on. The time it started or finished is the envelope's time.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -24,7 +25,7 @@ use crate::spine::{Agent, AgentFields, AgentOutcome, AgentRole, Hosting};
 /// written by one source for its occurrence: the one that the adapter of the harness names. Its id
 /// is derived from the session (`AgentId::derived`, `AgentId::worker`). Serialised as
 /// `{"parent":"<id>","step":null,"name":"developer-2","role":{"kind":"role","role":"developer"},"hosting":"own_session","brief":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Started {
     /// The agent that started this one, or `None` where a step or the run itself started it.
@@ -89,7 +90,7 @@ impl Kind for Started {
 /// `session.resumed` or by a later generation, takes back the agent's end and its run's: the
 /// projection takes them back, and this event stays in the log as it was. Serialised as
 /// `{"outcome":"done"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Finished {
     /// How the agent ended.
@@ -123,7 +124,7 @@ impl Kind for Finished {
 /// not hold, and is a finding of the projection. Hive carries the message and writes the kind,
 /// which has no key, and the message is where Hive says who prompted the turn of the agent it
 /// reaches. Serialised as `{"to":"<id>","message":"blocked","body":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageSent {
     /// The agent the message is for.
@@ -153,7 +154,7 @@ impl Kind for MessageSent {
 /// The types of a message between agents. A worker sends `started`, `milestone`, `question`,
 /// `blocked` and `done` to its coordinator, and a coordinator sends `answer`, `nudge`, `pause`,
 /// `resume`, `stop` and `rotate` to a worker. Serialised as those words.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageType {
     /// The worker started.

@@ -194,6 +194,12 @@ mod tests {
 
     /// Each answer was computed apart from this crate, with the SHA-256 of Node, from the bytes
     /// that the module documents.
+    ///
+    /// The workspace is derived from the stored text `%2Fsrv%2Fshop`, which
+    /// [`ExternalId::from_reported`] does not make, since it keeps `/` as it stands. How the path
+    /// of a workspace is spelled before an id is derived from it is not decided here: it is the
+    /// run tree's, block B09. The text stands for whatever spelling that block decides, and the
+    /// answer holds the layout of the bytes, which is the same for any text.
     #[test]
     fn every_derived_id_is_held_against_a_known_answer() {
         let session: SessionId = SESSION.parse().unwrap();

@@ -10,8 +10,11 @@ use serde_json::Value;
 
 use super::*;
 use crate::strategy::{
-    Generator, any_event_fields, config, data, event_of, examples, generators, runner_of,
+    Generator, HARNESS_SOURCES, ONLY_HIVE, Writer, any_event_fields, config, data, event_of,
+    examples, generators, runner_of,
 };
+
+mod stated;
 
 pub const RUN: &str = "019af463-8f9b-7001-8203-040506070809";
 pub const AGENT: &str = "019af463-8f9b-7002-8203-040506070809";
@@ -20,6 +23,8 @@ pub const TURN: &str = "019af463-8f9b-7004-8203-040506070809";
 pub const NODE: &str = "019af463-8f9b-7005-8203-040506070809";
 pub const OTHER: &str = "019af463-8f9b-7006-8203-040506070809";
 pub const EVENT: &str = "019af463-8f9b-7007-8203-040506070809";
+/// The id of another event, written beside [`EVENT`] in one text.
+const SECOND_ID: &str = "019af463-8f9b-7009-8203-040506070809";
 pub const PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7006-8203-040506070809"}"#;
 
 /// The text of an event of this kind, data and actor (`null` for none), in version 1, with its id
@@ -93,6 +98,54 @@ fn with_fields(event: &str, fields: &str) -> String {
     format!("{},{fields}}}", &event[..event.len() - 1])
 }
 
+/// The rule that ends a loop, as the actor of its iterations.
+const LOOP: &str = r#"{"kind":"rule","rule":"until-green"}"#;
+
+/// The data of an iteration of a loop with this exit, as this build writes it.
+fn iteration_data(exit: &str) -> String {
+    format!(
+        r#"{{"number":3,"condition":"not_held","exit":{exit},"output":null,"stopped":"no_progress"}}"#
+    )
+}
+
+/// What a text says is read where it is in what this build writes for the event again: names in
+/// another order, and a name whose value the reader fills in left out, in the data and in the
+/// actor.
+#[test]
+fn a_text_in_another_order_or_with_a_null_left_out_reads_as_the_event() {
+    let written = text(
+        EVENT,
+        "loop.iteration",
+        &iteration_data(r#"{"kind":"code","code":1}"#),
+        LOOP,
+        Depth::Run,
+    );
+    let event = round_trip(&written);
+    let reordered = text(
+        EVENT,
+        "loop.iteration",
+        r#"{"stopped":"no_progress","exit":{"code":1,"kind":"code"},"output":null,"condition":"not_held","number":3}"#,
+        r#"{"rule":"until-green","kind":"rule"}"#,
+        Depth::Run,
+    );
+    let left_out = written.replace(r#","output":null"#, "");
+    let no_actor_named = text(
+        EVENT,
+        "run.ended",
+        r#"{"outcome":"closed"}"#,
+        "null",
+        Depth::Run,
+    );
+    for text in [reordered, left_out] {
+        assert_eq!(read(&text).unwrap(), event, "{text}");
+    }
+    let closed = read(&no_actor_named).unwrap();
+    assert_eq!(
+        read(&no_actor_named.replace(r#","actor":null"#, "")).unwrap(),
+        closed
+    );
+}
+
 /// The text of an event of a kind that this build does not know, with this data.
 fn later(data: &str) -> String {
     text(EVENT, "project.created", data, PERSON, Depth::Installation)
@@ -105,7 +158,35 @@ fn written_elsewhere() -> Vec<(String, Option<Why>)> {
     let closed = r#"{"outcome":"closed"}"#;
     let gap = text(EVENT, "project.created", "{}", "null", Depth::Agent)
         .replace(&format!(r#""run":"{RUN}""#), r#""run":null"#);
+    let iteration = |exit: &str| {
+        text(
+            EVENT,
+            "loop.iteration",
+            &iteration_data(exit),
+            LOOP,
+            Depth::Run,
+        )
+    };
+    let person_id = PERSON.rsplit_once(':').unwrap().1.trim_end_matches('}');
+    // The exit of a script under the evidence of a tick: an enum with a tag inside another.
+    let checked = |exit: &str| {
+        let data = format!(
+            r#"{{"task":"{OTHER}","item":"{SECOND_ID}","evidence":{{"kind":"script","exit":{exit},"output":null}}}}"#
+        );
+        text(EVENT, "task.item_checked", &data, "null", Depth::Agent)
+    };
     vec![
+        // What serde's derive reads and no writer writes: a list for the data, a list for a
+        // nested object, a number for the tag of a variant inside another, and a list for the
+        // actor. Each is read without the rule of `read_as_written`.
+        (ended.replace(ENDED, r#"["stopped"]"#), Some(Why::Data)),
+        (iteration(r#"["code",1]"#), Some(Why::Data)),
+        (checked(r#"{"kind":"code","code":0}"#), None),
+        (checked(r#"{"kind":0,"code":0}"#), Some(Why::Data)),
+        (
+            ended.replace(PERSON, &format!(r#"["person",{person_id}]"#)),
+            Some(Why::Envelope),
+        ),
         (later(r#"{"b":1,"a":2}"#), Some(Why::Kind)),
         (later(r#"{"n":18446744073709551616}"#), Some(Why::Kind)),
         (later(r#"{"n":-9223372036854775809}"#), Some(Why::Kind)),
@@ -160,6 +241,14 @@ fn written_elsewhere() -> Vec<(String, Option<Why>)> {
             ended.replace(r#""node":"#, &format!(r#""node":"{NODE}","node":"#)),
             Some(Why::Envelope),
         ),
+        // An event with two ids is kept under the first, which a store files it under.
+        (
+            ended.replace(
+                &format!(r#""id":"{EVENT}""#),
+                &format!(r#""id":"{EVENT}","id":"{SECOND_ID}""#),
+            ),
+            Some(Why::Envelope),
+        ),
         (
             with_fields(&ended, r#""seq":7,"seq":8"#),
             Some(Why::Envelope),
@@ -175,7 +264,7 @@ fn written_elsewhere() -> Vec<(String, Option<Why>)> {
 #[test]
 fn an_event_this_build_cannot_read_in_full_is_kept_whole_and_written_back_unchanged() {
     for (text, why) in written_elsewhere() {
-        let read: ReadEvent = text.parse().unwrap();
+        let read: ReadEvent = text.parse().expect(&text);
         assert_eq!(serde_json::to_string(&read).unwrap(), text, "{text}");
         assert_eq!(read.id().to_string(), EVENT, "{text}");
         match (&read, why) {
@@ -329,7 +418,7 @@ fn making_holds_the_id_and_reading_takes_it_as_written() {
 }
 
 /// The first version of a kind made for the test.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ProbeV1 {
     size: u64,
@@ -343,12 +432,14 @@ impl Kind for ProbeV1 {
     const KEYING: Keying = Keying::Unkeyed;
 }
 
-/// The second version: the size is split into what was read and what was written.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
+/// The second version: the size is split into what was read and what was written. It is a kind of
+/// the list of this build in the tests alone, so that the reader reads its first version by the
+/// upcast as it would read an older version of any kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Probe {
-    read: u64,
-    written: Option<u64>,
+pub(crate) struct Probe {
+    pub(crate) read: u64,
+    pub(crate) written: Option<u64>,
 }
 
 impl Kind for Probe {
@@ -1051,8 +1142,8 @@ fn admitted(draws: &[EventFields]) -> BTreeSet<By> {
 }
 
 /// Every kind declares what its row of the table says, its draws agree with how its id is given,
-/// and the data of each refuses a field it does not know: the envelope keeps an unknown field of
-/// its own, and the data of a kind never.
+/// and the data of each refuses a field it does not know, with each of [`unknown_values`]: the
+/// envelope keeps an unknown field of its own, and the data of a kind never.
 #[test]
 fn every_kind_declares_what_the_table_says_and_refuses_an_unknown_field() {
     let names: Vec<&str> = TABLE.iter().map(|row| row.0).collect();
@@ -1080,21 +1171,60 @@ fn every_kind_declares_what_the_table_says_and_refuses_an_unknown_field() {
             "{name}: {keys} keys, {abouts} abouts"
         );
         assert_eq!(admitted(&draws), by.iter().copied().collect(), "{name}");
-        let mut text = serde_json::to_value(example).unwrap();
-        text["data"]
-            .as_object_mut()
-            .expect("the data of a kind is an object")
-            .insert("unknown".to_owned(), Value::from(1));
-        let read_back = read(&text.to_string());
-        assert!(
-            matches!(read_back, Err(EventError::Data { kind, .. }) if kind == name),
-            "{name}"
-        );
+        for unknown in unknown_values() {
+            let mut text = serde_json::to_value(example).unwrap();
+            text["data"]
+                .as_object_mut()
+                .expect("the data of a kind is an object")
+                .insert("unknown".to_owned(), unknown.clone());
+            let read_back = read(&text.to_string());
+            assert!(
+                matches!(read_back, Err(EventError::Data { kind, .. }) if kind == name),
+                "{name}: an unknown field that holds {unknown} is read. Give the data of the kind #[serde(deny_unknown_fields)], so that its reader refuses the field"
+            );
+        }
     }
     assert!(
         generators.is_empty(),
         "a generator of a kind outside the list"
     );
+}
+
+/// Every example and every generated event names a source that may write its kind: Hive for a
+/// kind that only Hive writes, a source of a harness for a kind keyed by its occurrence and for a
+/// report, and any source for the rest. A kind that only Hive writes has no key.
+#[test]
+fn every_event_names_a_source_that_may_write_its_kind() {
+    let only_hive: BTreeSet<&str> = ONLY_HIVE.iter().copied().collect();
+    assert_eq!(only_hive.len(), ONLY_HIVE.len());
+    let examples = examples();
+    for name in &only_hive {
+        let example = examples.iter().find(|event| event.data.name() == *name);
+        let example = example.unwrap_or_else(|| panic!("{name} is no kind"));
+        assert_eq!(example.data.keying(), Keying::Unkeyed, "{name}");
+    }
+    for example in &examples {
+        let writer = Writer::of(&example.data);
+        assert!(writer.admits(&example.source), "{}", example.data.name());
+    }
+    let mut harness = BTreeSet::new();
+    for generator in generators() {
+        for fields in draws(&generator) {
+            let writer = Writer::of(&fields.data);
+            assert!(writer.admits(&fields.source), "{}", generator.name);
+            if writer == Writer::Harness {
+                harness.insert(fields.source.as_str().to_owned());
+            }
+        }
+    }
+    for source in HARNESS_SOURCES {
+        assert!(harness.contains(source.as_str()), "{}", source.as_str());
+    }
+    let mut runner = TestRunner::new(config());
+    for _ in 0..256 {
+        let fields = any_event_fields().new_tree(&mut runner).unwrap().current();
+        assert!(Writer::of(&fields.data).admits(&fields.source));
+    }
 }
 
 /// The fields of every kind keyed by its occurrence, which every source that can form the key
@@ -1165,10 +1295,25 @@ fn objects_of(value: &Value, path: &mut Vec<Step>, objects: &mut Vec<Vec<Step>>)
     }
 }
 
+/// The values that an unknown field is given: the three that the rule of reading lets stand for a
+/// name that this build leaves out, a null, an empty list and an empty object, and one that is not
+/// empty. The rule of reading refuses the last by itself, so only the first three hold the type's
+/// own reader to refusing a field it does not know.
+fn unknown_values() -> [Value; 4] {
+    [
+        Value::Null,
+        Value::Array(Vec::new()),
+        Value::Object(serde_json::Map::new()),
+        Value::from(1),
+    ]
+}
+
 /// Every object in the data of every kind refuses a field it does not know, below the top as well
-/// as at it: 16 draws of each kind, each object of each draw given an unknown field in turn.
+/// as at it: 16 draws of each kind, each object of each draw given an unknown field in turn, with
+/// each of [`unknown_values`]. The check names every place where such a field is read.
 #[test]
 fn every_object_of_the_data_refuses_an_unknown_field() {
+    let mut breaches = BTreeSet::new();
     for generator in generators() {
         let mut runner = runner_of(generator.name);
         for _ in 0..16 {
@@ -1181,15 +1326,107 @@ fn every_object_of_the_data_refuses_an_unknown_field() {
             let mut objects = Vec::new();
             objects_of(&value, &mut Vec::new(), &mut objects);
             for path in objects {
-                let mut more = value.clone();
-                place(&mut more, &path)
-                    .as_object_mut()
-                    .expect("an object")
-                    .insert("unknown".to_owned(), Value::from(1));
-                let read = Data::read(data.name(), data.version(), &raw(&more.to_string()));
-                assert!(read.is_err(), "{} {path:?}", data.name());
+                for unknown in unknown_values() {
+                    let mut more = value.clone();
+                    place(&mut more, &path)
+                        .as_object_mut()
+                        .expect("an object")
+                        .insert("unknown".to_owned(), unknown.clone());
+                    let read = Data::read(data.name(), data.version(), &raw(&more.to_string()));
+                    if read.is_ok() {
+                        breaches.insert(format!(
+                            "{} {path:?}: an unknown field that holds {unknown} is read. Give the type of the object #[serde(deny_unknown_fields)], and a variant without fields its braces ({{}}), so that its reader refuses the field",
+                            data.name()
+                        ));
+                    }
+                }
             }
         }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// Writes a value of JSON with the names of every object sorted the other way.
+fn write_backwards(value: &Value, out: &mut String) {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (at, item) in items.iter().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                write_backwards(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            out.push('{');
+            for (at, (name, field)) in fields.iter().rev().enumerate() {
+                if at > 0 {
+                    out.push(',');
+                }
+                out.push_str(&Value::from(name.as_str()).to_string());
+                out.push(':');
+                write_backwards(field, out);
+            }
+            out.push('}');
+        }
+        _ => out.push_str(&value.to_string()),
+    }
+}
+
+/// The paths of every number in a value of JSON.
+fn numbers_of(value: &Value, path: &mut Vec<Step>, numbers: &mut Vec<Vec<Step>>) {
+    match value {
+        Value::Number(_) => numbers.push(path.clone()),
+        Value::Array(items) => {
+            for (at, item) in items.iter().enumerate() {
+                path.push(Step::Place(at));
+                numbers_of(item, path, numbers);
+                path.pop();
+            }
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                path.push(Step::Field(name.clone()));
+                numbers_of(field, path, numbers);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every whole number that an event carries is one that a JSON reader holds exactly, whatever its
+/// type: 16 events of each kind, each number of each event, the version among them, set in turn to
+/// 2^53 and to the largest whole number of 64 bits, and each such event is kept unread.
+#[test]
+fn no_whole_number_of_an_event_reads_past_what_a_json_reader_holds_exactly() {
+    let past = [crate::cost::MAX_EXACT + 1, u64::MAX];
+    for generator in generators() {
+        let mut runner = runner_of(generator.name);
+        let events = event_of(generator.data.clone());
+        let mut seen = 0;
+        for _ in 0..16 {
+            let event = events.new_tree(&mut runner).expect("a draw").current();
+            let value = serde_json::to_value(&event).unwrap();
+            let mut numbers = Vec::new();
+            numbers_of(&value, &mut Vec::new(), &mut numbers);
+            for path in numbers {
+                for number in past {
+                    let mut more = value.clone();
+                    *place(&mut more, &path) = Value::from(number);
+                    let read: ReadEvent = more.to_string().parse().unwrap();
+                    assert!(
+                        matches!(read, ReadEvent::Unread(_)),
+                        "{} {path:?} {number}",
+                        generator.name
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 0, "{}: the version at least", generator.name);
     }
 }
 
@@ -1209,6 +1446,19 @@ proptest! {
     fn every_event_survives_its_text(event in event_of(data())) {
         let text = serde_json::to_string(&event).unwrap();
         prop_assert_eq!(text.parse::<ReadEvent>().unwrap(), ReadEvent::Read(Box::new(event)));
+    }
+
+    /// The order of the names of an object is no part of what a text says: every event, with the
+    /// names of every object of its text sorted and sorted the other way, reads as the same event.
+    #[test]
+    fn every_event_reads_as_itself_with_its_names_in_another_order(event in event_of(data())) {
+        let value = serde_json::to_value(&event).unwrap();
+        let read = ReadEvent::Read(Box::new(event));
+        let mut backwards = String::new();
+        write_backwards(&value, &mut backwards);
+        for text in [value.to_string(), backwards] {
+            prop_assert_eq!(&text.parse::<ReadEvent>().unwrap(), &read, "{}", text);
+        }
     }
 
     /// No kind has a field for prose. Every text in the data of an event is one of the bounded

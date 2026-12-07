@@ -10,6 +10,7 @@
 //! on record, and that a revert names an accepted proposal span two events, and are the findings
 //! of a projection. Only Hive writes these kinds, and none of them has a key.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -68,7 +69,7 @@ impl Kind for ProposedChange {
 /// Who decided and when are the envelope's actor and time, and only a person decides. An accepted
 /// proposal names the commit to the definition file once there is one, and a rejected one none.
 /// Serialised as `{"proposal":"<id>","verdict":"accepted","commit":"3f9a0c1"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalDecided {
     /// The proposal.

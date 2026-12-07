@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Run, Shape, SpineError, check_forest, checked};
@@ -24,7 +25,7 @@ checked! {
 }
 
 /// The fields of an agent, as they are written. [`Agent::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentFields {
     /// The agent's id. It stays across rotations.
@@ -81,7 +82,7 @@ impl Agent {
 /// Serialised with its kind: `{"kind":"role","role":"reviewer"}` or
 /// `{"kind":"reported","name":"Code Reviewer"}`. An agent that nothing gave a role has none, and
 /// its `role` is `null`.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentRole {
     /// A role of Hive, by the name of its definition.
@@ -102,7 +103,7 @@ pub enum AgentRole {
 ///
 /// Serialised as `"in_session"` or `"own_session"`. A role file spells the second `own-session`
 /// (`docs/concepts/agent.md`), and the record stores `own_session`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Hosting {
     /// The harness's native sub-agent, inside the parent's process. Its sessions are its own, each
@@ -116,7 +117,7 @@ pub enum Hosting {
 /// How an agent ended: when, and with which outcome.
 ///
 /// Serialised as `{"at":"2026-12-06T18:37:12.000Z","outcome":"done"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentEnd {
     /// When the agent ended.
@@ -128,7 +129,7 @@ pub struct AgentEnd {
 /// How an agent ended (`docs/concepts/agent.md`, the outer loop).
 ///
 /// Serialised as `"done"`, `"stopped"` or `"closed"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentOutcome {
     /// The agent said it was done, and the check behind it held.

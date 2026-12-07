@@ -4,6 +4,7 @@ use core::fmt;
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{SpineError, checked};
@@ -15,8 +16,11 @@ use crate::time::Timestamp;
 ///
 /// A generation is never zero. It is an ordinal and not an id: the session has an id of its own.
 /// Serialised as a whole number, `1` for g1.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "u32", into = "u32")]
+#[schemars(schema_with = "generation_schema")]
 pub struct Generation(NonZeroU32);
 
 impl Generation {
@@ -64,24 +68,30 @@ impl From<Generation> for u32 {
     }
 }
 
+/// The schema of a generation: a whole number from 1.
+fn generation_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(1, u32::MAX.into())
+}
+
 checked! {
     /// One conversation of one agent in one harness: one context window and one transcript.
     ///
     /// Hive adds to the harness's session which agent it belongs to, which generation of that
-    /// agent it is, why it started when it is not the first, and its placement. The run it serves
-    /// is its agent's, kept once on the agent. An in-session worker has sessions of its own,
+    /// agent it is, why it started where a rotation started it, and its placement. The run it
+    /// serves is its agent's, kept once on the agent. An in-session worker has sessions of its own,
     /// hosted inside its parent's harness session.
     ///
-    /// The first session names no rotation, and every later one names the cause of the rotation
-    /// that started it. The first session cannot have kept the account of a generation before it.
-    /// Serialised as its fields,
+    /// The first session names no rotation. A later one names the cause of the rotation that
+    /// started it, and none where the harness continued the conversation under a new id of its
+    /// own, which no rotation started. The first session cannot have kept the account of a
+    /// generation before it. Serialised as its fields,
     /// `{"id":"<id>","agent":"<id>","generation":2,"rotation":"context","placement":{...},"harness_id":"...","started_at":"...","end":null}`,
-    /// with `"rotation":null` for g1.
+    /// with `"rotation":null` for g1 and for a generation that no rotation started.
     Session(SessionFields) = "SessionFields"
 }
 
 /// The fields of a session, as they are written. [`Session::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionFields {
     /// Hive's id of the session.
@@ -94,9 +104,10 @@ pub struct SessionFields {
     /// pack or from nothing, or under a new id of the harness. A resume under the same id of the
     /// harness carries the whole context over and is never a generation.
     pub generation: Generation,
-    /// What made the rotation that started this session necessary, or `None` for g1. The session
-    /// before records only that it ended, and how: a crash and the rotation that followed it are
-    /// two facts on two sessions.
+    /// What made the rotation that started this session necessary, or `None` where no rotation
+    /// started it: g1, and a later generation that the harness began by continuing the
+    /// conversation under a new id of its own. The session before records only that it ended, and
+    /// how: a crash and the rotation that followed it are two facts on two sessions.
     pub rotation: Option<RotationCause>,
     /// Where the session runs, and why there.
     pub placement: Placement,
@@ -115,11 +126,11 @@ pub struct SessionFields {
 }
 
 impl SessionFields {
-    /// The session's own rules: it names the cause of a rotation exactly when it is not g1, and g1
-    /// did not keep the account of a generation before it, because it has none.
+    /// The session's own rules: g1 names no cause of a rotation, and did not keep the account of a
+    /// generation before it, because it has none. A later generation may name a cause or none.
     fn check(&self) -> Result<(), SpineError> {
         let first = self.generation == Generation::FIRST;
-        if first != self.rotation.is_none() {
+        if first && self.rotation.is_some() {
             return Err(SpineError::RotationCause);
         }
         let kept = matches!(
@@ -152,7 +163,7 @@ impl Session {
 /// How a session ended: when, and why.
 ///
 /// Serialised as `{"at":"...","cause":{"kind":"rotated"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionEnd {
     /// When the session ended.
@@ -171,7 +182,7 @@ pub struct SessionEnd {
 /// order, and as `killed` where its process was killed. An end that Hive caused is written as what
 /// Hive meant, `rotated` or `stopped`, whatever a watcher of the process saw. Any end is taken
 /// back when the session goes on.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EndCause {
     /// Hive ended it to rotate. The next generation names the cause.
@@ -196,11 +207,12 @@ impl EndCause {
     }
 }
 
-/// What ends a session before the work ends, so that the agent rotates. A later generation names
-/// the cause of the rotation that started it.
+/// What ends a session before the work ends, so that the agent rotates. A later generation that a
+/// rotation started names its cause, and one that the harness began by continuing the conversation
+/// under a new id of its own names none.
 ///
 /// Serialised as `"context"`, `"cache"`, `"account"`, `"tier"`, `"place"` or `"loss"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RotationCause {
     /// The context window is nearly full.
@@ -222,12 +234,14 @@ pub enum RotationCause {
 /// session is live, whichever generation it is. A session of any generation can be resumed after
 /// a later one started, so an earlier generation may be the live one.
 ///
-/// A generation after one that crashed, was killed or was lost names the rotation cause `loss`.
-/// That is held only where the earlier end is not later than the start of the later generation: an
-/// end later than that belongs to a resume after the later generation started, and says nothing
-/// about why that generation started. A generation after one that rotated may name `loss` as well,
-/// as after a planned reboot, and one after a session that was stopped or closed may name any
-/// cause. The sessions may come in any order.
+/// A generation after one that crashed, was killed or was lost, and that names the cause of a
+/// rotation, names `loss`. One that names none, as where the harness continued the conversation
+/// under a new id of its own, is no finding: no rotation started it. That is held only where the
+/// earlier end is not later than the start of the later generation: an end later than that belongs
+/// to a resume after the later generation started, and says nothing about why that generation
+/// started. A generation after one that rotated may name `loss` as well, as after a planned
+/// reboot, and one after a session that was stopped or closed may name any cause. The sessions may
+/// come in any order.
 pub fn check_generations(agent: AgentId, sessions: &[Session]) -> Result<(), SpineError> {
     if sessions.iter().any(|session| session.agent != agent) {
         return Err(SpineError::OtherAgent);
@@ -258,7 +272,10 @@ pub fn check_generations(agent: AgentId, sessions: &[Session]) -> Result<(), Spi
         let after_loss = before
             .and_then(|before| before.end.as_ref())
             .is_some_and(|end| end.cause.is_loss() && end.at <= session.started_at);
-        if after_loss && session.rotation != Some(RotationCause::Loss) {
+        let other_cause = session
+            .rotation
+            .is_some_and(|cause| cause != RotationCause::Loss);
+        if after_loss && other_cause {
             return Err(SpineError::LossNotNamed);
         }
         before = Some(session);
@@ -292,6 +309,10 @@ mod tests {
 
     fn json(generation: u32, end: &str) -> String {
         let rotation = if generation == 1 { "null" } else { r#""loss""# };
+        session_json(generation, rotation, end)
+    }
+
+    fn session_json(generation: u32, rotation: &str, end: &str) -> String {
         format!(
             r#"{{"id":"019af463-8f9b-7{generation:03}-8203-040506070809","agent":"{AGENT}","generation":{generation},"rotation":{rotation},"placement":{PLACEMENT},"harness_id":"6ba7b810-9dad-11d1-80b4-00c04fd430c8","started_at":"2026-12-06T15:25:00.000Z","end":{end}}}"#
         )
@@ -308,10 +329,16 @@ mod tests {
     #[test]
     fn a_session_is_written_with_its_generation_and_end() {
         let end = r#"{"at":"2026-12-06T16:00:00.000Z","cause":{"kind":"crashed"}}"#;
-        for text in [json(1, "null"), json(3, end)] {
+        for text in [
+            json(1, "null"),
+            json(3, end),
+            session_json(2, "null", "null"),
+        ] {
             let session: Session = serde_json::from_str(&text).unwrap();
             assert_eq!(serde_json::to_string(&session).unwrap(), text);
         }
+        let first_with_cause = session_json(1, r#""cache""#, "null");
+        assert!(serde_json::from_str::<Session>(&first_with_cause).is_err());
         let zero = serde_json::from_str::<Session>(&json(0, "null")).unwrap_err();
         assert!(
             zero.to_string().contains("a generation is 1 or more"),
@@ -347,13 +374,30 @@ mod tests {
     }
 
     #[test]
-    fn a_later_generation_names_the_cause_of_its_rotation() {
+    fn a_later_generation_names_the_cause_of_its_rotation_where_a_rotation_started_it() {
         let mut first = fields_of(1, false);
         first.rotation = Some(RotationCause::Loss);
         assert_eq!(Session::new(first), Err(SpineError::RotationCause));
-        let mut later = fields_of(2, false);
-        later.rotation = None;
-        assert_eq!(Session::new(later), Err(SpineError::RotationCause));
+        // A conversation that the harness continued under a new id of its own: no rotation
+        // started it, and it names no cause.
+        let mut continued = fields_of(2, false);
+        continued.rotation = None;
+        let continued = Session::new(continued).unwrap();
+        let text = serde_json::to_string(&continued).unwrap();
+        assert!(text.contains(r#""generation":2,"rotation":null"#), "{text}");
+        assert_eq!(serde_json::from_str::<Session>(&text).unwrap(), continued);
+    }
+
+    #[test]
+    fn a_generation_that_no_rotation_started_is_no_finding_after_a_loss() {
+        let agent: AgentId = AGENT.parse().unwrap();
+        let mut continued = fields_of(2, false);
+        continued.rotation = None;
+        let continued = Session::new(continued).unwrap();
+        for cause in ["crashed", "killed", "lost", "rotated", "closed", "stopped"] {
+            let line = [ended(1, cause, RotationCause::Loss), continued.clone()];
+            assert_eq!(check_generations(agent, &line), Ok(()), "{cause}");
+        }
     }
 
     #[test]

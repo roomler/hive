@@ -1,5 +1,6 @@
 //! The placement family: the router decided a placement.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -20,7 +21,7 @@ use crate::placement::{AccountRef, DialSetting, Placement, PlacementFields, Reas
 /// the coordinator may apply it or not: that difference is the point of both levels. Only Hive
 /// writes the kind, which has no key and a made id. Serialised as
 /// `{"placement":{"harness":"claude-code","node":"<id>","workspace":"<id>","tier":"deep","model":"...","effort":"high","account":null,"reason":{...}},"level":"enforce"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Decided {
     /// The choice and the reason.
@@ -30,7 +31,7 @@ pub struct Decided {
 }
 
 /// A placement that the router chose: the fields of a chosen [`Placement`], which keep its rules.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Chosen {
     /// The harness the session runs in.
@@ -74,6 +75,9 @@ impl Kind for Decided {
     const WHO: Who = Who::Either;
     const KEYING: Keying = Keying::Unkeyed;
 
+    /// The choice keeps the rules of a chosen placement: an account that the strategy `priority`
+    /// or `most-headroom` or the person chose is one that the person listed, a tier is not lowered
+    /// to itself, and no tier is lowered to `max`.
     fn check(&self, _event: &EventFields) -> Result<(), EventError> {
         self.placement.placement().map(|_| ())
     }
@@ -82,7 +86,7 @@ impl Kind for Decided {
 /// The level of control the router decided at (`docs/concepts/router.md`, three levels).
 ///
 /// Serialised as `"shadow"`, `"advise"` or `"enforce"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     /// Computed for a session Hive observes, to report the difference in cost. Nothing changed.

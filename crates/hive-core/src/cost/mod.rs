@@ -18,13 +18,15 @@
 //! [`Money::from_millionths`].
 //!
 //! Every amount and every count is below 2^53, so that a JSON reader holds it exactly, as a
-//! duration is. For money that is about nine thousand million dollars.
+//! duration is. For money that is about nine thousand million dollars. An amount is a [`Money`]
+//! and a count is a [`Count`], and each type states its bounds once.
 //!
 //! The amounts, counts, classes and billing here are leaf types: small and closed, with no id of
 //! what they belong to and no time of their own, so that an event carries them as facts.
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::ExternalId;
@@ -45,9 +47,21 @@ pub const MAX_EXACT: u64 = (1 << 53) - 1;
 ///
 /// Serialised as the number: `229000000` is 229 dollars.
 #[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(try_from = "u64", into = "u64")]
+#[schemars(schema_with = "money_schema")]
 pub struct Money(u64);
 
 impl Money {
@@ -159,21 +173,105 @@ impl From<Money> for u64 {
     }
 }
 
+/// A count of something, such as tokens, uses of a unit or bytes: a whole number from `LEAST` to
+/// [`MAX_EXACT`], so that a JSON reader holds it exactly. A leaf type.
+///
+/// `Count` counts from 0. `Count<1>` counts what is there only where there is some of it, such as
+/// the tokens written to the cache with one lifetime or the uses of one unit, so that a list of
+/// them never holds an entry of none. Serialised as the number: `2048`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct Count<const LEAST: u64 = 0>(u64);
+
+impl<const LEAST: u64> Count<LEAST> {
+    /// The count of `n`, or [`CostError::TooSmall`] below `LEAST` and [`CostError::TooLarge`] past
+    /// [`MAX_EXACT`].
+    pub const fn new(n: u64) -> Result<Self, CostError> {
+        if n < LEAST {
+            Err(CostError::TooSmall)
+        } else if n > MAX_EXACT {
+            Err(CostError::TooLarge)
+        } else {
+            Ok(Self(n))
+        }
+    }
+
+    /// The count as a number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The sum of two counts, or [`CostError::TooLarge`] past [`MAX_EXACT`], as for
+    /// [`Money::checked_add`]: it is the sum of the two numbers or the error, and never wraps. A
+    /// sum of two counts from `LEAST` is from `LEAST` as well.
+    pub fn checked_add(self, other: Self) -> Result<Self, CostError> {
+        Self::new(self.0.checked_add(other.0).ok_or(CostError::TooLarge)?)
+    }
+}
+
+impl Count {
+    /// A count of none, from which a sum of counts starts.
+    pub const ZERO: Self = Self(0);
+}
+
+impl Default for Count {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl<const LEAST: u64> TryFrom<u64> for Count<LEAST> {
+    type Error = CostError;
+
+    fn try_from(n: u64) -> Result<Self, CostError> {
+        Self::new(n)
+    }
+}
+
+impl<const LEAST: u64> From<Count<LEAST>> for u64 {
+    fn from(count: Count<LEAST>) -> Self {
+        count.0
+    }
+}
+
+/// The schema of a count: a whole number from `LEAST` to [`MAX_EXACT`]. A count from 0 is named
+/// `Count`, and one from 1 `CountFrom1`, so that each has its own entry.
+impl<const LEAST: u64> JsonSchema for Count<LEAST> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        if LEAST == 0 {
+            "Count".into()
+        } else {
+            format!("CountFrom{LEAST}").into()
+        }
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        crate::schema::whole(LEAST, MAX_EXACT)
+    }
+}
+
+/// The schema of an amount: a whole number of micro-dollars up to [`MAX_EXACT`].
+fn money_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(0, MAX_EXACT)
+}
+
 /// Why an amount, a count, a billing or a price cannot be made, or a cost cannot be computed.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CostError {
     /// An amount or a count past [`MAX_EXACT`].
     TooLarge,
+    /// A count below the least it may be, such as a write to the cache of no tokens.
+    TooSmall,
     /// A text that is not a decimal number of dollars.
     NotDecimal,
     /// A cache lifetime of no time.
     NoLifetime,
-    /// Cache writes that are not one entry per lifetime, the shortest first, none of zero tokens.
+    /// Cache writes that are not one entry per lifetime, the shortest first.
     CacheWrites,
     /// Conditions that are not sorted with each name once, or a table's neutral conditions that
     /// are not sorted with each pair once.
     Conditions,
-    /// Uses that are not sorted with each unit once, or a use counted as none.
+    /// Uses that are not sorted with each unit once.
     Uses,
     /// Two rows of a price table for one key from one time, or two rows that fit a request where
     /// neither is the more specific: neither names every condition of the other with a threshold
@@ -193,13 +291,14 @@ impl fmt::Display for CostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TooLarge => f.write_str("an amount or a count is below 2^53"),
+            Self::TooSmall => f.write_str("a count of what is there is 1 or more"),
             Self::NotDecimal => f.write_str("an amount of dollars is a decimal number"),
             Self::NoLifetime => f.write_str("a cache lifetime is longer than no time"),
             Self::CacheWrites => {
                 f.write_str("cache writes are listed once per lifetime, the shortest first")
             }
             Self::Conditions => f.write_str("conditions are sorted by name, each name once"),
-            Self::Uses => f.write_str("uses are sorted by unit, each unit once and above zero"),
+            Self::Uses => f.write_str("uses are sorted by unit, each unit once"),
             Self::TwoPrices => f.write_str("one price fits a request, and one row holds one key"),
             Self::NoPrice(class) => write!(f, "no price is known for {class:?}"),
             Self::UnknownCondition(condition) => write!(
@@ -247,6 +346,34 @@ mod tests {
     }
 
     #[test]
+    fn a_count_is_a_whole_number_from_its_least_to_the_largest_exact_one() {
+        let read = |text: &str| serde_json::from_str::<Count>(text).map(Count::get);
+        let some = |text: &str| serde_json::from_str::<Count<1>>(text).map(Count::get);
+        assert_eq!(read("0").unwrap(), 0);
+        assert_eq!(read("9007199254740991").unwrap(), MAX_EXACT);
+        assert_eq!(some("1").unwrap(), 1);
+        assert_eq!(some("9007199254740991").unwrap(), MAX_EXACT);
+        let written = serde_json::to_string(&Count::<1>::new(2048).unwrap()).unwrap();
+        assert_eq!(written, "2048");
+        assert_eq!(serde_json::to_string(&Count::default()).unwrap(), "0");
+        for text in [
+            "9007199254740992",
+            "18446744073709551615",
+            "18446744073709551616",
+            "-1",
+            "1.0",
+            "1e3",
+            "\"1\"",
+        ] {
+            assert!(read(text).is_err(), "{text}");
+            assert!(some(text).is_err(), "{text}");
+        }
+        assert!(some("0").is_err());
+        assert_eq!(Count::<1>::new(0), Err(CostError::TooSmall));
+        assert_eq!(Count::<0>::new(MAX_EXACT + 1), Err(CostError::TooLarge));
+    }
+
+    #[test]
     fn a_sum_of_money_is_checked() {
         assert_eq!(micros(1).checked_add(micros(2)), Ok(micros(3)));
         assert_eq!(
@@ -254,6 +381,65 @@ mod tests {
             Err(CostError::TooLarge)
         );
         assert_eq!(Money::from_micros(MAX_EXACT + 1), Err(CostError::TooLarge));
+    }
+
+    #[test]
+    fn a_sum_of_counts_is_checked_at_its_edges() {
+        let n = |n: u64| Count::<0>::new(n).unwrap();
+        let some = |n: u64| Count::<1>::new(n).unwrap();
+        assert_eq!(n(MAX_EXACT - 1).checked_add(n(1)), Ok(n(MAX_EXACT)));
+        assert_eq!(n(MAX_EXACT).checked_add(n(0)), Ok(n(MAX_EXACT)));
+        assert_eq!(n(MAX_EXACT).checked_add(n(1)), Err(CostError::TooLarge));
+        let largest = n(MAX_EXACT).checked_add(n(MAX_EXACT));
+        assert_eq!(largest, Err(CostError::TooLarge));
+        assert_eq!(some(1).checked_add(some(1)), Ok(some(2)));
+        assert_eq!(
+            some(MAX_EXACT).checked_add(some(1)),
+            Err(CostError::TooLarge)
+        );
+    }
+
+    /// Whether a sum of two counts is the sum of their numbers, or the error exactly where that
+    /// sum passes the largest count, the same in either order and unchanged by a count of none.
+    fn holds_sum<const LEAST: u64>(a: Count<LEAST>, b: Count<LEAST>) -> Result<(), TestCaseError> {
+        let exact = u128::from(a.get()) + u128::from(b.get());
+        let sum = a.checked_add(b);
+        if exact <= u128::from(MAX_EXACT) {
+            prop_assert_eq!(sum.clone().map(Count::get), Ok(exact as u64));
+        } else {
+            prop_assert_eq!(sum.clone(), Err(CostError::TooLarge));
+        }
+        prop_assert_eq!(b.checked_add(a), sum);
+        Ok(())
+    }
+
+    /// Any count from `LEAST`: small, about half the largest, so that two of them sum to either side
+    /// of it, or near the largest.
+    fn wide<const LEAST: u64>() -> impl Strategy<Value = Count<LEAST>> {
+        let half = MAX_EXACT / 2;
+        prop_oneof![
+            LEAST..1_000_000_u64,
+            half - 1_000..=half + 1_000,
+            MAX_EXACT - 1_000..=MAX_EXACT,
+        ]
+        .prop_map(crate::strategy::count)
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        #[test]
+        fn a_sum_of_counts_is_the_sum_of_the_numbers_or_the_error(
+            a in wide::<0>(),
+            b in wide::<0>(),
+            c in wide::<1>(),
+            d in wide::<1>(),
+        ) {
+            holds_sum(a, b)?;
+            holds_sum(c, d)?;
+            prop_assert_eq!(a.checked_add(Count::default()), Ok(a));
+            prop_assert_eq!(Count::default().checked_add(a), Ok(a));
+        }
     }
 
     #[test]

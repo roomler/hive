@@ -1,8 +1,9 @@
 //! What a request was billed under, beside its counts of tokens.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{CostError, MAX_EXACT};
+use super::{CostError, Count};
 use crate::check::checked_by;
 use crate::id::ExternalId;
 
@@ -35,7 +36,7 @@ impl Billing {
 }
 
 /// The fields of a billing, as they are written. [`Billing::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BillingFields {
     /// The conditions, by name.
@@ -46,7 +47,9 @@ pub struct BillingFields {
 
 /// One condition a request was billed under: a name and its setting, as the harness reported
 /// them. Serialised as `{"name":"speed","setting":"fast"}`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {
     /// The name, such as `service_tier`.
@@ -57,26 +60,23 @@ pub struct Condition {
 
 /// How many times a request used one unit that is no token, such as a web search. Serialised as
 /// `{"unit":"web_search_requests","count":2}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UseCount {
     /// The unit, as the harness names it.
     pub unit: ExternalId,
-    /// How many, from 1 to [`MAX_EXACT`].
-    pub count: u64,
+    /// How many, from 1 to 2^53 - 1.
+    pub count: Count<1>,
 }
 
 impl BillingFields {
-    /// The rules of a billing: conditions by name and uses by unit, each once, no use of none.
+    /// The rules of a billing: conditions by name and uses by unit, each once. A use keeps its
+    /// bounds by the type of its count.
     fn check(&self) -> Result<(), CostError> {
         if !names_once(&self.conditions) {
             return Err(CostError::Conditions);
         }
-        if self.uses.iter().any(|used| used.count > MAX_EXACT) {
-            return Err(CostError::TooLarge);
-        }
-        let units_once = self.uses.windows(2).all(|pair| pair[0].unit < pair[1].unit);
-        if !units_once || self.uses.iter().any(|used| used.count == 0) {
+        if !self.uses.windows(2).all(|pair| pair[0].unit < pair[1].unit) {
             return Err(CostError::Uses);
         }
         Ok(())
@@ -94,6 +94,7 @@ pub(super) fn names_once(conditions: &[Condition]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cost::MAX_EXACT;
     use crate::strategy::{any_billing_fields, config};
     use proptest::prelude::*;
 
@@ -111,7 +112,7 @@ mod tests {
         assert_eq!(Billing::new(BillingFields::default()), Ok(Billing::NONE));
         // The largest count is 2^53 - 1, and 2^53 is refused below.
         let most = r#"{"conditions":[],"uses":[{"unit":"a","count":9007199254740991}]}"#;
-        assert_eq!(read(most).unwrap().uses[0].count, MAX_EXACT);
+        assert_eq!(read(most).unwrap().uses[0].count.get(), MAX_EXACT);
         for broken in [
             r#"{"conditions":[{"name":"speed","setting":"fast"},{"name":"speed","setting":"standard"}],"uses":[]}"#,
             r#"{"conditions":[{"name":"speed","setting":"fast"},{"name":"inference_geo","setting":"us"}],"uses":[]}"#,

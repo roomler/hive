@@ -8,6 +8,7 @@
 
 use core::num::NonZeroU32;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -24,7 +25,7 @@ use crate::time::Timestamp;
 /// The actor is the schedule. A firing that started its work belongs to the run it started, or to
 /// the agent it prompted, and every other firing belongs to no run. Every firing is recorded, also
 /// one that was skipped or deferred. Serialised as `{"due":"2026-12-06T02:00:00.000Z","outcome":"started"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Fired {
     /// When the firing was due by the time rule. A firing caught up after downtime was due before
@@ -57,7 +58,7 @@ impl Kind for Fired {
 /// What came of a firing (`docs/concepts/scheduler.md`).
 ///
 /// Serialised as `"started"`, `"queued"`, `"skipped"`, `"deferred"`, `"held"` or `"missed"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FiringOutcome {
     /// The work started: a run, or a prompt to an existing agent.
@@ -81,7 +82,7 @@ pub enum FiringOutcome {
 /// `swarm` opens a child run of the shape `swarm`. A workflow may come back to a step, as a failed
 /// check sends the work back to an earlier one, so each start names which visit of the step it is.
 /// Serialised as `{"step":"review","kind":"agent","visit":1,"item":[]}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepStarted {
     /// The step, by its name in the workflow.
@@ -107,7 +108,7 @@ impl Kind for StepStarted {
 /// The six kinds of step of a workflow (`docs/concepts/workflow.md`).
 ///
 /// Serialised as `"agent"`, `"swarm"`, `"script"`, `"gate"`, `"wait"` or `"foreach"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkflowStepKind {
     /// One agent with a brief.
@@ -135,7 +136,7 @@ pub enum WorkflowStepKind {
 /// stopped it, a person or a rule, and every other end names no actor, so no decision is said in
 /// two places. Serialised as
 /// `{"step":"review","kind":"swarm","visit":1,"item":[],"outcome":"passed","exit":null,"run":"<id>","answered":null,"outputs":[{"name":"summary","body":"sha256:..."}]}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepFinished {
     /// The step, by its name in the workflow.
@@ -162,7 +163,7 @@ pub struct StepFinished {
 /// One output of a step: its name and the body that holds it.
 ///
 /// Serialised as `{"name":"summary","body":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
     /// The name.
@@ -216,7 +217,7 @@ impl Kind for StepFinished {
 }
 
 /// How a step of a workflow ended. Serialised as `"passed"`, `"failed"` or `"stopped"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StepOutcome {
     /// The step did its work: the agent was done, the script returned 0, the gate said yes, the
@@ -237,11 +238,11 @@ pub enum StepOutcome {
 /// progress. Where the loop stopped after this iteration, the stop rule that fired is named, and a
 /// loop whose condition held stops by that and by no stop rule. Serialised as
 /// `{"number":3,"condition":"not_held","exit":{"kind":"code","code":1},"output":null,"stopped":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Iteration {
-    /// Which iteration it is, from 1.
-    pub number: u32,
+    /// Which iteration it is, from 1 to 4294967295.
+    pub number: NonZeroU32,
     /// Whether the condition held after it.
     pub condition: ConditionResult,
     /// How the script of the condition ended, for a condition that is a script.
@@ -266,7 +267,7 @@ impl Kind for Iteration {
         }
         let held = self.condition == ConditionResult::Held;
         let exit_fits = self.exit.is_none_or(|exit| exit.passed() == held);
-        if self.number == 0 || !exit_fits || (held && self.stopped.is_some()) {
+        if !exit_fits || (held && self.stopped.is_some()) {
             return Err(EventError::Iteration);
         }
         Ok(())
@@ -274,7 +275,7 @@ impl Kind for Iteration {
 }
 
 /// Whether a loop's condition held. Serialised as `"held"` or `"not_held"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ConditionResult {
     /// The check passed: the loop is done.
@@ -285,7 +286,7 @@ pub enum ConditionResult {
 
 /// The stop rules of a loop (`docs/concepts/loop.md`). Serialised as `"max_iterations"`,
 /// `"budget"`, `"wall_clock"` or `"no_progress"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StopRule {
     /// The most iterations allowed.
@@ -476,11 +477,12 @@ mod tests {
         round_trip(&serde_json::to_string(&ok).unwrap());
         assert!(iteration(4, "held", &code(0), "null", LOOP).is_ok());
         assert!(iteration(1, "held", "null", "null", LOOP).is_ok());
+        assert!(iteration(u32::MAX, "held", "null", "null", LOOP).is_ok());
+        assert!(matches!(
+            iteration(0, "held", "null", "null", LOOP),
+            Err(EventError::Data { .. })
+        ));
         let wrong = Err(EventError::Iteration);
-        assert_eq!(
-            iteration(0, "held", "null", "null", LOOP).map(|_| ()),
-            wrong
-        );
         assert_eq!(
             iteration(2, "held", &code(1), "null", LOOP).map(|_| ()),
             wrong

@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::TaskError;
@@ -22,7 +23,7 @@ use crate::time::Timestamp;
 /// Serialised with its kind: `{"kind":"agent"}`, `{"kind":"script","command":"sha256:..."}`,
 /// `{"kind":"verifier","role":"reviewer"}` or `{"kind":"person"}`. A kind without fields is an
 /// empty struct variant, so that it refuses an unknown field as the others do.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Checker {
     /// The agent that owns the task.
@@ -103,7 +104,7 @@ checked_by! {
 }
 
 /// The fields of a check, as they are written. [`Check::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckFields {
     /// When the item was checked: the time of the event.
@@ -134,7 +135,7 @@ impl CheckFields {
 /// Serialised with its kind: `{"kind":"agent","commit":"<sha>"}`,
 /// `{"kind":"script","exit":{"kind":"code","code":0},"output":"sha256:..."}`,
 /// `{"kind":"verifier","review":"sha256:..."}` or `{"kind":"person"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Evidence {
     /// The agent ticked it, with the commit that did the work where there is one.
@@ -167,7 +168,7 @@ pub enum Evidence {
 /// process that a signal killed has no exit code, and the signal is written in its place.
 ///
 /// Serialised with its kind: `{"kind":"code","code":0}` or `{"kind":"signal","signal":9}`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExitStatus {
     /// The process returned an exit code.

@@ -31,6 +31,23 @@ pub(crate) fn check(text: &str) -> Result<(), NameError> {
     }
 }
 
+/// The pattern of a name, without what Windows reserves.
+pub(crate) const NAME_PATTERN: &str = "[a-z0-9][a-z0-9_-]{0,63}";
+
+/// The pattern of the names that Windows reserves for devices.
+pub(crate) const RESERVED_PATTERN: &str = "(?:con|prn|aux|nul|com[0-9]|lpt[0-9])";
+
+/// The schema of every name: 1 to 64 of `a` to `z`, `0` to `9`, `-` and `_`, a letter or a digit
+/// first, and none of the names that Windows reserves.
+pub(crate) fn name_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::text_except(
+        &format!("^{NAME_PATTERN}$"),
+        &format!("^{RESERVED_PATTERN}$"),
+        1,
+        MAX_LEN,
+    )
+}
+
 /// Whether Windows reserves the name for a device: `con`, `prn`, `aux`, `nul`, and `com` or `lpt`
 /// with one digit. Such a name cannot be a file's name there, with any extension.
 fn is_reserved(text: &str) -> bool {
@@ -47,8 +64,9 @@ fn is_reserved(text: &str) -> bool {
 macro_rules! define_name {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
         #[serde(try_from = "String", into = "String")]
+        #[schemars(schema_with = "crate::name::name_schema")]
         pub struct $name(String);
 
         impl $name {

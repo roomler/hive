@@ -7,6 +7,7 @@
 use core::fmt;
 use core::str::FromStr;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 const MILLIS_PER_DAY: i64 = 86_400_000;
@@ -17,8 +18,9 @@ const LAST_MILLI: i64 = 253_402_300_799_999;
 /// The range is 1970-01-01T00:00:00.000Z to 9999-12-31T23:59:59.999Z. The serialised form is
 /// RFC 3339 in one fixed spelling, `2026-12-06T15:25:00.123Z`: always UTC, always three digits of
 /// the second's fraction, so that one instant has one spelling and the text sorts as time does.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "timestamp_schema")]
 pub struct Timestamp(i64);
 
 impl Timestamp {
@@ -129,14 +131,36 @@ impl From<Timestamp> for String {
     }
 }
 
+/// The schema of a timestamp: the one spelling that [`Timestamp`] writes, of a date that the
+/// calendar has, from 1970 to 9999, with the 29th of February in a leap year only.
+fn timestamp_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    const YEAR: &str = "(?:19[7-9][0-9]|[2-9][0-9]{3})";
+    const LEAP: &str = "(?:19(?:7[26]|8[048]|9[26])|[2-9][0-9](?:0[48]|[2468][048]|[13579][26])|(?:[2468][048]|[3579][26])00)";
+    const DAY: &str = "(?:(?:0[13578]|1[02])-(?:0[1-9]|[12][0-9]|3[01])|(?:0[469]|11)-(?:0[1-9]|[12][0-9]|30)|02-(?:0[1-9]|1[0-9]|2[0-8]))";
+    const TIME: &str = "T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\\.[0-9]{3}Z";
+    crate::schema::text(&format!("^(?:{YEAR}-{DAY}|{LEAP}-02-29){TIME}$"), 24, 24)
+}
+
 /// A length of time in whole milliseconds, such as the duration of a tool call or a session.
 ///
 /// Serialised as a whole number of milliseconds. The longest duration is the span from
 /// [`Timestamp::MIN`] to [`Timestamp::MAX`], which a JSON reader holds exactly.
 #[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
 )]
 #[serde(try_from = "u64", into = "u64")]
+#[schemars(schema_with = "duration_schema")]
 pub struct Duration(u64);
 
 impl Duration {
@@ -175,6 +199,11 @@ impl From<Duration> for u64 {
     fn from(duration: Duration) -> Self {
         duration.0
     }
+}
+
+/// The schema of a duration: a whole number of milliseconds, up to the longest duration.
+fn duration_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(0, LAST_MILLI.unsigned_abs())
 }
 
 /// Why a time could not be made from a value.

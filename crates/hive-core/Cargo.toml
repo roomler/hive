@@ -11,7 +11,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The generators and the configuration of the property tests, `hive_core::strategy`, for the tests
+# of other crates. A crate names it under [dev-dependencies] alone, so the binary is built without it.
+testing = ["dep:proptest"]
+
 [dependencies]
+proptest = { workspace = true, optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -19,3 +26,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+regex.workspace = true

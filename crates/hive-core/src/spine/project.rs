@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{SpineError, check_forest, checked};
@@ -23,7 +24,7 @@ checked! {
 }
 
 /// The fields of a project, as they are written. [`Project::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectFields {
     /// The project's id. It stays when the project is renamed or moved.

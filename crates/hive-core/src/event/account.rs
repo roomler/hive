@@ -3,6 +3,7 @@
 //! An account belongs to no run, so these kinds sit in no run. The node is the envelope's: the node
 //! whose harness reported the reading, or on which the profile changed.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -34,7 +35,7 @@ impl Kind for Limit {
 /// schedule signs a profile in. The kind has no key: one source writes it for its occurrence, the
 /// one that the adapter of the harness names, or Hive where it made the change. Serialised as
 /// `{"harness":"claude-code","account":{"kind":"fingerprint","fingerprint":"3f9a0c12"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileChanged {
     /// The harness whose sign-in changed.

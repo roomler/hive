@@ -1,5 +1,6 @@
 //! What a run needs, as preflight checks it.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::handle::Handle;
@@ -14,7 +15,7 @@ define_name! {
 /// One thing the run will use, and whether preflight found it ready. A leaf type.
 ///
 /// Serialised as `{"need":{"kind":"connector","connector":"gpu-rental"},"ready":true}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Need {
     /// What is needed.
@@ -29,7 +30,7 @@ pub struct Need {
 /// Serialised with its kind: `{"kind":"connector","connector":"<name>"}`,
 /// `{"kind":"handle","handle":"vault:..."}`, `{"kind":"node","node":"<id>"}` or
 /// `{"kind":"route","from":"<id>","connector":"<name>"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NeedKind {
     /// A connector.

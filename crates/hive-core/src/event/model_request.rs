@@ -19,6 +19,7 @@
 //! request by request, so that the same request can be priced again with another table. The
 //! harness's own cost figure is a fact of a report, read from the harness's decimal text.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
@@ -39,7 +40,7 @@ const IN_A_SESSION: (Depth, Depth) = (Depth::Session, Depth::Turn);
 /// asked for in a report, so that a fallback or a silent reroute shows as drift on the session.
 /// Serialised as
 /// `{"harness_id":"req_01","model":"claude-opus-4-5","tokens":{...},"billing":{...}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Completed {
     /// The harness's own id of the request.
@@ -68,7 +69,7 @@ impl Kind for Completed {
 ///
 /// The error is the harness's or the vendor's own name for it, such as `overloaded_error`, and never
 /// its message. Serialised as `{"harness_id":null,"error":"overloaded_error"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Failed {
     /// The harness's own id of the request.
@@ -95,13 +96,13 @@ impl Kind for Failed {
 /// each attempt an id of its own. A harness that gives no id per attempt writes `harness_id: null`,
 /// and the event gets a made id, so that two retries of one request are never one event; then one
 /// source writes it. The attempt is 2 or more. Serialised as `{"harness_id":null,"attempt":2}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Retried {
     /// The harness's own id of the attempt that failed, where the harness gives each attempt one.
     pub harness_id: Option<ExternalId>,
     /// Which attempt this is: 2 for the first retry.
-    pub attempt: u32,
+    pub attempt: Attempt,
 }
 
 impl Kind for Retried {
@@ -111,17 +112,100 @@ impl Kind for Retried {
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Occurrence;
 
-    /// The first attempt is no retry.
-    fn check(&self, _: &EventFields) -> Result<(), EventError> {
-        if self.attempt < 2 {
-            return Err(EventError::Attempt);
-        }
-        Ok(())
-    }
-
     fn key(&self) -> Option<&ExternalId> {
         self.harness_id.as_ref()
     }
+}
+
+/// Which attempt at a request a retry is: a whole number from 2, for the first retry, to
+/// 4294967295. The first attempt is no retry. A leaf type.
+///
+/// Serialised as the number: `2`.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "u32", into = "u32")]
+#[schemars(schema_with = "attempt_schema")]
+pub struct Attempt(u32);
+
+impl Attempt {
+    /// The attempt with this number, or [`EventError::Attempt`] for the first attempt or none.
+    pub const fn new(number: u32) -> Result<Self, EventError> {
+        if number < 2 {
+            Err(EventError::Attempt)
+        } else {
+            Ok(Self(number))
+        }
+    }
+
+    /// The number: 2 for the first retry.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl TryFrom<u32> for Attempt {
+    type Error = EventError;
+
+    fn try_from(number: u32) -> Result<Self, EventError> {
+        Self::new(number)
+    }
+}
+
+impl From<Attempt> for u32 {
+    fn from(attempt: Attempt) -> Self {
+        attempt.0
+    }
+}
+
+/// The status code of an answer over HTTP, a whole number from 100 to 599. A leaf type.
+///
+/// Serialised as the number: `529`.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "u16", into = "u16")]
+#[schemars(schema_with = "status_schema")]
+pub struct Status(u16);
+
+impl Status {
+    /// The status with this code, or [`EventError::Status`] outside 100 to 599.
+    pub fn new(code: u16) -> Result<Self, EventError> {
+        if (100..=599).contains(&code) {
+            Ok(Self(code))
+        } else {
+            Err(EventError::Status)
+        }
+    }
+
+    /// The code.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl TryFrom<u16> for Status {
+    type Error = EventError;
+
+    fn try_from(code: u16) -> Result<Self, EventError> {
+        Self::new(code)
+    }
+}
+
+impl From<Status> for u16 {
+    fn from(status: Status) -> Self {
+        status.0
+    }
+}
+
+/// The schema of an attempt: a whole number from 2.
+fn attempt_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(2, u32::MAX.into())
+}
+
+/// The schema of a status: a whole number from 100 to 599.
+fn status_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::whole(100, 599)
 }
 
 /// `model_request.refused`: the model declined to answer a request.
@@ -131,7 +215,7 @@ impl Kind for Retried {
 /// priced, so that a request is priced once whatever its sources call it. The id is needed: a
 /// source that cannot form the key does not write the marker, so that a refusal is counted once.
 /// Serialised as `{"harness_id":"req_01"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Refused {
     /// The harness's own id of the request.
@@ -154,7 +238,7 @@ impl Kind for Refused {
 ///
 /// The two models differ. Serialised as
 /// `{"harness_id":null,"from":"claude-opus-4-5","to":"claude-sonnet-4-5"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FellBack {
     /// The harness's own id of the request.
@@ -197,7 +281,7 @@ impl Kind for FellBack {
 /// value of a fact that several sources report picks it by a precedence that the projection states.
 /// A refusal is a marker with nothing to add, and no report is about it. Serialised as
 /// `{"about":"<id>","on":{"kind":"retried","waited":4000}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reported {
     /// The id of the event that this report adds to.
@@ -208,8 +292,9 @@ pub struct Reported {
 
 /// The kind of the event of the model request family that a report is about, by the second word of
 /// its name, with the facts that fit it.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "ModelRequestReportOn")]
 pub enum ReportOn {
     /// A `model_request.completed`.
     Completed {
@@ -228,8 +313,9 @@ pub enum ReportOn {
     Failed {
         /// The model the request asked for.
         asked: Option<DialSetting>,
-        /// The status code of the answer, where there was one.
-        status: Option<u16>,
+        /// The status code that the failed answer came with. A request that failed without any
+        /// answer says so by the error of its `model_request.failed`.
+        status: Option<Status>,
     },
     /// A `model_request.retried`.
     Retried {
@@ -371,8 +457,12 @@ mod tests {
             ))
         };
         assert!(retried(2).is_ok());
-        assert_eq!(retried(1).unwrap_err(), EventError::Attempt);
-        assert_eq!(retried(0).unwrap_err(), EventError::Attempt);
+        assert!(retried(u32::MAX).is_ok());
+        for attempt in [0, 1] {
+            let error = retried(attempt).unwrap_err().to_string();
+            let expected = "the data of model_request.retried: a retry is attempt 2 or later";
+            assert!(error.starts_with(expected), "{error}");
+        }
         let fell_back = |to: &str| {
             let data = format!(r#"{{"harness_id":null,"from":"claude-opus-4-5","to":"{to}"}}"#);
             read(&text(
@@ -425,6 +515,27 @@ mod tests {
                     Err(EventError::Data { .. })
                 ),
                 "{on}"
+            );
+        }
+        let failed = |status: &str| {
+            let report = format!(
+                r#"{{"about":"{EVENT}","on":{{"kind":"failed","asked":null,"status":{status}}}}}"#
+            );
+            read(&text(
+                EVENT,
+                "model_request.reported",
+                &report,
+                "null",
+                Depth::Turn,
+            ))
+        };
+        for status in ["100", "599", "null"] {
+            round_trip(&serde_json::to_string(&failed(status).unwrap()).unwrap());
+        }
+        for status in ["0", "99", "600", "65535", "65536", "-1", "529.0"] {
+            assert!(
+                matches!(failed(status), Err(EventError::Data { .. })),
+                "{status}"
             );
         }
         let silent = format!(

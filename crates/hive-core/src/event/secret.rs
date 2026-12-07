@@ -6,6 +6,7 @@
 //! read as a handle is refused. Only Hive writes these kinds, the broker and the sanitizer, and
 //! none of them has a key.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -18,7 +19,7 @@ use crate::handle::{Handle, SecretRef};
 /// rule that asked for it is the actor, and none where Hive delivered it at a session's start. A
 /// use outside any run has no agent, so it names who asked. The node it was delivered on is the
 /// envelope's node. Serialised as `{"handle":"vault:client/reports-db","delivery":"brokered"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Used {
     /// The secret.
@@ -57,7 +58,7 @@ fn asked_by(event: &EventFields) -> Result<(), EventError> {
 /// The handle is outside its scope for the project, the role or the node of the use, or no handle
 /// of that name exists. Who asked is as for `secret.used`. Serialised as
 /// `{"handle":"vault:client/reports-db","reason":"node"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Denied {
     /// The handle that was asked for.
@@ -81,7 +82,7 @@ impl Kind for Denied {
 /// Why the vault refused a handle.
 ///
 /// Serialised as `"project"`, `"role"`, `"node"` or `"unknown"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyReason {
     /// The handle's scope does not cover the project of the use.
@@ -97,7 +98,7 @@ pub enum DenyReason {
 /// How the vault delivers a secret (`docs/concepts/vault.md`, how a secret is delivered).
 ///
 /// Serialised as `"environment"`, `"helper"` or `"brokered"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Delivery {
     /// Put into the environment of the session at its start.
@@ -115,7 +116,7 @@ pub enum Delivery {
 /// a known value by its handle and masks a value that a pattern found. The sanitizer is code and
 /// names no actor. The agent and the run are the envelope's. Serialised as
 /// `{"secret":{"kind":"pattern","pattern":"aws-access-key"},"door":"tool_call","action":"refused"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Caught {
     /// The secret, by its handle or by the pattern that found it.
@@ -169,7 +170,7 @@ impl Caught {
 /// That door is the only one where it happens, so the event names no door. The sanitizer records
 /// it, keeps the value out of what Hive stores, and raises a needs-you item that names the handle
 /// to rotate. Serialised as `{"secret":{"kind":"handle","handle":"vault:client/reports-db"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Exposed {
     /// The secret, by its handle or by the pattern that found it.
@@ -188,7 +189,7 @@ impl Kind for Exposed {
 ///
 /// Serialised as `"composed"`, `"typed_prompt"`, `"tool_call"`, `"connector_result"`,
 /// `"harness_result"` or `"stored"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Door {
     /// Text Hive puts together: a brief, a handoff, a pack, a message between agents, an answer.
@@ -208,7 +209,7 @@ pub enum Door {
 /// What the sanitizer did with a value it found.
 ///
 /// Serialised as `"replaced"`, `"masked"`, `"held"` or `"refused"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     /// A known value was replaced by its handle.

@@ -93,13 +93,13 @@ pub enum SpineError {
     /// More than one session of one agent that has not ended, whichever generations they are. An
     /// agent has at most one live session.
     TwoLiveSessions,
-    /// A first session that names the cause of a rotation, or a later one that names none.
+    /// A first session that names the cause of a rotation.
     RotationCause,
     /// A first session whose account was kept from the generation before it, which it does not
     /// have.
     KeptOnFirst,
     /// A generation after one that crashed, was killed or was lost, that names a rotation cause
-    /// other than `loss`.
+    /// other than `loss`. One that names no cause is no finding.
     LossNotNamed,
 }
 
@@ -126,9 +126,11 @@ impl fmt::Display for SpineError {
             Self::GenerationZero => "a generation is 1 or more",
             Self::GenerationGap => "generations run 1, 2, 3 without a gap",
             Self::TwoLiveSessions => "an agent has at most one session that has not ended",
-            Self::RotationCause => "a session names a rotation's cause exactly when it is not g1",
+            Self::RotationCause => "g1 names no cause of a rotation",
             Self::KeptOnFirst => "g1 has no generation before it whose account it kept",
-            Self::LossNotNamed => "a generation after a crash, a kill or a loss names the loss",
+            Self::LossNotNamed => {
+                "a generation after a crash, a kill or a loss that names a cause names the loss"
+            }
         })
     }
 }
@@ -140,7 +142,7 @@ impl std::error::Error for SpineError {}
 macro_rules! checked {
     ($(#[$doc:meta])* $name:ident($fields:ident) = $text:tt) => {
         $(#[$doc])*
-        #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
         #[serde(try_from = $text, into = $text)]
         pub struct $name($fields);
 

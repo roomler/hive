@@ -14,6 +14,7 @@
 //! what was asked and how far a decision reaches as the harness words them, is each source's
 //! report, `permission.reported`.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventId, Keying, Kind, Version, Who};
@@ -27,7 +28,7 @@ use crate::id::ExternalId;
 /// Where the harness gives its own id of the call, the event's id is derived from it. The class is
 /// what the adapter of the harness makes of the tool's name, alike for every source of one build.
 /// Serialised as `{"harness_id":"toolu_01","tool":"Bash","class":"execute"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Requested {
     /// The harness's own id of the call that waits.
@@ -56,7 +57,7 @@ impl Kind for Requested {
 /// `needs_you.answered` of the item raised for the request. Otherwise the harness decided by its
 /// own setting, such as its permission mode or its list of allowed commands, or by its own prompt.
 /// Serialised as `{"harness_id":"toolu_01","verdict":"allow"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Decided {
     /// The harness's own id of the call that waited.
@@ -88,7 +89,7 @@ impl Kind for Decided {
 /// two events is checked here. Serialised as
 /// `{"about":"<id>","on":{"kind":"requested","asked":"sha256:..."}}` or
 /// `{"about":"<id>","on":{"kind":"decided","scope":"session"}}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reported {
     /// The id of the event that this report adds to.
@@ -99,8 +100,9 @@ pub struct Reported {
 
 /// The kind of the event of the permission family that a report is about, by the second word of
 /// its name, with the facts that fit it.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "PermissionReportOn")]
 pub enum ReportOn {
     /// A `permission.requested`.
     Requested {
@@ -131,7 +133,7 @@ impl Kind for Reported {
 /// What a decision on a permission said.
 ///
 /// Serialised as `"allow"` or `"deny"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionVerdict {
     /// The call may run.
@@ -147,7 +149,7 @@ pub enum PermissionVerdict {
 /// changed names the person. The kind has no key: Hive writes a mode that it set, and one source
 /// writes any other for its occurrence, the one that the adapter of the harness names. Serialised
 /// as `{"mode":"acceptEdits"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModeSet {
     /// The mode, as the harness names it.

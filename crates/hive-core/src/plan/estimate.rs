@@ -3,6 +3,7 @@
 use core::fmt;
 use core::num::NonZeroU32;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::cost::Money;
@@ -13,7 +14,7 @@ use crate::time::Duration;
 /// Serialised as `{"kind":"no_history"}` or
 /// `{"kind":"history","runs":6,"cost":[150000000,230000000],"time":[36000000,46800000]}`, each range low
 /// then high, the cost in micro-dollars and the time in milliseconds.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Estimate {
     /// No earlier run to measure.
@@ -33,7 +34,7 @@ pub enum Estimate {
 ///
 /// Serialised as the two ends, `[150000000,230000000]`. A range whose high end is below its low
 /// end is refused.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(
     try_from = "[T; 2]",
     into = "[T; 2]",
@@ -42,6 +43,7 @@ pub enum Estimate {
         deserialize = "T: Copy + Ord + Deserialize<'de>"
     )
 )]
+#[schemars(rename = "EstimateRange_of_{T}")]
 pub struct EstimateRange<T>([T; 2]);
 
 impl<T: Copy + Ord> EstimateRange<T> {

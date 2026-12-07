@@ -15,6 +15,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// A reference to a body, as the store made it. A leaf type.
@@ -31,8 +32,11 @@ use serde::{Deserialize, Serialize};
 /// content, with exactly 64 digits. A reference with another scheme is read, kept and written
 /// back as it came, and nothing in this crate interprets it. Serialised as the text,
 /// `"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"`.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "body_ref_schema")]
 pub struct BodyRef(String);
 
 impl BodyRef {
@@ -77,6 +81,17 @@ impl From<BodyRef> for String {
     fn from(body: BodyRef) -> Self {
         body.0
     }
+}
+
+/// The schema of a reference to a body: a scheme, a colon and an even number of 32 to 128
+/// lowercase hexadecimal digits, 64 of them for `sha256`.
+fn body_ref_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    crate::schema::text_except(
+        "^[a-z][a-z0-9-]{0,15}:(?:[0-9a-f]{2}){16,64}$",
+        "^sha256:(?:(?:[0-9a-f]{2}){16,31}|(?:[0-9a-f]{2}){33,64})$",
+        2 + BodyRef::MIN_DIGEST,
+        BodyRef::MAX_SCHEME + 1 + BodyRef::MAX_DIGEST,
+    )
 }
 
 /// Why a text is not a reference to a body.

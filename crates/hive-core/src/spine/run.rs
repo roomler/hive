@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{SpineError, check_forest, checked};
@@ -22,7 +23,7 @@ checked! {
 }
 
 /// The fields of a run, as they are written. [`Run::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunFields {
     /// The run's id. It is what refers to the run for good.
@@ -100,7 +101,7 @@ pub fn check_runs(runs: &[Run]) -> Result<(), SpineError> {
 /// What starts a run.
 ///
 /// Serialised as `"person"`, `"schedule"`, `"loop"`, `"ticket"` or `"run"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
     /// A person's prompt, through Hive or typed into a harness by hand. A person started it.
@@ -135,7 +136,7 @@ impl Trigger {
 /// Serialised with its kind: `{"kind":"one_agent"}`, `{"kind":"swarm","swarm":"<name>"}` or
 /// `{"kind":"workflow","workflow":"<name>"}`. A kind without fields is an empty struct variant, so
 /// that it refuses an unknown field as the others do.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Shape {
     /// One agent alone, as every run that Hive adopts from a session started by hand.
@@ -155,7 +156,7 @@ pub enum Shape {
 /// How a run ended: when, and with which outcome.
 ///
 /// Serialised as `{"at":"2026-12-06T18:37:12.000Z","outcome":"met"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunEnd {
     /// When the run ended.
@@ -167,7 +168,7 @@ pub struct RunEnd {
 /// What became of a run's goal, or that nobody said.
 ///
 /// Serialised as `"met"`, `"given_up"`, `"failed"`, `"stopped"` or `"closed"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
     /// The goal was met: its definition of done holds.

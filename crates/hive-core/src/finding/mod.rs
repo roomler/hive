@@ -15,6 +15,7 @@
 
 use core::fmt;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::body::BodyRef;
@@ -42,7 +43,7 @@ define_id! {
 /// its finding recurs. The role is one of Hive, or one that a harness reported for a worker it
 /// started, since the detectors run on runs started by hand as well. Serialised as
 /// `{"id":"<id>","about":"cost","class":null,"step":null,"role":{"kind":"role","role":"coordinator"},"statement":"sha256:...","evidence":"sha256:..."}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
     /// The finding's id, by which proposals name it.
@@ -64,7 +65,7 @@ pub struct Finding {
 /// What a finding is about: the rows of `analyser.md`, What detectors look for. Serialised as
 /// `"cost"`, `"time"`, `"reliability"`, `"structure"`, `"script"` (work a script could do),
 /// `"plan"` or `"carried"` (what was carried, the optimizer's).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Topic {
     /// Cost.
@@ -86,7 +87,7 @@ pub enum Topic {
 /// The class of a failure, which decides where it goes. Serialised as `"work"` (to the
 /// coordinator, as a task), `"environment"` (to the person, as a needs-you item) or `"definition"`
 /// (to a proposal).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureClass {
     /// The work.
@@ -98,7 +99,7 @@ pub enum FailureClass {
 }
 
 /// A step of a workflow. Serialised as `{"workflow":"<name>","step":"<name>"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StepRef {
     /// The workflow.
@@ -114,7 +115,7 @@ pub struct StepRef {
 /// `{"kind":"workflow","workflow":"<name>"}`, `{"kind":"swarm","swarm":"<name>"}`,
 /// `{"kind":"beyond"}` (beyond one definition) or `{"kind":"carried"}`. The file a diff changes
 /// is named in the diff.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
     /// One step.
@@ -153,7 +154,7 @@ checked_by! {
 }
 
 /// The fields of a proposed change, as they are written. [`ProposedChange::new`] checks them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposedChangeFields {
     /// The proposal's id.
@@ -164,6 +165,7 @@ pub struct ProposedChangeFields {
     /// What it changes.
     pub target: Target,
     /// The findings behind it, by id, in ascending order.
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
     pub findings: Vec<FindingId>,
     /// The change, as a diff, as a body.
     pub diff: BodyRef,
@@ -193,7 +195,7 @@ impl ProposedChangeFields {
 /// A change to a definition, proposed and then decided. The record, as the module says.
 ///
 /// Serialised as `{"proposed":{...},"decision":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Proposal {
     /// The change as proposed.
@@ -214,7 +216,7 @@ checked_by! {
 
 /// The fields of a decision on a proposal, as they are written. [`ProposalDecision::new`] checks
 /// them.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposalDecisionFields {
     /// The person.
@@ -242,7 +244,7 @@ impl ProposalDecisionFields {
 
 /// What a person decided on a proposal. A leaf type. Serialised as `"accepted"`, `"edited"`
 /// (accepted after an edit) or `"rejected"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalVerdict {
     /// Accepted as it is.

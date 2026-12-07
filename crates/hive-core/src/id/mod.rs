@@ -29,6 +29,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use std::borrow::Cow;
 
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use uuid::{Builder, Uuid, Variant};
 
@@ -140,8 +141,9 @@ pub(crate) fn decode_reported(stored: &str) -> Cow<'_, str> {
 macro_rules! define_id {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
         #[serde(try_from = "String", into = "String")]
+        #[schemars(schema_with = "crate::id::id_schema")]
         pub struct $name(uuid::Uuid);
 
         impl $name {
@@ -205,6 +207,72 @@ macro_rules! define_id {
     };
 }
 pub(crate) use define_id;
+
+/// The schema of every id, as [`read_uuid`] reads one: a UUID of version 7 whose time lies in the
+/// range of a timestamp, or a UUID of version 8, lowercase with hyphens.
+pub(crate) fn id_schema(_: &mut SchemaGenerator) -> Schema {
+    let made = time_pattern(Timestamp::MAX.unix_millis().unsigned_abs());
+    let pattern = format!(
+        "^(?:(?:{made})-7[0-9a-f]{{3}}|[0-9a-f]{{8}}-[0-9a-f]{{4}}-8[0-9a-f]{{3}})-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}$"
+    );
+    let mut schema = crate::schema::text(&pattern, 36, 36);
+    schema.insert("format".to_owned(), "uuid".into());
+    schema
+}
+
+/// The pattern of the first twelve hexadecimal digits of a UUID, as eight, a hyphen and four, for
+/// every number of 48 bits up to `bound`: for each place, the digits before it as the bound has
+/// them and a digit below the bound's own, and then the bound itself.
+fn time_pattern(bound: u64) -> String {
+    let digits: Vec<String> = format!("{bound:012x}").chars().map(String::from).collect();
+    let mut branches = Vec::new();
+    for (place, digit) in digits.iter().enumerate() {
+        let below = match u32::from_str_radix(digit, 16).unwrap_or(0) {
+            0 => continue,
+            1 => "0".to_owned(),
+            n @ 2..=10 => format!("[0-{}]", n - 1),
+            11 => "[0-9a]".to_owned(),
+            n => format!("[0-9a-{:x}]", n - 1),
+        };
+        let mut items = digits[..place].to_vec();
+        items.push(below);
+        items.resize(12, ANY_DIGIT.to_owned());
+        branches.push(spell_time(&items));
+    }
+    branches.push(spell_time(&digits));
+    branches.join("|")
+}
+
+/// Any hexadecimal digit, in a pattern.
+const ANY_DIGIT: &str = "[0-9a-f]";
+
+/// Twelve places of a pattern, with a hyphen after the eighth and each run of any digit counted.
+fn spell_time(places: &[String]) -> String {
+    fn flush(out: &mut String, run: &mut usize) {
+        match *run {
+            0 => {}
+            1 => out.push_str(ANY_DIGIT),
+            n => out.push_str(&format!("{ANY_DIGIT}{{{n}}}")),
+        }
+        *run = 0;
+    }
+    let mut out = String::new();
+    let mut run = 0;
+    for (place, item) in places.iter().enumerate() {
+        if place == 8 {
+            flush(&mut out, &mut run);
+            out.push('-');
+        }
+        if item == ANY_DIGIT {
+            run += 1;
+        } else {
+            flush(&mut out, &mut run);
+            out.push_str(item);
+        }
+    }
+    flush(&mut out, &mut run);
+    out
+}
 
 /// When an id was made.
 pub(crate) fn uuid_made_at(uuid: Uuid) -> Timestamp {
@@ -279,8 +347,11 @@ define_id! {
 /// what it was given with [`ExternalId::from_reported`] and with nothing else, so that two adapters
 /// cannot store one id in two ways. `TryFrom` and serde read text that is stored already. The
 /// serialised form is the stored text.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "external_schema")]
 pub struct ExternalId(String);
 
 impl ExternalId {
@@ -327,6 +398,17 @@ impl From<ExternalId> for String {
     }
 }
 
+/// The schema of an external id: 1 to 256 characters of printable ASCII.
+fn external_schema(_: &mut SchemaGenerator) -> Schema {
+    plain_schema(ExternalId::MAX_LEN)
+}
+
+/// The schema of a plain text, as [`is_plain`] holds one: 1 to `max` characters of printable
+/// ASCII, `!` to `~`.
+pub(crate) fn plain_schema(max: usize) -> Schema {
+    crate::schema::text(&format!("^[!-~]{{1,{max}}}$"), 1, max)
+}
+
 impl fmt::Display for ExternalId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -351,8 +433,11 @@ impl fmt::Display for ExternalId {
 /// The name does not promise to look unlike every other name. Two names can still look alike
 /// through letters of different scripts, such as a Latin `a` and a Cyrillic `а`. So a reported
 /// name is a label to show and never an identity.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "reported_name_schema")]
 pub struct ReportedName(String);
 
 impl ReportedName {
@@ -471,6 +556,18 @@ const HIDDEN: [(char, char); 46] = [
     ('\u{efffe}', '\u{10ffff}'), // noncharacter, Co
 ];
 
+/// The schema of a reported name: words of any character but the space and those of [`HIDDEN`],
+/// one space between two of them, 1 to 128 characters in all. The class names each range of
+/// [`HIDDEN`] by its code points, so it needs no table of Unicode properties.
+fn reported_name_schema(_: &mut SchemaGenerator) -> Schema {
+    let hidden: String = HIDDEN
+        .iter()
+        .map(|&(first, last)| format!("\\u{{{:x}}}-\\u{{{:x}}}", u32::from(first), u32::from(last)))
+        .collect();
+    let word = format!("[^ {hidden}]+");
+    crate::schema::text(&format!("^{word}(?: {word})*$"), 1, ReportedName::MAX_LEN)
+}
+
 /// Whether a character is one of [`HIDDEN`].
 fn is_hidden(c: char) -> bool {
     HIDDEN
@@ -539,8 +636,11 @@ impl std::error::Error for ReportedNameError {}
 /// comes with the account and the profile, so that every adapter derives it the same way. It
 /// identifies an account that the person has not listed as well. It is 8 to 64 lowercase
 /// hexadecimal digits. Serialised as that text.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "fingerprint_schema")]
 pub struct AccountFingerprint(String);
 
 impl AccountFingerprint {
@@ -570,6 +670,11 @@ impl From<AccountFingerprint> for String {
     fn from(fingerprint: AccountFingerprint) -> Self {
         fingerprint.0
     }
+}
+
+/// The schema of an account fingerprint: 8 to 64 lowercase hexadecimal digits.
+fn fingerprint_schema(_: &mut SchemaGenerator) -> Schema {
+    crate::schema::text("^[0-9a-f]{8,64}$", 8, 64)
 }
 
 /// Why a text is not an id.

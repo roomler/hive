@@ -14,6 +14,7 @@
 //! The kinds have no key: Hive writes them, and an item that a harness raised by its own prompt is
 //! written by one source, the one that the adapter of the harness names.
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
@@ -40,7 +41,7 @@ impl Kind for RaisedItem {
 /// place, says something in the person's own words as a body, or both, and a rule says no words of
 /// its own. A later answer may overturn an earlier one. Serialised as
 /// `{"item":"<id>","choice":0,"text":null}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Answered {
     /// The item answered.
@@ -74,7 +75,8 @@ impl Kind for Answered {
     const WHO: Who = Who::Needed;
     const KEYING: Keying = Keying::Unkeyed;
 
-    /// The event is checked by making the answer it fills in.
+    /// The event is checked by making the answer it fills in: it chooses an option, says
+    /// something, or both, and a rule chooses an option without words of its own.
     fn check(&self, event: &EventFields) -> Result<(), EventError> {
         self.answer(event).map(|_| ())
     }
@@ -83,7 +85,7 @@ impl Kind for Answered {
 /// `needs_you.expired`: an item's deadline passed with no answer, and the item was withdrawn.
 ///
 /// Nobody acts in it, so it names no actor. Serialised as `{"item":"<id>"}`.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Expired {
     /// The item that expired.
