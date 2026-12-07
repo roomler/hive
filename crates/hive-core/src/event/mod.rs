@@ -51,10 +51,12 @@ use crate::time::Timestamp;
 pub mod agent;
 mod id;
 mod kind;
+pub mod permission;
 pub mod placement;
 mod read;
 pub mod run;
 pub mod session;
+pub mod tool;
 pub mod turn;
 
 pub use id::{EventId, EventKey, ReportKey};
@@ -194,6 +196,20 @@ kinds! {
     TurnEnded(turn::Ended),
     /// `turn.reported`
     TurnReported(turn::Reported),
+    /// `tool.called`
+    ToolCalled(tool::Called),
+    /// `tool.finished`
+    ToolFinished(tool::Finished),
+    /// `tool.reported`
+    ToolReported(tool::Reported),
+    /// `permission.requested`
+    PermissionRequested(permission::Requested),
+    /// `permission.decided`
+    PermissionDecided(permission::Decided),
+    /// `permission.reported`
+    PermissionReported(permission::Reported),
+    /// `permission.mode_set`
+    PermissionModeSet(permission::ModeSet),
     /// `placement.decided`
     PlacementDecided(placement::Decided),
 }
