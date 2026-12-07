@@ -36,7 +36,7 @@ use crate::time::Timestamp;
 
 mod derive;
 mod digest;
-pub(crate) use derive::derive_uuid;
+pub(crate) use derive::{derive_uuid, derived_bytes};
 pub(crate) use digest::sha256;
 
 /// The number of random bytes that go into an id.
