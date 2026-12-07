@@ -46,6 +46,7 @@ use serde_json::value::RawValue;
 use crate::actor::Actor;
 use crate::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use crate::needs::NeedsError;
+use crate::plan::PlanError;
 use crate::spine::SpineError;
 use crate::task::TaskError;
 use crate::time::Timestamp;
@@ -58,6 +59,7 @@ pub mod model_request;
 pub mod needs;
 pub mod permission;
 pub mod placement;
+pub mod plan;
 mod read;
 pub mod route;
 pub mod run;
@@ -265,6 +267,18 @@ kinds! {
     TaskItemChecked(task::ItemChecked),
     /// `task.check_failed`
     TaskCheckFailed(task::CheckFailed),
+    /// `plan.matched`
+    PlanMatched(plan::Matched),
+    /// `plan.checked`
+    PlanChecked(crate::plan::ProposedPlan),
+    /// `plan.question_asked`
+    PlanQuestionAsked(plan::QuestionAsked),
+    /// `plan.question_answered`
+    PlanQuestionAnswered(plan::QuestionAnswered),
+    /// `plan.approved`
+    PlanApproved(plan::Approved),
+    /// `plan.rejected`
+    PlanRejected(plan::Rejected),
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).
@@ -642,6 +656,10 @@ pub enum EventError {
     Task(TaskError),
     /// A script that failed by its event and passed by its end, the exit code 0.
     Passed,
+    /// Facts of the event that break a rule of a plan or of a decision on it.
+    Plan(PlanError),
+    /// A question of an interview numbered 0, or one that recommends no option it offers.
+    Question,
 }
 
 impl fmt::Display for EventError {
@@ -664,6 +682,10 @@ impl fmt::Display for EventError {
                 "a keyed occurrence has the id derived from its key, a report the id derived from its event, and any other event a made id",
             ),
             Self::Spine(error) => fmt::Display::fmt(error, f),
+            Self::Question => {
+                f.write_str("a question is numbered from 1 and recommends an option it offers")
+            }
+            Self::Plan(error) => fmt::Display::fmt(error, f),
             Self::Passed => {
                 f.write_str("a failed script ended otherwise than with the exit code 0")
             }
