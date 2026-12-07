@@ -2,7 +2,8 @@
 #
 # A pull request is checked by the paths it touches: the crates it changes and those that depend on
 # them, and no heavy job at all for a change that is light, such as one to docs/ alone. The merge
-# queue and a push to the main branch check the whole workspace. tools/ci/scope.mjs decides, and
+# queue checks the whole workspace, unless the change is light. A push to the main branch checks
+# the whole workspace, with macOS or without it as said below. tools/ci/scope.mjs decides, and
 # docs/testing.md says what runs when.
 #
 # The steps call the recipes of the justfile, so a person runs the same commands on their machine.
@@ -12,12 +13,28 @@
 # An action is named by its commit, with the version beside it, and a tool by its version.
 # The number of shards stands in two places of this file: the matrix of `test`, which hands it to
 # `just cover`, and the number of reports that `coverage` expects, two for each system but macOS
-# and one for macOS.
+# and one for macOS where the run has macOS.
 #
-# A run waits for one runner of macOS and no more. The runners of macOS come one after the other
-# and can take many minutes each, and a job that has waited fifteen minutes for one is cancelled
-# before its first step. So macOS has one job in a run: its test job, which also checks the plan
-# and the docs, or the job `plan and docs (macos)` where the change is light and no test runs.
+# macOS is checked in the merge queue, and a pull request is checked without it. The runners of
+# macOS come one after the other and can take many minutes each, and a job that has waited fifteen
+# minutes for one is cancelled before its first step. A change waited for such a runner on its pull
+# request and again in the merge queue, and waits in the merge queue alone now. Nothing lands
+# through the merge queue that macOS has not checked: the queue runs it for every change, and
+# `checks` fails there where a run left it out. A run that has macOS has one job there and no more:
+# its test job, which also checks the plan and the docs, or the job `plan and docs (macos)` where
+# the change is light and no test runs.
+#
+# A build is kept for later runs by a run on the main branch alone, so the merge queue restores
+# what a push kept. A push to the main branch therefore asks what the run of the merge queue found
+# for its commit. Where that run checked the commit on macOS and restored the kept build whole, the
+# push has nothing to check or to keep there, and runs without macOS. So does the push of a light
+# change, for which the queue built nothing on macOS: it has nothing new to keep. In every other
+# case the push has macOS. It keeps the build anew where its job on macOS passes, and a commit that
+# reached the main branch past the merge queue is checked there.
+#
+# This workflow is not started by hand, so that the check `checks` of a commit comes from the run
+# of its pull request, of the merge queue or of its push, and from no other. The workflow of the
+# night, nightly.yml, is started by hand on a branch to see it on macOS before the merge queue does.
 
 name: ci
 
@@ -51,10 +68,14 @@ jobs:
     name: scope
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read # to check out the change
+      actions: read # on a push, to read what the run of the merge queue did on macOS
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       ui: ${{ steps.scope.outputs.ui }}
       deps: ${{ steps.scope.outputs.deps }}
+      macos: ${{ steps.scope.outputs.macos }}
     steps:
       - name: Check out the change, with the commit it lands on
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,8 +86,12 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE }}
-      - name: Read which heavy checks the change needs
+      # The token is handed over on a push alone, where the script asks the forge about the run of
+      # the merge queue. On a pull request the script is the one of the change, and gets none.
+      - name: Read which heavy checks the change needs, and whether the run has macOS
         id: scope
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: node tools/ci/scope.mjs
 
   lint:
@@ -116,9 +141,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux and Windows always. macOS here where no test runs, and in its test job otherwise.
+        # Linux and Windows always. Where the run has macOS: here where no test runs, and in its
+        # test job otherwise.
         include: >-
-          ${{ fromJSON(needs.scope.outputs.rust == 'none'
+          ${{ fromJSON(needs.scope.outputs.macos == 'true' && needs.scope.outputs.rust == 'none'
           && '[{"system":"linux","runner":"ubuntu-24.04"},{"system":"windows","runner":"windows-2025"},{"system":"macos","runner":"macos-26"}]'
           || '[{"system":"linux","runner":"ubuntu-24.04"},{"system":"windows","runner":"windows-2025"}]') }}
     runs-on: ${{ matrix.runner }}
@@ -149,12 +175,12 @@ jobs:
         system: [linux-x86_64, linux-aarch64, windows-x86_64]
         shard: [1, 2]
         shards: [2]
-        include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { system: windows-x86_64, runner: windows-2025 }
-          # The one job of macOS: all of its tests in one shard, and the plan and the docs after them.
-          - { system: macos-arm64, runner: macos-26, shard: 1, shards: 1 }
+        # The runner of each system. Where the run has macOS, the one job of macOS as well: all of
+        # its tests in one shard, and the plan and the docs after them.
+        include: >-
+          ${{ fromJSON(needs.scope.outputs.macos == 'true'
+          && '[{"system":"linux-x86_64","runner":"ubuntu-24.04"},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"system":"windows-x86_64","runner":"windows-2025"},{"system":"macos-arm64","runner":"macos-26","shard":1,"shards":1}]'
+          || '[{"system":"linux-x86_64","runner":"ubuntu-24.04"},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"system":"windows-x86_64","runner":"windows-2025"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -175,10 +201,17 @@ jobs:
         with:
           tool: just@1.59.0,cargo-nextest@0.9.152,cargo-llvm-cov@0.9.3
       - name: Keep what was built between runs
+        id: kept
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test-${{ matrix.system }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
+      # Whether this step ran is what the run of a push asks of the run of the merge queue, through
+      # tools/ci/scope.mjs, which knows it by its name. Where the kept build of macOS was restored
+      # whole, a push has nothing to keep anew there.
+      - name: The build was restored whole
+        if: steps.kept.outputs.cache-hit == 'true'
+        run: echo "The kept build is the one of this commit."
       - name: Choose the crates, those the change touches and those that depend on them
         id: crates
         env:
@@ -240,8 +273,11 @@ jobs:
         with:
           pattern: coverage-*
           path: coverage
+      # Two reports for each of the three systems, and one more where the run has macOS.
       - name: Merge the reports and hold each measured crate against its floor
-        run: node tools/ci/coverage.mjs merge coverage --expect 7 --out merged/lcov.info
+        env:
+          PARTS: ${{ needs.scope.outputs.macos == 'true' && 7 || 6 }}
+        run: node tools/ci/coverage.mjs merge coverage --expect "$PARTS" --out merged/lcov.info
       - name: Keep the merged report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -285,7 +321,17 @@ jobs:
       - name: Every job passed, or was left out because the change does not need it
         env:
           RESULTS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
           jq -e '.scope.result == "success" and .lint.result == "success" and .plan.result == "success"
                  and all(.[]; .result == "success" or .result == "skipped")' <<<"$RESULTS" > /dev/null
+          # Nothing lands through the merge queue that macOS has not checked. The job of macOS is
+          # one of `test`, or of `plan` where no test runs, and both are held above. What is held
+          # here is that the run of the merge queue has that job at all.
+          macos=$(jq -r '.scope.outputs.macos' <<<"$RESULTS")
+          echo "macos: $macos, in a run on $EVENT"
+          if [ "$EVENT" = merge_group ] && [ "$macos" != true ]; then
+            echo "The merge queue checks every change on macOS, and this run left macOS out."
+            exit 1
+          fi
