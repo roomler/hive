@@ -54,6 +54,8 @@ pub use finding::*;
 pub use needs::*;
 pub use plan::*;
 pub use task::*;
+mod event;
+pub use event::*;
 
 /// The configuration of every property test: a fixed seed, no file of failures, and every setting
 /// that the environment could change pinned to proptest's own default, so that a variable such as

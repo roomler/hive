@@ -14,14 +14,23 @@ Every event has the same envelope:
 
 | Field | Meaning |
 |---|---|
-| `id` | unique and stable. The same occurrence seen through two sources yields one event |
+| `id` | unique and stable. The same occurrence seen through two sources yields one event. An id is made or derived, as the kind declares (see [one occurrence, one event](#one-occurrence-one-event)): an event that Hive originates, or of a kind without a key, has a made id, random and ordered by time; an occurrence of a keyed kind that a harness reported with an id of its own has the id derived from its session, its kind and that id; a source's report has the id derived from the event it is about, its kind and its source. A derived id is the same wherever it is derived. A reader takes an id as its writer gave it and never derives it again |
 | `at` | when it happened, from the source's clock |
 | `node` | where it happened |
-| `source` | how Hive learned of it: launch stream, hook, telemetry, status line, transcript import, Hive itself |
-| `run`, `agent`, `session`, `turn` | where it belongs in the tree |
-| `actor` | who caused it: a person, an agent, a schedule or a rule. With one person it is always that person. The field is there so that the record still reads true [when there are several](../later.md#several-people) |
-| `kind` | what happened |
-| `data` | the facts for that kind |
+| `source` | how Hive learned of it: launch stream, hook, telemetry, status line, transcript import, Hive itself. A later build may name another source, which an older node keeps as it came |
+| `run`, `agent`, `session`, `turn` | where it belongs in the tree. An id comes with the ids above it, and each kind says how deep it sits: in no run, as the limit of an account, in a run, at an agent, in a session or in a turn |
+| `actor` | who caused it: a person, an agent, a schedule or a rule. With one person it is always that person. The field is there so that the record still reads true [when there are several](../later.md#several-people). A command or an answer always names its actor. An observation that nobody caused, such as a crash or a limit that was read, names none |
+| `kind` | what happened, by its family and its kind, such as `run.started` |
+| `version` | the version of the kind, a whole number from 1. A kind never changes in place: a change is a new version, and an older version is brought up to it when it is read |
+| `data` | the facts for that kind, without the fields above. A node keeps a kind or a version that it does not know as it came, and forwards it unchanged |
+
+What is written is strict, and what is read is kept. A node checks every rule of the envelope and of the kind before it writes an event. A node that reads an event of another node or of another version never drops it and never refuses it for a rule: it reads what it can, and where it cannot read the event in full it keeps the whole text as it came, to store and forward unchanged.
+
+A field that a later version adds to the envelope never changes what the other fields mean. So an older node goes on reading such an event, keeps the field and writes it back. A change of meaning is a new version of the kind.
+
+Ids follow the same split. An id of something that Hive originates, such as a run it launches, is made. An id that Hive gives to something a harness reported, such as a session started by hand, its turns and the agent and the run that Hive makes up around it, is derived from what was reported, so that the same transcript imported twice, into another store or after a store was lost, gives the same ids.
+
+An event of a harness's source may carry an id that Hive made, such as the run and the agent of a session that Hive launched. A source finds such an id where the node holds it, and derives the id where the node holds none, as for a session started by hand. A node that lost what it held derives an id where another node holds a made one. Where both events reach one store, that is a difference between two events of one id, which the store counts like any other.
 
 ## Kinds
 
@@ -70,9 +79,24 @@ flowchart LR
     P5 --> C
 ```
 
-- **Deduplication** matters because the same model request can arrive three times: from a hook, from telemetry and from the transcript. Its id comes from the harness's own request id.
+- **Deduplication** matters because the same model request can arrive three times: from a hook, from telemetry and from the transcript. Its id comes from the harness's own request id, so the three are one event, as the next section says.
 - **Order** is kept per session. Across sessions there is only time, and clocks on different nodes differ.
 - **Late events are normal.** A node that was offline forwards hours later. Projections accept events in any order.
+
+## One occurrence, one event
+
+Two events with one id say the same: the same data, the same ids of the tree, the same node and the same actor. Only `source` and `at` may differ, because they belong to the report: who told Hive, and when by that source's clock. So every kind declares how the id of its event is given, and that decides which sources may write it.
+
+| Class | Id | Who writes it |
+|---|---|---|
+| keyed by its occurrence | derived from the session, the kind and the harness's own id of the occurrence | every source that can form the key. It carries only what every such source reports alike, and names an actor only where every one of them names the same |
+| a source's report | derived from the event it is about, its kind and the source. It names that event and the kind of that event | each source that knows more about that event than the event says, once |
+| without a key | made | one source for an occurrence: Hive for what Hive did, and for what a harness reported, the source that the adapter of the harness names for the kind |
+
+- **What only some sources know is a report.** A report names the event it adds to in `about`, and the kind of that event in `on`, under which its facts sit, so that the kind of the event says which facts fit and a report says what it is about even when its event comes late or never. Each of its facts is optional: an absent fact means that this source does not say, never anything else. A report whose `on` differs from the kind of its event is a difference that a projection counts; no rule between two events is checked when a report is written. A second import by the same source gives the same id, and two sources never meet on one id. A projection joins a report to its event by `about`, in whatever order they come, and a report whose event never comes is kept and adds nothing. A projection that needs one value of a fact that several sources report picks it by a precedence that the projection states.
+- **What only Hive knows, because Hive did it, is a kind that only Hive writes**, keyed by nothing and written once: that Hive launched a session and why, how the state of a rotation was carried, what the router chose, and who asked Hive to launch a session or to prompt an agent.
+- **A source that cannot form the key of a keyed kind does not write that kind.** Where a harness gives no id of an occurrence at all, the event has a made id, and one source writes that kind for that harness. How an importer keeps from writing an event of a kind without a key a second time is the importer's to hold.
+- **A store holds one event of an id**, chosen by a fixed rule that does not depend on the order in which the events came, such as the source that comes first in a stated order of sources and then the earlier `at`, so that two stores that hold the same events show the same event for every id. A difference in anything other than `source` and `at` is an adapter's mistake: the store keeps the event of its rule and counts the difference, so that it can be seen.
 
 ## Content is separate
 

@@ -1,11 +1,16 @@
-//! What names a kind of event: its stored name and its version.
+//! What a kind of event declares: its stored name, its version, where it sits in the tree, who
+//! may cause it, and how its older versions are read.
 
+use core::cmp::Ordering;
 use core::fmt;
 use core::num::NonZeroU32;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
-use super::EventError;
+use super::{EventError, EventFields, EventId};
+use crate::id::ExternalId;
 
 /// The stored name of a kind of event: its family and its kind, as the docs name them, joined by a
 /// dot, such as `run.started` or `model_request.fell_back`.
@@ -25,28 +30,36 @@ impl KindName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The name of a kind of this build, which a test holds against the rule.
+    pub(crate) fn known(name: &'static str) -> Self {
+        Self(name.to_owned())
+    }
 }
 
 impl TryFrom<String> for KindName {
     type Error = EventError;
 
     fn try_from(text: String) -> Result<Self, EventError> {
-        let part = |part: &str| {
-            part.starts_with(|c: char| c.is_ascii_lowercase())
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        };
         let fits = text.len() <= Self::MAX_LEN
             && text
                 .split_once('.')
-                .is_some_and(|(family, kind)| part(family) && part(kind));
+                .is_some_and(|(family, kind)| is_word(family) && is_word(kind));
         if fits {
             Ok(Self(text))
         } else {
             Err(EventError::KindName)
         }
     }
+}
+
+/// Whether a text is one word of a stored name: 1 or more of `a` to `z`, `0` to `9` and `_`, with
+/// a letter first.
+pub(crate) fn is_word(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 impl From<KindName> for String {
@@ -99,6 +112,127 @@ impl TryFrom<u32> for Version {
 impl From<Version> for u32 {
     fn from(version: Version) -> Self {
         version.get()
+    }
+}
+
+/// How deep in the tree an event sits: which of the ids `run`, `agent`, `session` and `turn` its
+/// envelope carries. An id implies the ids above it, so a depth is one of five.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Depth {
+    /// In no run: a fact of the installation, such as the limit of an account.
+    Installation,
+    /// In a run.
+    Run,
+    /// At an agent of a run.
+    Agent,
+    /// In a session of an agent.
+    Session,
+    /// In a turn of a session.
+    Turn,
+}
+
+/// Whether a kind is caused by someone, and so whether its envelope names an actor.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Who {
+    /// A command or an answer: someone gave it, and the envelope names who.
+    Needed,
+    /// An observation that nobody caused, such as a crash, a model request or a limit that was
+    /// read. The envelope names no actor.
+    Absent,
+    /// Either: the data says which, as a session that a person stopped or that crashed. The kind's
+    /// own check holds the case.
+    Either,
+}
+
+/// How the id of an event of a kind is given: made, derived from the key of its occurrence, or
+/// derived from the event that a source's report is about (`docs/concepts/event.md`).
+///
+/// It is a declared property of the kind, which the table of kinds holds, and decides what more
+/// than one source may write. Two events with one id say the same, in their data, the ids of the
+/// tree, the node and the actor; only the source and its time may differ. So a kind that more than
+/// one source can write for one occurrence has a key, and carries only what every source that can
+/// write it reports alike.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Keying {
+    /// No key: every event of the kind has a made id. One source writes it for an occurrence: Hive
+    /// for what Hive did, and for what a harness reported, the source that the adapter of the
+    /// harness names for the kind. How an importer keeps from writing it a second time is the
+    /// importer's to hold.
+    Unkeyed,
+    /// Keyed by its occurrence: where the harness gives its own id of the occurrence, the event's
+    /// id is derived from the session, the kind and that id ([`EventId::derived`](super::EventId)),
+    /// so that every source that writes it gives one id. A source that cannot form the key does
+    /// not write the kind. Where the harness gives no id of the occurrence, the event has a made
+    /// id, and one source writes the kind for that harness.
+    Occurrence,
+    /// A source's report: what only some sources know about one event, said by each of them once.
+    /// It names the event it adds to by that event's id, and the kind of that event, under which
+    /// its facts sit. Its own id is derived from that id, its own kind and its source, so that a
+    /// second import by the same source gives the same id and two sources never meet on one id.
+    /// Every fact of a report is optional, and an absent fact means that this source does not say.
+    Report,
+}
+
+/// A kind of event: the type of its data, and what it declares.
+///
+/// The data of a kind holds the facts of that kind and none of the fields that the envelope owns:
+/// the time, the node, the run, the agent, the session, the turn and the actor.
+pub trait Kind: Serialize + DeserializeOwned {
+    /// The stored name.
+    const NAME: &'static str;
+    /// The version this build writes.
+    const VERSION: Version;
+    /// The least and the most depth at which the kind sits.
+    const DEPTH: (Depth, Depth);
+    /// Whether the kind is caused by someone.
+    const WHO: Who;
+    /// How the id of its event is given.
+    const KEYING: Keying;
+
+    /// The rules among the facts of one event that the data alone cannot hold, such as an actor
+    /// that fits a trigger. A rule between two events is never checked here, because late events
+    /// are normal. Reading holds an event to these.
+    fn check(&self, _event: &EventFields) -> Result<(), EventError> {
+        Ok(())
+    }
+
+    /// The rules that only a writer holds, beside the id: a node holds an event to them when it
+    /// makes it, and a reader never does, as it never derives an id again.
+    fn check_making(&self, _event: &EventFields) -> Result<(), EventError> {
+        Ok(())
+    }
+
+    /// The harness's own id of the occurrence, where a kind keyed by its occurrence carries one.
+    /// An event that names it has the id derived from it, so that the occurrence seen through two
+    /// sources is one event.
+    fn key(&self) -> Option<&ExternalId> {
+        None
+    }
+
+    /// The id of the event that a report is about, for a kind that is a source's report.
+    fn about(&self) -> Option<EventId> {
+        None
+    }
+
+    /// Reads the data of an older version and brings it up to this one. The first version of a
+    /// kind has nothing older. A new version comes with an upcast from the version before it, which
+    /// reads that version through its own upcast in turn.
+    fn upcast(_version: Version, _data: &RawValue) -> Result<Self, EventError> {
+        Err(EventError::NoUpcast(Self::NAME))
+    }
+}
+
+/// Reads the data of a kind in a version that this build knows, from its text: the version it
+/// writes, or an older one through the upcast. The text is read once and as it came, so a key
+/// written twice is refused here. A later version is not read here: the envelope keeps it unread.
+pub(crate) fn read_kind<K: Kind>(version: Version, data: &RawValue) -> Result<K, EventError> {
+    match version.cmp(&K::VERSION) {
+        Ordering::Equal => serde_json::from_str(data.get()).map_err(|error| EventError::Data {
+            kind: K::NAME,
+            reason: error.to_string(),
+        }),
+        Ordering::Less => K::upcast(version, data),
+        Ordering::Greater => Err(EventError::LaterVersion),
     }
 }
 
