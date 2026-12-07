@@ -10,8 +10,9 @@
 # passed or was rightly left out. The ownership check is a workflow of its own, owners.yml.
 #
 # An action is named by its commit, with the version beside it, and a tool by its version.
-# The number of shards stands in three places of this file: the matrix of `test`, the call of
-# `just cover`, and the number of reports that `coverage` expects, four systems times the shards.
+# The number of shards stands in two places of this file: the matrix of `test`, which hands it to
+# `just cover`, and the number of reports that `coverage` expects, two for each system but macOS
+# and one for macOS.
 
 name: ci
 
@@ -138,13 +139,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system: [linux-x86_64, linux-aarch64, windows-x86_64, macos-arm64]
+        system: [linux-x86_64, linux-aarch64, windows-x86_64]
         shard: [1, 2]
+        shards: [2]
         include:
           - { system: linux-x86_64, runner: ubuntu-24.04 }
           - { system: linux-aarch64, runner: ubuntu-24.04-arm }
           - { system: windows-x86_64, runner: windows-2025 }
-          - { system: macos-arm64, runner: macos-26 }
+          # macOS runs all of its tests in one job. Its runners come one after the other and can
+          # take minutes each, and a job that has waited fifteen minutes for one is cancelled. With
+          # `plan and docs` a run then waits for two runners of macOS, and not for three.
+          - { system: macos-arm64, runner: macos-26, shard: 1, shards: 1 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps:
@@ -178,10 +183,11 @@ jobs:
       - name: The tests of this shard, with coverage measured
         env:
           SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ matrix.shards }}
           FLAGS: ${{ steps.crates.outputs.flags }}
         run: |
           read -r -a flags <<<"$FLAGS"
-          just cover "$SHARD" 2 "${flags[@]}"
+          just cover "$SHARD" "$SHARDS" "${flags[@]}"
       - name: The examples in the documentation
         if: matrix.shard == 1 && steps.crates.outputs.doc != ''
         env:
@@ -225,7 +231,7 @@ jobs:
           pattern: coverage-*
           path: coverage
       - name: Merge the reports and hold each measured crate against its floor
-        run: node tools/ci/coverage.mjs merge coverage --expect 8 --out merged/lcov.info
+        run: node tools/ci/coverage.mjs merge coverage --expect 7 --out merged/lcov.info
       - name: Keep the merged report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
