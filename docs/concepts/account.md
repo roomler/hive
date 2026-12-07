@@ -12,7 +12,7 @@ Three terms keep this area straight:
 - A **profile** is one account as it is signed in on one node for one harness. On disk it is usually a configuration directory. The person creates it with the harness's own login.
 - A **limit** is observed, never computed. The harness reports the used share and the reset time. Hive records them.
 
-Hive identifies an account by a short fingerprint derived from its organization id. It never needs the token to tell accounts apart.
+Hive identifies an account by a short fingerprint derived from its provider and its organisation id: the first 8 bytes of a SHA-256 over both, as 16 hexadecimal digits. Every adapter derives it with the one function in hive-core. It never needs the token to tell accounts apart.
 
 ## What Hive does with accounts
 

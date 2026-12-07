@@ -4,14 +4,15 @@ use proptest::prelude::*;
 
 use super::{
     account_ref, actor, agent_role, any_billing_fields, any_placement_fields, body_ref, dial,
-    every, external_id, id, money, name, random_bytes, shape, timestamp, token_counts,
+    every, external_id, id, limit, money, name, random_bytes, shape, timestamp, token_counts,
 };
 use crate::actor::Actor;
 use crate::cost::Billing;
 use crate::event::tool::ToolClass;
 use crate::event::{
     Data, Depth, Event, EventFields, EventId, EventKey, Keying, KindName, ReportKey, Source, Who,
-    agent, model_request, permission, placement, route, run, schedule, session, tool, turn,
+    account, agent, model_request, permission, placement, route, run, schedule, session, tool,
+    turn,
 };
 use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
 use crate::name::HarnessName;
@@ -449,6 +450,10 @@ pub fn data() -> BoxedStrategy<Data> {
     kinds.extend(work_kinds());
     kinds.extend(rest_kinds());
     kinds.extend(request_kinds());
+    kinds.push(kind(limit()));
+    let profile = (name(), proptest::option::of(account_ref()))
+        .prop_map(|(harness, account)| account::ProfileChanged { harness, account });
+    kinds.push(kind(profile));
     proptest::strategy::Union::new(kinds).boxed()
 }
 
