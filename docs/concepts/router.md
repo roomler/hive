@@ -48,7 +48,7 @@ The reason of a placement says, for each part, what chose it:
 | node | a step of a workflow, the constraint node, the parent, the generation before, or a person |
 | workspace | the project's own on the node, one that Hive made for this agent, the parent's, or the generation before |
 
-A part that the router did not choose, because it took the part as it found the session, has no source. The account has none where no order of accounts is known, and a placement whose account has no source names no account. The router names no actor of its decision: a person behind a placement is in the sources of its reason, and who asked for the launch or the rotation is the actor of the launch.
+A part that the router did not choose, because it took the part as it found the session, as for a session the person started by hand, has no source. The account has none where no order of accounts is known, and a placement whose account has no source names no account. A placement may name the source of an account that is not known: a worker shares its parent's account and a rotation keeps its account, also where no harness has reported which account that is. The router names no actor of its decision: a person behind a placement is in the sources of its reason, and who asked for the launch or the rotation is the actor of the launch.
 
 A rule in a reason, whether it gave the harness or the tier or its ladder escalated, is named with the project whose routes declare it, or none for one of the installation's own, since a pin of a parent holds in its children beside the child's own rules and a rule's name is unique only within the project that declares it.
 
@@ -101,7 +101,7 @@ The first rule deserves a note. A sentence such as "work on this subsystem alway
 | **cache affinity** | a warm session is not moved to another model or account unless the gain outweighs the rewrite. The tier binds at start and at [rotation](rotation.md). A part that a rotation keeps from the generation before says so in the reason |
 | **account order** | the first account in the person's [order](account.md#the-order) that has headroom and a profile on the node. A move between two subscription accounts of one provider is [asked first](account.md#between-subscriptions), unless the person set otherwise. If the order is used up, the run waits for a reset or raises a [needs-you item](needs-you.md) |
 | **capabilities** | a role that needs a capability (a blocking hook, a permission callback) is placed only on a harness that has it. Where only one harness has what the role needs, this constraint chose the harness |
-| **node** | the workspace, the harness, the profile and any [route](node-and-landscape.md) the work needs must exist on the node. Among the nodes that hold them, the router takes one by load, and this constraint chose the node |
+| **node** | the workspace, the harness, the profile and any [route](node-and-landscape.md) the work needs must exist on the node. Of the nodes where they do, the one that runs the fewest sessions is taken, and of two with the same load the one whose id comes first, so the choice does not depend on the order in which the nodes are listed. This constraint then chose the node |
 | **budget** | a placement that would exceed the run's [budget](cost.md) is refused or downgraded, according to policy |
 
 ## Escalation

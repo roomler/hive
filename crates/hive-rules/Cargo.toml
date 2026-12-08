@@ -11,4 +11,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The contract suite of the rule list, `hive_rules::contract::suite`, and the generators of
+# hive-core that it draws from. A crate with a list names it under [dev-dependencies] alone, so the
+# binary is built without it.
+suite = ["dep:proptest", "hive-core/testing"]
+
 [dependencies]
+hive-core = { path = "../hive-core" }
+proptest = { workspace = true, optional = true }
+serde_json.workspace = true
+
+[dev-dependencies]
+hive-core = { path = "../hive-core", features = ["testing"] }
+proptest.workspace = true

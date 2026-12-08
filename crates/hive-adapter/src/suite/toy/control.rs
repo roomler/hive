@@ -1,0 +1,255 @@
+//! The control of the toy adapter, over a stand-in harness that records every call that reached it.
+//!
+//! The stand-in keeps its processes in memory. Each starts with the version installed at the time
+//! and keeps it, as a harness that runs keeps the version it was started from. The toy's reach of a
+//! session names its process and the version that the process reported as it started, so the toy
+//! compares a token with the session's version without asking the harness.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hive_core::id::ExternalId;
+
+use crate::control::{CarryOver, Control, ControlError, Launch, Launched, Reach, Sink, Steer};
+use crate::declare::{Declaration, HarnessVersion, NotVersion, Tested, Untested};
+use crate::suite::StandIn;
+
+/// A process of the stand-in harness: the session it runs, the version it started with, and what
+/// it was sent.
+struct Process {
+    session: String,
+    version: Option<HarnessVersion>,
+    sent: Vec<String>,
+}
+
+/// What the stand-in harness holds: the version installed, its processes, and every call that
+/// reached it.
+#[derive(Default)]
+struct Held {
+    installed: Option<HarnessVersion>,
+    next: u64,
+    processes: BTreeMap<u64, Process>,
+    reached: Vec<String>,
+}
+
+/// The stand-in harness of the toy.
+#[derive(Default)]
+pub(crate) struct ToyHarness(Mutex<Held>);
+
+impl ToyHarness {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The version installed, as the harness reports it when it is asked.
+    fn version(&self) -> Option<HarnessVersion> {
+        let mut held = self.held();
+        held.reached.push(String::from("version"));
+        held.installed.clone()
+    }
+
+    /// Starts a process of a session, which reports the version installed now.
+    fn start(&self, session: String) -> (u64, Option<HarnessVersion>) {
+        let mut held = self.held();
+        held.reached.push(format!("start {session}"));
+        let id = held.next;
+        held.next += 1;
+        let version = held.installed.clone();
+        held.processes.insert(
+            id,
+            Process {
+                session,
+                version: version.clone(),
+                sent: Vec::new(),
+            },
+        );
+        (id, version)
+    }
+
+    /// Sends a process something, where it runs.
+    fn send(&self, id: u64, what: String) -> bool {
+        let mut held = self.held();
+        held.reached.push(format!("send {id} {what}"));
+        held.processes
+            .get_mut(&id)
+            .map(|process| process.sent.push(what))
+            .is_some()
+    }
+
+    /// Ends a process, where it runs.
+    fn kill(&self, id: u64) -> bool {
+        let mut held = self.held();
+        held.reached.push(format!("kill {id}"));
+        held.processes.remove(&id).is_some()
+    }
+
+    /// Attaches to a process again, where it runs, and changes nothing of it.
+    fn attach(&self, id: u64) -> bool {
+        let mut held = self.held();
+        held.reached.push(format!("attach {id}"));
+        held.processes.contains_key(&id)
+    }
+}
+
+impl StandIn for ToyHarness {
+    fn install(&self, version: Option<HarnessVersion>) {
+        self.held().installed = version;
+    }
+
+    fn reached(&self) -> Vec<String> {
+        self.held().reached.clone()
+    }
+
+    fn running(&self) -> Vec<String> {
+        self.held()
+            .processes
+            .iter()
+            .map(|(id, process)| {
+                format!(
+                    "process {id} of the session {}, started at the version {:?}, sent {:?}",
+                    process.session, process.version, process.sent
+                )
+            })
+            .collect()
+    }
+}
+
+/// The control of the toy: its declaration, and the stand-in harness it reaches.
+pub(crate) struct ToyControl {
+    declaration: Declaration,
+    harness: Arc<ToyHarness>,
+}
+
+impl ToyControl {
+    pub(crate) fn new(declaration: Declaration, harness: Arc<ToyHarness>) -> Self {
+        Self {
+            declaration,
+            harness,
+        }
+    }
+
+    /// The version as refused: not one to act on with the token.
+    fn untested(&self, version: &HarnessVersion) -> ControlError {
+        ControlError::Untested(Untested {
+            harness: self.declaration.harness.clone(),
+            version: version.clone(),
+        })
+    }
+
+    /// Refuses a token that the declaration does not give.
+    fn given(&self, tested: &Tested) -> Result<(), ControlError> {
+        if self.declaration.gives(tested) {
+            Ok(())
+        } else {
+            Err(self.untested(tested.version()))
+        }
+    }
+
+    /// The process of a session and the version it reported as it started, from its reach, where
+    /// the token is of that version.
+    fn session(&self, reach: &Reach, tested: &Tested) -> Result<u64, ControlError> {
+        self.given(tested)?;
+        let (id, version) = reach.as_str().split_once(':').ok_or(ControlError::Gone)?;
+        let id: u64 = id.parse().map_err(|_| ControlError::Gone)?;
+        let version = HarnessVersion::from_reported(version).map_err(|_| ControlError::Gone)?;
+        if version == *tested.version() {
+            Ok(id)
+        } else {
+            Err(self.untested(&version))
+        }
+    }
+
+    /// Starts a session, and leaves no process where the harness reports another version than the
+    /// token's as it starts.
+    fn start(&self, launch: &Launch, tested: &Tested) -> Result<Launched, ControlError> {
+        let (id, version) = self.harness.start(launch.session.to_string());
+        let refused = match &version {
+            Some(version) if version == tested.version() => None,
+            Some(version) => Some(self.untested(version)),
+            None => Some(ControlError::Harness(Box::new(NotVersion))),
+        };
+        if let Some(refused) = refused {
+            self.harness.kill(id);
+            return Err(refused);
+        }
+        let harness_id = ExternalId::from_reported(&format!("toy-session-{id}"))
+            .map_err(|_| ControlError::Harness(Box::new(NotVersion)))?;
+        let reach = Reach::new(format!("{id}:{}", tested.version()));
+        Ok(Launched::new(harness_id, reach))
+    }
+}
+
+impl Control for ToyControl {
+    fn installed(&self) -> Result<Tested, ControlError> {
+        let version = self
+            .harness
+            .version()
+            .ok_or_else(|| ControlError::Harness(Box::new(NotVersion)))?;
+        self.declaration
+            .tested(&version)
+            .map_err(ControlError::Untested)
+    }
+
+    fn launch(
+        &self,
+        launch: Launch,
+        tested: &Tested,
+        _sink: Arc<dyn Sink>,
+    ) -> Result<Launched, ControlError> {
+        self.given(tested)?;
+        self.start(&launch, tested)
+    }
+
+    fn steer(&self, reach: &Reach, steer: Steer, tested: &Tested) -> Result<(), ControlError> {
+        let id = self.session(reach, tested)?;
+        if !self.declaration.can(steer.needs()) {
+            return Err(ControlError::Cannot);
+        }
+        if self.harness.send(id, format!("{steer:?}")) {
+            Ok(())
+        } else {
+            Err(ControlError::Gone)
+        }
+    }
+
+    fn carry(
+        &self,
+        carry: CarryOver,
+        tested: &Tested,
+        _sink: Arc<dyn Sink>,
+    ) -> Result<Launched, ControlError> {
+        self.given(tested)?;
+        if carry
+            .needs()
+            .is_some_and(|needs| !self.declaration.can(needs))
+        {
+            return Err(ControlError::Cannot);
+        }
+        let launch = match &carry {
+            CarryOver::Resume { launch, .. } | CarryOver::Fresh { launch, .. } => launch,
+        };
+        self.start(launch, tested)
+    }
+
+    fn stop(&self, reach: &Reach, tested: &Tested) -> Result<(), ControlError> {
+        let id = self.session(reach, tested)?;
+        if self.harness.kill(id) {
+            Ok(())
+        } else {
+            Err(ControlError::Gone)
+        }
+    }
+
+    fn reattach(&self, reach: &Reach, _sink: Arc<dyn Sink>) -> Result<(), ControlError> {
+        let id = reach
+            .as_str()
+            .split_once(':')
+            .and_then(|(id, _)| id.parse().ok())
+            .ok_or(ControlError::Gone)?;
+        if self.harness.attach(id) {
+            Ok(())
+        } else {
+            Err(ControlError::Gone)
+        }
+    }
+}

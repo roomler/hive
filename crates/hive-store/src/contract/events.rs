@@ -1,0 +1,463 @@
+//! Appending events, reading them, the counts, and the record of a difference.
+
+use core::fmt;
+use core::num::NonZeroUsize;
+use std::collections::BTreeSet;
+
+use hive_core::event::{NotAnEvent, ReadEvent, Stated};
+use hive_core::id::{ProjectId, RunId, SessionId};
+use hive_core::name::RunName;
+use serde_json::value::RawValue;
+use uuid::Uuid;
+
+use super::blobs::Blobs;
+use super::position::{Position, Stale, StoreId};
+
+/// A store: one writer, the blobs, and readers made from it.
+///
+/// What a store does is stated on [`Writer`], [`Reader`] and [`Blobs`], and the suite of the
+/// feature `suite` (`hive_store::contract::suite`) holds every implementation to it.
+pub trait Store: Writer + Blobs {
+    /// The readers of this store.
+    type Reader: Reader + 'static;
+
+    /// A reader of the store. It sees every append that returned before each of its calls began.
+    fn reader(&self) -> Self::Reader;
+}
+
+/// The one writer of a store. A store has exactly one, which the daemon gives to a thread of its
+/// own; every append goes through it, one batch at a time.
+pub trait Writer: Send + 'static {
+    /// The store written to.
+    fn store(&self) -> StoreId;
+
+    /// Appends a batch of texts, and says for each, in its order, what became of it.
+    ///
+    /// Each text is read as an event, with what it states of its envelope, by the one reading of
+    /// `hive-core` (`ReadEvent::from_text_stated`), white space around it left out. A text that is
+    /// no JSON, or JSON that is no event, is refused and counted, its text is not kept, and the
+    /// rest of the batch is appended. An event that this build cannot read in full is kept as it
+    /// came, as an unread event. The store keeps every event as the text that came, byte for byte.
+    /// The texts are taken as they came: the check at the door `stored` is the ingest's, before
+    /// the append.
+    ///
+    /// One event per id: an event whose id the store does not hold is new and takes the next
+    /// position. One whose id it holds is compared with the held event by
+    /// [`held_first`](super::held_first): where it comes first it replaces the held event, takes
+    /// the next position and leaves the old one, and otherwise it is kept out. Either way, where
+    /// two events of one id differ in more than their source and their time
+    /// ([`differs`](super::differs)), the difference is counted and recorded ([`Difference`]).
+    /// So appending a text twice is appending it once, and the event an id holds depends neither
+    /// on the order in which its events came nor on what this build reads of them.
+    ///
+    /// Every event is taken: `append` refuses nothing for a run's name, and which events the store
+    /// holds does not depend on the order in which the texts came. Every start of a run that this
+    /// build reads claims its name where no run of its project holds it, as [`Writer::claim`]
+    /// would, whether its text is new, replaces the held text or is kept out. So the names that a
+    /// run holds do not depend on the order in which two texts of its start came, which a claim by
+    /// the held text alone, or by a text that takes a position alone, would make them do. Where
+    /// another run of the project holds the name, the event is kept all the same, the name stays
+    /// with the run that holds it, and the store counts the start ([`Counts::contested`]). A
+    /// start that this build cannot read claims nothing, since the store cannot read its name.
+    ///
+    /// A name that a start stated is never given to another run in this store. A store that is
+    /// made again from the events that this one holds has the names that those events state. A
+    /// name that only a kept-out or a replaced text stated, or that was claimed with no start, is
+    /// not among them.
+    ///
+    /// A batch is appended whole or not at all, though each of its events that is new or replaces
+    /// another is a change of its own, at a position of its own: where the store fails, nothing of
+    /// the batch is appended and the error says so. An error means the store cannot be written; a
+    /// refused text is no error. The store in memory never fails in the middle of a batch, so the
+    /// suite cannot show this: a store that can fail there holds it with tests of its own.
+    fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError>;
+
+    /// Claims a name of a project for a run, and says whether the run holds it now or which
+    /// other run does.
+    ///
+    /// A run's name is never given to another run of its project, an ended run's included: a name
+    /// stays with the run that first held it, for good. A run may hold more than one name, and a
+    /// claim of a name that the run already holds says that it holds it. The daemon claims a name
+    /// before it writes the start of the run, so a claim with no start yet is a name that waits
+    /// for its run. This is the one rule of a kind that a store holds, and it is the store's
+    /// because only the home names runs, the store is its one writer, and a check outside the
+    /// store could come apart from the claim: two runs named at once would each pass a check made
+    /// before the other was written.
+    ///
+    /// Where the store fails, nothing is claimed and the error says so.
+    fn claim(
+        &mut self,
+        project: ProjectId,
+        name: &RunName,
+        run: RunId,
+    ) -> Result<Claim, StoreError>;
+}
+
+/// What became of the claim of a run's name ([`Writer::claim`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Claim {
+    /// The run holds the name: it held it already, or it holds it from this claim.
+    Held,
+    /// Another run of the project holds the name, and keeps it.
+    Taken {
+        /// The run that holds the name.
+        held_by: RunId,
+    },
+}
+
+/// What became of one text of a batch.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Appended {
+    /// The store did not hold the id: the event is new, at this position.
+    New(Position),
+    /// The event came first by the rule of the held event and replaced the event the id held. It
+    /// is at this position, and the old one is left.
+    Replaced {
+        /// The new position.
+        position: Position,
+        /// Whether the two differ in more than their source and their time.
+        differs: bool,
+    },
+    /// The id holds an event that comes first, or this very text, so this one is kept out. It is
+    /// no change, and takes no position.
+    Kept {
+        /// Whether the two differ in more than their source and their time.
+        differs: bool,
+    },
+    /// The text was refused and counted, and is not kept.
+    Refused(Refusal),
+}
+
+/// Why a text was refused.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Refusal {
+    /// The text is not JSON.
+    NotJson,
+    /// The text is JSON and no event: no object, or no UUID as its id.
+    NotAnEvent(NotAnEvent),
+}
+
+/// The readers of a store. A reader sees a store as it stood when each of its calls began.
+pub trait Reader: Send {
+    /// The store read.
+    fn store(&self) -> StoreId;
+
+    /// The entries of the scope after a position, at most `limit` of them, in the order of their
+    /// positions: each an event of the scope or the notice that an id left the scope
+    /// ([`Entry`]). Every id comes at most once, at the position of its last change, so the order
+    /// of a read is what the API promises its clients. With no position, the read starts at the
+    /// beginning.
+    ///
+    /// An event whose id held a position at or before `after` is given with
+    /// [`Stored::again`] set: it replaces an event that the reader may have taken, and a reader
+    /// that keeps anything of that event takes the new one in its place. A read from the
+    /// beginning never sets it.
+    ///
+    /// A read of a run or of a session after a position also gives a notice ([`Entry::Left`])
+    /// for each id whose event is not of the scope now and that held an event of the scope at a
+    /// position at or before `after`: an event of the id was replaced by one that states another
+    /// run or session, so a reader of the scope may hold an event that the scope no longer has. A
+    /// reader that keeps what it read drops what it keeps of that id. The notice counts against
+    /// `limit` as an event does, and stands at the position of the id's last change. A read
+    /// from the beginning gives no notice, and a read of every event never does. A notice may
+    /// come for an id that the reader never took, where the id left the scope before the reader
+    /// passed it: that is the safe side, as it is for an event that comes again.
+    ///
+    /// So a follower of a scope, which reads page after page, each after the `until` of the one
+    /// before, takes every event in place of what it holds of the id and drops the id of every
+    /// notice, and ends with what a new reader of the scope gets, whatever the order in which the
+    /// events came and wherever the pages were cut.
+    ///
+    /// A position this store does not know gives [`ReadError::Stale`], and the reader starts again
+    /// with no position: a position of another store, one later than any change of this store,
+    /// one whose check is not the one that this store holds for its change (a copy of the store
+    /// that went its own way, [`Stale::Diverged`]), or one after which the changes were compacted.
+    fn read(
+        &self,
+        scope: &Scope,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError>;
+
+    /// The event an id holds, or `None` where the store holds no event of that id. It is given
+    /// with [`Stored::again`] unset.
+    fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError>;
+
+    /// What the store holds, and what it refused.
+    fn counts(&self) -> Result<Counts, StoreError>;
+
+    /// The record of a difference between the events of an id, or `None` where they never
+    /// differed.
+    fn difference(&self, id: Uuid) -> Result<Option<Difference>, StoreError>;
+
+    /// The run of a project that holds a name, or `None` where no run of the project ever held it.
+    ///
+    /// A name is held by a claim ([`Writer::claim`]) or by a start of a run that this build read
+    /// under a name that no run held, whether the store holds the text of that start, replaced it
+    /// or kept it out ([`Writer::append`]). So a run holds the name of each text of its start that
+    /// this build read and that no other run held, in whatever order the texts came. For a name
+    /// that two starts contest, it is the run that held it first, so, like the record of a
+    /// difference, it may depend on the order in which the events came. Which event an id holds
+    /// never does.
+    fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError>;
+}
+
+/// Which events a read gives.
+///
+/// A read of a run or of a session is a feed to follow: an event can leave the scope, where an
+/// event of its id that states another run or session replaces it, and a read after a position
+/// gives a notice for it ([`Entry::Left`]). A follower takes each event of a page in place of
+/// what it holds of its id, and drops what it holds of the id of each notice, as the doc of
+/// [`Reader::read`] says.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Scope {
+    /// Every event of the store.
+    All,
+    /// The events of one run, by the run that their text states ([`Stated::run`]), the events
+    /// that this build cannot read included.
+    Run(RunId),
+    /// The events of one session, by the session that their text states
+    /// ([`Stated::session`]), the events that this build cannot read included.
+    Session(SessionId),
+}
+
+impl Scope {
+    /// Whether an event that states this of its envelope is in the scope.
+    pub fn holds(&self, stated: &Stated) -> bool {
+        match self {
+            Self::All => true,
+            Self::Run(run) => stated.run == Some(*run),
+            Self::Session(session) => stated.session == Some(*session),
+        }
+    }
+}
+
+/// One page of a read.
+#[derive(Clone, Debug)]
+pub struct Page {
+    /// The entries, in the order of their positions: each an event of the scope, or the notice
+    /// that an id left the scope. A read of every event gives events alone.
+    pub entries: Vec<Entry>,
+    /// Where the next read starts: the position up to which the store looked, which may lie past
+    /// the last event of the scope. `None` only where the store holds nothing.
+    pub until: Option<Position>,
+    /// Whether the store holds more of the scope after `until`.
+    pub more: bool,
+}
+
+/// One entry of a page: an event of the scope, or the notice that an id left the scope. A page
+/// is one list of both, in the order of positions, so a follower cannot take the one and overlook
+/// the other.
+#[derive(Clone, Debug)]
+pub enum Entry {
+    /// An event of the scope, boxed so that a notice stays small.
+    Event(Box<Stored>),
+    /// The id held an event of the scope at a position at or before the one that the read started
+    /// after, and its event is not of the scope now. A follower of the scope drops what it holds
+    /// of the id. It names nothing of the event, which is another scope's.
+    Left {
+        /// The id.
+        id: Uuid,
+        /// The position of the id's last change, which took its event out of the scope or came
+        /// after the change that did.
+        position: Position,
+    },
+}
+
+impl Entry {
+    /// Where the entry stands.
+    pub fn position(&self) -> Position {
+        match self {
+            Self::Event(stored) => stored.position,
+            Self::Left { position, .. } => *position,
+        }
+    }
+
+    /// The id of the event, or the id that left.
+    pub fn id(&self) -> Uuid {
+        match self {
+            Self::Event(stored) => stored.event.id(),
+            Self::Left { id, .. } => *id,
+        }
+    }
+
+    /// The event, where the entry is one.
+    pub fn event(&self) -> Option<&Stored> {
+        match self {
+            Self::Event(stored) => Some(stored.as_ref()),
+            Self::Left { .. } => None,
+        }
+    }
+}
+
+/// An event as a store holds it.
+#[derive(Clone, Debug)]
+pub struct Stored {
+    /// Where it stands.
+    pub position: Position,
+    /// The event, read by this build, or kept unread.
+    pub event: ReadEvent,
+    /// What its text states of its envelope, as `hive-core` reads it, the version that the event
+    /// was stored in among it.
+    pub stated: Stated,
+    /// The text that came, byte for byte.
+    pub text: Box<RawValue>,
+    /// Whether its id held a position at or before the position that the read started after: the
+    /// event replaces one that the reader may have taken, and comes again.
+    ///
+    /// It may be set for an event that the reader never took, where the earlier position of its id
+    /// was left before the reader passed it. That is the safe side: a reader that takes such an
+    /// event in place of one it never had loses nothing, where a reader that missed an event that
+    /// came again would keep what the store no longer holds.
+    pub again: bool,
+}
+
+/// What a store holds, and what it refused, since it was made.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct Counts {
+    /// The ids it holds an event of.
+    pub held: u64,
+    /// Of those, the ones whose event this build cannot read.
+    pub unread: u64,
+    /// The events that replaced the event an id held.
+    pub replaced: u64,
+    /// The events kept out because the id held one that comes first, or the same text.
+    pub kept_out: u64,
+    /// The ids whose events differed.
+    pub differing: u64,
+    /// The texts refused.
+    pub refused: u64,
+    /// The texts read as the start of a run under a name that another run of its project held,
+    /// kept all the same, for diagnosis.
+    pub contested: u64,
+}
+
+/// The record of a difference between the events of one id. It is for diagnosis: it may depend on
+/// the order in which the events came, and on what this build reads, since two texts of two
+/// versions are compared in their actor and their data only where the build reads both
+/// ([`differs`](super::differs)). The event an id holds depends on neither.
+#[derive(Clone, Debug)]
+pub struct Difference {
+    /// The id.
+    pub id: Uuid,
+    /// How many of its events differed from the event it held when they came.
+    pub count: u64,
+    /// The parts that differed, over all of them.
+    pub parts: BTreeSet<Part>,
+    /// The text of the first event that differed.
+    pub first: Box<RawValue>,
+}
+
+/// A part of an event in which two events of one id differ. Their source, their time and the
+/// version that each was written in may differ, and are no part of a difference: two builds may
+/// write one occurrence in two versions of its kind (`docs/concepts/event.md`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Part {
+    /// The kind.
+    Kind,
+    /// The data of the kind.
+    Data,
+    /// The run, the agent, the session or the turn.
+    Tree,
+    /// The node.
+    Node,
+    /// The actor.
+    Actor,
+    /// A field of the envelope that this build does not know.
+    Text,
+}
+
+/// Why a read gave no page.
+#[derive(Debug)]
+pub enum ReadError {
+    /// The position is not one this store knows. The reader starts again with no position.
+    Stale(Stale),
+    /// The store cannot be read.
+    Store(StoreError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Stale(stale) => stale.fmt(f),
+            Self::Store(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    /// The cause: the stale position, or the error of the store.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Stale(stale) => Some(stale),
+            Self::Store(error) => Some(error),
+        }
+    }
+}
+
+impl From<StoreError> for ReadError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The store cannot do what it was asked: its storage failed, or it is closed. Nothing of the
+/// call took effect.
+#[derive(Debug)]
+pub struct StoreError(Box<dyn std::error::Error + Send + Sync>);
+
+impl StoreError {
+    /// The error of a store's storage, kept as its cause.
+    pub fn new(cause: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        Self(cause.into())
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the store failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::blobs::BlobError;
+
+    /// An error that keeps a cause gives it as its source, so that a chain of errors reads on.
+    #[test]
+    fn an_error_gives_its_cause_as_its_source() {
+        let store = || StoreError::new("the disk is full");
+        let cause = |error: &dyn std::error::Error| error.source().map(ToString::to_string);
+        let cases: [(&dyn std::error::Error, Option<String>); 5] = [
+            (
+                &ReadError::Stale(Stale::Diverged),
+                Some(Stale::Diverged.to_string()),
+            ),
+            (
+                &ReadError::Store(store()),
+                Some("the store failed: the disk is full".to_owned()),
+            ),
+            (
+                &BlobError::Store(store()),
+                Some("the store failed: the disk is full".to_owned()),
+            ),
+            (&BlobError::Unknown, None),
+            (&store(), Some("the disk is full".to_owned())),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(
+                cause(error),
+                expected,
+                "{error}: an error of the store gives the error it keeps as its source(): look at its Error impl in crates/hive-store/src/contract/"
+            );
+        }
+    }
+}
