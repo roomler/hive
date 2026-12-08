@@ -117,8 +117,8 @@ classDiagram
     Project o-- Ticket : through its tracker
     Run --> Project : belongs to
     Run --> Ticket : may link to
-    Run "1" *-- "0..1" Plan : starts from
-    Run "1" *-- "1..n" Agent : tree of
+    Run "1" *-- "0..1" Plan : has
+    Run "1" *-- "0..n" Agent : tree of
     Run *-- Task
     Agent --> Agent : starts
     Agent --> Role : has
@@ -135,7 +135,7 @@ classDiagram
     Step ..> Event : recorded as
 ```
 
-Read it from the middle. A **run** starts from a **plan** and has a tree of **agents**. Each agent lives through one or more **sessions**. Each session got a **placement** from the router. Everything that happens is recorded as **events**.
+Read it from the middle. A **run** has a **plan**, which the agents of the work start from, and a tree of **agents**. Each agent lives through one or more **sessions**. Each session got a **placement** from the router. Everything that happens is recorded as **events**.
 
 ## The pages
 
@@ -169,12 +169,12 @@ Concepts marked *added* were not on the original list. The design turned out to 
 | Concept | In one line |
 |---|---|
 | [Run](run.md) *(added)* | one execution toward one goal; the thing the cockpit draws |
-| [Planner](planner.md) *(added)* | prepares a run before it starts: the brief, the shape, the steps, a preflight, and questions only where the brief has gaps |
+| [Planner](planner.md) *(added)* | prepares a run before the first agent of the work starts: the brief, the shape, the steps, a preflight, and questions only where the brief has gaps |
 | [Swarm](swarm.md) | a team formation, where the coordinator decides the next step |
 | [Workflow](workflow.md) | a declared graph of steps, where the definition decides |
 | [Template](template.md) *(added)* | planner, sanitizer, analyser and the like as definitions of one kind, carried out by code, a script or an agent, in that order |
 | [Loop](loop.md) | repeat until a check passes or a budget ends |
-| [Scheduler](scheduler.md) | start runs at set times, under conditions |
+| [Scheduler](scheduler.md) | start runs or prompt an existing agent at set times, under conditions |
 | [Task and checklist](task-and-checklist.md) | units of work, and what "done" means for each |
 
 ### What agents can use

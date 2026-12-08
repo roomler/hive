@@ -1,6 +1,6 @@
 # Scheduler
 
-> A **schedule** is a rule that starts runs at set times. The scheduler is the part of the daemon that fires schedules and every other timer Hive needs.
+> A **schedule** is a rule that starts runs or prompts an existing agent at set times. The scheduler is the part of the daemon that fires schedules and every other timer Hive needs.
 
 Cluster: how work is shaped · Related: [Loop](loop.md), [Workflow](workflow.md), [Rotation](rotation.md), [Cache](cache.md), [Account](account.md)
 
@@ -16,6 +16,8 @@ A schedule answers "when". It names a time rule, what to start, and what to do w
 | **catch-up** | after downtime: run missed firings once, run all of them, or skip them |
 | **conditions** | the node is online, the account has headroom, the budget allows it |
 
+Every firing is an [event](event.md) that says what came of it: started, queued, skipped, deferred, held or missed. Started means that a run was opened or an existing agent was prompted. Whether the run's plan got ready is the run's end, not the firing's. A firing that is deferred or held names the conditions that did not hold.
+
 The scheduler lives in the daemon. A schedule fires whether or not any harness session is open. That is the difference from a timer inside a session, which dies with the session.
 
 ## Conditions make it limit-aware
@@ -25,14 +27,16 @@ A cron line alone cannot tell that the account ran out an hour ago. A schedule c
 ```mermaid
 flowchart LR
     T["time rule fires"] --> C{"conditions hold?<br/>node online · account headroom · budget"}
-    C -- yes --> PL["planner:<br/>match and preflight, by code"] --> R["router places the run"] --> S["run starts"]
+    C -- yes --> PL["planner:<br/>match and preflight, by code"] --> R["router places the run"] --> S["the first agent of the work starts"]
     C -- "no, will hold later" --> D["defer: 'after the weekly limit resets'"] --> C
-    C -- "no, and it matters" --> N["needs-you item"]
+    C -- "no, and it matters" --> N["needs-you item:<br/>the held firing"]
 ```
 
 Heavy recurring work can therefore be written as "nightly, on whichever account the [order](account.md#the-order) gives, and never above 70 % of the weekly limit".
 
-A scheduled start passes the [planner](planner.md) like any other. The schedule's conditions decide whether this is the moment. The planner's preflight decides whether the run can do its work: its inputs are there, and its connectors and routes answer. For a known workflow that is code only, so a run at 02:00 starts without a question and without a model call. When the preflight fails, the result is a needs-you item in the morning and nothing spent in the night.
+A scheduled start passes the [planner](planner.md) like any other. The schedule's conditions decide whether this is the moment. The planner's preflight decides whether the run can do its work: its inputs are there, and its connectors and routes answer. For a known workflow that is code only, so a run at 02:00 starts without a question and without a model call. When the preflight fails, no agent of the work starts: the result is a needs-you item of the kind `plan` in the morning and nothing spent in the night. The firing still reads started, because the run was opened.
+
+A firing that is held raises a needs-you item that names the firing. A standing rule may answer it.
 
 ## What the scheduler also runs
 
@@ -70,6 +74,8 @@ overlap = "skip"
 catch_up = "once"
 conditions = { account_headroom = "30%", budget_usd = 5 }
 ```
+
+Schedules are files of a project, or the installation's own under `~/.hive/`. A schedule's name is unique within the project that declares it, and among the installation's own. So a schedule as the [actor](event.md) of an event, a firing among them, names the project that declares it beside its name, or none for one of the installation's own.
 
 ## Open questions
 

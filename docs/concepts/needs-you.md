@@ -13,17 +13,19 @@ A needs-you item gives every such moment the same form and puts it in one list.
 | Kind | Raised when |
 |---|---|
 | **permission** | a tool call needs a yes |
-| **question** | an agent asks something only the person can answer |
-| **plan** | the [planner](planner.md) has questions before a run can start, or a plan waits for approval. One item for the whole interview |
-| **gate** | a [workflow](workflow.md) reaches a step that needs a decision |
+| **question** | an agent or a [loop](loop.md) asks something only the person can answer. A loop whose condition is a person's answer asks a question about that condition |
+| **plan** | the [planner](planner.md) has questions before the first agent of the work starts, a plan waits for approval, or its preflight failed. One item for the whole interview. The needs that were not ready are in the plan's latest check |
+| **gate** | a [workflow](workflow.md) reaches a step that needs a decision. The item names the step, its visit and its item |
 | **done, awaiting you** | an agent finished its turn and nobody else is working |
 | **limit** | an [account](account.md) is used up and the next step is the person's: a move to [another subscription account](account.md#between-subscriptions) of the same provider, or an order with nothing left and no rule for it |
-| **budget** | a [budget](cost.md) is reached |
-| **failure** | a session crashed, a loop made no progress, a check failed twice |
+| **budget** | a [budget](cost.md) is reached. The item names the event that recorded it, with the place of the budget, its cap, its unit and the spend |
+| **failure** | a session crashed, a stop rule ended a [loop](loop.md), a check failed twice, or a use of a [template](template.md) failed. The item names what failed: the iteration that stopped the loop, the task and the item of the check, or the use |
 | **review** | a [checklist](task-and-checklist.md) item that only the person may tick |
 | **secret** | the [sanitizer](sanitizer.md) held a prompt it could not rewrite, or a secret reached a model through a door it could not close. The item names the handle to rotate, never the value |
+| **firing** | a [schedule](scheduler.md) fired and a condition that matters did not hold. The item names the firing it holds |
+| **handle** | the [vault](vault.md) asks for the person's yes before it delivers a secret. The use or the denial that follows names the item |
 
-Most kinds stop an agent. Two do not. A plan stops a run from starting, and nothing is spent while it waits. An exposed secret stops nothing, and is in the inbox because every hour it stays valid has a cost.
+Most kinds stop an agent. Three do not. While a plan waits, no agent of the work starts, and a held firing starts nothing, so nothing is spent on either. An exposed secret stops nothing, and is in the inbox because every hour it stays valid has a cost.
 
 Each item carries where it came from (run, agent and path in the tree), the question, the options with a recommended one where there is one, what the agent will do on each answer, and the context needed to decide without opening a terminal.
 
@@ -75,7 +77,7 @@ Not everything needs a fresh decision. A person can state rules:
 - "Decisions with a recommendation: take the recommendation after 30 minutes, and keep the item open so I can overturn it."
 - "Anything that publishes, merges or deletes: always ask."
 
-A rule never answers a review, a reached budget or an exposed secret. Those stay with the person.
+A rule never answers a review, a reached budget, an exposed secret, the yes for a credential, or a loop that a stop rule ended. Those stay with the person: a yes for a credential is the person's, and a rule that answered a stopped loop would undo its stop rules. A rule may answer a held firing and a failed template.
 
 An item answered by rule is still recorded, with the rule that answered it. The second example is how long programmes actually run: decisions are taken at the recommendation, and each stays open to being overturned.
 
@@ -86,8 +88,9 @@ An item answered by rule is still recorded, with the rule that answered it. The 
 | permission hook, or a permission tool on a launched session | permission | the decision, returned to the harness |
 | idle and waiting signals | done, awaiting you | a prompt sent into the session |
 | the [toolbelt](tool.md)'s `ask_person` | question | the tool's return value |
+| a [loop](loop.md) whose condition is a person's answer | question | the iteration, which names the item |
 | workflow engine | gate | the step's result |
-| the [planner](planner.md) | plan | the answers, one by one, and then the approval that starts the run |
+| the [planner](planner.md) | plan | the answers, one by one, and then the approval after which the first agent of the work starts |
 | the [sanitizer](sanitizer.md) | secret | the prompt sent again with a handle in place of the value, or the handle marked as rotated |
 | a harness with no way to answer from outside | any | "attach to this terminal", with the exact command |
 

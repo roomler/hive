@@ -1,7 +1,8 @@
 //! The spine: the nested things that carry every number in Hive.
 //!
 //! A run belongs to a project, and projects form a tree. A run owns its agents, which form a tree
-//! below its coordinator, or in a workflow one tree for each step that started an agent. An agent
+//! below its coordinator, or in a workflow one tree for each step that started an agent, and one
+//! tree for each agent that a template started. An agent
 //! lives through sessions, one generation after another. A session holds turns, and a turn holds
 //! steps (`docs/architecture.md`, section 4). Cost, time and status are measured on steps and
 //! summed upward.
@@ -32,15 +33,17 @@ mod project;
 mod run;
 mod session;
 mod turn;
+mod workflow;
 
 pub use agent::{Agent, AgentEnd, AgentFields, AgentOutcome, AgentRole, Hosting, check_agents};
 pub use project::{Project, ProjectFields, check_projects};
-pub use run::{Run, RunEnd, RunFields, RunOutcome, Shape, Trigger, check_runs};
+pub use run::{Run, RunEnd, RunFields, RunOutcome, Shape, Trigger, check_runs, shape_of};
 pub use session::{
     EndCause, Generation, RotationCause, Session, SessionEnd, SessionFields, check_generations,
     current_session,
 };
 pub use turn::{Prompter, Step, StepKind, Turn, TurnEnd, TurnEndCause};
+pub use workflow::StepInstance;
 
 /// A rule of the spine that a value breaks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,13 +66,20 @@ pub enum SpineError {
     StartedBy,
     /// A run that a ticket event started and that names no ticket.
     NoTicket,
-    /// A run of one agent or of a swarm with more than one agent without a parent.
+    /// A run that names the step of a workflow that opened it while no rule of a parent run's
+    /// workflow started it, or one that a rule of a parent run started and that names no step.
+    RunStep,
+    /// A run that names the going of a loop while no loop started it, or one that a loop started
+    /// and that names none.
+    RunLoop,
+    /// A run of one agent or of a swarm with more than one agent that names neither a parent nor a
+    /// template, or a run of no shape with an agent that names neither.
     Root,
     /// An agent that names a step of a workflow in a run that is no workflow, or an agent without
-    /// a parent in a workflow run that names no step.
+    /// a parent in a workflow run that names neither a step nor a template.
     Step,
-    /// An agent that names both the agent and the step of a workflow that started it. One of them
-    /// started it, or the run itself did.
+    /// An agent that names more than one of the agent, the step of a workflow and the template that
+    /// started it. One of them started it, or the run itself did.
     ParentAndStep,
     /// An agent of another run among the agents of a run.
     OtherRun,
@@ -79,6 +89,8 @@ pub enum SpineError {
     /// A chosen placement whose account is not one the person listed, while the source of the
     /// account can only choose a listed one.
     AccountNotListed,
+    /// A chosen placement that names an account while its reason names no source of the account.
+    AccountWithoutSource,
     /// A chosen placement that names its own tier as the tier it was lowered from.
     DowngradedToSame,
     /// A chosen placement at the tier `max` that names a tier it was lowered from. Nothing is
@@ -95,9 +107,12 @@ pub enum SpineError {
     TwoLiveSessions,
     /// A first session that names the cause of a rotation.
     RotationCause,
-    /// A first session whose account was kept from the generation before it, which it does not
-    /// have.
+    /// A first session whose harness, account, node or workspace was kept from the generation
+    /// before it, which it does not have.
     KeptOnFirst,
+    /// A session whose harness, node or workspace was kept from the generation before, and that
+    /// runs on another one than that generation did.
+    KeptMoved,
     /// A generation after one that crashed, was killed or was lost, that names a rotation cause
     /// other than `loss`. One that names no cause is no finding.
     LossNotNamed,
@@ -114,12 +129,21 @@ impl fmt::Display for SpineError {
             Self::RunParent => "a run names a parent run exactly when another run started it",
             Self::StartedBy => "the actor does not fit the trigger",
             Self::NoTicket => "a run that a ticket started names the ticket",
-            Self::Root => "a run of one agent or of a swarm has one agent without a parent",
-            Self::Step => "an agent names a step exactly when a step of a workflow run started it",
-            Self::ParentAndStep => "an agent names a parent or a step, not both",
+            Self::RunStep => {
+                "a run names the step that opened it exactly when a rule of a parent run started it"
+            }
+            Self::RunLoop => "a run names the going of a loop exactly when a loop started it",
+            Self::Root => {
+                "a run of one agent or of a swarm has one root that no template started, and a run of no shape none"
+            }
+            Self::Step => {
+                "an agent names a step only in a workflow run, where every root names a step or a template"
+            }
+            Self::ParentAndStep => "an agent names at most one of a parent, a step and a template",
             Self::OtherRun => "an agent works on another run",
             Self::InSessionRoot => "an in-session worker has a parent",
             Self::AccountNotListed => "this source of an account chooses a listed account",
+            Self::AccountWithoutSource => "a reason without a source of the account names no account",
             Self::DowngradedToSame => "a tier is not lowered to itself",
             Self::DowngradedToMax => "no tier is lowered to max",
             Self::OtherAgent => "a session belongs to another agent",
@@ -127,7 +151,10 @@ impl fmt::Display for SpineError {
             Self::GenerationGap => "generations run 1, 2, 3 without a gap",
             Self::TwoLiveSessions => "an agent has at most one session that has not ended",
             Self::RotationCause => "g1 names no cause of a rotation",
-            Self::KeptOnFirst => "g1 has no generation before it whose account it kept",
+            Self::KeptOnFirst => "g1 has no generation before it whose part it kept",
+            Self::KeptMoved => {
+                "a harness, a node or a workspace that was kept is the one of the generation before"
+            }
             Self::LossNotNamed => {
                 "a generation after a crash, a kill or a loss that names a cause names the loss"
             }

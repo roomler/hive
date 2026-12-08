@@ -35,15 +35,16 @@ use serde_json::{Value, json};
 
 use crate::actor::Actor;
 use crate::id::{
-    AccountFingerprint, AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES,
-    ReportedName, RunId, SessionId, WorkspaceId,
+    AccountFingerprint, AccountId, AgentId, ExternalId, LoopId, NodeId, PersonId, ProjectId,
+    RANDOM_BYTES, ReportedName, RunId, SessionId, WorkspaceId,
 };
 use crate::placement::{
-    AccountRef, AccountSource, DialSetting, Placement, PlacementFields, Reason, TierSource,
+    AccountRef, AccountSource, DialSetting, HarnessSource, NodeSource, PlacementFields, Reason,
+    TierSource, WorkspaceSource,
 };
 use crate::spine::{
     AgentEnd, AgentFields, AgentRole, Generation, ProjectFields, RunEnd, RunFields, SessionEnd,
-    SessionFields, Shape,
+    SessionFields, Shape, StepInstance, Trigger,
 };
 use crate::time::Timestamp;
 
@@ -54,6 +55,8 @@ mod decider;
 mod finding;
 mod needs;
 mod plan;
+mod secret;
+mod spine;
 mod task;
 
 pub use account::*;
@@ -63,6 +66,8 @@ pub use decider::*;
 pub use finding::*;
 pub use needs::*;
 pub use plan::*;
+pub use secret::*;
+pub use spine::*;
 pub use task::*;
 mod event;
 pub use event::*;
@@ -147,14 +152,21 @@ pub fn name<T: FromStr<Err: Debug> + Debug>() -> impl Strategy<Value = T> {
     name_text().prop_map(|text| text.parse().unwrap())
 }
 
-/// Any actor.
+/// Any actor: a schedule and a rule of a project or of the installation's own.
 pub fn actor() -> impl Strategy<Value = Actor> {
     prop_oneof![
         id(PersonId::new).prop_map(|person| Actor::Person { person }),
         id(AgentId::new).prop_map(|agent| Actor::Agent { agent }),
-        name().prop_map(|schedule| Actor::Schedule { schedule }),
-        name().prop_map(|rule| Actor::Rule { rule }),
+        (name(), declared_by())
+            .prop_map(|(schedule, project)| Actor::Schedule { schedule, project }),
+        (name(), declared_by()).prop_map(|(rule, project)| Actor::Rule { rule, project }),
     ]
+}
+
+/// The project whose files declare a rule, a schedule or a pattern, or none for one of the
+/// installation's own.
+pub fn declared_by() -> impl Strategy<Value = Option<ProjectId>> {
+    proptest::option::of(id(ProjectId::new))
 }
 
 /// The error of a probe that asks serde which variants an enum reads.
@@ -182,6 +194,12 @@ impl de::Error for Probe {
 /// The names of every variant of an enum, as serde reads them: a unit enum by its text, an enum
 /// with a `kind` field by that field.
 pub fn variants<T: DeserializeOwned>() -> BTreeSet<&'static str> {
+    variant_order::<T>().into_iter().collect()
+}
+
+/// The names of every variant of an enum as [`variants`] reads them, in the order of the
+/// declaration of the enum, which is the order in which serde lists them.
+pub fn variant_order<T: DeserializeOwned>() -> Vec<&'static str> {
     const UNKNOWN: &str = "\u{0}";
     let as_text = T::deserialize(StrDeserializer::<Probe>::new(UNKNOWN));
     let as_kind = || {
@@ -190,9 +208,7 @@ pub fn variants<T: DeserializeOwned>() -> BTreeSet<&'static str> {
         ))
     };
     match (as_text, as_kind()) {
-        (Err(Probe(Some(names))), _) | (_, Err(Probe(Some(names)))) => {
-            names.iter().copied().collect()
-        }
+        (Err(Probe(Some(names))), _) | (_, Err(Probe(Some(names)))) => names.to_vec(),
         _ => panic!("{} reads no variant by name", core::any::type_name::<T>()),
     }
 }
@@ -281,7 +297,24 @@ pub fn shape() -> impl Strategy<Value = Shape> {
     ]
 }
 
-/// The fields of a run, which may break its rules.
+/// Which visit of a step it is: the first most of the time.
+pub fn visit() -> impl Strategy<Value = core::num::NonZeroU32> {
+    prop_oneof![3 => Just(1_u32), 1 => 2..9_u32].prop_map(|visit| visit.try_into().unwrap())
+}
+
+/// The place of an item of a `foreach` at each level, outside any of them, inside one, or two.
+pub fn item() -> impl Strategy<Value = Vec<u32>> {
+    proptest::collection::vec(0..64_u32, 0..3)
+}
+
+/// Any instance of a step of a workflow: its name, its visit and its item.
+pub fn step_instance() -> impl Strategy<Value = StepInstance> {
+    (name(), visit(), item()).prop_map(|(step, visit, item)| StepInstance { step, visit, item })
+}
+
+/// The fields of a run, which may break its rules. Half of them name the step that opened the run
+/// and the going of a loop exactly where the trigger and the actor call for them, so that the
+/// other rules are drawn often among runs that keep these two.
 pub fn any_run_fields() -> impl Strategy<Value = RunFields> {
     let end = (timestamp(), every()).prop_map(|(at, outcome)| RunEnd { at, outcome });
     let start = (
@@ -290,17 +323,41 @@ pub fn any_run_fields() -> impl Strategy<Value = RunFields> {
         name(),
         every(),
         actor(),
+        id(PersonId::new),
     );
-    let rest = (shape(), proptest::option::of(external_id()), timestamp());
-    (start, rest, proptest::option::of(end)).prop_map(
-        |(((id, parent), project, name, trigger, started_by), (shape, ticket, started_at), end)| {
+    let opened = (
+        step_instance(),
+        id(LoopId::new),
+        any::<(bool, bool, bool)>(),
+    );
+    let rest = (
+        proptest::option::of(shape()),
+        proptest::option::of(external_id()),
+        timestamp(),
+    );
+    (start, opened, rest, proptest::option::of(end)).prop_map(
+        |(
+            ((id, parent), project, name, trigger, started_by, owner),
+            (step, going, (fit, with_step, with_loop)),
+            (shape, ticket, started_at),
+            end,
+        )| {
+            let (with_step, with_loop) = if fit {
+                let by_a_step = trigger == Trigger::Run && matches!(started_by, Actor::Rule { .. });
+                (by_a_step, trigger == Trigger::Loop)
+            } else {
+                (with_step, with_loop)
+            };
             RunFields {
                 id,
                 project,
                 name,
                 trigger,
                 parent,
+                step: with_step.then_some(step),
+                r#loop: with_loop.then_some(going),
                 started_by,
+                owner,
                 shape,
                 ticket,
                 started_at,
@@ -332,16 +389,20 @@ pub fn agent_role() -> impl Strategy<Value = AgentRole> {
 /// The fields of an agent, which may break its rules.
 pub fn any_agent_fields() -> impl Strategy<Value = AgentFields> {
     let who = (id_and_parent(AgentId::new), id(RunId::new), name());
-    let step = proptest::option::of(name());
+    let starters = (
+        proptest::option::of(step_instance()),
+        proptest::option::of(name()),
+    );
     let role = proptest::option::of(agent_role());
     let end = (timestamp(), every()).prop_map(|(at, outcome)| AgentEnd { at, outcome });
-    let rest = (step, role, every(), proptest::option::of(end));
+    let rest = (starters, role, every(), proptest::option::of(end));
     (who, rest).prop_map(
-        |(((id, parent), run, name), (step, role, hosting, end))| AgentFields {
+        |(((id, parent), run, name), ((step, template), role, hosting, end))| AgentFields {
             id,
             run,
             parent,
             step,
+            template,
             name,
             role,
             hosting,
@@ -359,7 +420,7 @@ pub fn dial() -> impl Strategy<Value = DialSetting> {
 pub fn account_ref() -> impl Strategy<Value = AccountRef> {
     prop_oneof![
         id(AccountId::new).prop_map(|account| AccountRef::Listed { account }),
-        "[0-9a-f]{8,64}".prop_map(|text| AccountRef::Fingerprint {
+        "[0-9a-f]{16}".prop_map(|text| AccountRef::Fingerprint {
             fingerprint: AccountFingerprint::try_from(text).unwrap(),
         }),
     ]
@@ -368,12 +429,13 @@ pub fn account_ref() -> impl Strategy<Value = AccountRef> {
 /// Any source of a tier.
 pub fn tier_source() -> impl Strategy<Value = TierSource> {
     prop_oneof![
-        name().prop_map(|rule| TierSource::Rule { rule }),
+        (name(), declared_by()).prop_map(|(rule, project)| TierSource::Rule { rule, project }),
         name().prop_map(|role| TierSource::Role { role }),
         name().prop_map(|template| TierSource::Template { template }),
         (name(), name()).prop_map(|(workflow, step)| TierSource::Workflow { workflow, step }),
         Just(TierSource::Default {}),
-        name().prop_map(|rule| TierSource::Escalation { rule }),
+        (name(), declared_by())
+            .prop_map(|(rule, project)| TierSource::Escalation { rule, project }),
         id(PersonId::new).prop_map(|person| TierSource::Person { person }),
     ]
 }
@@ -389,19 +451,69 @@ pub fn account_source() -> impl Strategy<Value = AccountSource> {
     ]
 }
 
+/// Any source of a harness.
+pub fn harness_source() -> impl Strategy<Value = HarnessSource> {
+    prop_oneof![
+        (name(), declared_by()).prop_map(|(rule, project)| HarnessSource::Rule { rule, project }),
+        name().prop_map(|template| HarnessSource::Template { template }),
+        (name(), name()).prop_map(|(workflow, step)| HarnessSource::Workflow { workflow, step }),
+        name().prop_map(|swarm| HarnessSource::Swarm { swarm }),
+        Just(HarnessSource::Default {}),
+        Just(HarnessSource::Fit {}),
+        Just(HarnessSource::Parent {}),
+        Just(HarnessSource::Kept {}),
+    ]
+}
+
+/// Any source of a node.
+pub fn node_source() -> impl Strategy<Value = NodeSource> {
+    prop_oneof![
+        (name(), name()).prop_map(|(workflow, step)| NodeSource::Workflow { workflow, step }),
+        Just(NodeSource::Fit {}),
+        Just(NodeSource::Parent {}),
+        Just(NodeSource::Kept {}),
+        id(PersonId::new).prop_map(|person| NodeSource::Person { person }),
+    ]
+}
+
+/// Any source of a workspace.
+pub fn workspace_source() -> impl Strategy<Value = WorkspaceSource> {
+    every()
+}
+
+/// Any reason of a chosen placement, whose sources other than the tier's may be `null`. A source
+/// is named four times in five, so that each of its many values is drawn often.
+pub fn reason() -> impl Strategy<Value = Reason> {
+    fn named<T: Debug>(strategy: impl Strategy<Value = T>) -> impl Strategy<Value = Option<T>> {
+        proptest::option::weighted(0.8, strategy)
+    }
+    (
+        named(harness_source()),
+        tier_source(),
+        proptest::option::of(every()),
+        named(account_source()),
+        named(node_source()),
+        named(workspace_source()),
+    )
+        .prop_map(
+            |(harness, tier, downgraded_from, account, node, workspace)| Reason {
+                harness,
+                tier,
+                downgraded_from,
+                account,
+                node,
+                workspace,
+            },
+        )
+}
+
 /// The fields of a placement of either kind, which may break the rules of a chosen one.
 pub fn any_placement_fields() -> impl Strategy<Value = PlacementFields> {
     let place = || (name(), id(NodeId::new), id(WorkspaceId::new));
     let account = || proptest::option::of(account_ref());
     let model_and_effort = (dial(), proptest::option::of(dial()));
-    let reason = (
-        tier_source(),
-        proptest::option::of(every()),
-        account_source(),
-    );
-    let chosen = (place(), every(), model_and_effort, account(), reason).prop_map(
+    let chosen = (place(), every(), model_and_effort, account(), reason()).prop_map(
         |((harness, node, workspace), tier, (model, effort), account, reason)| {
-            let (tier_source, downgraded_from, account_source) = reason;
             PlacementFields::Chosen {
                 harness,
                 node,
@@ -410,11 +522,7 @@ pub fn any_placement_fields() -> impl Strategy<Value = PlacementFields> {
                 model,
                 effort,
                 account,
-                reason: Reason {
-                    tier: tier_source,
-                    downgraded_from,
-                    account: account_source,
-                },
+                reason,
             }
         },
     );
@@ -434,9 +542,7 @@ pub fn any_placement_fields() -> impl Strategy<Value = PlacementFields> {
 
 /// The fields of a session, which may break its rules. Its placement keeps its own.
 pub fn any_session_fields() -> impl Strategy<Value = SessionFields> {
-    let placement = any_placement_fields().prop_filter_map("a placement breaks a rule", |fields| {
-        Placement::new(fields).ok()
-    });
+    let placement = placement();
     let end = (timestamp(), every()).prop_map(|(at, cause)| SessionEnd { at, cause });
     let who = (id(SessionId::new), id(AgentId::new), 1..4_u32);
     let rest = (proptest::option::of(external_id()), timestamp());

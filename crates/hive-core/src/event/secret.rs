@@ -12,13 +12,17 @@ use serde::{Deserialize, Serialize};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::actor::Actor;
 use crate::handle::{Handle, SecretRef};
+use crate::id::ExternalId;
+use crate::needs::NeedsYouId;
 
 /// `secret.used`: the vault delivered a secret for a use (`docs/concepts/vault.md`, scope).
 ///
-/// Who used it is the envelope's agent, so an agent is never the actor. A person, a schedule or a
-/// rule that asked for it is the actor, and none where Hive delivered it at a session's start. A
-/// use outside any run has no agent, so it names who asked. The node it was delivered on is the
-/// envelope's node. Serialised as `{"handle":"vault:client/reports-db","delivery":"brokered"}`.
+/// Who used it is the envelope's agent, so an agent is never the actor. The actor is none, a
+/// person, a schedule or a rule: who asked for it, and none where Hive delivered it at a session's
+/// start. A use outside any run has no agent, so it names who asked. The node it was delivered on
+/// is the envelope's node. Where the use required a person's yes, the item that asked for it is
+/// named: the item's answer is the decision, and the delivery names the item. Serialised as
+/// `{"handle":"vault:client/reports-db","delivery":"brokered","answered":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Used {
@@ -26,6 +30,10 @@ pub struct Used {
     pub handle: Handle,
     /// How the value was delivered.
     pub delivery: Delivery,
+    /// The needs-you item of the kind `handle` whose yes let the vault deliver, or `None` where
+    /// the use required none. The item's answer is the decision and stands; this names it, and a
+    /// reader of both events reports a use whose item was not answered yes.
+    pub answered: Option<NeedsYouId>,
 }
 
 impl Kind for Used {
@@ -55,9 +63,11 @@ fn asked_by(event: &EventFields) -> Result<(), EventError> {
 /// `secret.denied`: the vault refused a handle for a use (`docs/concepts/vault.md`, scope and
 /// audit).
 ///
-/// The handle is outside its scope for the project, the role or the node of the use, or no handle
-/// of that name exists. Who asked is as for `secret.used`. Serialised as
-/// `{"handle":"vault:client/reports-db","reason":"node"}`.
+/// The handle is outside its scope for the project, the role or the node of the use, no handle of
+/// that name exists, or the person said no to the item that asked for a yes. The actor is none, a
+/// person, a schedule or a rule: who asked, as for `secret.used`, never the agent of the use, which
+/// is the envelope's, and none where Hive asked at a session's start. Serialised as
+/// `{"handle":"vault:client/reports-db","reason":{"kind":"node"}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Denied {
@@ -81,18 +91,28 @@ impl Kind for Denied {
 
 /// Why the vault refused a handle.
 ///
-/// Serialised as `"project"`, `"role"`, `"node"` or `"unknown"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+/// Serialised with its kind: `{"kind":"project"}`, `{"kind":"role"}`, `{"kind":"node"}`,
+/// `{"kind":"unknown"}` or `{"kind":"person","item":"<id>"}`. A kind without fields is an empty
+/// struct variant, so that it refuses an unknown field as the others do.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DenyReason {
     /// The handle's scope does not cover the project of the use.
-    Project,
+    Project {},
     /// The handle's scope does not cover the role of the agent.
-    Role,
+    Role {},
     /// The handle's scope does not cover the node.
-    Node,
+    Node {},
     /// The vault holds no handle of that name.
-    Unknown,
+    Unknown {},
+    /// The use required a person's yes, and the answer to the item that asked was no, or the item
+    /// expired. The item's answer or its expiry is the decision, and the denial names the item.
+    Person {
+        /// The needs-you item of the kind `handle` that asked. Its answer or its expiry is the
+        /// decision and stands; this names it, and a reader of both events reports a denial whose
+        /// item was answered yes.
+        item: NeedsYouId,
+    },
 }
 
 /// How the vault delivers a secret (`docs/concepts/vault.md`, how a secret is delivered).
@@ -111,11 +131,16 @@ pub enum Delivery {
 
 /// `secret.caught`: the sanitizer found a secret's value at a door, and acted.
 ///
-/// What it may do differs from door to door (`docs/concepts/sanitizer.md`, the doors): a typed
-/// prompt is held, a tool call is refused, and the other doors rewrite the text. A rewrite replaces
-/// a known value by its handle and masks a value that a pattern found. The sanitizer is code and
-/// names no actor. The agent and the run are the envelope's. Serialised as
-/// `{"secret":{"kind":"pattern","pattern":"aws-access-key"},"door":"tool_call","action":"refused"}`.
+/// It is for a value that a handle or a pattern found. A call that a rule on paths or commands
+/// refused is an event of the kind that the block of that rule list adds, which names the call by
+/// the harness's id and the tool. What the sanitizer may do differs from door to door
+/// (`docs/concepts/sanitizer.md`, the doors): a typed prompt is held, a tool call is refused, and
+/// the other doors rewrite the text. A rewrite replaces a known value by its handle and masks a
+/// value that a pattern found. A door of a call names the call, so that a refused call joins its
+/// `tool.finished`, whose outcome `refused` is the fact while this event says why. The sanitizer
+/// is code and names no actor. The agent and the run are the envelope's. Serialised as
+/// `{"secret":{"kind":"pattern","pattern":"aws-access-key","project":null},
+/// "door":{"kind":"tool_call","harness_id":"toolu_01","tool":"Bash"},"action":"refused"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Caught {
@@ -143,11 +168,12 @@ impl Caught {
     /// Whether the action is one the door allows, and a rewrite fits what matched.
     pub fn allowed(&self) -> Result<(), EventError> {
         let allowed = match self.door {
-            Door::TypedPrompt => self.action == Action::Held,
-            Door::ToolCall => self.action == Action::Refused,
-            Door::Composed | Door::ConnectorResult | Door::HarnessResult | Door::Stored => {
-                matches!(self.action, Action::Replaced | Action::Masked)
-            }
+            Door::TypedPrompt {} => self.action == Action::Held,
+            Door::ToolCall { .. } => self.action == Action::Refused,
+            Door::Composed {}
+            | Door::ConnectorResult { .. }
+            | Door::HarnessResult { .. }
+            | Door::Stored {} => matches!(self.action, Action::Replaced | Action::Masked),
         };
         if !allowed {
             return Err(EventError::Door);
@@ -167,14 +193,23 @@ impl Caught {
 /// `secret.exposed`: a secret's value reached a model before any door could act, as the result of
 /// a harness's own tool that no hook may change (`docs/concepts/sanitizer.md`, the fifth door).
 ///
-/// That door is the only one where it happens, so the event names no door. The sanitizer records
-/// it, keeps the value out of what Hive stores, and raises a needs-you item that names the handle
-/// to rotate. Serialised as `{"secret":{"kind":"handle","handle":"vault:client/reports-db"}}`.
+/// That door is the only one where it happens, so the event names no door. It is a door of a call,
+/// so the event names the call whose result held the value, as the door of a harness's result
+/// names it in `secret.caught`: by the harness's id of the call where it has one, and by the tool
+/// as the harness names it, so that the exposure joins that call's `tool.called` and
+/// `tool.finished`. The sanitizer records it, keeps the value out of what Hive stores, and raises
+/// a needs-you item that names the handle to rotate. Serialised as
+/// `{"secret":{"kind":"handle","handle":"vault:client/reports-db"},
+/// "harness_id":"toolu_01","tool":"Read"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Exposed {
     /// The secret, by its handle or by the pattern that found it.
     pub secret: SecretRef,
+    /// The harness's own id of the call whose result held the value, where it has one.
+    pub harness_id: Option<ExternalId>,
+    /// The tool of that call, as the harness names it.
+    pub tool: ExternalId,
 }
 
 impl Kind for Exposed {
@@ -187,23 +222,47 @@ impl Kind for Exposed {
 
 /// The six doors of the sanitizer (`docs/concepts/sanitizer.md`).
 ///
-/// Serialised as `"composed"`, `"typed_prompt"`, `"tool_call"`, `"connector_result"`,
-/// `"harness_result"` or `"stored"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+/// The three doors of a call name the call, by the harness's id of it where it has one and by the
+/// tool as the harness names it, as `tool.called` and `tool.finished` do. The other three name
+/// nothing more. Serialised with its kind: `{"kind":"composed"}`, `{"kind":"typed_prompt"}`,
+/// `{"kind":"tool_call","harness_id":"toolu_01","tool":"Bash"}`,
+/// `{"kind":"connector_result","harness_id":"toolu_01","tool":"..."}`,
+/// `{"kind":"harness_result","harness_id":"toolu_01","tool":"Read"}` or `{"kind":"stored"}`. A
+/// kind without fields is an empty struct variant, so that it refuses an unknown field as the
+/// others do.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Door {
-    /// Text Hive puts together: a brief, a handoff, a pack, a message between agents, an answer.
-    Composed,
+    /// Text Hive puts together: a brief, a handoff, a pack, a message between agents, an answer,
+    /// memory, a hit of the knowledge base, or the text of a ticket.
+    Composed {},
     /// A prompt the person types into a harness.
-    TypedPrompt,
+    TypedPrompt {},
     /// A tool call about to run.
-    ToolCall,
-    /// A result from a connector's tool, in the tool gateway.
-    ConnectorResult,
-    /// A result from a harness's own tool, where a hook may rewrite it.
-    HarnessResult,
+    ToolCall {
+        /// The harness's own id of the call.
+        harness_id: Option<ExternalId>,
+        /// The tool as the harness names it.
+        tool: ExternalId,
+    },
+    /// A result from a connector's tool, which the tool gateway fronts, where the sanitizer acts
+    /// in the gateway.
+    ConnectorResult {
+        /// The harness's own id of the call.
+        harness_id: Option<ExternalId>,
+        /// The tool as the harness names it.
+        tool: ExternalId,
+    },
+    /// A result from a tool that the harness runs itself, its own or one of an MCP server that the
+    /// gateway does not front, where the sanitizer acts in a hook that may rewrite it.
+    HarnessResult {
+        /// The harness's own id of the call.
+        harness_id: Option<ExternalId>,
+        /// The tool as the harness names it.
+        tool: ExternalId,
+    },
     /// What Hive stores and publishes.
-    Stored,
+    Stored {},
 }
 
 /// What the sanitizer did with a value it found.
@@ -225,14 +284,15 @@ pub enum Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{AGENT, EVENT, PERSON, read, round_trip, text};
+    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, read, round_trip, text};
+    use crate::strategy::{assert_covers, deny_reason, door, kinds_without_fields};
 
     const HANDLE: &str = r#"{"kind":"handle","handle":"vault:client/reports-db"}"#;
-    const PATTERN: &str = r#"{"kind":"pattern","pattern":"aws-access-key"}"#;
+    const PATTERN: &str = r#"{"kind":"pattern","pattern":"aws-access-key","project":null}"#;
 
     #[test]
     fn a_secret_is_named_by_its_handle_or_its_pattern_and_never_held() {
-        let used = r#"{"handle":"vault:client/reports-db","delivery":"brokered"}"#;
+        let used = r#"{"handle":"vault:client/reports-db","delivery":"brokered","answered":null}"#;
         round_trip(&text(EVENT, "secret.used", used, "null", Depth::Turn));
         round_trip(&text(
             EVENT,
@@ -252,8 +312,15 @@ mod tests {
             Depth::Installation,
         ));
         assert_eq!(by_nobody.unwrap_err(), EventError::NoActor);
-        for reason in ["project", "role", "node", "unknown"] {
-            let denied = format!(r#"{{"handle":"vault:client/reports-db","reason":"{reason}"}}"#);
+        let person = format!(r#"{{"kind":"person","item":"{OTHER}"}}"#);
+        for reason in [
+            r#"{"kind":"project"}"#,
+            r#"{"kind":"role"}"#,
+            r#"{"kind":"node"}"#,
+            r#"{"kind":"unknown"}"#,
+            &person,
+        ] {
+            let denied = format!(r#"{{"handle":"vault:client/reports-db","reason":{reason}}}"#);
             round_trip(&text(EVENT, "secret.denied", &denied, "null", Depth::Turn));
             let outside = read(&text(
                 EVENT,
@@ -266,9 +333,22 @@ mod tests {
             let by_agent = read(&text(EVENT, "secret.denied", &denied, &agent, Depth::Turn));
             assert_eq!(by_agent.unwrap_err(), EventError::Actor);
         }
-        let value = r#"{"handle":"AKIAIOSFODNN7EXAMPLE","delivery":"brokered"}"#;
+        let value = r#"{"handle":"AKIAIOSFODNN7EXAMPLE","delivery":"brokered","answered":null}"#;
         assert!(read(&text(EVENT, "secret.used", value, "null", Depth::Turn)).is_err());
-        let exposed = format!(r#"{{"secret":{HANDLE}}}"#);
+        let exposed = format!(r#"{{"secret":{HANDLE},"harness_id":"toolu_01","tool":"Read"}}"#);
+        // An exposure names the call whose result held the value, at least by its tool.
+        let callless = format!(r#"{{"secret":{HANDLE},"harness_id":null}}"#);
+        assert!(
+            read(&text(
+                EVENT,
+                "secret.exposed",
+                &callless,
+                "null",
+                Depth::Turn
+            ))
+            .is_err(),
+            "secret.exposed without the tool of its call is read. An exposure names the call whose result held the value: keep `tool` a required field of Exposed in src/event/secret.rs"
+        );
         round_trip(&text(
             EVENT,
             "secret.exposed",
@@ -287,16 +367,47 @@ mod tests {
     }
 
     #[test]
+    fn a_use_and_a_denial_name_the_item_whose_answer_decided() {
+        let used = format!(
+            r#"{{"handle":"vault:client/reports-db","delivery":"helper","answered":"{OTHER}"}}"#
+        );
+        round_trip(&text(EVENT, "secret.used", &used, PERSON, Depth::Turn));
+        let untagged = r#"{"handle":"vault:client/reports-db","reason":"node"}"#;
+        assert!(read(&text(EVENT, "secret.denied", untagged, "null", Depth::Turn)).is_err());
+        let nameless = r#"{"handle":"vault:client/reports-db","reason":{"kind":"person"}}"#;
+        assert!(read(&text(EVENT, "secret.denied", nameless, "null", Depth::Turn)).is_err());
+        assert_eq!(
+            kinds_without_fields::<DenyReason>(),
+            ["node", "project", "role", "unknown"].into()
+        );
+        assert_covers(deny_reason());
+    }
+
+    /// The text of a door: one of a call names it, the other three name nothing more.
+    fn door_text(door: &str) -> String {
+        if ["tool_call", "connector_result", "harness_result"].contains(&door) {
+            format!(r#"{{"kind":"{door}","harness_id":"toolu_01","tool":"Bash"}}"#)
+        } else {
+            format!(r#"{{"kind":"{door}"}}"#)
+        }
+    }
+
+    #[test]
     fn the_sanitizer_does_at_each_door_what_the_door_allows() {
         let caught = |secret: &str, door: &str, action: &str| {
-            let data = format!(r#"{{"secret":{secret},"door":"{door}","action":"{action}"}}"#);
+            let data = format!(
+                r#"{{"secret":{secret},"door":{},"action":"{action}"}}"#,
+                door_text(door)
+            );
             read(&text(EVENT, "secret.caught", &data, "null", Depth::Turn))
         };
         for secret in [HANDLE, PATTERN] {
             round_trip(
                 &serde_json::to_string(&caught(secret, "typed_prompt", "held").unwrap()).unwrap(),
             );
-            assert!(caught(secret, "tool_call", "refused").is_ok());
+            round_trip(
+                &serde_json::to_string(&caught(secret, "tool_call", "refused").unwrap()).unwrap(),
+            );
             assert_eq!(
                 caught(secret, "typed_prompt", "refused").unwrap_err(),
                 EventError::Door
@@ -323,5 +434,36 @@ mod tests {
             caught(HANDLE, "tool_call", "replaced").unwrap_err(),
             EventError::Door
         );
+    }
+
+    #[test]
+    fn a_door_of_a_call_names_the_call_and_the_others_nothing() {
+        for door in [
+            "composed",
+            "typed_prompt",
+            "tool_call",
+            "connector_result",
+            "harness_result",
+            "stored",
+        ] {
+            let text = door_text(door);
+            let read: Door = serde_json::from_str(&text).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), text);
+        }
+        let unnamed = r#"{"kind":"tool_call","harness_id":null,"tool":"Bash"}"#;
+        assert!(serde_json::from_str::<Door>(unnamed).is_ok());
+        for refused in [
+            r#""tool_call""#,
+            r#"{"kind":"tool_call","harness_id":"toolu_01"}"#,
+            r#"{"kind":"composed","tool":"Bash"}"#,
+            r#"{"kind":"stored","harness_id":"toolu_01","tool":"Bash"}"#,
+        ] {
+            assert!(serde_json::from_str::<Door>(refused).is_err(), "{refused}");
+        }
+        assert_eq!(
+            kinds_without_fields::<Door>(),
+            ["composed", "stored", "typed_prompt"].into()
+        );
+        assert_covers(door());
     }
 }

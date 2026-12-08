@@ -5,22 +5,29 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Run, Shape, SpineError, check_forest, checked};
+use super::{Shape, SpineError, StepInstance, check_forest, checked};
 use crate::id::{AgentId, ReportedName, RunId};
-use crate::name::{AgentName, RoleName, WorkflowStepName};
+use crate::name::{AgentName, RoleName, TemplateName};
 use crate::time::Timestamp;
 
 checked! {
     /// A durable worker identity with a role, a brief and at most one parent. It lives through
     /// one or more sessions.
     ///
-    /// An agent is started by another agent, its parent, by a step of the run's workflow, or by
-    /// the run itself, and it never names both a parent and a step. The agent that the run itself
-    /// started is the run's coordinator. An agent that another agent started is a worker. An agent
-    /// is not its own parent, and an in-session worker has one. The brief and the tasks are kept
-    /// with the run's plan and tasks, not here. Serialised as its fields,
-    /// `{"id":"<id>","run":"<id>","parent":"<id>","step":null,"name":"developer-2","role":{"kind":"role","role":"developer"},"hosting":"own_session","end":null}`,
-    /// with `"parent":null` for the coordinator and for an agent that a step started.
+    /// An agent is started by another agent, its parent, by a step of the run's workflow, by a
+    /// template, or by the run itself, and it names at most one of a parent, a step and a
+    /// template. The agent that the run itself started is the run's coordinator. An agent that
+    /// another agent started is a worker. An agent is not its own parent, and an in-session worker
+    /// has one, so the agent of a template has a session of its own.
+    ///
+    /// The agent of a template sits in the run that its template acts on, and a use that acts on
+    /// no single run, such as a diagnosis over many runs or a pass of the optimizer, sits in a run
+    /// of its own that names no shape. A session of such an agent that goes on takes back the
+    /// agent's end and never its run's. The brief and the tasks are kept with the run's plan and
+    /// tasks, not here. Serialised as its fields,
+    /// `{"id":"<id>","run":"<id>","parent":"<id>","step":null,"template":null,"name":"developer-2","role":{"kind":"role","role":"developer"},"hosting":"own_session","end":null}`,
+    /// with `"parent":null` for the coordinator and for an agent that a step or a template
+    /// started.
     Agent(AgentFields) = "AgentFields"
 }
 
@@ -32,11 +39,15 @@ pub struct AgentFields {
     pub id: AgentId,
     /// The run the agent works on.
     pub run: RunId,
-    /// The agent that started this one, or `None` where a step or the run itself started it.
+    /// The agent that started this one, or `None` where a step, a template or the run itself
+    /// started it.
     pub parent: Option<AgentId>,
-    /// The step of the run's workflow that started the agent, or `None` where another agent or
-    /// the run itself started it.
-    pub step: Option<WorkflowStepName>,
+    /// The instance of the step of the run's workflow that started the agent, or `None` where
+    /// something else started it.
+    pub step: Option<StepInstance>,
+    /// The template whose agent rung started the agent, or `None` where something else started
+    /// it. It is the source of the link between the agent and the template.
+    pub template: Option<TemplateName>,
     /// The agent's name within its run, such as `developer-2`. With the run it is the agent's
     /// address.
     pub name: AgentName,
@@ -51,13 +62,19 @@ pub struct AgentFields {
 }
 
 impl AgentFields {
-    /// The agent's own rules: it is not its own parent, it names at most one of a parent and a
-    /// step, and an in-session worker has a parent whose harness session hosts its sessions.
+    /// The agent's own rules: it is not its own parent, it names at most one of a parent, a step
+    /// and a template, and an in-session worker has a parent whose harness session hosts its
+    /// sessions.
     fn check(&self) -> Result<(), SpineError> {
         if self.parent == Some(self.id) {
             return Err(SpineError::OwnParent);
         }
-        if self.parent.is_some() && self.step.is_some() {
+        let starters = [
+            self.parent.is_some(),
+            self.step.is_some(),
+            self.template.is_some(),
+        ];
+        if starters.into_iter().filter(|named| *named).count() > 1 {
             return Err(SpineError::ParentAndStep);
         }
         if self.hosting == Hosting::InSession && self.parent.is_none() {
@@ -69,10 +86,10 @@ impl AgentFields {
 
 impl Agent {
     /// Whether the agent is the coordinator: the agent at the root of its run that the run itself
-    /// started, with no parent and no step. An agent that a step of a workflow started is no
-    /// coordinator.
+    /// started, with no parent, no step and no template. An agent that a step of a workflow or a
+    /// template started is no coordinator.
     pub fn is_coordinator(&self) -> bool {
-        self.parent.is_none() && self.step.is_none()
+        self.parent.is_none() && self.step.is_none() && self.template.is_none()
     }
 }
 
@@ -142,13 +159,17 @@ pub enum AgentOutcome {
 }
 
 /// Checks the agents of one run: each works on the run, they form a forest in which an address
-/// names one agent, and the roots fit the run's shape.
+/// names one agent, and the roots fit the run's shape, the one that
+/// [`shape_of`](super::shape_of) gives from the run's start and its plan.
 ///
-/// A run of one agent or of a swarm has one agent without a parent, its coordinator, once it has
-/// agents at all, and no agent of it names a step. A workflow run may have any number of agents
-/// without a parent, none included, and each of them names the step that started it.
-pub fn check_agents(run: &Run, agents: &[Agent]) -> Result<(), SpineError> {
-    if agents.iter().any(|a| a.run != run.id) {
+/// An agent that a template started may sit at the root of a run of any shape. Beside those, a run
+/// of one agent or of a swarm has one agent without a parent, its coordinator, once it has agents
+/// at all, and no agent of it names a step. A workflow run may have any number of agents without a
+/// parent, none included, and each of them names the step or the template that started it. A run
+/// of no shape has no agent that names a step, and every agent of it without a parent names its
+/// template.
+pub fn check_agents(run: RunId, shape: Option<&Shape>, agents: &[Agent]) -> Result<(), SpineError> {
+    if agents.iter().any(|a| a.run != run) {
         return Err(SpineError::OtherRun);
     }
     check_forest(agents.iter().map(|a| (a.id, a.parent)))?;
@@ -156,18 +177,21 @@ pub fn check_agents(run: &Run, agents: &[Agent]) -> Result<(), SpineError> {
     if !agents.iter().all(|a| names.insert(&a.name)) {
         return Err(SpineError::DuplicateName);
     }
-    let mut roots = agents.iter().filter(|a| a.parent.is_none());
-    match run.shape {
-        Shape::Workflow { .. } => {
-            if roots.any(|a| a.step.is_none()) {
+    let mut others = agents
+        .iter()
+        .filter(|a| a.parent.is_none() && a.template.is_none());
+    match shape {
+        Some(Shape::Workflow { .. }) => {
+            if others.any(|a| a.step.is_none()) {
                 return Err(SpineError::Step);
             }
         }
-        Shape::OneAgent {} | Shape::Swarm { .. } => {
+        Some(Shape::OneAgent {} | Shape::Swarm { .. }) | None => {
             if agents.iter().any(|a| a.step.is_some()) {
                 return Err(SpineError::Step);
             }
-            if roots.count() > 1 {
+            let most = usize::from(shape.is_some());
+            if others.count() > most {
                 return Err(SpineError::Root);
             }
         }
@@ -194,6 +218,7 @@ mod tests {
             run: run.parse().unwrap(),
             parent: parent.map(|p| p.parse().unwrap()),
             step: None,
+            template: None,
             name: format!("developer-{}", &id[17..18]).parse().unwrap(),
             role: Some(AgentRole::Role {
                 role: "developer".parse().unwrap(),
@@ -207,23 +232,41 @@ mod tests {
         Agent::new(fields(run, id, parent, hosting)).unwrap()
     }
 
+    /// The first visit of a step, for no item.
+    fn instance(step: &str) -> StepInstance {
+        StepInstance {
+            step: step.parse().unwrap(),
+            visit: core::num::NonZeroU32::MIN,
+            item: Vec::new(),
+        }
+    }
+
     fn started_by_step(id: &str, step: &str) -> Agent {
         let mut fields = fields(RUN, id, None, Hosting::OwnSession);
-        fields.step = Some(step.parse().unwrap());
+        fields.step = Some(instance(step));
         Agent::new(fields).unwrap()
     }
 
-    fn run_of(shape: &str) -> Run {
-        let text = format!(
-            r#"{{"id":"{RUN}","project":"{OTHER_RUN}","name":"export-214","trigger":"person","parent":null,"started_by":{{"kind":"person","person":"{OTHER_RUN}"}},"shape":{shape},"ticket":null,"started_at":"2026-12-06T15:25:00.000Z","end":null}}"#
-        );
-        serde_json::from_str(&text).unwrap()
+    fn started_by_template(id: &str, template: &str) -> Agent {
+        let mut fields = fields(RUN, id, None, Hosting::OwnSession);
+        fields.template = Some(template.parse().unwrap());
+        Agent::new(fields).unwrap()
+    }
+
+    /// The shape of a run, from its text, or `None` for `null`.
+    fn shaped(shape: &str) -> Option<Shape> {
+        serde_json::from_str(shape).unwrap()
+    }
+
+    /// The check of the agents of the run `RUN`, with the shape that the run has.
+    fn check(shape: &Option<Shape>, agents: &[Agent]) -> Result<(), SpineError> {
+        check_agents(RUN.parse().unwrap(), shape.as_ref(), agents)
     }
 
     #[test]
     fn an_agent_is_written_as_its_fields() {
         let json = format!(
-            r#"{{"id":"{WORKER}","run":"{RUN}","parent":"{COORDINATOR}","step":null,"name":"developer-4","role":{{"kind":"role","role":"developer"}},"hosting":"in_session","end":null}}"#
+            r#"{{"id":"{WORKER}","run":"{RUN}","parent":"{COORDINATOR}","step":null,"template":null,"name":"developer-4","role":{{"kind":"role","role":"developer"}},"hosting":"in_session","end":null}}"#
         );
         let agent: Agent = serde_json::from_str(&json).unwrap();
         assert_eq!(
@@ -234,7 +277,7 @@ mod tests {
         assert!(!agent.is_coordinator());
 
         let adopted = format!(
-            r#"{{"id":"{COORDINATOR}","run":"{RUN}","parent":null,"step":null,"name":"coordinator","role":null,"hosting":"own_session","end":{{"at":"2026-12-06T18:37:12.000Z","outcome":"closed"}}}}"#
+            r#"{{"id":"{COORDINATOR}","run":"{RUN}","parent":null,"step":null,"template":null,"name":"coordinator","role":null,"hosting":"own_session","end":{{"at":"2026-12-06T18:37:12.000Z","outcome":"closed"}}}}"#
         );
         let agent: Agent = serde_json::from_str(&adopted).unwrap();
         assert_eq!(agent.role, None);
@@ -242,7 +285,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&agent).unwrap(), adopted);
 
         let by_step = format!(
-            r#"{{"id":"{REVIEW}","run":"{RUN}","parent":null,"step":"review","name":"reviewer","role":{{"kind":"role","role":"reviewer"}},"hosting":"own_session","end":{{"at":"2026-12-06T18:37:12.000Z","outcome":"done"}}}}"#
+            r#"{{"id":"{REVIEW}","run":"{RUN}","parent":null,"step":{{"step":"review","visit":1,"item":[]}},"template":null,"name":"reviewer","role":{{"kind":"role","role":"reviewer"}},"hosting":"own_session","end":{{"at":"2026-12-06T18:37:12.000Z","outcome":"done"}}}}"#
         );
         let agent: Agent = serde_json::from_str(&by_step).unwrap();
         assert!(!agent.is_coordinator());
@@ -253,10 +296,20 @@ mod tests {
         );
         let agent: Agent = serde_json::from_str(&absent).unwrap();
         assert_eq!(
-            (agent.parent, &agent.step, &agent.role),
-            (None, &None, &None)
+            (agent.parent, &agent.step, &agent.template, &agent.role),
+            (None, &None, &None, &None)
         );
         assert_eq!(agent.end, None);
+
+        let by_template = by_step
+            .replace(
+                r#""step":{"step":"review","visit":1,"item":[]},"template":null"#,
+                r#""step":null,"template":"diagnose-failures""#,
+            )
+            .replace(r#""name":"reviewer""#, r#""name":"diagnosis""#);
+        let agent: Agent = serde_json::from_str(&by_template).unwrap();
+        assert!(!agent.is_coordinator());
+        assert_eq!(serde_json::to_string(&agent).unwrap(), by_template);
 
         let hostings = [Hosting::InSession, Hosting::OwnSession];
         assert_eq!(
@@ -292,7 +345,7 @@ mod tests {
         ] {
             assert!(
                 serde_json::from_str::<AgentRole>(refused).is_err(),
-                "{refused}"
+                "the role {refused} is read. A role of Hive is a name of its grammar, and a reported role names the harness's own name of it: hold that in the reader of AgentRole in src/spine/agent.rs"
             );
         }
         assert_covers(agent_role());
@@ -301,84 +354,149 @@ mod tests {
     #[test]
     fn an_agent_has_at_most_one_parent_and_is_not_its_own() {
         let two = format!(
-            r#"{{"id":"{WORKER}","run":"{RUN}","parent":["{COORDINATOR}","{HELPER}"],"step":null,"name":"w","role":null,"hosting":"own_session","end":null}}"#
+            r#"{{"id":"{WORKER}","run":"{RUN}","parent":["{COORDINATOR}","{HELPER}"],"step":null,"template":null,"name":"w","role":null,"hosting":"own_session","end":null}}"#
         );
         assert!(serde_json::from_str::<Agent>(&two).is_err());
         let own = fields(RUN, WORKER, Some(WORKER), Hosting::OwnSession);
         assert_eq!(Agent::new(own), Err(SpineError::OwnParent));
         let root = fields(RUN, COORDINATOR, None, Hosting::InSession);
         assert_eq!(Agent::new(root), Err(SpineError::InSessionRoot));
-        let mut both = fields(RUN, WORKER, Some(COORDINATOR), Hosting::OwnSession);
-        both.step = Some("review".parse().unwrap());
-        assert_eq!(Agent::new(both), Err(SpineError::ParentAndStep));
         let mut in_step = fields(RUN, WORKER, None, Hosting::InSession);
-        in_step.step = Some("review".parse().unwrap());
+        in_step.step = Some(instance("review"));
         assert_eq!(Agent::new(in_step), Err(SpineError::InSessionRoot));
+        let mut of_a_template = fields(RUN, WORKER, None, Hosting::InSession);
+        of_a_template.template = Some("diagnose-failures".parse().unwrap());
+        assert_eq!(Agent::new(of_a_template), Err(SpineError::InSessionRoot));
+    }
+
+    #[test]
+    fn an_agent_names_at_most_one_of_a_parent_a_step_and_a_template() {
+        let parent: AgentId = COORDINATOR.parse().unwrap();
+        let template: TemplateName = "diagnose-failures".parse().unwrap();
+        for named in 0..8_u8 {
+            let mut fields = fields(RUN, WORKER, None, Hosting::OwnSession);
+            fields.parent = (named & 1 != 0).then_some(parent);
+            fields.step = (named & 2 != 0).then(|| instance("review"));
+            fields.template = (named & 4 != 0).then(|| template.clone());
+            let made = Agent::new(fields).map(|_| ());
+            let expected = if named.count_ones() > 1 {
+                Err(SpineError::ParentAndStep)
+            } else {
+                Ok(())
+            };
+            assert_eq!(
+                made, expected,
+                "an agent that names the parent, the step and the template as {named:03b} says (one bit each, the parent last) is made as shown. An agent names at most one of a parent, a step and a template: hold that in AgentFields::check in src/spine/agent.rs and refuse a breach with SpineError::ParentAndStep"
+            );
+        }
     }
 
     #[test]
     fn the_agents_of_a_run_form_one_tree() {
-        let run = run_of(r#"{"kind":"one_agent"}"#);
+        let run = shaped(r#"{"kind":"one_agent"}"#);
         let coordinator = agent_in(RUN, COORDINATOR, None, Hosting::OwnSession);
         let worker = agent_in(RUN, WORKER, Some(COORDINATOR), Hosting::OwnSession);
         let helper = agent_in(RUN, HELPER, Some(WORKER), Hosting::InSession);
         let tree = [coordinator.clone(), worker.clone(), helper.clone()];
-        assert_eq!(check_agents(&run, &tree), Ok(()));
-        assert_eq!(check_agents(&run, &[]), Ok(()));
-        let swarm = run_of(r#"{"kind":"swarm","swarm":"feature-delivery"}"#);
-        assert_eq!(check_agents(&swarm, &tree), Ok(()));
+        assert_eq!(check(&run, &tree), Ok(()));
+        assert_eq!(check(&run, &[]), Ok(()));
+        let swarm = shaped(r#"{"kind":"swarm","swarm":"feature-delivery"}"#);
+        assert_eq!(check(&swarm, &tree), Ok(()));
 
         let second_root = agent_in(RUN, HELPER, None, Hosting::OwnSession);
         let two_roots = [coordinator.clone(), worker.clone(), second_root];
-        assert_eq!(check_agents(&run, &two_roots), Err(SpineError::Root));
-        assert_eq!(check_agents(&swarm, &two_roots), Err(SpineError::Root));
+        for shape in [&run, &swarm] {
+            assert_eq!(
+                check(shape, &two_roots),
+                Err(SpineError::Root),
+                "a run of the shape {shape:?} with two agents that neither a parent nor a template started is held. A run of one agent or of a swarm has one root besides the agents of templates: hold that in check_agents in src/spine/agent.rs and refuse a breach with SpineError::Root"
+            );
+        }
         let no_root = [
             agent_in(RUN, WORKER, Some(HELPER), Hosting::OwnSession),
             helper.clone(),
         ];
-        assert_eq!(check_agents(&run, &no_root), Err(SpineError::Cycle));
+        assert_eq!(check(&run, &no_root), Err(SpineError::Cycle));
         let orphan = [worker.clone()];
-        assert_eq!(check_agents(&run, &orphan), Err(SpineError::UnknownParent));
+        assert_eq!(check(&run, &orphan), Err(SpineError::UnknownParent));
 
         let elsewhere = agent_in(OTHER_RUN, HELPER, Some(WORKER), Hosting::OwnSession);
         let across = [coordinator.clone(), worker.clone(), elsewhere];
-        assert_eq!(check_agents(&run, &across), Err(SpineError::OtherRun));
+        assert_eq!(check(&run, &across), Err(SpineError::OtherRun));
 
         let mut namesake = fields(RUN, HELPER, Some(COORDINATOR), Hosting::OwnSession);
         namesake.name = worker.name.clone();
         let namesakes = [coordinator, worker, Agent::new(namesake).unwrap()];
-        assert_eq!(
-            check_agents(&run, &namesakes),
-            Err(SpineError::DuplicateName)
-        );
+        assert_eq!(check(&run, &namesakes), Err(SpineError::DuplicateName));
     }
 
     #[test]
     fn the_steps_of_a_workflow_start_agents_without_a_coordinator() {
-        let workflow = run_of(r#"{"kind":"workflow","workflow":"phase"}"#);
+        let workflow = shaped(r#"{"kind":"workflow","workflow":"phase"}"#);
         let red = started_by_step(WORKER, "red");
         let review = started_by_step(REVIEW, "review");
         let helper = agent_in(RUN, HELPER, Some(WORKER), Hosting::InSession);
         let steps = [red.clone(), review.clone(), helper];
-        assert_eq!(check_agents(&workflow, &steps), Ok(()));
-        assert_eq!(check_agents(&workflow, &[]), Ok(()));
+        assert_eq!(check(&workflow, &steps), Ok(()));
+        assert_eq!(check(&workflow, &[]), Ok(()));
         assert!(steps.iter().all(|agent| !agent.is_coordinator()));
 
         let coordinator = agent_in(RUN, COORDINATOR, None, Hosting::OwnSession);
         let with_coordinator = [red.clone(), coordinator.clone()];
+        assert_eq!(check(&workflow, &with_coordinator), Err(SpineError::Step));
+        let one_agent = shaped(r#"{"kind":"one_agent"}"#);
         assert_eq!(
-            check_agents(&workflow, &with_coordinator),
+            check(&one_agent, core::slice::from_ref(&review)),
             Err(SpineError::Step)
         );
-        let one_agent = run_of(r#"{"kind":"one_agent"}"#);
-        assert_eq!(
-            check_agents(&one_agent, core::slice::from_ref(&review)),
-            Err(SpineError::Step)
-        );
-        let swarm = run_of(r#"{"kind":"swarm","swarm":"feature-delivery"}"#);
+        let swarm = shaped(r#"{"kind":"swarm","swarm":"feature-delivery"}"#);
         let worker = agent_in(RUN, HELPER, Some(COORDINATOR), Hosting::OwnSession);
-        assert_eq!(check_agents(&swarm, &[coordinator, worker]), Ok(()));
-        assert_eq!(check_agents(&swarm, &[red, review]), Err(SpineError::Step));
+        assert_eq!(check(&swarm, &[coordinator.clone(), worker]), Ok(()));
+        assert_eq!(
+            check(&swarm, &[red.clone(), review.clone()]),
+            Err(SpineError::Step)
+        );
+
+        // A run of no shape, whose trigger named none and whose plan names none yet, has no agent
+        // that a step started, and every agent of it without a parent is a template's.
+        let none = shaped("null");
+        assert_eq!(check(&none, &[]), Ok(()));
+        assert_eq!(
+            check(&none, core::slice::from_ref(&coordinator)),
+            Err(SpineError::Root),
+            "a run of no shape with a root agent that no template started is held. A run of no shape has only the agents of templates at its roots: hold that in check_agents in src/spine/agent.rs and refuse a breach with SpineError::Root"
+        );
+        assert_eq!(check(&none, &[red]), Err(SpineError::Step));
+    }
+
+    #[test]
+    fn the_agent_of_a_template_sits_at_a_root_of_a_run_of_any_shape() {
+        let diagnosis = started_by_template(REVIEW, "diagnose-failures");
+        let summary = started_by_template(HELPER, "summarise-the-day");
+        let coordinator = agent_in(RUN, COORDINATOR, None, Hosting::OwnSession);
+        let red = started_by_step(WORKER, "red");
+        let templates = [diagnosis.clone(), summary.clone()];
+        assert!(templates.iter().all(|agent| !agent.is_coordinator()));
+        for shape in [
+            r#"{"kind":"one_agent"}"#,
+            r#"{"kind":"swarm","swarm":"feature-delivery"}"#,
+        ] {
+            let shape = shaped(shape);
+            let with_coordinator = [coordinator.clone(), diagnosis.clone(), summary.clone()];
+            assert_eq!(check(&shape, &with_coordinator), Ok(()));
+            assert_eq!(check(&shape, &templates), Ok(()));
+        }
+        let workflow = shaped(r#"{"kind":"workflow","workflow":"phase"}"#);
+        assert_eq!(check(&workflow, &[red.clone(), diagnosis.clone()]), Ok(()));
+        // A use of a template that acts on no single run sits in a run of its own of no shape.
+        let none = shaped("null");
+        assert_eq!(check(&none, &templates), Ok(()));
+        assert_eq!(
+            check(&none, &[diagnosis.clone(), coordinator]),
+            Err(SpineError::Root),
+            "a run of no shape with the agent of a template and a root agent that no template started is held. A run of no shape has only the agents of templates at its roots: hold that in check_agents in src/spine/agent.rs and refuse a breach with SpineError::Root"
+        );
+        assert_eq!(check(&none, &[diagnosis, red]), Err(SpineError::Step));
     }
 
     proptest! {

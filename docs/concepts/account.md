@@ -120,7 +120,7 @@ The default is `ask` because the vendors' terms do not say plainly whether one s
 - It does not copy, pool, proxy or broker subscription logins. A profile is signed in by the person, on that node, with the vendor's own login flow. Hive only picks which existing profile a new session starts under.
 - It does not change the login under a running session.
 - It does not move work from one subscription account to another of the same provider by itself, unless the person set `between_subscriptions = "auto"`.
-- It does not hide which account did what. Every session's account is on record.
+- It does not hide which account did what. Every session's account is on record once a source has reported it.
 
 The vendors' terms were read on 2026-12-05 for decision D11 in [the architecture](../architecture.md#13-decisions). They change, so they are read again before phase 2.
 
@@ -158,6 +158,8 @@ tags = ["work"]
 key = "vault:anthropic/work"      # a handle, not a value
 budget_per_day_usd = 60
 ```
+
+A node may hold several profiles of one harness, each in a configuration directory of its own. When the account signed in to a profile changes, the event names the harness, the account now signed in and the account that the profile held before, which says which account the profile held. It does not tell two profiles of one account apart: Hive knows one profile of an account on a node for a harness.
 
 ## Open questions
 

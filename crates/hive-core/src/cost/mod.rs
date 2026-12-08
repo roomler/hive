@@ -246,7 +246,17 @@ impl<const LEAST: u64> JsonSchema for Count<LEAST> {
     }
 
     fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        crate::schema::whole(LEAST, MAX_EXACT)
+        let mut schema = crate::schema::whole(LEAST, MAX_EXACT);
+        let least = if LEAST == 0 {
+            "from 0, so that it can count none".to_owned()
+        } else {
+            format!("from {LEAST}, so that a list of such counts never holds an entry of none")
+        };
+        let description = format!(
+            "A count of something, such as tokens, uses of a unit or bytes: a whole number {least}, to the greatest that a JSON reader holds exactly."
+        );
+        schema.insert("description".to_owned(), description.into());
+        schema
     }
 }
 
@@ -381,6 +391,30 @@ mod tests {
             Err(CostError::TooLarge)
         );
         assert_eq!(Money::from_micros(MAX_EXACT + 1), Err(CostError::TooLarge));
+    }
+
+    /// The description of each count says what holds for it: a count from 0 can count none, and a
+    /// list of counts from 1 never holds an entry of none.
+    #[test]
+    fn the_description_of_a_count_says_what_holds_for_its_least() {
+        let described = |schema: schemars::Schema| {
+            schema.as_value()["description"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let mut generator = schemars::SchemaGenerator::default();
+        let from_0 = described(Count::<0>::json_schema(&mut generator));
+        let from_1 = described(Count::<1>::json_schema(&mut generator));
+        assert!(
+            from_0.contains("from 0, so that it can count none")
+                && !from_0.contains("entry of none"),
+            "the description of Count says {from_0:?}. A count from 0 counts none as well: say so in the JsonSchema of Count in src/cost/mod.rs, and say the rule of a list of counts from 1 only of CountFrom1"
+        );
+        assert!(
+            from_1.contains("from 1, so that a list of such counts never holds an entry of none"),
+            "the description of CountFrom1 says {from_1:?}. Say there that a list of counts from 1 never holds an entry of none"
+        );
     }
 
     #[test]

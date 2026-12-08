@@ -215,7 +215,17 @@ macro_rules! kinds {
                 })*
                 Err(EventError::KindName)
             }
+
+            /// The name of every kind by its type, with its stored name, in the order of the list.
+            #[cfg(test)]
+            pub(crate) fn names_by_type() -> Vec<(KindName, &'static str)> {
+                vec![$((KindName::of::<$kind>(), <$kind as Kind>::NAME),)*]
+            }
         }
+
+        // A kind is a type that this list names: see `kind::sealed`.
+        $(impl kind::sealed::Listed for $kind {})*
+        $(#[cfg(test)] impl kind::sealed::Listed for $test_kind {})*
 
         $(impl From<$kind> for Data {
             fn from(data: $kind) -> Self {
@@ -752,15 +762,21 @@ pub enum EventError {
     Question,
     /// Facts of the event that break a rule of a proposal or of a decision on it.
     Finding(FindingError),
-    /// The end of a step that does not fit its kind: an exit that is not a script's or does not
-    /// fit the outcome, a child run that is not a swarm step's or is the run itself, an answer
-    /// that is not a gate's, or outputs out of order or named twice.
+    /// The end of a step that does not fit its kind: an exit or an output that is not a script's,
+    /// an exit that does not fit the outcome, an answer that is not a gate's, or outputs out of
+    /// order or named twice.
     Step,
     /// A script's exit that does not fit the condition of an iteration, or a stop rule after a
     /// condition that held.
     Iteration,
-    /// An agent named by a template whose answering rung is no agent.
+    /// A use of a template that names an agent where its rung is no agent, or gives outputs where
+    /// it was not answered or acted as a workflow step, or gives them out of order or named twice.
     Rung,
+    /// A firing whose unmet conditions do not fit its outcome: none where it was deferred or held,
+    /// some where it was not, or out of their order or named twice.
+    Firing,
+    /// A change of a profile whose account before is the account after.
+    Profile,
     /// A message from an agent to itself.
     Message,
     /// An artifact that says neither where it is nor what it holds, or that names its tasks out of
@@ -795,9 +811,17 @@ impl fmt::Display for EventError {
             Self::Iteration => f.write_str(
                 "an iteration's condition fits its script, and a condition that held stops no loop by a rule",
             ),
-            Self::Rung => f.write_str("only the agent rung of a template names an agent"),
+            Self::Rung => f.write_str(
+                "only the agent rung of a template names an agent, and only an answered use that is no workflow step gives outputs, sorted by name and each once",
+            ),
+            Self::Firing => f.write_str(
+                "a firing names the conditions that did not hold, in the order node, account, budget and each once, exactly when it was deferred or held",
+            ),
+            Self::Profile => f.write_str(
+                "a profile changes from one account to another, signed out being one of them",
+            ),
             Self::Step => f.write_str(
-                "a step ends as its kind does: a script by its exit, a swarm in a child run",
+                "a step ends as its kind does: only a script names an exit and an output, and only a gate an answer",
             ),
             Self::Finding(error) => fmt::Display::fmt(error, f),
             Self::Question => f.write_str("a question recommends an option it offers"),

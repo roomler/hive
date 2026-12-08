@@ -16,7 +16,7 @@ The original concept list has a "model/effort router" among the agent roles. In 
 
 A small model can still help by labelling a free-text prompt as mechanical, standard or hard. That label is one input to the rules. It does not decide.
 
-For a run that Hive launches, the kind and the size of each step come from its [plan](planner.md). The planner names them once, before the run starts. The router decides, at every placement, from rules.
+For a run that Hive launches, the kind and the size of each step come from its [plan](planner.md). The planner names them once, before the first agent of the work starts. The router decides, at every placement, from rules.
 
 ## Inputs and output
 
@@ -36,7 +36,21 @@ flowchart LR
 
 ## Rules
 
-Rules are ordered. The first match gives the tier. Constraints then pick the account and the node.
+Rules are ordered. The first match gives the tier, and a rule may name the harness. Where no rule names a harness, the default of the routes file gives it, as it gives the tier where no rule matched. Constraints then pick the account and the node.
+
+The reason of a placement says, for each part, what chose it:
+
+| Part | Chosen by |
+|---|---|
+| harness | a rule that names it, a [template](template.md)'s agent rung, a step of a [workflow](workflow.md), a member of a [swarm](swarm.md), the default of the routes file, the constraint capabilities, the parent of an in-session worker, or the generation before |
+| tier | a rule, a role, a template, a step of a workflow, the default, an escalation, or a person |
+| account | the order, the most headroom, the generation before, the parent, or a person |
+| node | a step of a workflow, the constraint node, the parent, the generation before, or a person |
+| workspace | the project's own on the node, one that Hive made for this agent, the parent's, or the generation before |
+
+A part that the router did not choose, because it took the part as it found the session, has no source. The account has none where no order of accounts is known, and a placement whose account has no source names no account. The router names no actor of its decision: a person behind a placement is in the sources of its reason, and who asked for the launch or the rotation is the actor of the launch.
+
+A rule in a reason, whether it gave the harness or the tier or its ladder escalated, is named with the project whose routes declare it, or none for one of the installation's own, since a pin of a parent holds in its children beside the child's own rules and a rule's name is unique only within the project that declares it.
 
 ```toml
 # .hive/routes.toml   (syntax not final)
@@ -70,6 +84,7 @@ tier  = "bulk"
 
 [default]
 tier = "standard"
+harness = "claude-code"
 
 [accounts]
 allow = ["tag:work"]   # which of the person's accounts this project may use
@@ -83,10 +98,10 @@ The first rule deserves a note. A sentence such as "work on this subsystem alway
 
 | Constraint | Effect |
 |---|---|
-| **cache affinity** | a warm session is not moved to another model or account unless the gain outweighs the rewrite. The tier binds at start and at [rotation](rotation.md) |
+| **cache affinity** | a warm session is not moved to another model or account unless the gain outweighs the rewrite. The tier binds at start and at [rotation](rotation.md). A part that a rotation keeps from the generation before says so in the reason |
 | **account order** | the first account in the person's [order](account.md#the-order) that has headroom and a profile on the node. A move between two subscription accounts of one provider is [asked first](account.md#between-subscriptions), unless the person set otherwise. If the order is used up, the run waits for a reset or raises a [needs-you item](needs-you.md) |
-| **capabilities** | a role that needs a capability (a blocking hook, a permission callback) is placed only on a harness that has it |
-| **node** | the workspace, the harness, the profile and any [route](node-and-landscape.md) the work needs must exist on the node |
+| **capabilities** | a role that needs a capability (a blocking hook, a permission callback) is placed only on a harness that has it. Where only one harness has what the role needs, this constraint chose the harness |
+| **node** | the workspace, the harness, the profile and any [route](node-and-landscape.md) the work needs must exist on the node. Among the nodes that hold them, the router takes one by load, and this constraint chose the node |
 | **budget** | a placement that would exceed the run's [budget](cost.md) is refused or downgraded, according to policy |
 
 ## Escalation
@@ -108,6 +123,8 @@ What is judged is the cost per **completed** task. A cheap attempt that fails an
 | **advise** | shows the placement to the person or the coordinator, who applies it | nothing more |
 | **enforce** | sets the model and effort at launch, generates each worker's definition with its tier, and rewrites a native spawn through an [interceptor](interceptor.md) | an adapter with launch or blocking hooks |
 
+A session's record holds the chosen placement where the level is enforce, and else what its start and the reports on it observed. A resumed session that names a placement replaces it. A decision at shadow or advise never enters the record.
+
 Shadow mode comes first on purpose. It shows whether the rules are right before they change anything.
 
 ## Where enforcement actually happens
@@ -123,7 +140,7 @@ Shadow mode comes first on purpose. It shows whether the rules are right before 
 | per-session and per-worker model and effort settings in each harness | one policy that sets them, with reasons |
 | a harness's plan-on-a-big-model mode, advisor pairings, vendor guidance | rules that apply them where they fit, and the measurement to check |
 | routing proxies that choose a model per request | routing per session by placement, which keeps the cache |
-| provider-side fallback | drift detection when the answering model differs from the routed one |
+| provider-side fallback | drift detection when the answering model differs from the one asked for |
 
 ## Open questions
 

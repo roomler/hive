@@ -34,8 +34,10 @@ pub struct ProjectFields {
     pub name: ProjectName,
     /// The parent project, or `None` at the top of the tree.
     pub parent: Option<ProjectId>,
-    /// Whether the project is sealed: its subtree shares no knowledge, memory, accounts,
-    /// landscapes or handles with anything outside it.
+    /// Whether the project is sealed: its subtree shares no knowledge base, project memory,
+    /// accounts, landscapes or secret handles with anything outside it. The person's own
+    /// instruction file and personal memory still apply inside a seal, and totals still add up
+    /// across it (`docs/concepts/project.md`, sealed projects).
     pub sealed: bool,
 }
 

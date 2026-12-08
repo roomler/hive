@@ -56,12 +56,16 @@ impl Kind for Requested {
 /// It names no actor: where the decision went through Hive, who answered is the actor of
 /// `needs_you.answered` of the item raised for the request. Otherwise the harness decided by its
 /// own setting, such as its permission mode or its list of allowed commands, or by its own prompt.
-/// Serialised as `{"harness_id":"toolu_01","verdict":"allow"}`.
+/// It names the tool as its request does, a fact that every source of it reports alike, so that a
+/// decision without the harness's id is paired with its request as `tool.finished` is with its
+/// call. Serialised as `{"harness_id":"toolu_01","tool":"Bash","verdict":"allow"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Decided {
     /// The harness's own id of the call that waited.
     pub harness_id: Option<ExternalId>,
+    /// The tool as the harness names it, the tool of the request.
+    pub tool: ExternalId,
     /// What was decided.
     pub verdict: PermissionVerdict,
 }
@@ -145,10 +149,10 @@ pub enum PermissionVerdict {
 /// `permission.mode_set`: the permission mode of a session was set or changed.
 ///
 /// The mode is the harness's own, such as the mode in which file edits need no ask, and is written
-/// as the harness names it. A mode set at the start of a session names no actor, one that a person
-/// changed names the person. The kind has no key: Hive writes a mode that it set, and one source
-/// writes any other for its occurrence, the one that the adapter of the harness names. Serialised
-/// as `{"mode":"acceptEdits"}`.
+/// as the harness names it. The actor is none, a person, an agent, a schedule or a rule: a mode set
+/// at the start of a session names none, and one that a person changed names the person. The kind
+/// has no key: Hive writes a mode that it set, and one source writes any other for its occurrence,
+/// the one that the adapter of the harness names. Serialised as `{"mode":"acceptEdits"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ModeSet {
@@ -183,9 +187,9 @@ mod tests {
             "null",
             Depth::Turn,
         ));
-        let rule = r#"{"kind":"rule","rule":"always-test"}"#;
+        let rule = r#"{"kind":"rule","rule":"always-test","project":null}"#;
         let decided = |verdict: &str, actor| {
-            let data = format!(r#"{{"harness_id":null,"verdict":"{verdict}"}}"#);
+            let data = format!(r#"{{"harness_id":null,"tool":"Bash","verdict":"{verdict}"}}"#);
             read(&text(
                 EVENT,
                 "permission.decided",
@@ -201,17 +205,27 @@ mod tests {
         for actor in [PERSON, rule, agent.as_str()] {
             assert_eq!(decided("allow", actor).unwrap_err(), EventError::Actor);
         }
-        let with_item = format!(r#"{{"harness_id":null,"verdict":"allow","item":"{EVENT}"}}"#);
-        assert!(matches!(
-            read(&text(
-                EVENT,
-                "permission.decided",
-                &with_item,
-                "null",
-                Depth::Turn
-            )),
-            Err(EventError::Data { .. })
-        ));
+        let with_item =
+            format!(r#"{{"harness_id":null,"tool":"Bash","verdict":"allow","item":"{EVENT}"}}"#);
+        for data in [
+            with_item,
+            r#"{"harness_id":null,"verdict":"allow"}"#.to_owned(),
+            r#"{"harness_id":null,"tool":"","verdict":"allow"}"#.to_owned(),
+        ] {
+            assert!(
+                matches!(
+                    read(&text(
+                        EVENT,
+                        "permission.decided",
+                        &data,
+                        "null",
+                        Depth::Turn
+                    )),
+                    Err(EventError::Data { .. })
+                ),
+                "{data}"
+            );
+        }
         for data in [
             format!(r#"{{"about":"{EVENT}","on":{{"kind":"requested","asked":{ASKED}}}}}"#),
             format!(r#"{{"about":"{EVENT}","on":{{"kind":"requested","asked":null}}}}"#),

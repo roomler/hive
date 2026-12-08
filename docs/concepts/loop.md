@@ -20,9 +20,11 @@ A loop has four parts:
 | **body** | a run, a workflow step, or a prompt to an existing agent |
 | **condition** | a script's exit code, a complete [checklist](task-and-checklist.md), a verifier agent's verdict, a person's answer |
 | **pacing** | a fixed interval, a backoff, "when the awaited event arrives", or aware of cache and limits |
-| **stop rules** | maximum iterations, a [budget](cost.md), wall-clock time, no progress across N iterations |
+| **stop rules** | maximum iterations, a [budget](cost.md) of its own, wall-clock time, no progress across N iterations |
 
-Stop rules are not optional. A loop without one is how a night of quota disappears.
+Stop rules are not optional. A loop without one is how a night of quota disappears. A loop that a stop rule ended raises a [needs-you item](needs-you.md), a failure that names the iteration that stopped it, and only the person answers it.
+
+Each going of a loop has an id, which every run that its body opens names. Each iteration is an [event](event.md) of that going: whether the condition held, how it was checked (the script with its exit, the time it took and its output, the task of the checklist, the verifier with its review, or the person's item), the diff the iteration produced, and the stop rule that ended the loop.
 
 ## Pacing is a cost decision
 
@@ -47,7 +49,7 @@ A loop can also pace by limits: "continue when the five-hour window resets".
 
 ## No progress
 
-A loop that repeats the same failure is burning money. Hive compares iterations by the condition's output and the diff produced. After N iterations without change it stops the loop and raises a [needs-you item](needs-you.md) with the last outputs attached. Escalating the [tier](model-and-effort.md) once before giving up is a policy option.
+A loop that repeats the same failure is burning money. Hive compares iterations by the condition's output and the diff produced. After N iterations without change it stops the loop and raises a [needs-you item](needs-you.md) that names the iteration that stopped it, with the last outputs attached. Escalating the [tier](model-and-effort.md) once before giving up is a policy option.
 
 ## Reused, and what Hive adds
 
@@ -66,7 +68,7 @@ loop:
   until: { script: "cargo test" }
   pacing: { on: body.done }
   stop: { max_iterations: 8, budget_usd: 6, no_progress: 3 }
-  on_stop: needs-you
+  on_stop: needs-you   # a failure item that names the iteration that stopped it
 ```
 
 ## Open questions

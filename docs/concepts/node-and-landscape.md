@@ -72,7 +72,7 @@ Questions it answers at a glance:
 
 A thing in the view opens into what the [knowledge base](knowledge-base.md#relations-and-the-knowledge-graph) holds about it: the facts filed under a node, the connectors and handles that depend on it, the runs that used it.
 
-**Whether a route is usable is checked, not assumed.** The node agent at the route's start runs the check: is the VPN up, does the tunnel answer, how long does a round trip take. That is code and costs nothing. It runs when a person asks, and it runs in the [planner](planner.md)'s preflight for every route a run will need, so a run does not start towards a system it cannot reach.
+**Whether a route is usable is checked, not assumed.** The node agent at the route's start runs the check: is the VPN up, does the tunnel answer, how long does a round trip take. That is code and costs nothing. It runs when a person asks, and it runs in the [planner](planner.md)'s preflight for every route a run will need, so no agent of the work starts towards a system it cannot reach.
 
 The view can be narrowed to one or more projects. It then shows the landscapes those projects may use and marks the nodes that carry their sessions. See [Cockpit](cockpit.md#narrowing-to-projects).
 

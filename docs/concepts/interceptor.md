@@ -48,6 +48,8 @@ The model gateway is off by default for three reasons. Harnesses already report 
 | deny dangerous actions | hook | a rule on tool class and pattern, per [role](agent.md) |
 | check before accepting | hook | when an agent says it is done, a [template](template.md) such as the verifier runs the checklist's scripts first |
 
+A tool call that a rule refuses ends as refused, and that end is the fact. The event of the rule that refused it says why, and names the call by the harness's id and the tool.
+
 ## One interceptor, ordered rules
 
 The existing tooling teaches a lesson here. Several independent hook plugins each act on the same events: one holds prompts on a cold cache, one makes exits wait for a handoff, one starts idle handoffs, one kills orphaned processes. They are chained in an order nobody controls, each fails open on its own, and some cannot see what the others just did.

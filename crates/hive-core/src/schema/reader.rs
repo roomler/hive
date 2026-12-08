@@ -38,13 +38,13 @@ enum Edge {
 const ACROSS: &[(&str, &str, Edge, &str)] = &[
     (
         "loop.iteration",
-        "/data/exit/code",
+        "/data/checked/exit/code",
         Edge::Lowest,
         "the exit code says whether the condition held",
     ),
     (
         "loop.iteration",
-        "/data/exit/code",
+        "/data/checked/exit/code",
         Edge::Highest,
         "the exit code says whether the condition held",
     ),
@@ -101,6 +101,12 @@ const ACROSS: &[(&str, &str, Edge, &str)] = &[
         "/data/recommended",
         Edge::Highest,
         "the recommended option is one of the options",
+    ),
+    (
+        "schedule.fired",
+        "/data/unmet",
+        Edge::Empty,
+        "a firing that was deferred or held names a condition that did not hold",
     ),
     (
         "task.check_failed",

@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::id::{AgentId, ExternalId, PersonId, SessionId, StepId, TurnId};
+use crate::id::{AgentId, ExternalId, PersonId, ProjectId, SessionId, StepId, TurnId};
 use crate::name::{RuleName, ScheduleName};
 use crate::time::{Duration, Timestamp};
 
@@ -70,8 +70,9 @@ pub enum TurnEndCause {
 /// Where the prompt of a turn came from: a person, another agent, a schedule, a rule or the system.
 ///
 /// Serialised with its kind: `{"kind":"person","person":"<id>"}`,
-/// `{"kind":"agent","agent":"<id>"}`, `{"kind":"schedule","schedule":"<name>"}`,
-/// `{"kind":"rule","rule":"<name>"}` or
+/// `{"kind":"agent","agent":"<id>"}`,
+/// `{"kind":"schedule","schedule":"<name>","project":"<id>"}`,
+/// `{"kind":"rule","rule":"<name>","project":null}` or
 /// `{"kind":"system"}`. A kind without fields is an empty struct variant, so that it refuses an
 /// unknown field as the others do.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
@@ -91,11 +92,17 @@ pub enum Prompter {
     Schedule {
         /// The schedule.
         schedule: ScheduleName,
+        /// The project that declares the schedule, or `None` for one of the installation's own,
+        /// as the actor names it.
+        project: Option<ProjectId>,
     },
     /// A rule sent it, such as a loop that prompts its agent again until a check holds.
     Rule {
         /// The rule.
         rule: RuleName,
+        /// The project that declares the rule, or `None` for one of the installation's own, as
+        /// the actor names it.
+        project: Option<ProjectId>,
     },
     /// The harness or Hive sent it, such as the note that a background worker finished.
     System {},
@@ -104,16 +111,21 @@ pub enum Prompter {
 /// One thing that happens inside a turn: a model request, a tool call, a permission decision, a
 /// message or a compaction.
 ///
-/// A step carries facts about what happened and never what was said: its text and output are
-/// bodies, stored apart. Serialised as
-/// `{"id":"<id>","turn":"<id>","kind":"tool_call","harness_id":"toolu_01","at":"...","duration":1500}`.
+/// A step belongs to a session, and to a turn where it sits inside one: a model request, a
+/// compaction or a message may come outside any turn. An event that names no session is no step.
+/// A step carries facts
+/// about what happened and never what was said: its text and output are bodies, stored apart.
+/// Serialised as
+/// `{"id":"<id>","session":"<id>","turn":"<id>","kind":"tool_call","harness_id":"toolu_01","at":"...","duration":1500}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Step {
     /// The step's id.
     pub id: StepId,
-    /// The turn the step is in.
-    pub turn: TurnId,
+    /// The session the step is in.
+    pub session: SessionId,
+    /// The turn the step is in, or `None` for a step outside any turn.
+    pub turn: Option<TurnId>,
     /// What kind of step it is.
     pub kind: StepKind,
     /// The harness's own id of the step, such as the id of a model request or of a tool use, so
@@ -178,7 +190,7 @@ mod tests {
                 end(later, "finished"),
             ),
             (
-                r#"{"kind":"schedule","schedule":"nightly-import"}"#.to_owned(),
+                r#"{"kind":"schedule","schedule":"nightly-import","project":null}"#.to_owned(),
                 "null",
                 end(later, "interrupted"),
             ),
@@ -227,7 +239,7 @@ mod tests {
     #[test]
     fn a_step_is_written_with_its_kind_and_duration() {
         let json = format!(
-            r#"{{"id":"{WHO}","turn":"{TURN}","kind":"tool_call","harness_id":"toolu_01","at":"2026-12-06T15:25:01.000Z","duration":1500}}"#
+            r#"{{"id":"{WHO}","session":"{SESSION}","turn":"{TURN}","kind":"tool_call","harness_id":"toolu_01","at":"2026-12-06T15:25:01.000Z","duration":1500}}"#
         );
         let step: Step = serde_json::from_str(&json).unwrap();
         assert_eq!(step.kind, StepKind::ToolCall);
@@ -247,9 +259,16 @@ mod tests {
         let with_output = json.replace("}", r#","output":"x"}"#);
         assert!(serde_json::from_str::<Step>(&with_output).is_err());
         let absent = format!(
-            r#"{{"id":"{WHO}","turn":"{TURN}","kind":"compaction","at":"2026-12-06T15:25:01.000Z"}}"#
+            r#"{{"id":"{WHO}","session":"{SESSION}","turn":"{TURN}","kind":"compaction","at":"2026-12-06T15:25:01.000Z"}}"#
         );
         let step: Step = serde_json::from_str(&absent).unwrap();
         assert_eq!((step.harness_id, step.duration), (None, None));
+        // A step outside any turn names none, and every step names its session.
+        let outside = json.replace(&format!(r#""turn":"{TURN}""#), r#""turn":null"#);
+        let step: Step = serde_json::from_str(&outside).unwrap();
+        assert_eq!(step.turn, None);
+        assert_eq!(serde_json::to_string(&step).unwrap(), outside);
+        let sessionless = json.replace(&format!(r#""session":"{SESSION}","#), "");
+        assert!(serde_json::from_str::<Step>(&sessionless).is_err());
     }
 }

@@ -1,8 +1,10 @@
 //! The needs-you family: an item was raised, answered, or expired (`docs/concepts/needs-you.md`).
 //!
 //! An item belongs to the envelope's run, or to no run, as a held firing of a schedule or a limit
-//! seen while nothing runs. It is raised by the envelope's agent, or by Hive itself
-//! for a limit, a budget, a failure, a plan or a gate, and the raise names no actor. An answer
+//! seen while nothing runs. It is raised by the envelope's agent, or by Hive itself for a limit, a
+//! budget, a failure, a plan, a gate, a held firing or a handle, and the raise names no actor. An
+//! item about an earlier event names that event, as a held firing names its `schedule.fired`, and
+//! an event that an answer let happen names the item, as `secret.used` does. An answer
 //! names who answered, a person or a standing rule, read through [`Decider`]: an agent never
 //! answers, because a message from another agent is never a person's consent. Whether an answer
 //! fits its item, and whether a rule may answer the item's kind, are rules between two events: the
@@ -20,12 +22,13 @@ use serde::{Deserialize, Serialize};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::body::BodyRef;
 use crate::decider::Decider;
-use crate::needs::{Answer, AnswerFields, NeedsYouId, RaisedItem};
+use crate::needs::{Answer, AnswerFields, FailureCause, NeedsYouId, NeedsYouKind, RaisedItem};
 
 /// `needs_you.raised`: a point where work cannot go on without the person.
 ///
 /// The data is the item as it was raised, a leaf type of the needs module: its id, its kind, the
-/// question and the options as bodies, the recommendation and the deadline. Serialised as
+/// question and the options as bodies, the recommendation and the deadline. An item about a
+/// crashed session sits at that session, and a gate sits in the run of its workflow. Serialised as
 /// `{"id":"<id>","kind":{"kind":"question"},"question":"sha256:...","options":[...],"recommended":0,"deadline":null}`.
 impl Kind for RaisedItem {
     const NAME: &'static str = "needs_you.raised";
@@ -33,14 +36,29 @@ impl Kind for RaisedItem {
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
+
+    /// An item about a crashed session names that session, and a gate names its run.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        let shallow = match &self.kind {
+            NeedsYouKind::Failure {
+                cause: FailureCause::Crashed {},
+            } => event.session.is_none(),
+            NeedsYouKind::Gate { .. } => event.run.is_none(),
+            _ => false,
+        };
+        if shallow {
+            return Err(EventError::TooShallow);
+        }
+        Ok(())
+    }
 }
 
 /// `needs_you.answered`: a person, or a standing rule for the person, answered an item.
 ///
-/// Who answered and when are the envelope's actor and time. The answer chooses an option by its
-/// place, says something in the person's own words as a body, or both, and a rule says no words of
-/// its own. A later answer may overturn an earlier one. Serialised as
-/// `{"item":"<id>","choice":0,"text":null}`.
+/// Who answered and when are the envelope's actor and time. The actor is a person or a rule. The
+/// answer chooses an option by its place, says something in the person's own words as a body, or
+/// both, and a rule says no words of its own. A later answer may overturn an earlier one.
+/// Serialised as `{"item":"<id>","choice":0,"text":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Answered {
@@ -107,7 +125,7 @@ mod tests {
     use crate::needs::NeedsError;
 
     const BODY: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation"}"#;
+    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation","project":null}"#;
 
     #[test]
     fn an_item_is_raised_by_nobody_and_answered_by_a_person_or_a_rule() {
@@ -155,6 +173,43 @@ mod tests {
             Depth::Run,
         ));
         assert_eq!(by_person.unwrap_err(), EventError::Actor);
+    }
+
+    #[test]
+    fn a_crashed_session_is_raised_at_the_session_and_a_gate_in_its_run() {
+        let raised = |kind: &str, depth: Depth| {
+            let data = format!(
+                r#"{{"id":"{OTHER}","kind":{kind},"question":"{BODY}","options":[],"recommended":null,"deadline":null}}"#
+            );
+            read(&text(EVENT, "needs_you.raised", &data, "null", depth)).map(|_| ())
+        };
+        let crashed = r#"{"kind":"failure","cause":{"kind":"crashed"}}"#;
+        let gate = r#"{"kind":"gate","step":{"step":"publish","visit":1,"item":[]}}"#;
+        let stopped = format!(
+            r#"{{"kind":"failure","cause":{{"kind":"loop_stopped","iteration":"{EVENT}"}}}}"#
+        );
+        for depth in [Depth::Session, Depth::Turn] {
+            assert_eq!(raised(crashed, depth), Ok(()), "{depth:?}");
+        }
+        for depth in [Depth::Installation, Depth::Run, Depth::Agent] {
+            assert_eq!(
+                raised(crashed, depth),
+                Err(EventError::TooShallow),
+                "needs_you.raised for a crashed session at the depth {depth:?} is read. A crash is of a session, so its item sits in that session: hold that in the kind's check in src/event/needs.rs and refuse a breach with EventError::TooShallow"
+            );
+        }
+        for depth in [Depth::Run, Depth::Agent, Depth::Session, Depth::Turn] {
+            assert_eq!(raised(gate, depth), Ok(()), "{depth:?}");
+        }
+        assert_eq!(
+            raised(gate, Depth::Installation),
+            Err(EventError::TooShallow),
+            "needs_you.raised for a gate in no run is read. A gate is of a workflow's step, so its item sits in the workflow's run: hold that in the kind's check in src/event/needs.rs and refuse a breach with EventError::TooShallow"
+        );
+        // Any other kind may sit at any depth, a held firing or a limit at the installation.
+        for depth in [Depth::Installation, Depth::Run, Depth::Turn] {
+            assert_eq!(raised(&stopped, depth), Ok(()), "{depth:?}");
+        }
     }
 
     #[test]

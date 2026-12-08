@@ -94,7 +94,7 @@ The person's ranking of their accounts. The first account with headroom is used.
 _Avoid_: pool, failover, fallback chain
 
 **Budget**:
-A spending cap the person sets on a run, an agent, a project, a day or an account.
+A spending cap the person sets on a run, an agent, a swarm, a project, a day or an account.
 
 ### Who does the work
 
@@ -107,7 +107,7 @@ A reusable description of a kind of agent: its purpose, prompts, skills, tools a
 _Avoid_: persona, agent type, agent definition
 
 **Coordinator**:
-The agent at the root of a run that the run itself started. It plans, delegates and integrates, and does little of the work itself. An agent that a step of a workflow started is no coordinator and has no word of its own: it is called by its step, as "the agent of the step `review`".
+The agent at the root of a run that the run itself started. It plans, delegates and integrates, and does little of the work itself. An agent that a step of a workflow started is no coordinator and has no word of its own: it is called by its step, as "the agent of the step `review`". Nor is an agent that Hive started for a template.
 _Avoid_: hub, lead, orchestrator, manager, main session
 
 **Worker**:
@@ -165,11 +165,11 @@ What a run must achieve, stated with its definition of done.
 What starts a run: a person's prompt, a schedule, a loop, a ticket event or another run.
 
 **Plan**:
-What a run starts from: its brief, its shape, its steps, what it will need and an estimate of its cost and time.
+What the agents of the work of a run start from: its brief, its shape, its steps, what it will need and an estimate of its cost and time.
 _Avoid_: spec, design; proposal, which is a change to a definition
 
 **Planner**:
-The part of Hive that prepares a plan before a run starts. It asks the person only what it cannot find out.
+The part of Hive that prepares the plan of a run before the first agent of the work starts. It asks the person only what it cannot find out.
 _Avoid_: architect, intake; coordinator, which plans inside a run
 
 **Swarm**:
@@ -177,7 +177,7 @@ A team formation: which roles take part, how many of each, who may delegate to w
 _Avoid_: hive, crew, team, squad
 
 **Workflow**:
-A declared graph of steps with fixed control flow. Each step runs an agent, a script or a gate.
+A declared graph of steps with fixed control flow. Each step is of one of six kinds: agent, swarm, script, gate, wait or foreach.
 _Avoid_: pipeline, playbook, recipe
 
 **Gate**:
@@ -192,7 +192,7 @@ _Avoid_: agent template, agent block, plugin, system agent
 A rule that repeats a run or a step until a condition holds or a budget ends.
 
 **Schedule**:
-A rule that starts runs at set times.
+A rule that starts runs or prompts an existing agent at set times.
 _Avoid_: cron, routine, timer
 
 **Task**:
@@ -213,7 +213,7 @@ _Avoid_: output, deliverable, result
 An action an agent can invoke, such as reading a file or running a command.
 
 **Tool class**:
-A harness-independent category of tools (read, write, execute, network, browser) that policies are written against.
+A harness-independent category of tools (read, write, execute, network, browser, delegate, and one class per connector) that policies are written against.
 
 **MCP server**:
 A process that offers tools to harnesses over the Model Context Protocol.
@@ -223,7 +223,7 @@ A configured link to one external system: how to reach it, which tools it offers
 _Avoid_: integration, plugin, data source
 
 **Toolbelt**:
-The set of Hive's own tools that every agent receives: tasks, messages, questions to the person, knowledge search and secret handles.
+The set of Hive's own tools that every agent receives: tasks, messages, questions to the person, knowledge search, secret handles, starting a worker, recording an artifact and writing a handoff.
 
 **Prompt**:
 Instruction text layered into a session. A system prompt belongs to a role, a project prompt to a project, a brief to one agent.
@@ -276,7 +276,7 @@ An immutable record of one thing that happened, in a shape that is the same for 
 _Avoid_: log line, message, record
 
 **Actor**:
-Who caused a command or an answer: a person, an agent, a schedule or a rule.
+Who caused a command or an answer: a person, an agent, a schedule or a rule. A schedule or a rule is named with the project that declares it, or with none where it is one of the installation's own.
 _Avoid_: user, principal
 
 **Interceptor**:
@@ -303,7 +303,7 @@ _Avoid_: lock, override
 Whether a session's prompt cache is warm or cold, and when it expires.
 
 **Needs-you item**:
-A point where work cannot go on without the person: a permission, a question, a plan to settle, a gate, an exhausted limit, a failure or an exposed secret.
+A point where work cannot go on without the person: a permission, a question, a plan to settle, a gate, a finished turn that awaits the person, an exhausted limit, a reached budget, a failure, a review, an exposed secret, a held firing or a credential that waits for the person's yes.
 _Avoid_: approval, notification, alert, prompt
 
 **Inbox**:

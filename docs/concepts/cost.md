@@ -77,7 +77,7 @@ The [analyser](analyser.md) reads these measurements after every run and turns t
 | generations per agent | rotations are a cost and a signal |
 | idle time waiting for the person | money is not the only thing wasted |
 | share of template uses that needed a model | lever 5: how much of the routine around a run is done without one |
-| estimate against outcome, per workflow | whether a [plan](planner.md)'s numbers can be trusted before a run starts |
+| estimate against outcome, per workflow | whether a [plan](planner.md)'s numbers can be trusted before the first agent of the work starts |
 
 ## Prices
 

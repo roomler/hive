@@ -13,14 +13,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::actor::Actor;
-use crate::id::PersonId;
+use crate::id::{PersonId, ProjectId};
 use crate::name::RuleName;
 
 /// Who may consent: a person, or a standing rule that a person stated. Never an agent and never
 /// a schedule. A leaf type.
 ///
 /// Serialised as the actor it is: `{"kind":"person","person":"<id>"}` or
-/// `{"kind":"rule","rule":"<name>"}`.
+/// `{"kind":"rule","rule":"<name>","project":"<id>"}`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Decider {
@@ -29,10 +29,14 @@ pub enum Decider {
         /// The person.
         person: PersonId,
     },
-    /// A standing rule decided, and is recorded by its name.
+    /// A standing rule decided, and is recorded by its name and the project that declares it, as
+    /// the actor names a rule.
     Rule {
         /// The rule.
         rule: RuleName,
+        /// The project whose files declare the rule, or `None` for a rule of the installation's
+        /// own.
+        project: Option<ProjectId>,
     },
 }
 
@@ -49,7 +53,7 @@ impl TryFrom<Actor> for Decider {
     fn try_from(actor: Actor) -> Result<Self, DeciderError> {
         match actor {
             Actor::Person { person } => Ok(Self::Person { person }),
-            Actor::Rule { rule } => Ok(Self::Rule { rule }),
+            Actor::Rule { rule, project } => Ok(Self::Rule { rule, project }),
             Actor::Agent { .. } | Actor::Schedule { .. } => Err(DeciderError::NotDecider),
         }
     }
@@ -59,7 +63,7 @@ impl From<Decider> for Actor {
     fn from(decider: Decider) -> Self {
         match decider {
             Decider::Person { person } => Self::Person { person },
-            Decider::Rule { rule } => Self::Rule { rule },
+            Decider::Rule { rule, project } => Self::Rule { rule, project },
         }
     }
 }
@@ -125,9 +129,9 @@ mod tests {
     use proptest::prelude::*;
 
     const PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7001-8203-040506070809"}"#;
-    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation"}"#;
+    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation","project":null}"#;
     const AGENT: &str = r#"{"kind":"agent","agent":"019af463-8f9b-7001-8203-040506070809"}"#;
-    const SCHEDULE: &str = r#"{"kind":"schedule","schedule":"nightly"}"#;
+    const SCHEDULE: &str = r#"{"kind":"schedule","schedule":"nightly","project":null}"#;
 
     fn actor_of(json: &str) -> Actor {
         serde_json::from_str(json).unwrap()

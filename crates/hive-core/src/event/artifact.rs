@@ -16,15 +16,17 @@ use crate::task::TaskId;
 /// `artifact.produced`: the run produced something to keep, such as a commit, a pull request or a
 /// file.
 ///
-/// What it is and where it is are facts: its kind, with where it is kept as the kind names it,
-/// such as a commit's hash, the number of a pull request or a file's path inside its workspace,
-/// and its content as a body where Hive keeps it. A commit and a pull request always name their
-/// id, and any other artifact names where it is or holds a body. A file's path names its
-/// workspace with it, at every depth, since the event names no session whose workspace it could
-/// mean. It links any number of tasks, sorted and each once. The agent that recorded it is the
-/// envelope's and never the actor; a person who added it is. Hive records an artifact and writes
-/// the kind, which has no key. Serialised as
-/// `{"kind":{"kind":"commit","at":"3f9a0c1"},"body":null,"tasks":[]}`.
+/// What it is and where it is are facts: its kind, with where it is kept as the kind names it, such
+/// as a commit's hash, the number of a pull request or a file's path inside its workspace, and its
+/// content as a body where Hive keeps it. A commit and a pull request always name their id, with
+/// the workspace in whose repository they lie where the source knows it, since a project may span
+/// several repositories; any other artifact names where it is or holds a body. A file's path names
+/// its workspace with it, at every depth, since the event names no session whose workspace it could
+/// mean. It links any number of tasks, sorted and each once. The actor is none, a person, a
+/// schedule or a rule: the agent that recorded it is the envelope's and never the actor, and a
+/// person who added it is. Hive records an artifact and writes the kind, which has no key.
+/// Serialised as
+/// `{"kind":{"kind":"commit","at":"3f9a0c1","workspace":"<id>"},"body":null,"tasks":[]}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Produced {
@@ -65,7 +67,8 @@ impl Kind for Produced {
 
 /// What kind of artifact it is, with where it is kept. Hive knows three by name, and keeps any
 /// other by a short checked name that the recorder gave it, such as `video`. Serialised with its
-/// kind: `{"kind":"commit","at":"3f9a0c1"}`, `{"kind":"pull_request","at":"412"}`,
+/// kind: `{"kind":"commit","at":"3f9a0c1","workspace":"<id>"}`,
+/// `{"kind":"pull_request","at":"412","workspace":null}`,
 /// `{"kind":"file","workspace":"<id>","path":"out/report.pdf"}` or
 /// `{"kind":"reported","name":"video","at":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
@@ -75,11 +78,17 @@ pub enum ArtifactKind {
     Commit {
         /// Its hash.
         at: ExternalId,
+        /// The workspace in whose repository the commit lies, or `None` where the source does
+        /// not know it.
+        workspace: Option<WorkspaceId>,
     },
     /// A pull request.
     PullRequest {
         /// Its number or id.
         at: ExternalId,
+        /// The workspace in whose repository the pull request is opened, or `None` where the
+        /// source does not know it.
+        workspace: Option<WorkspaceId>,
     },
     /// A file.
     File {
@@ -199,7 +208,11 @@ mod tests {
 
     #[test]
     fn an_artifact_says_what_it_is_and_where() {
-        let commit = r#"{"kind":"commit","at":"3f9a0c1"}"#;
+        let commit = r#"{"kind":"commit","at":"3f9a0c1","workspace":null}"#;
+        let pull = format!(r#"{{"kind":"pull_request","at":"412","workspace":"{TASK_B}"}}"#);
+        round_trip(
+            &serde_json::to_string(&produced(&pull, "null", "[]", PERSON).unwrap()).unwrap(),
+        );
         let file = format!(r#"{{"kind":"file","workspace":"{TASK_A}","path":"out/report.pdf"}}"#);
         let file = file.as_str();
         let bare_file = r#"{"kind":"file","workspace":null,"path":null}"#;

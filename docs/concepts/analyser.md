@@ -15,13 +15,13 @@ It works in two passes.
 | Pass | How | Costs | Runs |
 |---|---|---|---|
 | **Detectors** | rules over [events](event.md), with no model call | nothing | on every run, including runs started by hand |
-| **Diagnosis** | an agent that Hive starts for the purpose, in a role of its own. It reads the detectors' output, the run's shape and, for failed steps, the relevant part of the transcript | a small budget of its own | on a failure, when a detector passes a threshold, or on request |
+| **Diagnosis** | an agent that Hive starts for the template `analyser`, in a role of its own, in the run it examines. A diagnosis over many runs sits in a run of its own that names no shape. It reads the detectors' output, the run's shape and, for failed steps, the relevant part of the transcript | a small budget of its own | on a failure, when a detector passes a threshold, or on request |
 
 The two passes are the rungs of a ladder: code first, and an agent only for what code cannot settle. The analyser is one of the [templates](template.md) that ship with Hive, and a project can add a detector of its own as a script. Its counterpart at the other end of a run is the [planner](planner.md), which reads what the analyser recorded when it prepares the next run of the same kind.
 
 Two words carry the result:
 
-- A **finding** is a fact from a run, with its evidence: "the coordinator's context peaked at 367,000 tokens, and half of its cost was reading that context back".
+- A **finding** is a fact from one run or from several, with its evidence: "the coordinator's context peaked at 367,000 tokens, and half of its cost was reading that context back".
 - A **proposal** is a change to a definition, written as a diff. It names the findings behind it, the effect expected and the number that will show whether it worked.
 
 ## What detectors look for
@@ -83,7 +83,7 @@ For a failed run the diagnosis follows the chain: which step failed, which check
 ## Rules
 
 - **It proposes and never applies.** A proposal becomes a change when a person accepts it. The change is a commit to a definition file, so it has an author, a diff and a way back.
-- **Evidence or nothing.** A proposal names the runs and the numbers it rests on.
+- **Evidence or nothing.** A finding about one run sits in that run, and a finding over several names them all. A diagnosis over many runs sits in a run of its own, so a finding of it about one run names that run, which is then not the run it sits in. A finding names the agent it concerns, and the envelope of its event names who found it. A proposal names the runs and the numbers it rests on.
 - **Events first.** Detectors never read prompt text. The diagnosis reads transcript content for failed steps only, on the node that holds it.
 - **One run can mislead.** Findings are kept per workflow, step and role. A proposal is weighted by how often its finding recurs: "this step failed its check in four of the last ten runs" counts for more than one bad day.
 - **Checked afterwards.** Every session records the version of the definitions it ran under. After an accepted proposal the analyser compares cost per completed task and failure rate before and after, and says so when the expected effect did not appear.

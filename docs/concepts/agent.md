@@ -6,11 +6,11 @@ Cluster: who does the work · Related: [Session](session.md), [Rotation](rotatio
 
 ## What it is
 
-The agent is the thing a person points at: "the coordinator", "the reviewer", "worker 3". It has a name, a **role** where something gave it one, a **brief**, a parent where another agent started it (none where the run or a step of a workflow started it), tasks, and a history of sessions. When its context fills up or its account runs out, the session is replaced. The agent is not. See [Rotation](rotation.md).
+The agent is the thing a person points at: "the coordinator", "the reviewer", "worker 3". It has a name, a **role** where something gave it one, a **brief**, a parent where another agent started it (none where the run, a step of a workflow or a [template](template.md) started it), tasks, and a history of sessions. When its context fills up or its account runs out, the session is replaced. The agent is not. See [Rotation](rotation.md).
 
 Three role words are fixed:
 
-- A **coordinator** is the agent at the root of a run. It plans, delegates and integrates. It should stay small: a coordinator that reads every file its workers read pays for that context on every later request. An agent that a step of a [workflow](workflow.md) started is no coordinator: it has no parent, and its record names the step. It gets no role word of its own and is called by its step, as "the agent of the step `review`".
+- A **coordinator** is the agent at the root of a run. It plans, delegates and integrates. It should stay small: a coordinator that reads every file its workers read pays for that context on every later request. An agent that a step of a [workflow](workflow.md) started is no coordinator: it has no parent, and its record names the step. It gets no role word of its own and is called by its step, as "the agent of the step `review`". Nor is an agent that Hive started for a template: it has no parent, and its record names the template.
 - A **worker** is any agent that another agent started.
 - A **role** is the reusable description behind an agent: purpose, prompts, skills, allowed tool classes, default tier. Typical roles are researcher, analyst, developer, tester and reviewer. A project adds its own. An agent that nothing gave a role, such as the agent of a session that the person started by hand, has none.
 
@@ -23,7 +23,7 @@ The coordinator plans the work inside a run. What the run starts from is settled
 | | In-session worker | Own-session worker |
 |---|---|---|
 | What it is | the harness's native sub-agent, inside the parent's process | a separate harness process |
-| Placement | shares the parent's harness, account and node; model and effort can differ | anything: another harness, account, node or workspace |
+| Placement | shares the parent's harness, account, node and workspace; model and effort can differ | anything: another harness, account, node or workspace |
 | Lifetime | ends with the parent's session | survives the parent |
 | Good for | short, scoped reading or editing whose result is a summary | long work, parallel edits in separate worktrees, work on another node, independent review on another model family |
 | Cost profile | cheap to start; its cache usually has a short lifetime | a full session with its own cache |
@@ -77,7 +77,7 @@ Agents talk through typed **messages**, not free text. Worker to coordinator: `s
 # .hive/roles/reviewer.md   (syntax not final)
 name: reviewer
 tier: deep
-tools: [read, search, execute]
+tools: [read, execute]
 skills: [code-review]
 hosting: own-session
 ---

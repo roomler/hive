@@ -3,184 +3,32 @@
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
+use serde_json::Value;
 
+use super::needs::needs_kinds;
+use super::plan::plan_kinds;
+use super::secret::secret_kinds;
 use super::{
-    account_ref, actor, agent_role, any_billing_fields, any_placement_fields,
-    any_proposed_change_fields, any_proposed_plan_fields, any_raised_item_fields, body_ref,
-    checker, count, dial, every, evidence, exit_status, external_id, finding, handle, id, limit,
-    money, name, random_bytes, secret_ref, shape, shape_source, timestamp, token_counts,
+    account_ref, actor, agent_started, any_billing_fields, any_proposed_change_fields, body_ref,
+    checker, count, dial, every, evidence, exit_status, external_id, finding, id, item, limit,
+    money, name, placement, placement_decided, random_bytes, run_ended, run_started,
+    session_launched, session_reported, session_started, step_instance, timestamp, token_counts,
+    visit,
 };
 use crate::actor::Actor;
 use crate::finding::{ProposalId, ProposedChange};
-use crate::needs::NeedsYouOption;
-use crate::plan::ProposedPlan;
 use crate::task::{ChecklistItemId, TaskId};
 
 use crate::cost::{Billing, Count};
 use crate::event::tool::ToolClass;
 use crate::event::{
-    Data, Depth, Event, EventFields, EventId, EventKey, Keying, Kind, KindName, ReportKey, Source,
-    Who, Why, account, agent, analysis, artifact, model_request, needs, permission, placement,
-    plan, route, run, schedule, secret, session, task, template, tool, turn,
+    Data, Depth, Event, EventFields, EventId, EventKey, Keying, Kind, KindName, ReadEvent,
+    ReportKey, Source, Who, Why, account, agent, analysis, artifact, model_request, permission,
+    route, schedule, session, task, template, tool, turn,
 };
-use crate::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, TurnId, WorkspaceId};
-use crate::name::HarnessName;
-use crate::needs::{NeedsYouId, RaisedItem};
-use crate::placement::{Placement, PlacementFields};
-use crate::spine::Trigger;
+use crate::id::{AgentId, LoopId, NodeId, RunId, SessionId, TurnId, WorkspaceId};
+use crate::needs::NeedsYouId;
 use crate::time::Duration;
-
-/// The data of any `run.started`, which may name a parent and a ticket that its trigger does not
-/// fit.
-pub fn run_started() -> impl Strategy<Value = run::Started> {
-    let who = (
-        id(ProjectId::new),
-        name(),
-        every::<Trigger>(),
-        id(PersonId::new),
-    );
-    let rest = (
-        proptest::option::of(id(RunId::new)),
-        shape(),
-        proptest::option::of(external_id()),
-    );
-    (who, rest).prop_map(
-        |((project, name, trigger, owner), (parent, shape, ticket))| run::Started {
-            project,
-            name,
-            trigger,
-            parent,
-            shape,
-            ticket,
-            owner,
-        },
-    )
-}
-
-/// The data of any `run.ended`.
-pub fn run_ended() -> impl Strategy<Value = run::Ended> {
-    every().prop_map(|outcome| run::Ended { outcome })
-}
-
-/// The data of any `agent.started`, which may break the rules of an agent.
-pub fn agent_started() -> impl Strategy<Value = agent::Started> {
-    let parent = proptest::option::of(id(AgentId::new));
-    let step = proptest::option::of(name());
-    let role = proptest::option::of(agent_role());
-    let brief = proptest::option::of(body_ref());
-    (parent, step, name(), role, every(), brief).prop_map(
-        |(parent, step, name, role, hosting, brief)| agent::Started {
-            parent,
-            step,
-            name,
-            role,
-            hosting,
-            brief,
-        },
-    )
-}
-
-/// Any placement that keeps its rules.
-pub fn placement() -> impl Strategy<Value = Placement> {
-    any_placement_fields().prop_filter_map("a rule of the placement", |fields| {
-        Placement::new(fields).ok()
-    })
-}
-
-/// The data of any `session.started`.
-pub fn session_started() -> impl Strategy<Value = session::Started> {
-    (
-        name::<HarnessName>(),
-        id(WorkspaceId::new),
-        proptest::option::of(external_id()),
-    )
-        .prop_map(|(harness, workspace, harness_id)| session::Started {
-            harness,
-            workspace,
-            harness_id,
-        })
-}
-
-/// The data of any `session.launched`, which may break its rules. A later generation names all
-/// three of its facts more often than not, so that later generations are made.
-pub fn session_launched() -> impl Strategy<Value = session::Launched> {
-    let carry = || (every(), body_ref()).prop_map(|(how, body)| session::Carry { how, body });
-    prop_oneof![
-        Just((None, None, None)),
-        (every(), carry(), id(SessionId::new)).prop_map(|(cause, carry, session)| (
-            Some(cause),
-            Some(carry),
-            Some(session)
-        )),
-        (
-            proptest::option::of(every()),
-            proptest::option::of(carry()),
-            proptest::option::of(id(SessionId::new)),
-        ),
-    ]
-    .prop_map(|(rotation, carry, continues)| session::Launched {
-        rotation,
-        carry,
-        continues,
-    })
-}
-
-/// The data of any `session.reported`, whose lineage may name an earlier session twice.
-pub fn session_reported() -> impl Strategy<Value = session::Reported> {
-    let derivation =
-        (every(), external_id()).prop_map(|(how, session)| session::Derivation { how, session });
-    let dials = (
-        proptest::option::of(dial()),
-        proptest::option::of(dial()),
-        proptest::option::of(account_ref()),
-    );
-    (
-        event_id(),
-        dials,
-        proptest::option::of(proptest::collection::vec(derivation, 0..3)),
-    )
-        .prop_map(
-            |(about, (model, effort, account), derived_from)| session::Reported {
-                about,
-                on: session::ReportOn::Started {
-                    model,
-                    effort,
-                    account,
-                    derived_from,
-                },
-            },
-        )
-}
-
-/// The data of any `placement.decided`, which may break the rules of a placement.
-pub fn placement_decided() -> impl Strategy<Value = placement::Decided> {
-    let chosen = any_placement_fields().prop_filter_map("a chosen placement", |fields| {
-        let PlacementFields::Chosen {
-            harness,
-            node,
-            workspace,
-            tier,
-            model,
-            effort,
-            account,
-            reason,
-        } = fields
-        else {
-            return None;
-        };
-        Some(placement::Chosen {
-            harness,
-            node,
-            workspace,
-            tier,
-            model,
-            effort,
-            account,
-            reason,
-        })
-    });
-    (chosen, every()).prop_map(|(placement, level)| placement::Decided { placement, level })
-}
 
 /// A count of tokens in a context, as a harness reports one.
 fn context() -> impl Strategy<Value = Option<Count>> {
@@ -188,8 +36,8 @@ fn context() -> impl Strategy<Value = Option<Count>> {
 }
 
 /// One generator of the data of a kind, boxed, so that a union of fifty stays small on the stack,
-/// with the stored name of the kind.
-fn kind<K: Kind + Into<Data> + core::fmt::Debug + 'static>(
+/// with the stored name of the kind. The generators of each family's file make theirs with it.
+pub(super) fn kind<K: Kind + Into<Data> + core::fmt::Debug + 'static>(
     strategy: impl Strategy<Value = K> + 'static,
 ) -> Generator {
     Generator {
@@ -274,7 +122,7 @@ pub fn tool_class() -> impl Strategy<Value = ToolClass> {
 }
 
 /// Any duration up to a day.
-fn duration() -> impl Strategy<Value = Duration> {
+pub fn duration() -> impl Strategy<Value = Duration> {
     (0..86_400_000_u64).prop_map(|millis| Duration::from_millis(millis).unwrap())
 }
 
@@ -332,9 +180,12 @@ fn work_kinds() -> Vec<Generator> {
             }),
         ),
         kind(
-            (harness_id(), every()).prop_map(|(harness_id, verdict)| permission::Decided {
-                harness_id,
-                verdict,
+            (harness_id(), external_id(), every()).prop_map(|(harness_id, tool, verdict)| {
+                permission::Decided {
+                    harness_id,
+                    tool,
+                    verdict,
+                }
             }),
         ),
         kind(permission_reported),
@@ -366,14 +217,28 @@ pub fn route_checked() -> impl Strategy<Value = route::Checked> {
         })
 }
 
-/// Which visit of a step it is: the first most of the time.
-pub fn visit() -> impl Strategy<Value = core::num::NonZeroU32> {
-    prop_oneof![3 => Just(1_u32), 1 => 2..9_u32].prop_map(|visit| visit.try_into().unwrap())
-}
-
-/// The place of an item of a `foreach` at each level, outside any of them, inside one, or two.
-pub fn item() -> impl Strategy<Value = Vec<u32>> {
-    proptest::collection::vec(0..64_u32, 0..3)
+/// The data of any `schedule.fired`, which names the conditions that did not hold, one to three in
+/// their order, exactly when it was deferred or held.
+pub fn schedule_fired() -> impl Strategy<Value = schedule::Fired> {
+    use schedule::{FiringCondition, FiringOutcome};
+    let conditions = vec![
+        FiringCondition::Node,
+        FiringCondition::Account,
+        FiringCondition::Budget,
+    ];
+    (
+        timestamp(),
+        every(),
+        proptest::sample::subsequence(conditions, 1..=3),
+    )
+        .prop_map(|(due, outcome, unmet)| {
+            let waits = matches!(outcome, FiringOutcome::Deferred | FiringOutcome::Held);
+            schedule::Fired {
+                due,
+                outcome,
+                unmet: if waits { unmet } else { Vec::new() },
+            }
+        })
 }
 
 /// The generators of the data of the row of schedule, loop and workflow, and of the route.
@@ -386,11 +251,7 @@ fn rest_kinds() -> Vec<Generator> {
             item,
         }
     });
-    vec![
-        kind((timestamp(), every()).prop_map(|(due, outcome)| schedule::Fired { due, outcome })),
-        kind(step),
-        kind(route_checked()),
-    ]
+    vec![kind(schedule_fired()), kind(step), kind(route_checked())]
 }
 
 /// A billing that keeps its rules.
@@ -435,17 +296,21 @@ fn request_kinds() -> Vec<Generator> {
         maybe(),
         proptest::option::of(duration()),
         proptest::option::of(duration()),
+        proptest::option::of(duration()),
         proptest::option::of(money()),
     )
-        .prop_map(|(asked, effort, first_token, duration, harness_cost)| {
-            model_request::ReportOn::Completed {
-                asked,
-                effort,
-                first_token,
-                duration,
-                harness_cost,
-            }
-        });
+        .prop_map(
+            |(asked, effort, first_token, duration, thinking, harness_cost)| {
+                model_request::ReportOn::Completed {
+                    asked,
+                    effort,
+                    first_token,
+                    duration,
+                    thinking,
+                    harness_cost,
+                }
+            },
+        );
     let on = prop_oneof![
         on_completed,
         (maybe(), proptest::option::of(100..600_u16)).prop_map(|(asked, status)| {
@@ -468,42 +333,6 @@ fn request_kinds() -> Vec<Generator> {
         kind(fell_back),
         kind(reported),
     ]
-}
-
-/// The generators of the data of the secret family. A catch is one that its door allows.
-fn secret_kinds() -> Vec<Generator> {
-    let used = (handle(), every()).prop_map(|(handle, delivery)| secret::Used { handle, delivery });
-    let caught = (secret_ref(), every(), every())
-        .prop_map(|(secret, door, action)| secret::Caught {
-            secret,
-            door,
-            action,
-        })
-        .prop_filter("the door does not allow the action", |caught| {
-            caught.allowed().is_ok()
-        });
-    let denied = (handle(), every()).prop_map(|(handle, reason)| secret::Denied { handle, reason });
-    let exposed = secret_ref().prop_map(|secret| secret::Exposed { secret });
-    vec![kind(used), kind(denied), kind(caught), kind(exposed)]
-}
-
-/// The generators of the data of the needs-you family. An answer chooses or says something.
-fn needs_kinds() -> Vec<Generator> {
-    let raised = any_raised_item_fields()
-        .prop_filter_map("a raised item breaks a rule", |fields| {
-            RaisedItem::new(fields).ok()
-        });
-    let answered = (
-        id(NeedsYouId::new),
-        proptest::option::of(0..4_u32),
-        proptest::option::of(body_ref()),
-    )
-        .prop_filter("an answer says nothing", |(_, choice, text)| {
-            choice.is_some() || text.is_some()
-        })
-        .prop_map(|(item, choice, text)| needs::Answered { item, choice, text });
-    let expired = id(NeedsYouId::new).prop_map(|item| needs::Expired { item });
-    vec![kind(raised), kind(answered), kind(expired)]
 }
 
 /// The generators of the data of the task family. A checklist names each item once, and a
@@ -563,72 +392,21 @@ fn task_kinds() -> Vec<Generator> {
         id(TaskId::new),
         id(ChecklistItemId::new),
         exit_status().prop_filter("a script that passed", |exit| !exit.passed()),
+        duration(),
         proptest::option::of(body_ref()),
     )
-        .prop_map(|(task, item, exit, output)| task::CheckFailed {
+        .prop_map(|(task, item, exit, took, output)| task::CheckFailed {
             task,
             item,
             exit,
+            took,
             output,
         });
     vec![kind(created), kind(updated), kind(checked), kind(failed)]
 }
 
-/// The generators of the data of the plan family. A matched shape names its version where it
-/// has one, and a question recommends one of its options.
-fn plan_kinds() -> Vec<Generator> {
-    let matched = (shape(), shape_source())
-        .prop_map(|(shape, source)| plan::Matched { shape, source })
-        .prop_filter("a version that does not fit the shape", |matched| {
-            !matches!(&matched.source, crate::plan::ShapeSource::Matched { version }
-                if version.is_some() == matches!(matched.shape, crate::spine::Shape::OneAgent {}))
-        });
-    let checked = any_proposed_plan_fields().prop_filter_map("a plan breaks a rule", |fields| {
-        ProposedPlan::new(fields).ok()
-    });
-    let option = (body_ref(), body_ref()).prop_map(|(text, then)| NeedsYouOption { text, then });
-    let asked = (
-        (1..8_u32, every(), body_ref()),
-        proptest::collection::vec(option, 1..4),
-        0..4_u32,
-    )
-        .prop_filter("a recommendation past the options", |(_, options, at)| {
-            (*at as usize) < options.len()
-        })
-        .prop_map(
-            |((number, part, question), options, recommended)| plan::QuestionAsked {
-                number: number.try_into().unwrap(),
-                part,
-                question,
-                options,
-                recommended,
-            },
-        );
-    let answered = (
-        1..8_u32,
-        proptest::option::of(0..4_u32),
-        proptest::option::of(body_ref()),
-    )
-        .prop_filter("an answer says nothing", |(_, choice, text)| {
-            choice.is_some() || text.is_some()
-        })
-        .prop_map(|(number, choice, text)| plan::QuestionAnswered {
-            number: number.try_into().unwrap(),
-            choice,
-            text,
-        });
-    let approved = any::<bool>().prop_map(|edited| plan::Approved { edited });
-    vec![
-        kind(matched),
-        kind(checked),
-        kind(asked),
-        kind(answered),
-        kind(approved),
-        kind(Just(plan::Rejected {})),
-    ]
-}
-
-/// The generators of the data of the analysis family. A rejection has no commit.
+/// The generators of the data of the analysis family. A rejection has no commit, and a workspace
+/// comes only with a commit.
 fn analysis_kinds() -> Vec<Generator> {
     let made = any_proposed_change_fields().prop_filter_map("a proposal breaks a rule", |fields| {
         ProposedChange::new(fields).ok()
@@ -637,38 +415,110 @@ fn analysis_kinds() -> Vec<Generator> {
         id(ProposalId::new),
         every(),
         proptest::option::of(external_id()),
+        proptest::option::of(id(WorkspaceId::new)),
     )
-        .prop_map(|(proposal, verdict, commit)| analysis::ProposalDecided {
-            proposal,
-            verdict,
-            commit,
-        })
+        .prop_map(
+            |(proposal, verdict, commit, workspace)| analysis::ProposalDecided {
+                proposal,
+                verdict,
+                workspace: commit.as_ref().and(workspace),
+                commit,
+            },
+        )
         .prop_filter("a rejection with a commit", |decided| {
             decided.verdict != crate::finding::ProposalVerdict::Rejected || decided.commit.is_none()
         });
     vec![kind(finding()), kind(made), kind(decided)]
 }
 
-/// The generators of the data of the loop and step ends and of the template. A step's end and an
-/// iteration fit their exit, and an end names an answer only for a gate.
-fn loop_kinds() -> Vec<Generator> {
+/// Any outputs of a step or of a use of a template: none to two, sorted by name, each name once.
+fn outputs() -> impl Strategy<Value = Vec<schedule::Output>> {
     let output = (name(), body_ref()).prop_map(|(name, body)| schedule::Output { name, body });
-    let outputs = proptest::collection::vec(output, 0..3).prop_map(|mut outputs| {
+    proptest::collection::vec(output, 0..3).prop_map(|mut outputs| {
         outputs.sort_by(|a, b| a.name.cmp(&b.name));
         outputs.dedup_by(|a, b| a.name == b.name);
         outputs
-    });
+    })
+}
+
+/// Any check of the condition of a loop, of each kind, a script's half of the time, so that its
+/// exit is often at either edge of a code.
+pub fn condition_check() -> impl Strategy<Value = schedule::ConditionCheck> {
+    use schedule::ConditionCheck;
+    prop_oneof![
+        3 => (
+            exit_status(),
+            duration(),
+            proptest::option::of(body_ref())
+        )
+            .prop_map(|(exit, took, output)| ConditionCheck::Script { exit, took, output }),
+        1 => id(TaskId::new).prop_map(|task| ConditionCheck::Checklist { task }),
+        1 => (id(AgentId::new), body_ref())
+            .prop_map(|(agent, review)| ConditionCheck::Verifier { agent, review }),
+        1 => id(NeedsYouId::new).prop_map(|item| ConditionCheck::Person { item }),
+    ]
+}
+
+/// Any place where a template acted: a point, or a step instance of a run's workflow.
+pub fn template_position() -> impl Strategy<Value = template::Position> {
+    let point = "[a-z][a-z0-9_]{0,12}\\.[a-z][a-z0-9_]{0,12}"
+        .prop_map(|point| template::Point::try_from(point).unwrap());
+    prop_oneof![
+        point.prop_map(|point| template::Position::Point { point }),
+        step_instance().prop_map(|step| template::Position::Step { step }),
+    ]
+}
+
+/// The data of any `template.ran`. Only the agent rung names an agent, and only an answered use
+/// at a point gives outputs.
+pub fn template_ran() -> impl Strategy<Value = template::Ran> {
+    let version = (1..40_u32).prop_map(|n| serde_json::from_value(n.to_string().into()).unwrap());
+    (
+        (name(), version, template_position(), every()),
+        (
+            every(),
+            proptest::option::of(id(AgentId::new)),
+            outputs(),
+            duration(),
+        ),
+    )
+        .prop_map(
+            |((template, version, at, outcome), (rung, agent, outputs, took))| {
+                let gives = outcome == template::UseOutcome::Answered
+                    && matches!(at, template::Position::Point { .. });
+                template::Ran {
+                    template,
+                    version,
+                    at,
+                    outcome,
+                    rung,
+                    agent: if rung == template::Rung::Agent {
+                        agent
+                    } else {
+                        None
+                    },
+                    outputs: if gives { outputs } else { Vec::new() },
+                    took,
+                }
+            },
+        )
+}
+
+/// The generators of the data of the loop and step ends and of the template. A step's end and an
+/// iteration fit their exit, an end names an output only for a script and an answer only for a
+/// gate that was not stopped, and an iteration names its going of the loop.
+fn loop_kinds() -> Vec<Generator> {
     let finished = (
         (name(), every(), visit(), item(), every()),
         (
             proptest::option::of(exit_status()),
-            proptest::option::of(id(RunId::new)),
+            proptest::option::of(body_ref()),
             proptest::option::of(id(NeedsYouId::new)),
-            outputs,
+            outputs(),
         ),
     )
         .prop_map(
-            |((step, kind, visit, item, outcome), (exit, run, answered, outputs))| {
+            |((step, kind, visit, item, outcome), (exit, output, answered, outputs))| {
                 schedule::StepFinished {
                     step,
                     kind,
@@ -676,7 +526,7 @@ fn loop_kinds() -> Vec<Generator> {
                     item,
                     outcome,
                     exit,
-                    run,
+                    output,
                     answered,
                     outputs,
                 }
@@ -687,51 +537,39 @@ fn loop_kinds() -> Vec<Generator> {
             let passed = end.outcome == schedule::StepOutcome::Passed;
             end.exit
                 .is_none_or(|exit| script && exit.passed() == passed)
-                && (end.run.is_none() || end.kind == schedule::WorkflowStepKind::Swarm)
-                && (end.answered.is_none() || end.kind == schedule::WorkflowStepKind::Gate)
+                && (end.output.is_none() || script)
+                && (end.answered.is_none()
+                    || (end.kind == schedule::WorkflowStepKind::Gate
+                        && end.outcome != schedule::StepOutcome::Stopped))
         });
     let iteration = (
-        (1..20_u32, every(), proptest::option::of(exit_status())),
+        (id(LoopId::new), 1..20_u32, every(), condition_check()),
         (
             proptest::option::of(body_ref()),
             proptest::option::of(every()),
         ),
     )
-        .prop_map(
-            |((number, condition, exit), (output, stopped))| schedule::Iteration {
+        .prop_map(|((going, number, condition, checked), (diff, stopped))| {
+            // A script decides the condition by its exit, and a condition that held stops the
+            // loop by no stop rule.
+            let condition = match checked {
+                schedule::ConditionCheck::Script { exit, .. } if exit.passed() => {
+                    schedule::ConditionResult::Held
+                }
+                schedule::ConditionCheck::Script { .. } => schedule::ConditionResult::NotHeld,
+                _ => condition,
+            };
+            let held = condition == schedule::ConditionResult::Held;
+            schedule::Iteration {
+                r#loop: going,
                 number: number.try_into().unwrap(),
                 condition,
-                exit,
-                output,
-                stopped,
-            },
-        )
-        .prop_filter("an iteration that does not fit its condition", |it| {
-            let held = it.condition == schedule::ConditionResult::Held;
-            it.exit.is_none_or(|exit| exit.passed() == held) && !(held && it.stopped.is_some())
+                checked,
+                diff,
+                stopped: if held { None } else { stopped },
+            }
         });
-    let version = (1..40_u32).prop_map(|n| serde_json::from_value(n.to_string().into()).unwrap());
-    let point = "[a-z][a-z0-9_]{0,12}\\.[a-z][a-z0-9_]{0,12}"
-        .prop_map(|point| template::Point::try_from(point).unwrap());
-    let ran = (
-        (name(), version, point),
-        (every(), proptest::option::of(id(AgentId::new)), duration()),
-    )
-        .prop_map(
-            |((template, version, point), (rung, agent, took))| template::Ran {
-                template,
-                version,
-                point,
-                rung,
-                agent: if rung == template::Rung::Agent {
-                    agent
-                } else {
-                    None
-                },
-                took,
-            },
-        );
-    vec![kind(finished), kind(iteration), kind(ran)]
+    vec![kind(finished), kind(iteration), kind(template_ran())]
 }
 
 /// The generators of the data of a message between agents and of an artifact. An artifact says
@@ -742,8 +580,10 @@ fn last_kinds() -> Vec<Generator> {
     let path = "[a-z0-9_]{1,8}(/[a-z0-9_.-]{0,6}[a-z0-9_]){0,3}"
         .prop_map(|path| artifact::WorkspacePath::try_from(path).unwrap());
     let artifact_kind = prop_oneof![
-        external_id().prop_map(|at| artifact::ArtifactKind::Commit { at }),
-        external_id().prop_map(|at| artifact::ArtifactKind::PullRequest { at }),
+        (external_id(), proptest::option::of(id(WorkspaceId::new)))
+            .prop_map(|(at, workspace)| artifact::ArtifactKind::Commit { at, workspace }),
+        (external_id(), proptest::option::of(id(WorkspaceId::new)))
+            .prop_map(|(at, workspace)| artifact::ArtifactKind::PullRequest { at, workspace }),
         proptest::option::of((id(WorkspaceId::new), path)).prop_map(|place| {
             let (workspace, path) = place.unzip();
             artifact::ArtifactKind::File { workspace, path }
@@ -823,8 +663,20 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(rest_kinds());
     kinds.extend(request_kinds());
     kinds.push(kind(limit()));
-    let profile = (name(), proptest::option::of(account_ref()))
-        .prop_map(|(harness, account)| account::ProfileChanged { harness, account });
+    // A profile moves from one account to another, signed out being one of them.
+    let profile = (
+        name(),
+        proptest::option::of(account_ref()),
+        proptest::option::of(account_ref()),
+    )
+        .prop_filter("a profile that keeps its account", |(_, was, account)| {
+            was != account
+        })
+        .prop_map(|(harness, was, account)| account::ProfileChanged {
+            harness,
+            was,
+            account,
+        });
     kinds.push(kind(profile));
     kinds.extend(secret_kinds());
     kinds.extend(needs_kinds());
@@ -953,7 +805,8 @@ fn parts() -> impl Strategy<Value = Parts> {
 /// The fields of an event of this data. The source is one that may write the kind ([`Writer`]):
 /// Hive for a kind that only Hive writes, and a source of a harness in the place of a drawn Hive
 /// for a keyed kind and a report. Where `fit` holds, the ids reach the kind's depth, the actor is
-/// there exactly when the kind admits one, and the id is derived as the kind's keying says: from
+/// there exactly when the kind admits one, an agent that acts is now and then the envelope's own
+/// or the parent of an agent that starts, and the id is derived as the kind's keying says: from
 /// the key where the data names one, and from the event a report is about. Otherwise each of them
 /// is left as drawn, so the fields often break a rule.
 fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
@@ -977,6 +830,21 @@ fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
             Who::Needed if actor.is_none() => actor = Some(Actor::Agent { agent }),
             Who::Absent => actor = None,
             _ => {}
+        }
+        // A drawn agent is never the envelope's own, nor the parent that started an agent, so an
+        // agent that acts is made one of them now and then, by a byte that is drawn already.
+        if let Some(Actor::Agent { agent: by }) = &mut actor {
+            match random[3] % 3 {
+                0 => *by = agent,
+                1 => {
+                    if let Data::AgentStarted(started) = &data
+                        && let Some(parent) = started.parent
+                    {
+                        *by = parent;
+                    }
+                }
+                _ => {}
+            }
         }
     }
     let mut event = EventFields {
@@ -1045,6 +913,115 @@ pub fn event_of(data: impl Strategy<Value = Data>) -> impl Strategy<Value = Even
     (data, source(), parts()).prop_filter_map("a rule of the kind", |(data, source, parts)| {
         Event::new(fields(data, source, parts, true)).ok()
     })
+}
+
+/// The text of an event of the kinds of this generator of data that keeps every rule
+/// ([`event_of`]), changed in one place of its data, so that it often breaks a rule of its kind,
+/// which the generators of the kinds keep. The place is any value inside the data, and the change
+/// one that fits the value: a number set to 0, 1, 2 or 1000; a list with its first item twice, its
+/// items in the other order, only its first item, or none; a text set to another text of the
+/// object or the list it sits in, or to an id of the envelope; or any value set to `null` or to the
+/// value of the same place in other data of the kind. Where the changed text still reads, its id
+/// is made again and derived as the kind's keying says from what the text now holds, so that
+/// [`Event::new`] holds it to the rules that only a writer holds and not to the id of the text
+/// before the change. A reader keeps the text unread where it breaks a rule that reading holds.
+pub fn changed_text(data: impl Strategy<Value = Data> + Clone) -> impl Strategy<Value = String> {
+    let events = (event_of(data.clone()), data);
+    (events, any::<u32>(), any::<u32>(), random_bytes()).prop_map(
+        |((event, other), place, change, random)| {
+            let mut text = serde_json::to_value(&event).expect("an event is written as JSON");
+            let other = serde_json::to_value(&other).expect("data is written as JSON");
+            let mut places = Vec::new();
+            pointers(&text["data"], String::new(), &mut places);
+            if let Some(at) = places.get(place as usize % places.len().max(1)) {
+                let ids: Vec<Value> = ["run", "agent", "session", "turn"]
+                    .iter()
+                    .map(|name| text[*name].clone())
+                    .filter(|id| !id.is_null())
+                    .collect();
+                let data = &mut text["data"];
+                let value = changed(data, at, &other, &ids, change);
+                *data.pointer_mut(at).expect("a place of the data") = value;
+            }
+            let text = text.to_string();
+            match text.parse::<ReadEvent>() {
+                Ok(ReadEvent::Read(event)) => {
+                    let mut fields = event.into_fields();
+                    fields.id = EventId::new(fields.at, random);
+                    derive_id(&mut fields);
+                    serde_json::to_string(&fields).expect("fields are written as JSON")
+                }
+                _ => text,
+            }
+        },
+    )
+}
+
+/// Every place inside a value, by its JSON pointer, the value itself left out.
+fn pointers(value: &Value, at: String, places: &mut Vec<String>) {
+    let inner: Vec<(String, &Value)> = match value {
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, inner)| (format!("{at}/{name}"), inner))
+            .collect(),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, inner)| (format!("{at}/{index}"), inner))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (place, inner) in inner {
+        places.push(place.clone());
+        pointers(inner, place, places);
+    }
+}
+
+/// The value of a place of the data after one change of [`changed_text`], chosen by `change`.
+fn changed(data: &Value, at: &str, other: &Value, ids: &[Value], change: u32) -> Value {
+    let value = data.pointer(at).expect("a place of the data").clone();
+    let changes: &[u8] = match value {
+        Value::Number(_) => &[0, 1, 2, 3, 8, 9],
+        Value::Array(_) => &[4, 5, 6, 7, 8, 9],
+        Value::String(_) => &[10, 11, 8, 9],
+        _ => &[8, 9],
+    };
+    match (changes[change as usize % changes.len()], value) {
+        (0, _) => Value::from(0),
+        (1, _) => Value::from(1),
+        (2, _) => Value::from(2),
+        (3, _) => Value::from(1000),
+        (4, Value::Array(mut items)) if !items.is_empty() => {
+            items.insert(0, items[0].clone());
+            Value::Array(items)
+        }
+        (5, Value::Array(mut items)) => {
+            items.reverse();
+            Value::Array(items)
+        }
+        (6, Value::Array(mut items)) => {
+            items.truncate(1);
+            Value::Array(items)
+        }
+        (7, _) => Value::Array(Vec::new()),
+        (8, _) => Value::Null,
+        (9, _) => other.pointer(at).cloned().unwrap_or(Value::Null),
+        (10, Value::String(text)) => {
+            let which = (change / 8) as usize;
+            let (parent, _) = at.rsplit_once('/').expect("a place inside the data");
+            let parent = data.pointer(parent).expect("the object or list of a place");
+            let texts: Vec<&Value> = match parent {
+                Value::Object(fields) => fields.values().filter(|text| text.is_string()).collect(),
+                Value::Array(items) => items.iter().filter(|text| text.is_string()).collect(),
+                _ => Vec::new(),
+            };
+            texts
+                .get(which % texts.len().max(1))
+                .map_or(Value::String(text), |text| (*text).clone())
+        }
+        (11, Value::String(_)) if !ids.is_empty() => ids[(change / 8) as usize % ids.len()].clone(),
+        (_, value) => value,
+    }
 }
 
 /// The text of an event that a reader keeps unread, with the part that keeps it unread: an event

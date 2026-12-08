@@ -18,8 +18,13 @@ use crate::placement::{AccountRef, DialSetting, Placement, PlacementFields, Reas
 /// What the router decided and what the session runs with, which the sources of the session
 /// report in `session.reported`, may differ. In shadow mode the session is one that Hive observes
 /// and the decision is what the router would have chosen, and at the level advise the person or
-/// the coordinator may apply it or not: that difference is the point of both levels. Only Hive
-/// writes the kind, which has no key and a made id. Serialised as
+/// the coordinator may apply it or not: that difference is the point of both levels. So the record
+/// of the session holds the chosen placement only where the level is `enforce`, and otherwise
+/// what the session's start and its reports observed.
+///
+/// The router decides and names no actor. A dial that a person set says so in its source, and who
+/// asked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the
+/// kind, which has no key and a made id. Serialised as
 /// `{"placement":{"harness":"claude-code","node":"<id>","workspace":"<id>","tier":"deep","model":"...","effort":"high","account":null,"reason":{...}},"level":"enforce"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -46,9 +51,10 @@ pub struct Chosen {
     pub model: DialSetting,
     /// The effort the tier resolved to, or `null` where the model has no effort to set.
     pub effort: Option<DialSetting>,
-    /// The account, or `null` while no harness has reported it.
+    /// The account, or `null` where it is not known, because no order of accounts is known or
+    /// because no source has reported the account that the session runs on.
     pub account: Option<AccountRef>,
-    /// What decided the tier and the account.
+    /// What decided each part: the harness, the tier, the account, the node and the workspace.
     pub reason: Reason,
 }
 
@@ -72,12 +78,13 @@ impl Kind for Decided {
     const NAME: &'static str = "placement.decided";
     const VERSION: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
-    const WHO: Who = Who::Either;
+    const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
 
     /// The choice keeps the rules of a chosen placement: an account that the strategy `priority`
-    /// or `most-headroom` or the person chose is one that the person listed, a tier is not lowered
-    /// to itself, and no tier is lowered to `max`.
+    /// or `most-headroom` or the person chose is one that the person listed, a reason without a
+    /// source of the account names no account, a tier is not lowered to itself, and no tier is
+    /// lowered to `max`.
     fn check(&self, _event: &EventFields) -> Result<(), EventError> {
         self.placement.placement().map(|_| ())
     }
@@ -107,13 +114,12 @@ mod tests {
 
     fn chosen(tier: &str, downgraded_from: &str) -> String {
         format!(
-            r#"{{{PLACE},"tier":"{tier}","model":"claude-opus-4-5","effort":"high","account":null,"reason":{{"tier":{{"kind":"rule","rule":"reviewers"}},"downgraded_from":{downgraded_from},"account":{{"kind":"kept"}}}}}}"#
+            r#"{{{PLACE},"tier":"{tier}","model":"claude-opus-4-5","effort":"high","account":null,"reason":{{"harness":null,"tier":{{"kind":"rule","rule":"reviewers","project":null}},"downgraded_from":{downgraded_from},"account":{{"kind":"kept"}},"node":null,"workspace":null}}}}"#
         )
     }
 
     #[test]
     fn a_placement_decided_is_a_chosen_one_with_its_level() {
-        let rule = r#"{"kind":"rule","rule":"reviewers"}"#;
         for level in ["shadow", "advise", "enforce"] {
             let data = format!(
                 r#"{{"placement":{},"level":"{level}"}}"#,
@@ -123,10 +129,26 @@ mod tests {
                 EVENT,
                 "placement.decided",
                 &data,
-                rule,
+                "null",
                 Depth::Session,
             ));
         }
+        let decided = format!(
+            r#"{{"placement":{},"level":"enforce"}}"#,
+            chosen("deep", "null")
+        );
+        let rule = r#"{"kind":"rule","rule":"reviewers","project":null}"#;
+        assert_eq!(
+            read(&text(
+                EVENT,
+                "placement.decided",
+                &decided,
+                rule,
+                Depth::Session
+            ))
+            .unwrap_err(),
+            EventError::Actor
+        );
         let tagged = format!(
             r#"{{"placement":{},"level":"shadow"}}"#,
             chosen("deep", "null")

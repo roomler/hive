@@ -12,10 +12,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::id::{
-    AccountFingerprint, AccountId, NodeId, PersonId, WorkspaceId, decode_reported, encode_reported,
-    is_plain,
+    AccountFingerprint, AccountId, NodeId, PersonId, ProjectId, WorkspaceId, decode_reported,
+    encode_reported, is_plain,
 };
-use crate::name::{HarnessName, RoleName, RuleName, TemplateName, WorkflowName, WorkflowStepName};
+use crate::name::{
+    HarnessName, RoleName, RuleName, SwarmName, TemplateName, WorkflowName, WorkflowStepName,
+};
 use crate::spine::{SpineError, checked};
 
 /// A named class of capability and price that resolves to a concrete model and effort on each
@@ -122,9 +124,9 @@ checked! {
     /// The harness, tier, model, effort, account, node and workspace of a session, and why.
     ///
     /// A chosen placement whose account comes from the strategy `priority` or `most-headroom` or
-    /// from the person holds an account the person listed. Its tier is not lowered to itself, and
-    /// no tier is lowered to `max`. Serialised with its kind, `{"kind":"chosen",...}` or
-    /// `{"kind":"observed",...}`.
+    /// from the person holds an account the person listed, and one whose reason names no source of
+    /// the account names no account. Its tier is not lowered to itself, and no tier is lowered to
+    /// `max`. Serialised with its kind, `{"kind":"chosen",...}` or `{"kind":"observed",...}`.
     Placement(PlacementFields) = "PlacementFields"
 }
 
@@ -150,10 +152,11 @@ pub enum PlacementFields {
         /// The effort the tier resolved to, or `null` where the model has no effort to set.
         effort: Option<DialSetting>,
         /// The account: one the person listed, or for a worker that shares its parent's account or
-        /// a session that keeps the account before it, that account as it is known, or `null`
-        /// while no harness has reported it.
+        /// a session that keeps the account before it, that account as it is known; or `null`
+        /// where the account is not known, because no order of accounts is known or because no
+        /// source has reported the account that the session runs on.
         account: Option<AccountRef>,
-        /// What decided the tier and the account.
+        /// What decided each part: the harness, the tier, the account, the node and the workspace.
         reason: Reason,
     },
     /// Hive did not choose the placement. It recorded what the session was started with, as for a
@@ -179,7 +182,8 @@ pub enum PlacementFields {
 
 impl PlacementFields {
     /// The rules of a chosen placement: a source that chooses among the person's accounts gives
-    /// one of them, a tier is not lowered to itself, and no tier is lowered to `max`.
+    /// one of them, a reason without a source of the account names no account, a tier is not
+    /// lowered to itself, and no tier is lowered to `max`.
     fn check(&self) -> Result<(), SpineError> {
         let Self::Chosen {
             tier,
@@ -197,10 +201,19 @@ impl PlacementFields {
             return Err(SpineError::DowngradedToMax);
         }
         let listed = matches!(account, Some(AccountRef::Listed { .. }));
-        if reason.account.chooses_listed() && !listed {
-            return Err(SpineError::AccountNotListed);
+        match &reason.account {
+            Some(source) if source.chooses_listed() && !listed => Err(SpineError::AccountNotListed),
+            None if account.is_some() => Err(SpineError::AccountWithoutSource),
+            _ => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The reason of a chosen placement, or `None` for an observed one, which has none.
+    pub fn reason(&self) -> Option<&Reason> {
+        match self {
+            Self::Chosen { reason, .. } => Some(reason),
+            Self::Observed { .. } => None,
+        }
     }
 
     /// The harness the session runs in.
@@ -225,29 +238,171 @@ impl PlacementFields {
     }
 }
 
-/// What decided a chosen placement: the tier, a downgrade by the budget, and the account.
+/// What decided a chosen placement, part by part: the harness, the tier and a downgrade by the
+/// budget, the account, the node and the workspace (`docs/concepts/router.md`, what it is).
 ///
-/// Serialised as `{"tier":{"kind":"rule","rule":"reviewers"},"downgraded_from":null,"account":{"kind":"priority"}}`.
+/// The tier always has a source. Each other source is `null` where the router did not choose that
+/// part and took it as the session was found, and the account's is `null` as well where no order
+/// of accounts is known, as in shadow mode before the person has listed accounts. A reason that
+/// names no source of the account names no account. Serialised as
+/// `{"harness":{"kind":"default"},"tier":{"kind":"rule","rule":"reviewers","project":"<id>"},
+/// "downgraded_from":null,"account":{"kind":"priority"},"node":{"kind":"fit"},
+/// "workspace":{"kind":"project"}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reason {
+    /// What chose the harness, or `null` where the router took it as the session was found.
+    pub harness: Option<HarnessSource>,
     /// What gave the tier.
     pub tier: TierSource,
     /// The tier that the source gave, where the run's budget lowered it to the placement's tier.
     /// That the placement's tier costs less is the router's rule, because the tiers have no order
     /// here.
     pub downgraded_from: Option<Tier>,
-    /// What chose the account.
-    pub account: AccountSource,
+    /// What chose the account, or `null` where nothing did, as where no order of accounts is
+    /// known. Beside no account, a source says how the account was determined where the account
+    /// is not known, because no source has reported the account that the session runs on.
+    pub account: Option<AccountSource>,
+    /// What chose the node, or `null` where the router took it as the session was found.
+    pub node: Option<NodeSource>,
+    /// What chose the workspace, or `null` where the router took it as the session was found.
+    pub workspace: Option<WorkspaceSource>,
+}
+
+impl Reason {
+    /// Whether any part was kept from the generation before: the harness, the account, the node
+    /// or the workspace. A first session has no generation before it, and keeps none.
+    pub fn keeps_any(&self) -> bool {
+        self.harness == Some(HarnessSource::Kept {})
+            || self.account == Some(AccountSource::Kept {})
+            || self.node == Some(NodeSource::Kept {})
+            || self.workspace == Some(WorkspaceSource::Kept {})
+    }
+}
+
+/// What chose the harness of a chosen placement.
+///
+/// A rule is named with the project whose routes declare it, or none for one of the
+/// installation's own, as an actor that is a rule is ([`Actor`](crate::actor::Actor)): a pin of a
+/// parent holds in its children beside the child's own rules, and a rule's name is unique only
+/// within the project that declares it.
+///
+/// Serialised with its kind: `{"kind":"rule","rule":"<name>","project":"<id>"}`,
+/// `{"kind":"template","template":"<name>"}`,
+/// `{"kind":"workflow","workflow":"<name>","step":"<name>"}`, `{"kind":"swarm","swarm":"<name>"}`,
+/// `{"kind":"default"}`, `{"kind":"fit"}`, `{"kind":"parent"}` or `{"kind":"kept"}`. A person
+/// names no harness on any page, so no value says so. A kind without fields is an empty struct
+/// variant, so that it refuses an unknown field as the others do.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HarnessSource {
+    /// A rule of the routes file that names a harness (`router.md`, rules).
+    Rule {
+        /// The rule.
+        rule: RuleName,
+        /// The project whose routes declare the rule, or `None` for a rule of the installation's
+        /// own. It scopes the rule's name.
+        project: Option<ProjectId>,
+    },
+    /// The agent rung of a template named the harness (`template.md`, the ladder).
+    Template {
+        /// The template.
+        template: TemplateName,
+    },
+    /// A step of a workflow named the harness, as steps on different harnesses do (`workflow.md`,
+    /// what is reused).
+    Workflow {
+        /// The workflow.
+        workflow: WorkflowName,
+        /// The step of the workflow.
+        step: WorkflowStepName,
+    },
+    /// The member of a swarm named the harness, as a reviewer on another family does (`swarm.md`,
+    /// the sketch).
+    Swarm {
+        /// The swarm.
+        swarm: SwarmName,
+    },
+    /// The default harness of the routes file, where no rule named one (`router.md`, rules), as
+    /// the default tier is [`TierSource::Default`].
+    Default {},
+    /// Only this harness has what the role needs, such as a blocking hook (`router.md`, the
+    /// constraint capabilities).
+    Fit {},
+    /// An in-session worker shares its parent's harness (`agent.md`, two ways to host a worker).
+    Parent {},
+    /// The harness of the generation before was kept at a rotation (`rotation.md`, the decision).
+    Kept {},
+}
+
+/// What chose the node of a chosen placement.
+///
+/// Serialised with its kind: `{"kind":"workflow","workflow":"<name>","step":"<name>"}`,
+/// `{"kind":"fit"}`, `{"kind":"parent"}`, `{"kind":"kept"}` or
+/// `{"kind":"person","person":"<id>"}`. The routes file names no node, so no rule chooses one. A
+/// kind without fields is an empty struct variant, so that it refuses an unknown field as the
+/// others do.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum NodeSource {
+    /// A step of a workflow named the node, as steps on different nodes do (`workflow.md`, what is
+    /// reused).
+    Workflow {
+        /// The workflow.
+        workflow: WorkflowName,
+        /// The step of the workflow.
+        step: WorkflowStepName,
+    },
+    /// The router chose among the nodes that hold the workspace, the harness, the profile and the
+    /// routes the work needs (`router.md`, the constraint node).
+    Fit {},
+    /// An in-session worker shares its parent's node (`agent.md`, two ways to host a worker).
+    Parent {},
+    /// The node of the generation before was kept at a rotation (`rotation.md`, the decision).
+    Kept {},
+    /// The person named the node, as on a rotation by hand (`rotation.md`, when it fires).
+    Person {
+        /// The person.
+        person: PersonId,
+    },
+}
+
+/// What chose the workspace of a chosen placement.
+///
+/// Serialised with its kind: `{"kind":"project"}`, `{"kind":"made"}`, `{"kind":"parent"}` or
+/// `{"kind":"kept"}`. A person names no workspace on any page, so no value says so. Each kind is an
+/// empty struct variant, so that it refuses an unknown field, and a kind can gain a field in a
+/// later version.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceSource {
+    /// The workspace that the project declares on the node, its checkout there (`project.md`, what
+    /// it is).
+    Project {},
+    /// Hive made the workspace for this agent: a worktree where the work asks for one of its own,
+    /// as for workers that edit in parallel, or a checkout where the work moved (`project.md`, how
+    /// it fits).
+    Made {},
+    /// An in-session worker shares its parent's workspace (`agent.md`, two ways to host a worker).
+    Parent {},
+    /// The workspace of the generation before was kept at a rotation (`rotation.md`, the
+    /// decision).
+    Kept {},
 }
 
 /// What gave the tier of a chosen placement.
 ///
-/// Serialised with its kind: `{"kind":"rule","rule":"<name>"}`, `{"kind":"role","role":"<name>"}`,
-/// `{"kind":"template","template":"<name>"}`,
+/// A rule, and the rule whose ladder escalated, is named with the project whose files declare it,
+/// or none for one of the installation's own, as an actor that is a rule is
+/// ([`Actor`](crate::actor::Actor)): a pin of a parent and a rule of the same name in the run's own
+/// project both apply, and the placement says which of the two placed it.
+///
+/// Serialised with its kind: `{"kind":"rule","rule":"<name>","project":"<id>"}`,
+/// `{"kind":"role","role":"<name>"}`, `{"kind":"template","template":"<name>"}`,
 /// `{"kind":"workflow","workflow":"<name>","step":"<name>"}`, `{"kind":"default"}`,
-/// `{"kind":"escalation","rule":"<name>"}` or `{"kind":"person","person":"<id>"}`. A kind without
-/// fields is an empty struct variant, so that it refuses an unknown field as the others do.
+/// `{"kind":"escalation","rule":"<name>","project":null}` or `{"kind":"person","person":"<id>"}`.
+/// A kind without fields is an empty struct variant, so that it refuses an unknown field as the
+/// others do.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TierSource {
@@ -256,6 +411,9 @@ pub enum TierSource {
     Rule {
         /// The rule.
         rule: RuleName,
+        /// The project whose files declare the rule, or `None` for a rule of the installation's
+        /// own. It scopes the rule's name.
+        project: Option<ProjectId>,
     },
     /// The default tier of the agent's role, from the role's definition.
     Role {
@@ -283,6 +441,9 @@ pub enum TierSource {
     Escalation {
         /// The rule whose ladder it is.
         rule: RuleName,
+        /// The project whose files declare the rule, or `None` for a rule of the installation's
+        /// own. It scopes the rule's name.
+        project: Option<ProjectId>,
     },
     /// The person named the tier, as on a rotation by hand.
     Person {
@@ -322,7 +483,8 @@ pub enum AccountSource {
 impl AccountSource {
     /// Whether the source chooses among the person's listed accounts, so that its account is one
     /// of them. A worker's parent and the generation before may run on an account known only by
-    /// its fingerprint, or not yet known.
+    /// its fingerprint, or on one that is not known, because no source has reported the account
+    /// that the session runs on.
     pub fn chooses_listed(&self) -> bool {
         matches!(
             self,
@@ -334,7 +496,7 @@ impl AccountSource {
 /// The account of a placement: one the person listed, or only its fingerprint.
 ///
 /// Serialised with its kind: `{"kind":"listed","account":"<id>"}` or
-/// `{"kind":"fingerprint","fingerprint":"3f9a0c12"}`.
+/// `{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountRef {
@@ -355,8 +517,8 @@ pub enum AccountRef {
 mod tests {
     use super::*;
     use crate::strategy::{
-        account_ref, account_source, any_placement_fields, assert_covers, config,
-        kinds_without_fields, tier_source,
+        account_ref, account_source, any_placement_fields, assert_covers, config, harness_source,
+        kinds_without_fields, node_source, tier_source, workspace_source,
     };
     use proptest::prelude::*;
 
@@ -364,8 +526,9 @@ mod tests {
     const WORKSPACE: &str = "019af463-8f9b-7001-8203-040506070809";
     const ACCOUNT: &str = "019af463-8f9b-7002-8203-040506070809";
     const LISTED: &str = r#"{"kind":"listed","account":"019af463-8f9b-7002-8203-040506070809"}"#;
-    const PRINT: &str = r#"{"kind":"fingerprint","fingerprint":"3f9a0c12"}"#;
-    const BY_RULE: &str = r#"{"tier":{"kind":"rule","rule":"reviewers"},"downgraded_from":null,"account":{"kind":"priority"}}"#;
+    const PRINT: &str = r#"{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"}"#;
+    const PROJECT: &str = "019af463-8f9b-7004-8203-040506070809";
+    const BY_RULE: &str = r#"{"harness":null,"tier":{"kind":"rule","rule":"reviewers","project":null},"downgraded_from":null,"account":{"kind":"priority"},"node":null,"workspace":null}"#;
 
     fn chosen(account: &str, reason: &str) -> String {
         format!(
@@ -390,7 +553,9 @@ mod tests {
     }
 
     fn reason(tier: &str, account: &str) -> String {
-        format!(r#"{{"tier":{tier},"downgraded_from":null,"account":{account}}}"#)
+        format!(
+            r#"{{"harness":null,"tier":{tier},"downgraded_from":null,"account":{account},"node":null,"workspace":null}}"#
+        )
     }
 
     #[test]
@@ -410,13 +575,18 @@ mod tests {
     #[test]
     fn a_chosen_placement_is_written_with_its_reason() {
         let person = format!(r#"{{"kind":"person","person":"{ACCOUNT}"}}"#);
+        let of_project = format!(r#"{{"kind":"rule","rule":"reviewers","project":"{PROJECT}"}}"#);
+        let escalated =
+            format!(r#"{{"kind":"escalation","rule":"mechanical","project":"{PROJECT}"}}"#);
         for tier in [
-            r#"{"kind":"rule","rule":"reviewers"}"#,
+            r#"{"kind":"rule","rule":"reviewers","project":null}"#,
+            &of_project,
             r#"{"kind":"role","role":"reviewer"}"#,
             r#"{"kind":"template","template":"second-opinion"}"#,
             r#"{"kind":"workflow","workflow":"phase","step":"review"}"#,
             r#"{"kind":"default"}"#,
-            r#"{"kind":"escalation","rule":"mechanical"}"#,
+            r#"{"kind":"escalation","rule":"mechanical","project":null}"#,
+            &escalated,
             &person,
         ] {
             for account in [
@@ -429,16 +599,105 @@ mod tests {
                 assert_eq!(placement.node(), NODE.parse().unwrap());
             }
         }
-        let lowered =
-            r#"{"tier":{"kind":"default"},"downgraded_from":"max","account":{"kind":"priority"}}"#;
+        let lowered = r#"{"harness":{"kind":"fit"},"tier":{"kind":"default"},"downgraded_from":"max","account":{"kind":"priority"},"node":{"kind":"fit"},"workspace":{"kind":"made"}}"#;
         reads_back(&chosen(LISTED, lowered));
+    }
+
+    #[test]
+    fn a_reason_names_what_chose_each_part() {
+        let person = format!(r#"{{"kind":"person","person":"{ACCOUNT}"}}"#);
+        let workflow = r#"{"kind":"workflow","workflow":"phase","step":"review"}"#;
+        let of_project = format!(r#"{{"kind":"rule","rule":"reviewers","project":"{PROJECT}"}}"#);
+        let harnesses = [
+            "null",
+            r#"{"kind":"rule","rule":"reviewers","project":null}"#,
+            &of_project,
+            r#"{"kind":"template","template":"second-opinion"}"#,
+            workflow,
+            r#"{"kind":"swarm","swarm":"feature-delivery"}"#,
+            r#"{"kind":"default"}"#,
+            r#"{"kind":"fit"}"#,
+            r#"{"kind":"parent"}"#,
+            r#"{"kind":"kept"}"#,
+        ];
+        let nodes = [
+            "null",
+            workflow,
+            r#"{"kind":"fit"}"#,
+            r#"{"kind":"parent"}"#,
+            r#"{"kind":"kept"}"#,
+            &person,
+        ];
+        let workspaces = [
+            "null",
+            r#"{"kind":"project"}"#,
+            r#"{"kind":"made"}"#,
+            r#"{"kind":"parent"}"#,
+            r#"{"kind":"kept"}"#,
+        ];
+        let reason = |harness: &str, node: &str, workspace: &str| {
+            format!(
+                r#"{{"harness":{harness},"tier":{{"kind":"default"}},"downgraded_from":null,"account":{{"kind":"parent"}},"node":{node},"workspace":{workspace}}}"#
+            )
+        };
+        for harness in harnesses {
+            reads_back(&chosen(PRINT, &reason(harness, "null", "null")));
+        }
+        for node in nodes {
+            reads_back(&chosen(PRINT, &reason("null", node, "null")));
+        }
+        for workspace in workspaces {
+            reads_back(&chosen(PRINT, &reason("null", "null", workspace)));
+        }
+        // No person chooses a harness or a workspace, and no rule chooses a node.
+        for (harness, node, workspace) in [
+            (person.as_str(), "null", "null"),
+            (
+                "null",
+                r#"{"kind":"rule","rule":"reviewers","project":null}"#,
+                "null",
+            ),
+            ("null", "null", person.as_str()),
+        ] {
+            let text = chosen(PRINT, &reason(harness, node, workspace));
+            assert!(
+                read(&text).is_err(),
+                "a reason with the harness {harness}, the node {node} and the workspace {workspace} is read. No person chooses a harness or a workspace, and no rule chooses a node: keep the variants of HarnessSource, NodeSource and WorkspaceSource in src/placement/mod.rs as the router's page names them"
+            );
+        }
+        // A reason without a source of the account names no account, as in shadow mode before
+        // the person has listed accounts.
+        let unordered = r#"{"harness":null,"tier":{"kind":"default"},"downgraded_from":null,"account":null,"node":null,"workspace":null}"#;
+        reads_back(&chosen("null", unordered));
+        for account in [LISTED, PRINT] {
+            let fields = serde_json::from_str(&chosen(account, unordered)).unwrap();
+            assert_eq!(
+                Placement::new(fields),
+                Err(SpineError::AccountWithoutSource),
+                "a placement with the account {account} and no source of it is made. An account that the router chose says what chose it: hold that in Placement::check in src/placement/mod.rs and refuse a breach with SpineError::AccountWithoutSource"
+            );
+        }
+        let keeps = |reason: &str| {
+            let read = read(&chosen(PRINT, reason)).unwrap();
+            read.reason().unwrap().keeps_any()
+        };
+        assert!(!keeps(&reason("null", "null", "null")));
+        for kept in [
+            reason(r#"{"kind":"kept"}"#, "null", "null"),
+            reason("null", r#"{"kind":"kept"}"#, "null"),
+            reason("null", "null", r#"{"kind":"kept"}"#),
+            reason("null", "null", "null").replace(r#"{"kind":"parent"}"#, r#"{"kind":"kept"}"#),
+        ] {
+            assert!(keeps(&kept), "{kept}");
+        }
+        assert_eq!(read(&observed(PRINT)).unwrap().reason(), None);
     }
 
     #[test]
     fn a_chosen_placement_keeps_its_rules() {
         let place = |source: &str, account: &str, lowered_from: &str| {
             let reason = format!(
-                r#"{{"tier":{{"kind":"default"}},"downgraded_from":{lowered_from},"account":{source}}}"#
+                r#"{{"harness":null,"tier":{{"kind":"default"}},"downgraded_from":{lowered_from},"account":{source},"node":null,"workspace":null}}"#
             );
             Placement::new(serde_json::from_str(&chosen(account, &reason)).unwrap())
         };
@@ -471,7 +730,7 @@ mod tests {
         let tiers = ["deep", "standard", "fast", "bulk", "max"];
         let reason = |from: &str| {
             format!(
-                r#"{{"tier":{{"kind":"default"}},"downgraded_from":{from},"account":{{"kind":"kept"}}}}"#
+                r#"{{"harness":null,"tier":{{"kind":"default"}},"downgraded_from":{from},"account":{{"kind":"kept"}},"node":null,"workspace":null}}"#
             )
         };
         for tier in tiers {
@@ -517,7 +776,7 @@ mod tests {
         ] {
             assert!(read(&json.replace(without, "")).is_err(), "{part}");
         }
-        let unnamed = json.replace(r#""kind":"rule","rule":"reviewers""#, r#""kind":"rule""#);
+        let unnamed = json.replace(r#""kind":"rule","rule":"reviewers","#, r#""kind":"rule","#);
         assert!(read(&unnamed).is_err());
     }
 
@@ -528,8 +787,23 @@ mod tests {
             kinds_without_fields::<AccountSource>(),
             ["kept", "most_headroom", "parent", "priority"].into()
         );
+        assert_eq!(
+            kinds_without_fields::<HarnessSource>(),
+            ["default", "fit", "kept", "parent"].into()
+        );
+        assert_eq!(
+            kinds_without_fields::<NodeSource>(),
+            ["fit", "kept", "parent"].into()
+        );
+        assert_eq!(
+            kinds_without_fields::<WorkspaceSource>(),
+            ["kept", "made", "parent", "project"].into()
+        );
         assert_covers(tier_source());
         assert_covers(account_source());
+        assert_covers(harness_source());
+        assert_covers(node_source());
+        assert_covers(workspace_source());
         assert_covers(account_ref());
         assert_covers(any_placement_fields());
     }

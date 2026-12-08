@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{SpineError, checked};
 use crate::id::{AgentId, ExternalId, SessionId};
-use crate::placement::{AccountSource, Placement, PlacementFields, Reason};
+use crate::placement::{HarnessSource, NodeSource, Placement, Reason, WorkspaceSource};
 use crate::time::Timestamp;
 
 /// The ordinal of a session within its agent: g1, then g2 after the first rotation.
@@ -109,7 +109,11 @@ pub struct SessionFields {
     /// conversation under a new id of its own. The session before records only that it ended, and
     /// how: a crash and the rotation that followed it are two facts on two sessions.
     pub rotation: Option<RotationCause>,
-    /// Where the session runs, and why there.
+    /// Where the session runs, and why there. It is the placement that the router chose where it
+    /// decided at the level `enforce`, and otherwise what the session's start and the reports of
+    /// its sources observed. A `session.resumed` that names a placement replaces it. A decision at
+    /// the level `shadow` or `advise` never enters the record: it is what the router would have
+    /// chosen, or what it showed.
     pub placement: Placement,
     /// The harness's own id of the session, once the harness has reported it. What the harness
     /// reports under this id belongs to this session, whenever it comes. A conversation that the
@@ -126,23 +130,15 @@ pub struct SessionFields {
 }
 
 impl SessionFields {
-    /// The session's own rules: g1 names no cause of a rotation, and did not keep the account of a
-    /// generation before it, because it has none. A later generation may name a cause or none.
+    /// The session's own rules: g1 names no cause of a rotation, and kept neither the harness,
+    /// the account, the node nor the workspace of a generation before it, because it has none. A
+    /// later generation may name a cause or none.
     fn check(&self) -> Result<(), SpineError> {
         let first = self.generation == Generation::FIRST;
         if first && self.rotation.is_some() {
             return Err(SpineError::RotationCause);
         }
-        let kept = matches!(
-            &*self.placement,
-            PlacementFields::Chosen {
-                reason: Reason {
-                    account: AccountSource::Kept {},
-                    ..
-                },
-                ..
-            }
-        );
+        let kept = self.placement.reason().is_some_and(Reason::keeps_any);
         if first && kept {
             return Err(SpineError::KeptOnFirst);
         }
@@ -240,8 +236,9 @@ pub enum RotationCause {
 /// earlier end is not later than the start of the later generation: an end later than that belongs
 /// to a resume after the later generation started, and says nothing about why that generation
 /// started. A generation after one that rotated may name `loss` as well, as after a planned
-/// reboot, and one after a session that was stopped or closed may name any cause. The sessions may
-/// come in any order.
+/// reboot, and one after a session that was stopped or closed may name any cause. A generation
+/// whose placement says it kept the harness, the node or the workspace runs on the one of the
+/// generation before it. The sessions may come in any order.
 pub fn check_generations(agent: AgentId, sessions: &[Session]) -> Result<(), SpineError> {
     if sessions.iter().any(|session| session.agent != agent) {
         return Err(SpineError::OtherAgent);
@@ -278,9 +275,28 @@ pub fn check_generations(agent: AgentId, sessions: &[Session]) -> Result<(), Spi
         if after_loss && other_cause {
             return Err(SpineError::LossNotNamed);
         }
+        if let Some(before) = before
+            && moved_what_it_kept(session, before)
+        {
+            return Err(SpineError::KeptMoved);
+        }
         before = Some(session);
     }
     Ok(())
+}
+
+/// Whether a session says that it kept the harness, the node or the workspace of the generation
+/// before, and runs on another one. The account is checked against the list of accounts, by
+/// `check_kept` of the account module, because one account may be named in two ways.
+fn moved_what_it_kept(session: &Session, before: &Session) -> bool {
+    let Some(reason) = session.placement.reason() else {
+        return false;
+    };
+    let (now, then) = (&*session.placement, &*before.placement);
+    (reason.harness == Some(HarnessSource::Kept {}) && now.harness() != then.harness())
+        || (reason.node == Some(NodeSource::Kept {}) && now.node() != then.node())
+        || (reason.workspace == Some(WorkspaceSource::Kept {})
+            && now.workspace() != then.workspace())
 }
 
 /// The current session of an agent, among its sessions: the live one, and where none is live, the
@@ -400,26 +416,97 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_first_session_has_kept_no_account() {
-        let chosen = |source: &str| {
-            format!(
-                r#"{{"kind":"chosen","harness":"claude-code","node":"{OTHER}","workspace":"{OTHER}","tier":"deep","model":"claude-opus-4-5","effort":null,"account":null,"reason":{{"tier":{{"kind":"default"}},"downgraded_from":null,"account":{{"kind":"{source}"}}}}}}"#
-            )
+    /// A chosen placement on the node and in the workspace `at`, whose reason names the source
+    /// `source` for the part `part`, and `parent` for the other parts.
+    fn chosen_with(part: &str, source: &str, at: &str) -> String {
+        let source_of = |name: &str| {
+            let kind = if name == part { source } else { "parent" };
+            format!(r#"{{"kind":"{kind}"}}"#)
         };
-        for (generation, source, read) in [
-            (1, "kept", false),
-            (1, "parent", true),
-            (2, "kept", true),
-            (2, "parent", true),
-        ] {
-            let text = json(generation, "null").replace(PLACEMENT, &chosen(source));
-            let session = serde_json::from_str::<Session>(&text);
-            assert_eq!(session.is_ok(), read, "g{generation} {source}");
+        format!(
+            r#"{{"kind":"chosen","harness":"claude-code","node":"{at}","workspace":"{at}","tier":"deep","model":"claude-opus-4-5","effort":null,"account":null,"reason":{{"harness":{},"tier":{{"kind":"default"}},"downgraded_from":null,"account":{},"node":{},"workspace":{}}}}}"#,
+            source_of("harness"),
+            source_of("account"),
+            source_of("node"),
+            source_of("workspace"),
+        )
+    }
+
+    const PARTS: [&str; 4] = ["harness", "account", "node", "workspace"];
+
+    #[test]
+    fn a_first_session_has_kept_nothing() {
+        for part in PARTS {
+            for (generation, source, read) in [
+                (1, "kept", false),
+                (1, "parent", true),
+                (2, "kept", true),
+                (2, "parent", true),
+            ] {
+                let chosen = chosen_with(part, source, OTHER);
+                let text = json(generation, "null").replace(PLACEMENT, &chosen);
+                let session = serde_json::from_str::<Session>(&text);
+                assert_eq!(session.is_ok(), read, "g{generation} {part} {source}");
+            }
+            let mut first = fields_of(1, false);
+            first.placement = serde_json::from_str(&chosen_with(part, "kept", OTHER)).unwrap();
+            assert_eq!(
+                Session::new(first),
+                Err(SpineError::KeptOnFirst),
+                "a first generation whose {part} was kept is made. The first generation has no generation before it to keep from: hold that in Session::new in src/spine/session.rs and refuse a breach with SpineError::KeptOnFirst"
+            );
         }
-        let mut first = fields_of(1, false);
-        first.placement = serde_json::from_str(&chosen("kept")).unwrap();
-        assert_eq!(Session::new(first), Err(SpineError::KeptOnFirst));
+    }
+
+    #[test]
+    fn a_kept_harness_node_or_workspace_is_the_one_of_the_generation_before() {
+        let agent = AGENT.parse().unwrap();
+        let first = ended(1, "rotated", RotationCause::Context);
+        let at = |part: &str, place: &str, harness: &str| {
+            let mut fields = fields_of(2, false);
+            let chosen = chosen_with(part, "kept", place).replace("claude-code", harness);
+            fields.placement = serde_json::from_str(&chosen).unwrap();
+            fields.rotation = Some(RotationCause::Context);
+            check_generations(agent, &[first.clone(), Session::new(fields).unwrap()])
+        };
+        // The first generation runs in claude-code, on the node and in the workspace of `json`.
+        let node = "019af463-8f9b-7005-8203-040506070809";
+        let workspace = "019af463-8f9b-7004-8203-040506070809";
+        assert_eq!(first.placement.node(), node.parse().unwrap());
+        assert_eq!(first.placement.workspace(), workspace.parse().unwrap());
+        assert_eq!(at("harness", OTHER, "claude-code"), Ok(()));
+        assert_eq!(at("harness", OTHER, "codex"), Err(SpineError::KeptMoved));
+        for (part, same) in [("node", node), ("workspace", workspace)] {
+            let place = |placed: &str| {
+                let mut fields = fields_of(2, false);
+                let chosen = chosen_with(part, "kept", OTHER).replace(
+                    &format!(r#""{part}":"{OTHER}""#),
+                    &format!(r#""{part}":"{placed}""#),
+                );
+                fields.placement = serde_json::from_str(&chosen).unwrap();
+                fields.rotation = Some(RotationCause::Context);
+                check_generations(agent, &[first.clone(), Session::new(fields).unwrap()])
+            };
+            assert_eq!(place(same), Ok(()), "{part}");
+            assert_eq!(
+                place(OTHER),
+                Err(SpineError::KeptMoved),
+                "a generation that kept its {part} names another {part} than the generation before. A kept part is the one before: hold that in check_generations in src/spine/session.rs and refuse a breach with SpineError::KeptMoved"
+            );
+        }
+        // A part that the router chose otherwise may move, and the account is checked against the
+        // list of accounts, by `check_kept`.
+        for part in PARTS {
+            assert_eq!(
+                at(part, OTHER, "codex").map(|_| part),
+                if part == "account" {
+                    Ok(part)
+                } else {
+                    Err(SpineError::KeptMoved)
+                },
+                "a generation that kept its {part} on another node or harness is held as {part} says. Only the account goes with the agent; a kept node, workspace or harness is the one before: hold that in check_generations in src/spine/session.rs and refuse a breach with SpineError::KeptMoved"
+            );
+        }
     }
 
     /// A session of g1 or g2 that started at 11:00 or 12:00 and ended half an hour later, before

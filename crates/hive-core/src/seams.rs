@@ -1,5 +1,6 @@
 //! The seams of `docs/later.md` that the domain types can hold, as tests: an actor on every
-//! command and every answer, no counter as an id, and no machine path in a brief.
+//! command and every answer, a word on who the actor is for every kind that admits one, no counter
+//! as an id, and no machine path in a brief.
 //!
 //! Each seam is cheap to keep now and expensive to add later, and each is easy to break with a
 //! change that looks harmless. So each is held by a test that fails where a new kind, a new id
@@ -8,6 +9,7 @@
 //! author's choice, where the random bytes of a made id come from is its maker's, and a path
 //! written into the words of a body is not seen.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use proptest::strategy::{Strategy, ValueTree};
@@ -17,13 +19,15 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::event::artifact::WorkspacePath;
+use crate::event::tests::{By, CASES, TABLE};
 use crate::event::{
-    Data, EventError, EventFields, EventId, EventKey, KindName, ReadEvent, ReportKey, Source, Who,
+    Data, Depth, EventError, EventFields, EventId, EventKey, KindName, ReadEvent, ReportKey,
+    Source, Who,
 };
 use crate::finding::{FindingId, ProposalId};
 use crate::id::{
-    AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId, StepId, TurnId,
-    WorkspaceId,
+    AccountId, AgentId, ExternalId, LoopId, NodeId, PersonId, ProjectId, RunId, SessionId, StepId,
+    TurnId, WorkspaceId,
 };
 use crate::name::HarnessName;
 use crate::needs::NeedsYouId;
@@ -102,6 +106,200 @@ fn every_command_and_every_answer_names_its_actor() {
     for name in COMMANDS_AND_ANSWERS.iter().chain(&REPORTS_OF_WHO) {
         if !Data::KINDS.contains(name) {
             breaches.push(format!("{name}: no kind of this build"));
+        }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// The doc comments of a kind, by the file they are in and their words: each block of `///` lines
+/// whose first line opens with the kind's stored name in backticks and a colon, at the start of a
+/// line, as the doc comment of the type of a kind's data or of its `impl Kind` opens.
+fn kind_docs(files: &[(PathBuf, String)], name: &str) -> Vec<(PathBuf, String)> {
+    let opening = format!("/// `{name}`:");
+    let mut docs = Vec::new();
+    for (path, text) in files {
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if !line.starts_with(&opening) {
+                continue;
+            }
+            let mut words = vec![line.trim_start_matches("///").trim()];
+            words.extend(
+                lines
+                    .by_ref()
+                    .map_while(|line| line.strip_prefix("///"))
+                    .map(str::trim),
+            );
+            docs.push((path.clone(), words.join(" ")));
+        }
+    }
+    docs
+}
+
+/// The kinds of actor that a list of a sentence on the actor names, or the word it does not know.
+/// The words are `none`, `a person`, `an agent`, `its own agent`, `another agent`, `a schedule`
+/// and `a rule`, joined by commas and a last `or`. `An agent` is the envelope's own agent and
+/// another, or another alone where the kind sits above an agent, so that it never names an agent
+/// that no envelope of the kind can name as its own.
+fn kinds_of_actor(list: &str, most: Depth) -> Result<BTreeSet<By>, String> {
+    let mut kinds = BTreeSet::new();
+    for word in list.split(", ").flat_map(|part| part.split(" or ")) {
+        match word.trim() {
+            "none" => kinds.insert(By::Nobody),
+            "a person" => kinds.insert(By::Person),
+            "an agent" => {
+                if most >= Depth::Agent {
+                    kinds.insert(By::OwnAgent);
+                }
+                kinds.insert(By::OtherAgent)
+            }
+            "its own agent" => kinds.insert(By::OwnAgent),
+            "another agent" => kinds.insert(By::OtherAgent),
+            "a schedule" => kinds.insert(By::Schedule),
+            "a rule" => kinds.insert(By::Rule),
+            other => return Err(other.to_owned()),
+        };
+    }
+    Ok(kinds)
+}
+
+/// What a kind's doc comment says of its actor, in the sentences of the form that
+/// [`every_kind_that_admits_an_actor_says_who_it_is`] reads: the list of the sentence on every
+/// event of the kind, and the field, the values and the list of each sentence on a case. A list
+/// ends where its sentence ends, or at a colon or a semicolon, after which the sentence may say
+/// why.
+struct SaidOfActor<'a> {
+    /// The lists of the sentences that open with "The actor is".
+    every: Vec<&'a str>,
+    /// The field, the values and the list of each sentence that opens with "Where its".
+    cases: Vec<(&'a str, Vec<&'a str>, &'a str)>,
+}
+
+/// The list of a sentence on the actor: its words up to the end of the sentence, a colon or a
+/// semicolon.
+fn list_of(rest: &str) -> &str {
+    let end = rest.find([':', ';']).unwrap_or(rest.len());
+    rest[..end].trim_end_matches('.')
+}
+
+/// The sentences on the actor of a doc comment.
+fn said_of_actor(doc: &str) -> Result<SaidOfActor<'_>, String> {
+    let mut said = SaidOfActor {
+        every: Vec::new(),
+        cases: Vec::new(),
+    };
+    for sentence in doc.split(". ").map(str::trim_start) {
+        if let Some(rest) = sentence.strip_prefix("The actor is ") {
+            said.every.push(list_of(rest));
+        } else if let Some(rest) = sentence.strip_prefix("Where its `") {
+            let malformed = || format!("the sentence \"{sentence}\" has no form that is read");
+            let (field, rest) = rest.split_once("` is ").ok_or_else(malformed)?;
+            let (values, rest) = rest.split_once(", the actor is ").ok_or_else(malformed)?;
+            let values = values
+                .split(", ")
+                .flat_map(|part| part.split(" or "))
+                .map(|value| value.trim().trim_matches('`'))
+                .collect();
+            said.cases.push((field, values, list_of(rest)));
+        }
+    }
+    Ok(said)
+}
+
+/// Who the actor is, for every kind that admits one, and that what the doc says is what the
+/// check holds. The doc comment of every kind whose envelope may name an actor, as it needs one
+/// ([`Who::Needed`]) or as its data says ([`Who::Either`]), says who that actor is in one sentence
+/// of the form "The actor is <list>.", and, for each case of [`CASES`] in which a field of its data
+/// narrows the actor, "Where its `<field>` is `<value>`, the actor is <list>.", with the values
+/// joined as a list is. A list names the kinds of actor in the words of [`kinds_of_actor`], such
+/// as "a person or a rule", or "none" where the event names no actor, and it may go on after a
+/// colon or a semicolon with why. The first sentence names what the kind's row of the table of
+/// kinds admits, and each sentence on a case what its case admits, and every case has its
+/// sentence. The table and the cases are held to the kind's check by its draws in
+/// `src/event/tests.rs`, so what the sentence says is held to the check.
+///
+/// A kind's doc comment is the one that opens with its stored name in backticks and a colon, on
+/// the type of its data or on its `impl Kind`, and every kind has exactly one.
+#[test]
+fn every_kind_that_admits_an_actor_says_who_it_is() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let files = source_files();
+    let mut breaches = Vec::new();
+    for &(name, _, most, who, _, row) in TABLE {
+        let docs = kind_docs(&files, name);
+        let [(path, doc)] = docs.as_slice() else {
+            breaches.push(format!(
+                "{name}: {} doc comments open with `{name}`:, where one does. Open the doc comment of the type of the kind's data, or of its impl Kind where that type lives in another module, with the stored name in backticks and a colon, once",
+                docs.len()
+            ));
+            continue;
+        };
+        let place = path.strip_prefix(&root).unwrap_or(path).display();
+        let said = match said_of_actor(doc) {
+            Ok(said) => said,
+            Err(why) => {
+                breaches.push(format!("{name} ({place}): {why}. Write it as \"Where its `<field>` is `<value>`, the actor is <list>.\""));
+                continue;
+            }
+        };
+        if who == Who::Absent {
+            if !said.every.is_empty() || !said.cases.is_empty() {
+                breaches.push(format!("{name} ({place}): the kind names no actor (Who::Absent), and its doc comment says who the actor is. Say that it names none, in other words"));
+            }
+            continue;
+        }
+        let [every] = said.every.as_slice() else {
+            breaches.push(format!(
+                "{name} ({place}): the kind admits an actor (Who::{who:?}), and {} sentences of its doc comment open with \"The actor is\", where one does. Say in one sentence \"The actor is <list>.\" which kinds of actor its events name, as the row of the kind in TABLE in src/event/tests.rs says; where nobody ever causes an event of the kind, declare Who::Absent instead",
+                said.every.len()
+            ));
+            continue;
+        };
+        let row: BTreeSet<By> = row.iter().copied().collect();
+        match kinds_of_actor(every, most) {
+            Ok(kinds) if kinds == row => {}
+            Ok(kinds) => breaches.push(format!(
+                "{name} ({place}): its doc comment says the actor is \"{every}\", {kinds:?}, and the kind's check admits {row:?}, as its row in TABLE in src/event/tests.rs says. Correct the sentence, or the check and its row"
+            )),
+            Err(word) => breaches.push(format!(
+                "{name} ({place}): \"{word}\" in the sentence on the actor is no word that the test reads. Name the kinds of actor as none, a person, an agent, its own agent, another agent, a schedule or a rule"
+            )),
+        }
+        let mut stated: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for (field, values, list) in &said.cases {
+            let kinds = match kinds_of_actor(list, most) {
+                Ok(kinds) => kinds,
+                Err(word) => {
+                    breaches.push(format!("{name} ({place}): \"{word}\" in the sentence on its `{field}` is no word that the test reads. Name the kinds of actor as none, a person, an agent, its own agent, another agent, a schedule or a rule"));
+                    continue;
+                }
+            };
+            for value in values {
+                stated.insert((field, value));
+                let case = CASES
+                    .iter()
+                    .find(|case| case.0 == name && case.1 == *field && case.2.contains(value));
+                match case {
+                    Some(case) if case.3.iter().copied().collect::<BTreeSet<By>>() == kinds => {}
+                    Some(case) => breaches.push(format!(
+                        "{name} ({place}): its doc comment says that where its `{field}` is `{value}` the actor is \"{list}\", {kinds:?}, and the check admits {:?}, as CASES in src/event/tests.rs says. Correct the sentence, or the check and its case",
+                        case.3
+                    )),
+                    None => breaches.push(format!(
+                        "{name} ({place}): its doc comment says who the actor is where its `{field}` is `{value}`, and CASES in src/event/tests.rs has no such case. Add the case, or take the sentence out"
+                    )),
+                }
+            }
+        }
+        for case in CASES.iter().filter(|case| case.0 == name) {
+            for value in case.2 {
+                if !stated.contains(&(case.1, *value)) {
+                    breaches.push(format!(
+                        "{name} ({place}): where its `{}` is `{value}` the check admits {:?}, and its doc comment says nothing of it. Add the sentence \"Where its `{}` is `{value}`, the actor is <list>.\"",
+                        case.1, case.3, case.1
+                    ));
+                }
+            }
         }
     }
     assert!(breaches.is_empty(), "{breaches:#?}");
@@ -197,6 +395,7 @@ fn every_id() -> Vec<(&'static str, Ids)> {
         ("NodeId", (made!(NodeId), Vec::new())),
         ("AccountId", (made!(AccountId), Vec::new())),
         ("PersonId", (made!(PersonId), Vec::new())),
+        ("LoopId", (made!(LoopId), Vec::new())),
         (
             "EventId",
             with(made!(EventId), &[event.to_string(), report.to_string()]),
@@ -232,11 +431,10 @@ fn reads<T: DeserializeOwned>(value: Value) -> bool {
     serde_json::from_value::<T>(value).is_ok()
 }
 
-/// The names of the id types that the source of the crate defines with `define_id!`, called with a
-/// brace, a bracket or a parenthesis, and every call of it that names no type that the scan can
-/// read. A listing of a folder is put in order before it is used.
-fn defined_ids() -> (Vec<String>, Vec<String>) {
-    fn walk(dir: &Path, names: &mut Vec<String>, unread: &mut Vec<String>, by: &[Regex; 2]) {
+/// Every source file of the crate, by its path and its text, in the order of their paths. A
+/// listing of a folder is put in order before it is used.
+pub(crate) fn source_files() -> Vec<(PathBuf, String)> {
+    fn walk(dir: &Path, files: &mut Vec<(PathBuf, String)>) {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -244,25 +442,25 @@ fn defined_ids() -> (Vec<String>, Vec<String>) {
         entries.sort();
         for path in entries {
             if path.is_dir() {
-                walk(&path, names, unread, by);
+                walk(&path, files);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let read: Vec<String> = by[0]
-                    .captures_iter(&text)
-                    .map(|found| found[1].to_owned())
-                    .collect();
-                let calls = by[1].find_iter(&text).count();
-                if calls != read.len() {
-                    unread.push(format!(
-                        "{}: {calls} calls of define_id!, {} read",
-                        path.display(),
-                        read.len()
-                    ));
-                }
-                names.extend(read);
+                files.push((path, text));
             }
         }
     }
+    let mut files = Vec::new();
+    walk(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
+    files
+}
+
+/// The names of the id types that the source of the crate defines with `define_id!`, called with a
+/// brace, a bracket or a parenthesis, and every call of it that names no type that the scan can
+/// read.
+fn defined_ids() -> (Vec<String>, Vec<String>) {
     let by = [
         Regex::new(
             r"(?m)^[ \t]*define_id![ \t]*[\{\(\[][ \t]*\n?(?:[ \t]*///[^\n]*\n)*[ \t]*([A-Za-z_][A-Za-z0-9_]*)",
@@ -272,12 +470,21 @@ fn defined_ids() -> (Vec<String>, Vec<String>) {
     ];
     let mut names = Vec::new();
     let mut unread = Vec::new();
-    walk(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src"),
-        &mut names,
-        &mut unread,
-        &by,
-    );
+    for (path, text) in source_files() {
+        let read: Vec<String> = by[0]
+            .captures_iter(&text)
+            .map(|found| found[1].to_owned())
+            .collect();
+        let calls = by[1].find_iter(&text).count();
+        if calls != read.len() {
+            unread.push(format!(
+                "{}: {calls} calls of define_id!, {} read",
+                path.display(),
+                read.len()
+            ));
+        }
+        names.extend(read);
+    }
     names.sort();
     (names, unread)
 }
@@ -328,6 +535,7 @@ id_types!(
     NodeId,
     AccountId,
     PersonId,
+    LoopId,
     EventId,
     FindingId,
     ProposalId,

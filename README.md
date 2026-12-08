@@ -29,7 +29,7 @@ flowchart TB
 
 - **The harness keeps the agent loop.** Hive never calls a model to do the work. It starts, observes, steers and continues sessions in harnesses that already do that well.
 - **Every session becomes part of a picture.** A run is drawn as a tree of agents. Each card shows placement, cache state, progress, time and cost, and opens into the tools, servers, connectors and scripts the agent used. The numbers add up from a single model request to the whole run.
-- **A run starts from a plan.** A planner matches the request to a definition, checks what the run will need, and asks the person only where the brief has gaps. For known work that is a lookup, and no model is called.
+- **The agents of the work start from a plan.** Before the first agent of the work starts, a planner matches the request to a definition, checks what the run will need, and asks the person only where the brief has gaps. For known work that is a lookup, and no model is called.
 - **Code before models.** What a rule, a script or a query can settle is settled there. A model is called for judgement.
 - **Secrets stay out of prompts.** Prompts carry handles. A sanitizer, which is code, stands at every door a value could still come in through.
 - **Agents outlive sessions.** When a context fills, a cache goes cold or an account runs out, the agent rotates into a fresh session and keeps its name, its brief, its tasks and its workspace.

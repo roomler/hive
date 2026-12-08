@@ -291,6 +291,8 @@ pub enum TaskError {
     /// A task done with an item still open: an item with no tick, or with a tick of another kind
     /// than the item names.
     OpenItems,
+    /// The agent's evidence that names a workspace and no commit, whose repository it would say.
+    Workspace,
 }
 
 impl fmt::Display for TaskError {
@@ -304,6 +306,7 @@ impl fmt::Display for TaskError {
             Self::ByOwner => "a verifier's tick comes from another agent than the owner",
             Self::NoOwner => "a task that is doing has an owner",
             Self::OpenItems => "a task is done when every item is checked",
+            Self::Workspace => "the agent's evidence names a workspace only with its commit",
         })
     }
 }
@@ -344,7 +347,8 @@ mod tests {
     }
 
     const SCRIPT: &str = r#"{"kind":"script","command":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a09"}"#;
-    const PASSED: &str = r#"{"kind":"script","exit":{"kind":"code","code":0},"output":null}"#;
+    const PASSED: &str =
+        r#"{"kind":"script","exit":{"kind":"code","code":0},"took":1200,"output":null}"#;
     const PERSON: &str = r#"{"kind":"person"}"#;
     const BY_PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7002-8203-040506070809"}"#;
     const BY_AGENT: &str = r#"{"kind":"agent","agent":"019af463-8f9b-7002-8203-040506070809"}"#;
@@ -354,7 +358,7 @@ mod tests {
     fn a_task_is_written_with_its_checklist() {
         let verifier = r#"{"kind":"verifier","role":"reviewer"}"#;
         let review = format!(r#"{{"kind":"verifier","review":"{BODY}1"}}"#);
-        let commit = r#"{"kind":"agent","commit":"3f9a0c1"}"#;
+        let commit = r#"{"kind":"agent","commit":"3f9a0c1","workspace":null}"#;
         let items = [
             item(1, SCRIPT, Some(("null", PASSED))),
             item(2, verifier, Some((BY_OTHER, &review))),
@@ -462,7 +466,10 @@ mod tests {
     #[test]
     fn an_item_of_the_person_with_an_agents_tick_keeps_the_task_from_done() {
         let owner = format!(r#""{AGENT}""#);
-        let agents_tick = Some((BY_AGENT, r#"{"kind":"agent","commit":null}"#));
+        let agents_tick = Some((
+            BY_AGENT,
+            r#"{"kind":"agent","commit":null,"workspace":null}"#,
+        ));
         let wrong = read(&task(&owner, "in_review", &[item(1, PERSON, agents_tick)])).unwrap();
         assert_eq!(
             wrong.contradictions(),
@@ -480,7 +487,10 @@ mod tests {
     #[test]
     fn an_item_of_the_person_with_an_agents_tick_is_not_counted_as_checked() {
         let owner = format!(r#""{AGENT}""#);
-        let agents_tick = Some((BY_AGENT, r#"{"kind":"agent","commit":null}"#));
+        let agents_tick = Some((
+            BY_AGENT,
+            r#"{"kind":"agent","commit":null,"workspace":null}"#,
+        ));
         let persons_tick = Some((BY_PERSON, PERSON));
         let wrong = read(&task(&owner, "in_review", &[item(1, PERSON, agents_tick)])).unwrap();
         assert_eq!(wrong.progress(), (0, 1));
@@ -498,7 +508,10 @@ mod tests {
             item(
                 2,
                 SCRIPT,
-                Some((BY_AGENT, r#"{"kind":"agent","commit":null}"#)),
+                Some((
+                    BY_AGENT,
+                    r#"{"kind":"agent","commit":null,"workspace":null}"#,
+                )),
             ),
         ];
         let fields = read(&task("null", "todo", &items)).unwrap().into_fields();

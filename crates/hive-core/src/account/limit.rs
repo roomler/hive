@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_window_is_fresh_once_its_reset_has_passed() {
-        let json = r#"{"account":{"kind":"fingerprint","fingerprint":"3f9a0c12"},"window":{"kind":"five_hour"},"used":960000,"resets_at":"2026-12-06T14:00:00.000Z"}"#;
+        let json = r#"{"account":{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"},"window":{"kind":"five_hour"},"used":960000,"resets_at":"2026-12-06T14:00:00.000Z"}"#;
         let reading: Limit = serde_json::from_str(json).unwrap();
         assert_eq!(serde_json::to_string(&reading).unwrap(), json);
         let at = |text: &str| text.parse().unwrap();

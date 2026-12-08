@@ -1,0 +1,286 @@
+# The references of the kinds (docs/concepts/event.md, the kinds; docs/testing.md). One line for
+# each place of the data of each kind that holds an id: the kind, the path of the place, and the
+# type of the id. A list item is # in the path, and a variant of an enum is named by its kind in
+# parentheses. One line as well for each place that names something by no id, by a name, an
+# external id, a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point or
+# a path in a workspace, which says after its type what the place names:
+# a join to the place of each event that it pairs with, the definition of which it names, or a
+# label that joins nothing. The file is derived from the types and from NAMED in
+# crates/hive-core/src/event/tests/places.rs: the tests write it anew with HIVE_GOLDEN=add, under
+# cargo test, and hold it equal to them otherwise. Its diff shows every reference that a change
+# adds, moves or takes away.
+run.started /loop LoopId
+run.started /name RunName label
+run.started /owner PersonId
+run.started /parent RunId
+run.started /project ProjectId
+run.started /shape(swarm)/swarm SwarmName definition of a swarm
+run.started /shape(workflow)/workflow WorkflowName definition of a workflow
+run.started /step/step WorkflowStepName join workflow.step_started /step
+run.started /ticket ExternalId label
+agent.started /brief BodyRef label
+agent.started /name AgentName label
+agent.started /parent AgentId
+agent.started /role(reported)/name ReportedName label
+agent.started /role(role)/role RoleName definition of a role
+agent.started /step/step WorkflowStepName join workflow.step_started /step
+agent.started /template TemplateName join template.ran /template
+session.started /harness HarnessName definition of a harness, as the installation's adapters name it
+session.started /harness_id ExternalId join session.reported /on(started)/derived_from/#/session
+session.started /workspace WorkspaceId
+session.launched /carry/body BodyRef label
+session.launched /continues SessionId
+session.reported /about EventId
+session.reported /on(started)/account(fingerprint)/fingerprint AccountFingerprint label
+session.reported /on(started)/account(listed)/account AccountId
+session.reported /on(started)/derived_from/#/session ExternalId join session.started /harness_id
+session.reported /on(started)/effort DialSetting label
+session.reported /on(started)/model DialSetting label
+session.resumed /placement(chosen)/account(fingerprint)/fingerprint AccountFingerprint label
+session.resumed /placement(chosen)/account(listed)/account AccountId
+session.resumed /placement(chosen)/effort DialSetting label
+session.resumed /placement(chosen)/harness HarnessName definition of a harness, as the installation's adapters name it
+session.resumed /placement(chosen)/model DialSetting label
+session.resumed /placement(chosen)/node NodeId
+session.resumed /placement(chosen)/reason/account(person)/person PersonId
+session.resumed /placement(chosen)/reason/harness(rule)/project ProjectId
+session.resumed /placement(chosen)/reason/harness(rule)/rule RuleName definition of a rule
+session.resumed /placement(chosen)/reason/harness(swarm)/swarm SwarmName definition of a swarm
+session.resumed /placement(chosen)/reason/harness(template)/template TemplateName definition of a template
+session.resumed /placement(chosen)/reason/harness(workflow)/step WorkflowStepName definition of a step of a workflow
+session.resumed /placement(chosen)/reason/harness(workflow)/workflow WorkflowName definition of a workflow
+session.resumed /placement(chosen)/reason/node(person)/person PersonId
+session.resumed /placement(chosen)/reason/node(workflow)/step WorkflowStepName definition of a step of a workflow
+session.resumed /placement(chosen)/reason/node(workflow)/workflow WorkflowName definition of a workflow
+session.resumed /placement(chosen)/reason/tier(escalation)/project ProjectId
+session.resumed /placement(chosen)/reason/tier(escalation)/rule RuleName definition of a rule
+session.resumed /placement(chosen)/reason/tier(person)/person PersonId
+session.resumed /placement(chosen)/reason/tier(role)/role RoleName definition of a role
+session.resumed /placement(chosen)/reason/tier(rule)/project ProjectId
+session.resumed /placement(chosen)/reason/tier(rule)/rule RuleName definition of a rule
+session.resumed /placement(chosen)/reason/tier(template)/template TemplateName definition of a template
+session.resumed /placement(chosen)/reason/tier(workflow)/step WorkflowStepName definition of a step of a workflow
+session.resumed /placement(chosen)/reason/tier(workflow)/workflow WorkflowName definition of a workflow
+session.resumed /placement(chosen)/workspace WorkspaceId
+session.resumed /placement(observed)/account(fingerprint)/fingerprint AccountFingerprint label
+session.resumed /placement(observed)/account(listed)/account AccountId
+session.resumed /placement(observed)/effort DialSetting label
+session.resumed /placement(observed)/harness HarnessName definition of a harness, as the installation's adapters name it
+session.resumed /placement(observed)/model DialSetting label
+session.resumed /placement(observed)/node NodeId
+session.resumed /placement(observed)/workspace WorkspaceId
+turn.started /harness_id ExternalId label
+turn.reported /about EventId
+tool.called /class ToolClass definition of a class of tools of Hive's own, or the tools of a connector
+tool.called /harness_id ExternalId join tool.finished /harness_id
+tool.called /tool ExternalId join tool.finished /tool
+tool.finished /harness_id ExternalId join tool.called /harness_id
+tool.finished /tool ExternalId join tool.called /tool
+tool.reported /about EventId
+permission.requested /class ToolClass definition of a class of tools of Hive's own, or the tools of a connector
+permission.requested /harness_id ExternalId join permission.decided /harness_id, tool.called /harness_id
+permission.requested /tool ExternalId join permission.decided /tool, tool.called /tool
+permission.decided /harness_id ExternalId join permission.requested /harness_id
+permission.decided /tool ExternalId join permission.requested /tool
+permission.reported /about EventId
+permission.reported /on(decided)/scope ExternalId label
+permission.reported /on(requested)/asked BodyRef label
+permission.mode_set /mode ExternalId label
+placement.decided /placement/account(fingerprint)/fingerprint AccountFingerprint label
+placement.decided /placement/account(listed)/account AccountId
+placement.decided /placement/effort DialSetting label
+placement.decided /placement/harness HarnessName definition of a harness, as the installation's adapters name it
+placement.decided /placement/model DialSetting label
+placement.decided /placement/node NodeId
+placement.decided /placement/reason/account(person)/person PersonId
+placement.decided /placement/reason/harness(rule)/project ProjectId
+placement.decided /placement/reason/harness(rule)/rule RuleName definition of a rule
+placement.decided /placement/reason/harness(swarm)/swarm SwarmName definition of a swarm
+placement.decided /placement/reason/harness(template)/template TemplateName definition of a template
+placement.decided /placement/reason/harness(workflow)/step WorkflowStepName definition of a step of a workflow
+placement.decided /placement/reason/harness(workflow)/workflow WorkflowName definition of a workflow
+placement.decided /placement/reason/node(person)/person PersonId
+placement.decided /placement/reason/node(workflow)/step WorkflowStepName definition of a step of a workflow
+placement.decided /placement/reason/node(workflow)/workflow WorkflowName definition of a workflow
+placement.decided /placement/reason/tier(escalation)/project ProjectId
+placement.decided /placement/reason/tier(escalation)/rule RuleName definition of a rule
+placement.decided /placement/reason/tier(person)/person PersonId
+placement.decided /placement/reason/tier(role)/role RoleName definition of a role
+placement.decided /placement/reason/tier(rule)/project ProjectId
+placement.decided /placement/reason/tier(rule)/rule RuleName definition of a rule
+placement.decided /placement/reason/tier(template)/template TemplateName definition of a template
+placement.decided /placement/reason/tier(workflow)/step WorkflowStepName definition of a step of a workflow
+placement.decided /placement/reason/tier(workflow)/workflow WorkflowName definition of a workflow
+placement.decided /placement/workspace WorkspaceId
+workflow.step_started /step WorkflowStepName join workflow.step_finished /step
+route.checked /landscape LandscapeName definition of a landscape
+route.checked /parts/#/name LandscapeName definition of a part of a route of the landscape
+route.checked /to LandscapeName definition of a node of the landscape
+model_request.completed /billing/conditions/#/name ExternalId label
+model_request.completed /billing/conditions/#/setting ExternalId label
+model_request.completed /billing/uses/#/unit ExternalId label
+model_request.completed /harness_id ExternalId join model_request.refused /harness_id, model_request.fell_back /harness_id
+model_request.completed /model DialSetting label
+model_request.failed /error ExternalId label
+model_request.failed /harness_id ExternalId join model_request.retried /harness_id
+model_request.retried /harness_id ExternalId join model_request.failed /harness_id
+model_request.refused /harness_id ExternalId join model_request.completed /harness_id
+model_request.fell_back /from DialSetting label
+model_request.fell_back /harness_id ExternalId join model_request.completed /harness_id
+model_request.fell_back /to DialSetting label
+model_request.reported /about EventId
+model_request.reported /on(completed)/asked DialSetting label
+model_request.reported /on(completed)/effort DialSetting label
+model_request.reported /on(failed)/asked DialSetting label
+model_request.reported /on(fell_back)/cause ExternalId label
+account.limit_observed /account(fingerprint)/fingerprint AccountFingerprint label
+account.limit_observed /account(listed)/account AccountId
+account.limit_observed /window(reported)/name ExternalId label
+account.profile_changed /account(fingerprint)/fingerprint AccountFingerprint label
+account.profile_changed /account(listed)/account AccountId
+account.profile_changed /harness HarnessName definition of a harness, as the installation's adapters name it
+account.profile_changed /was(fingerprint)/fingerprint AccountFingerprint join account.profile_changed /account(fingerprint)/fingerprint
+account.profile_changed /was(listed)/account AccountId
+secret.used /answered NeedsYouId
+secret.used /handle Handle join needs_you.raised /kind(handle)/handle
+secret.denied /handle Handle join needs_you.raised /kind(handle)/handle
+secret.denied /reason(person)/item NeedsYouId
+secret.caught /door(connector_result)/harness_id ExternalId join tool.called /harness_id
+secret.caught /door(connector_result)/tool ExternalId join tool.called /tool
+secret.caught /door(harness_result)/harness_id ExternalId join tool.called /harness_id
+secret.caught /door(harness_result)/tool ExternalId join tool.called /tool
+secret.caught /door(tool_call)/harness_id ExternalId join tool.called /harness_id
+secret.caught /door(tool_call)/tool ExternalId join tool.called /tool
+secret.caught /secret(handle)/handle Handle definition of a secret of the vault
+secret.caught /secret(pattern)/pattern PatternName definition of a pattern of the sanitizer
+secret.caught /secret(pattern)/project ProjectId
+secret.exposed /harness_id ExternalId join tool.called /harness_id
+secret.exposed /secret(handle)/handle Handle definition of a secret of the vault
+secret.exposed /secret(pattern)/pattern PatternName definition of a pattern of the sanitizer
+secret.exposed /secret(pattern)/project ProjectId
+secret.exposed /tool ExternalId join tool.called /tool
+needs_you.raised /id NeedsYouId
+needs_you.raised /kind(budget)/reached EventId
+needs_you.raised /kind(failure)/cause(check_failed_twice)/item ChecklistItemId
+needs_you.raised /kind(failure)/cause(check_failed_twice)/task TaskId
+needs_you.raised /kind(failure)/cause(loop_stopped)/iteration EventId
+needs_you.raised /kind(failure)/cause(template_failed)/ran EventId
+needs_you.raised /kind(firing)/firing EventId
+needs_you.raised /kind(gate)/step/step WorkflowStepName join workflow.step_started /step
+needs_you.raised /kind(handle)/handle Handle join secret.used /handle, secret.denied /handle
+needs_you.raised /kind(limit)/move_to(fingerprint)/fingerprint AccountFingerprint label
+needs_you.raised /kind(limit)/move_to(listed)/account AccountId
+needs_you.raised /kind(limit)/used_up(fingerprint)/fingerprint AccountFingerprint label
+needs_you.raised /kind(limit)/used_up(listed)/account AccountId
+needs_you.raised /kind(limit)/window(reported)/name ExternalId label
+needs_you.raised /kind(permission)/request EventId
+needs_you.raised /kind(review)/item ChecklistItemId
+needs_you.raised /kind(review)/task TaskId
+needs_you.raised /kind(secret)/secret(handle)/handle Handle join secret.exposed /secret(handle)/handle
+needs_you.raised /kind(secret)/secret(pattern)/pattern PatternName join secret.exposed /secret(pattern)/pattern
+needs_you.raised /kind(secret)/secret(pattern)/project ProjectId
+needs_you.raised /options/#/text BodyRef label
+needs_you.raised /options/#/then BodyRef label
+needs_you.raised /question BodyRef label
+needs_you.answered /item NeedsYouId
+needs_you.answered /text BodyRef label
+needs_you.expired /item NeedsYouId
+task.created /checklist/#/by(script)/command BodyRef label
+task.created /checklist/#/by(verifier)/role RoleName definition of a role
+task.created /checklist/#/id ChecklistItemId
+task.created /checklist/#/text BodyRef label
+task.created /description BodyRef label
+task.created /id TaskId
+task.created /owner AgentId
+task.created /ticket ExternalId label
+task.created /title BodyRef label
+task.updated /checklist/#/by(script)/command BodyRef label
+task.updated /checklist/#/by(verifier)/role RoleName definition of a role
+task.updated /checklist/#/id ChecklistItemId
+task.updated /checklist/#/text BodyRef label
+task.updated /owner AgentId
+task.updated /task TaskId
+task.item_checked /evidence(agent)/commit ExternalId label
+task.item_checked /evidence(agent)/workspace WorkspaceId
+task.item_checked /evidence(script)/output BodyRef label
+task.item_checked /evidence(verifier)/review BodyRef label
+task.item_checked /item ChecklistItemId
+task.item_checked /task TaskId
+task.check_failed /item ChecklistItemId
+task.check_failed /output BodyRef label
+task.check_failed /task TaskId
+plan.matched /shape(swarm)/swarm SwarmName definition of a swarm
+plan.matched /shape(workflow)/workflow WorkflowName definition of a workflow
+plan.matched /source(drafted)/draft BodyRef label
+plan.matched /source(matched)/version ExternalId label
+plan.checked /brief/#/text BodyRef label
+plan.checked /inputs/#/name InputName definition of an input of the run's shape
+plan.checked /inputs/#/value BodyRef label
+plan.checked /needs/#/need(connector)/connector ConnectorName definition of a connector
+plan.checked /needs/#/need(handle)/handle Handle definition of a secret of the vault
+plan.checked /needs/#/need(node)/node NodeId
+plan.checked /needs/#/need(role)/role RoleName definition of a role
+plan.checked /needs/#/need(route)/connector ConnectorName definition of a connector
+plan.checked /needs/#/need(route)/from NodeId
+plan.checked /shape(swarm)/swarm SwarmName definition of a swarm
+plan.checked /shape(workflow)/workflow WorkflowName definition of a workflow
+plan.checked /source(drafted)/draft BodyRef label
+plan.checked /source(matched)/version ExternalId label
+plan.question_asked /about(input)/name InputName join plan.checked /inputs/#/name
+plan.question_asked /options/#/text BodyRef label
+plan.question_asked /options/#/then BodyRef label
+plan.question_asked /question BodyRef label
+plan.question_answered /text BodyRef label
+analysis.finding_recorded /agent AgentId
+analysis.finding_recorded /evidence BodyRef label
+analysis.finding_recorded /id FindingId
+analysis.finding_recorded /role(reported)/name ReportedName label
+analysis.finding_recorded /role(role)/role RoleName definition of a role
+analysis.finding_recorded /runs/# RunId
+analysis.finding_recorded /statement BodyRef label
+analysis.finding_recorded /step/step WorkflowStepName definition of a step of a workflow
+analysis.finding_recorded /step/workflow WorkflowName definition of a workflow
+analysis.proposal_made /diff BodyRef label
+analysis.proposal_made /effect BodyRef label
+analysis.proposal_made /findings/# FindingId
+analysis.proposal_made /id ProposalId
+analysis.proposal_made /project ProjectId
+analysis.proposal_made /reverts ProposalId
+analysis.proposal_made /target(step)/step WorkflowStepName definition of a step of a workflow
+analysis.proposal_made /target(step)/workflow WorkflowName definition of a workflow
+analysis.proposal_made /target(swarm)/swarm SwarmName definition of a swarm
+analysis.proposal_made /target(workflow)/workflow WorkflowName definition of a workflow
+analysis.proposal_decided /commit ExternalId label
+analysis.proposal_decided /proposal ProposalId
+analysis.proposal_decided /workspace WorkspaceId
+loop.iteration /checked(checklist)/task TaskId
+loop.iteration /checked(person)/item NeedsYouId
+loop.iteration /checked(script)/output BodyRef label
+loop.iteration /checked(verifier)/agent AgentId
+loop.iteration /checked(verifier)/review BodyRef label
+loop.iteration /diff BodyRef label
+loop.iteration /loop LoopId
+workflow.step_finished /answered NeedsYouId
+workflow.step_finished /output BodyRef label
+workflow.step_finished /outputs/#/body BodyRef label
+workflow.step_finished /outputs/#/name OutputName definition of an output of the step
+workflow.step_finished /step WorkflowStepName join workflow.step_started /step
+template.ran /agent AgentId
+template.ran /at(point)/point Point definition of a point of the interceptor
+template.ran /at(step)/step/step WorkflowStepName join workflow.step_started /step
+template.ran /outputs/#/body BodyRef label
+template.ran /outputs/#/name OutputName definition of an output of the template's contract
+template.ran /template TemplateName join agent.started /template
+template.ran /version ExternalId label
+agent.message_sent /body BodyRef label
+agent.message_sent /to AgentId
+artifact.produced /body BodyRef label
+artifact.produced /kind(commit)/at ExternalId label
+artifact.produced /kind(commit)/workspace WorkspaceId
+artifact.produced /kind(file)/path WorkspacePath label
+artifact.produced /kind(file)/workspace WorkspaceId
+artifact.produced /kind(pull_request)/at ExternalId label
+artifact.produced /kind(pull_request)/workspace WorkspaceId
+artifact.produced /kind(reported)/at ExternalId label
+artifact.produced /kind(reported)/name ArtifactKindName label
+artifact.produced /tasks/# TaskId

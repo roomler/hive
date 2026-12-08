@@ -22,7 +22,7 @@ What the sanitizer can do differs from door to door. That difference is the exac
 | **a prompt the person types into a harness** | a pasted line from a `.env` file | holds the prompt and says why. A hook can stop a typed prompt. It cannot rewrite one |
 | **a tool call about to run** | reading a key file, printing the environment | refuses the call, by rules on paths and commands. The value never leaves the disk |
 | **a result from a connector's tool** | a database row that holds a token | rewrites it in the [tool gateway](interceptor.md), before the harness receives it |
-| **a result from a harness's own tool** | a log file with a bearer token in it | rewrites it where the harness lets a hook change a result. Elsewhere it can only notice afterwards |
+| **a result from a tool that the harness runs itself**: its own, or an MCP server's that the gateway does not front | a log file with a bearer token in it | rewrites it where the harness lets a hook change a result. Elsewhere it can only notice afterwards |
 | **what Hive stores and publishes**: event bodies, transcript copies, the index, ticket comments, exported telemetry | a transcript copy that holds what a tool printed | checks it before it is written |
 
 ```mermaid
@@ -38,7 +38,7 @@ flowchart LR
     HA -. "events and bodies" .-> ST[("Hive's store:<br/>checked before writing")]
 ```
 
-The fifth door is where the promise ends. Where a harness runs its own tool and gives the result to the model before any hook can change it, the secret has been read by the time Hive sees it. The sanitizer then does three things. It records the exposure. It keeps the value out of everything Hive stores. And it raises a [needs-you item](needs-you.md) that names the handle to rotate. The third door exists to keep this rare: a file that is never read exposes nothing.
+The fifth door is where the promise ends. Where a harness runs its own tool and gives the result to the model before any hook can change it, the secret has been read by the time Hive sees it. The sanitizer then does three things. It records the exposure, with the call whose result held the value. It keeps the value out of everything Hive stores. And it raises a [needs-you item](needs-you.md) that names the handle to rotate. The third door exists to keep this rare: a file that is never read exposes nothing.
 
 Whether a hook may rewrite a tool result is a [capability](harness.md#capabilities) that an adapter declares, and the cockpit shows it for each harness.
 
@@ -61,7 +61,9 @@ A value too short to match safely is not guarded by value. A four-digit PIN woul
 | a known value | it is **replaced by its handle**. The model reads `vault:client/reports-db`, which is what the text should have carried from the start | the prompt is held, or the call is refused |
 | a pattern | it is **masked**: `[masked: looks like a private key]` | the prompt is held, or the call is refused |
 
-Every match is an [event](event.md): the door, the action, the handle or the name of the pattern, the agent and the run. It never holds the value. The card of the agent in the [execution graph](run.md#the-execution-graph) shows the count.
+Every match is an [event](event.md): the door, the action, the handle or the name of the pattern, the agent and the run. A pattern is named with the project that added it, or none for one of the installation's own, the ones that ship with Hive among them, since a project's patterns are in force together with its ancestors' and a pattern's name is unique only within the project that adds it. At the door of a tool call or of a result, it names the call by the harness's id and the tool. It never holds the value.
+
+A match is a value that a handle or a pattern found. A call that a rule on paths or commands refuses is no match: it is an event of the kind that the block of the rule list adds, which names the call by the harness's id and the tool. A call that is refused, for a match or by such a rule, ends as refused, which is the fact, and the event of what refused it says why. The card of the agent in the [execution graph](run.md#the-execution-graph) shows the count.
 
 A masked value that is not in the vault is a secret nobody manages. It appears in the [secrets view](vault.md#the-secrets-view) as "caught, not in the vault", with an offer to store it.
 

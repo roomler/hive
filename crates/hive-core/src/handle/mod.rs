@@ -11,6 +11,7 @@ use core::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::id::ProjectId;
 use crate::name::define_name;
 
 /// A reference to a secret that a text carries in place of the value, such as
@@ -68,15 +69,24 @@ fn handle_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 
 define_name! {
     /// The name of a pattern of the sanitizer, such as `aws-access-key`, by which it found a
-    /// secret's value.
+    /// secret's value. It is unique within the project whose files add the pattern, and among the
+    /// installation's own patterns, the ones that ship with Hive among them, so a reference by a
+    /// pattern names that project beside it, or none for one of the installation's own
+    /// ([`SecretRef`]).
     PatternName
 }
 
 /// How a secret is named where its value must never be: by its handle, or by the pattern that
 /// found the value where no handle covers it. A leaf type.
 ///
+/// A pattern is named with the project whose files add it, or none for one of the installation's
+/// own, the ones that ship with Hive among them, as an actor that is a rule is
+/// ([`Actor`](crate::actor::Actor)): a project adds patterns to those of its ancestors, so the
+/// patterns of several projects of one line of the tree are in force together
+/// (`docs/concepts/sanitizer.md`).
+///
 /// Serialised with its kind: `{"kind":"handle","handle":"vault:client/reports-db"}` or
-/// `{"kind":"pattern","pattern":"aws-access-key"}`.
+/// `{"kind":"pattern","pattern":"aws-access-key","project":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SecretRef {
@@ -89,6 +99,9 @@ pub enum SecretRef {
     Pattern {
         /// The pattern.
         pattern: PatternName,
+        /// The project whose files add the pattern, or `None` for a pattern of the installation's
+        /// own, such as one that ships with Hive. It scopes the pattern's name.
+        project: Option<ProjectId>,
     },
 }
 
@@ -143,13 +156,15 @@ mod tests {
     fn a_secret_is_named_by_its_handle_or_by_the_pattern_that_found_it() {
         for json in [
             r#"{"kind":"handle","handle":"vault:client/reports-db"}"#,
-            r#"{"kind":"pattern","pattern":"aws-access-key"}"#,
+            r#"{"kind":"pattern","pattern":"aws-access-key","project":null}"#,
+            r#"{"kind":"pattern","pattern":"aws-access-key","project":"019af463-8f9b-7004-8203-040506070809"}"#,
         ] {
             let secret: SecretRef = serde_json::from_str(json).unwrap();
             assert_eq!(serde_json::to_string(&secret).unwrap(), json);
         }
         for json in [
-            r#"{"kind":"pattern","pattern":"AWS access key"}"#,
+            r#"{"kind":"pattern","pattern":"AWS access key","project":null}"#,
+            r#"{"kind":"pattern","pattern":"aws-access-key","project":"shop"}"#,
             r#"{"kind":"handle","handle":"reports-db"}"#,
             r#"{"kind":"handle"}"#,
             r#"{"kind":"value","value":"x"}"#,
