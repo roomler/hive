@@ -90,11 +90,13 @@
 //! closed or reset before a whole head came, counts as such a wait: its failure names the request
 //! and says that the server gave no answer. The first wait that runs out stops the check, since
 //! every later case asks the server again: its failure says what the check waited for and where,
-//! and one line more says that the check stopped there. A run as a whole takes at most
-//! [`RUN_MOST`], ten minutes; a server that answers every request slowly, each within its wait,
-//! stops the check there with what it found and a failure that says so. A walk through pages ends
-//! where a `next` names a place that the walk read before, and after as many pages as the list has
-//! items.
+//! and one line more says that the check stopped there. A run asks nothing after [`RUN_MOST`], ten
+//! minutes, and the request under way then ends within its own bounds; a server that answers every
+//! request slowly, each within its wait, stops the check there with what it found and a failure
+//! that says so. A caller that must end
+//! sooner, as a test whose runner stops it after a time of its own, gives both bounds to
+//! [`run_bounded`]. A walk through pages ends where a `next` names a place that the walk read
+//! before, and after as many pages as the list has items.
 //!
 //! # The connections of a run
 //!
@@ -186,9 +188,11 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run").
 pub const RUN_CONNECTIONS_MOST: u64 = 5_550;
 
-/// The longest that one run of the check may take: ten minutes, where a run against the mock
-/// takes seconds. When it runs out, the check stops with what it found and a failure that says so
-/// (the module doc, "Every wait is bounded").
+/// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
+/// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
+/// failure that says so, and the run ends within the bounds that [`run_bounded`] gives, with a
+/// wait of one minute (the module doc, "Every wait is bounded"). [`run_bounded`] takes a bound
+/// of its caller in its place.
 pub const RUN_MOST: Wait = Wait::from_secs(600);
 
 /// The first pause before the check asks for a stream again after a `503 busy`. Each pause after
@@ -319,6 +323,27 @@ pub fn run_asking(address: &str, token: &str) -> (Vec<Failure>, Asked) {
     run_within(address, token, client::CLIENT_WAIT, RUN_MOST)
 }
 
+/// Runs the whole check as [`run`] does, under two bounds of its caller: each connection is held
+/// to `wait`, where [`run`] holds it to one minute, and the whole run to `most`, where [`run`]
+/// holds it to [`RUN_MOST`].
+///
+/// Once `most` has passed, the check asks nothing more and says so: it looks at the bound before
+/// every request, a stream that it asks for again after a pause included. The request under way
+/// at that moment ends within its own bounds (the module doc of `client.rs`, "Every wait is
+/// bounded"): its connect within `wait`, its sending within `wait` where the server reads what it
+/// is sent, its connection within `wait` from then and two ticks of the watch of the client, a
+/// fifth of a second in all, and the read under way at that end within its own timeout, `wait` or
+/// the 300 ms of the listening after `caught_up`. A pause before a stream is asked again is half a
+/// second at the most. So a run ends within `most`, four of `wait` and half a second, and a busy
+/// machine adds what it adds to every timeout. A test whose runner stops it after a time of its
+/// own, as nextest stops a test after three minutes, gives bounds that end the run well before
+/// that, so that the test ends with the failures of the run and not by its runner. A `wait` shorter
+/// than the slowest answer of a server fails that server, and a `wait` of zero counts as a
+/// millisecond, since a socket takes no timeout of zero.
+pub fn run_bounded(address: &str, token: &str, wait: Wait, most: Wait) -> Vec<Failure> {
+    run_within(address, token, wait.max(Wait::from_millis(1)), most).0
+}
+
 /// Runs the whole check as [`run_asking`] does, each connection held to `wait` and the whole run
 /// to `run_most`.
 fn run_within(address: &str, token: &str, wait: Wait, run_most: Wait) -> (Vec<Failure>, Asked) {
@@ -359,7 +384,7 @@ fn bound_run(stall: Stall, most: Wait) -> std::sync::mpsc::Sender<()> {
         .spawn(move || {
             if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(most) {
                 stall.set(&format!(
-                    "the run of the check did not end within RUN_MOST, {most:?}: the server answers too slowly for one run (the module doc of check.rs, Every wait is bounded)"
+                    "the run of the check did not end within its bound, {most:?}: the server answers too slowly for one run (the module doc of check.rs, Every wait is bounded)"
                 ));
             }
         });
@@ -967,19 +992,23 @@ impl Check {
     }
 
     /// Opens the stream with the headers of a request that passes the door and `more`.
+    ///
+    /// It looks at the stall before every request, the first and each one after a pause, so that
+    /// it asks nothing once a wait ran out or the bound of the run did, which a thread of its own
+    /// sets at any moment, a pause included.
     fn open(&mut self, place: &str, target: &str, more: &[(&str, String)]) -> Option<Stream> {
-        if let Some(why) = self.stall.why() {
-            self.fail(
-                place,
-                format!("not asked: the check stopped at a wait that ran out, where {why}"),
-            );
-            return None;
-        }
         let mut headers = self.passing();
         headers.extend(more.iter().cloned());
         let mut pause = AGAIN_FIRST;
         let mut paused = Wait::ZERO;
         loop {
+            if let Some(why) = self.stall.why() {
+                self.fail(
+                    place,
+                    format!("not asked: the check stopped at a wait that ran out, where {why}"),
+                );
+                return None;
+            }
             let opened = match client::open(&self.address, target, &headers, self.wait) {
                 Ok(opened) => opened,
                 Err(why) => {
@@ -1029,14 +1058,9 @@ impl Check {
             }
             drop(stream);
             if self.stalled() {
-                self.fail(
-                    place,
-                    format!(
-                        "not asked: the check stopped at a wait that ran out, where {}",
-                        self.stall.why().unwrap_or_default()
-                    ),
-                );
-                return None;
+                // The drop of the refusal stopped the check: no pause, and the look before the
+                // next request says so.
+                continue;
             }
             if paused >= self.wait {
                 let why = format!(
@@ -3437,7 +3461,7 @@ mod tests {
         };
         let (told, tell) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = told.send(run_within(&address, &token, WRONG_WAIT, run_most).0);
+            let _ = told.send(run_bounded(&address, &token, WRONG_WAIT, run_most));
         });
         tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
             panic!(
@@ -3473,7 +3497,7 @@ mod tests {
     #[test]
     fn the_stop_of_the_check_says_what_stopped_it_whatever_case_fails_first_after_it() {
         let mut check = Check::new("127.0.0.1:9", "token");
-        let why = "the run of the check did not end within RUN_MOST";
+        let why = "the run of the check did not end within its bound";
         check.stall.set(why);
         check.fail("a case asked before the stop", "a failure of its own");
         check.fail("a later case", "never recorded");
@@ -3502,8 +3526,109 @@ mod tests {
     }
 
     #[test]
-    fn the_check_ends_at_a_server_that_is_slow_on_every_request_within_the_bound_of_a_run() {
-        stopped_at(Wrong::Slow, "did not end within RUN_MOST");
+    fn the_check_ends_at_a_server_slow_on_every_request_within_the_bound_of_its_caller() {
+        stopped_at(
+            Wrong::Slow,
+            &format!("did not end within its bound, {SLOW_RUN_MOST:?}"),
+        );
+    }
+
+    #[test]
+    fn the_check_asks_nothing_once_its_bound_came_within_a_pause_before_it_asks_again() {
+        // The refusals before the bound: after the eighth, the check pauses AGAIN_MOST before it
+        // asks again, as the test of the pauses holds.
+        const REFUSED: usize = 8;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
+        let address = listener
+            .local_addr()
+            .expect("the address of the listener")
+            .to_string();
+        let mut check = Check::new(&address, "token");
+        check.wait = WRONG_WAIT;
+        let stall = check.stall.clone();
+        let body = serde_json::to_vec(&Problem::new(
+            ErrorCode::Busy,
+            "the server holds as many streams as it serves",
+        ))
+        .expect("a problem of the test");
+        let mut answer = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        answer.extend_from_slice(&body);
+        let (ends, ended) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut refused, mut after) = (0, 0);
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else {
+                    break;
+                };
+                if ended.try_recv().is_ok() {
+                    break;
+                }
+                if stall.why().is_some() {
+                    after += 1;
+                }
+                // The whole head is read before the answer, so that the close after it is no
+                // reset.
+                let mut head = Vec::new();
+                let mut part = [0; 1024];
+                while !head.windows(4).any(|end| end == b"\r\n\r\n") {
+                    match io::Read::read(&mut socket, &mut part) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&part[..read]),
+                    }
+                }
+                let _ = io::Write::write_all(&mut socket, &answer);
+                drop(socket);
+                refused += 1;
+                if refused == REFUSED {
+                    // The bound of the run, as its thread sets it, within the pause of AGAIN_MOST
+                    // that follows: a fifth of it after the close of the refusal.
+                    client::pause(AGAIN_MOST / 5);
+                    stall.set("the bound of the run, which the test set");
+                }
+            }
+            (refused, after)
+        });
+        let opened = check.open("a stream refused as busy", "/v1/events/live", &[]);
+        let _ = ends.send(());
+        let _ = std::net::TcpStream::connect(&address);
+        let (refused, after) = server.join().expect("the server of the test ends");
+        assert!(
+            opened.is_none(),
+            "the check gives no stream of a server that refuses every one"
+        );
+        assert_eq!(
+            (refused, after),
+            (REFUSED, 0),
+            "the check asks for the stream {refused} times, {after} of them after its bound came, where it stops at the bound that came within the pause after the eighth refusal: Check::open in check.rs looks at the stall before every request, one after a pause included, so that a run asks nothing after the bound of run_bounded. Failures: {:?}",
+            check.failures
+        );
+    }
+
+    #[test]
+    fn a_wait_of_zero_from_the_caller_of_the_check_counts_as_a_millisecond() {
+        let api = start(false);
+        let address = wrong(&api, Wrong::Silent);
+        let token = api.token().as_str().to_owned();
+        let (told, tell) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = told.send(run_bounded(&address, &token, Wait::ZERO, RUN_MOST));
+        });
+        let failures = tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
+            panic!(
+                "the check with a wait of zero against a server that never answers still runs after {WRONG_ENDS:?}: run_bounded in check.rs"
+            )
+        });
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.what.contains("did not come within 1ms")),
+            "the check with a wait of zero against a server that never answers does not stop at a wait of 1 ms: run_bounded in check.rs takes a wait of zero as a millisecond, since a socket takes no timeout of zero. Failures:\n{}",
+            last(&failures)
+        );
     }
 
     #[test]
@@ -3532,7 +3657,7 @@ mod tests {
         let api = start_still(false);
         // The place of a stream comes back once the mock has refused REFUSALS more streams as busy
         // after its client reset it, so the case is met on every run. One time is left in it: a
-        // still mock comments after a silence of 80 s (`start_still`), and a comment written to
+        // still mock comments after a silence of 160 s (`start_still`), and a comment written to
         // a stream that its client reset gives the place back by that write. The test takes about
         // two seconds.
         api.notice(Notice::AfterBusy(REFUSALS));
@@ -3608,7 +3733,7 @@ mod tests {
         let token = api.token().as_str().to_owned();
         let (told, tell) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = told.send(run_within(&address, &token, WRONG_WAIT, RUN_MOST).0);
+            let _ = told.send(run_bounded(&address, &token, WRONG_WAIT, RUN_MOST));
         });
         let failures = tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
             panic!(

@@ -527,8 +527,11 @@ struct Shared {
     store: String,
     door: Mutex<Door>,
     state: Mutex<State>,
-    /// Signalled when the log is released further, when the server stops, and when a connection
-    /// ends.
+    /// Signalled at each change of the state that a party may wait for, as a release of the log,
+    /// the stop of the server, the end of a connection or of a stream, a refusal as busy, and a
+    /// stream that notes what it has given. A signal ends the silence of a stream only where a
+    /// release gives that stream a frame
+    /// ([`Shared::stream`]).
     changed: Condvar,
     alive: Wait,
     cut_off: Wait,
@@ -1402,7 +1405,9 @@ impl Shared {
     }
 
     /// Serves the live stream on a connection: its head, one `retry`, the backlog or a `reset`, one
-    /// `caught_up`, and then each event as the log is released, with a comment after each silence.
+    /// `caught_up`, and then each event as the log is released, with a comment after each silence
+    /// of [`Options::alive`]: the time since the last frame that it wrote, whatever else the mock
+    /// serves meanwhile and whatever is released that gives this stream no frame.
     fn stream(self: &Arc<Self>, connection: &TcpStream, number: u64, live: Live) {
         let mut out = connection;
         let mut state = self.lock();
@@ -1473,35 +1478,54 @@ impl Shared {
         if self.write_frames(&mut out, &frames).is_err() {
             return;
         }
+        // A silence is the time since the last frame that the stream wrote. It is one wait on the
+        // condition with the timeout of `alive`, held across every wake-up: the end of another
+        // connection, the note of another stream, and a release that gives this stream nothing.
+        // The wait reads such a release itself and notes it, so that settle sees it, and waits
+        // on. No clock is read.
         loop {
-            let mut state = self.lock();
-            let mut silent = true;
-            while state.released == sent && !state.stopping && !*lock_flag(&closed) {
-                let (woken, timeout) = self
-                    .changed
-                    .wait_timeout(state, self.alive)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                state = woken;
-                if timeout.timed_out() {
-                    silent = false;
-                    break;
-                }
-            }
+            // What a release gave the stream, read within the wait, and how far it reaches.
+            let mut came: Option<(Result<Vec<EventItem>, Problem>, u32)> = None;
+            let state = self.lock();
+            let (state, _) = self
+                .changed
+                .wait_timeout_while(state, self.alive, |state| {
+                    if state.stopping || *lock_flag(&closed) {
+                        return false;
+                    }
+                    let upto = state.released;
+                    if upto == sent {
+                        return true;
+                    }
+                    match self.read(sent, upto, &narrowing, usize::MAX) {
+                        Ok((items, _)) if items.is_empty() => {
+                            sent = upto;
+                            state.given.insert(number, sent);
+                            self.changed.notify_all();
+                            true
+                        }
+                        read => {
+                            came = Some((read.map(|(items, _)| items), upto));
+                            false
+                        }
+                    }
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if state.stopping || *lock_flag(&closed) {
                 return;
             }
-            let upto = state.released;
             drop(state);
-            if !silent {
+            let Some((read, upto)) = came else {
+                // The silence passed with no frame: a comment follows it.
                 if self.write_frames(&mut out, &[Frame::Alive]).is_err() {
                     return;
                 }
                 continue;
-            }
-            let frames = match self.read(sent, upto, &narrowing, usize::MAX) {
-                Ok((items, _)) => items.into_iter().map(Frame::Event).collect::<Vec<_>>(),
-                Err(_) => return,
             };
+            let Ok(items) = read else {
+                return;
+            };
+            let frames: Vec<Frame> = items.into_iter().map(Frame::Event).collect();
             sent = upto;
             if self.write_frames(&mut out, &frames).is_err() {
                 return;
@@ -2096,12 +2120,15 @@ Authorization: Bearer {}
     /// meets a reset tells it as well. With `hold` it starts with nothing of the log released, as
     /// [`start`] does.
     ///
-    /// A test of such a server still rests on its silence, four times [`HELD`]: one that takes
-    /// longer than that between the `caught_up` of a stream and its end meets a comment after all.
+    /// The one time that is left in a test of such a server is its silence, eight times [`HELD`],
+    /// 160 seconds. A silence runs from the last frame that a stream wrote, whatever the mock
+    /// serves meanwhile, so a test that takes longer than that between the `caught_up` of a stream
+    /// and its end meets a comment after all. It is longer than the longest that a test of such a
+    /// server waits for the check to end, `WRONG_ENDS` of the tests of `check.rs`.
     pub(crate) fn start_still(hold: bool) -> Running {
         start_with(|options| {
             options.hold = hold;
-            options.alive = HELD * 4;
+            options.alive = HELD * 8;
         })
     }
 
@@ -2604,6 +2631,199 @@ Authorization: Bearer {}
         let busy = get(&api, "/v1/events/live");
         let problem: Problem = body(&busy);
         assert_eq!((busy.status, problem.error), (503, ErrorCode::Busy));
+    }
+
+    /// The silence of the streams of a test of the comment: short, so that the test is quick, and
+    /// long beside one try of the test, so that a mock that starts a silence anew at each signal
+    /// of its condition sends no comment while the test goes on. That holds while each try is
+    /// shorter than the silence: a runner that holds one try past it lets such a mock comment and
+    /// pass, and no right mock fails.
+    const SILENCE: Wait = Wait::from_millis(500);
+
+    /// The pause of one try of a test of the stream: a tenth of [`SILENCE`].
+    const TRY: Wait = Wait::from_millis(50);
+
+    /// The tries of a test of the comment. Their pauses sum to 50 seconds at the least, a hundred
+    /// times [`SILENCE`].
+    const TRIES: u32 = 1000;
+
+    /// Reads the next frame of a stream on a thread of its own, so that the test goes on
+    /// meanwhile, and tells it over the channel that this returns: the frame, or what came in its
+    /// place. The read waits with no timeout of its own, so that the tries of the test are its one
+    /// bound: the drop of the server at the end of the test ends it.
+    fn next_on_a_thread(
+        mut reader: BufReader<TcpStream>,
+    ) -> std::sync::mpsc::Receiver<Result<Frame, String>> {
+        reader
+            .get_ref()
+            .set_read_timeout(None)
+            .expect("a read with no timeout");
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let next = match client::next_frame(&mut reader) {
+                Ok(Some(text)) => match Frame::read(&text) {
+                    Ok(Some(frame)) => Ok(frame),
+                    other => Err(format!("{text:?}, which reads as {other:?}")),
+                },
+                Ok(None) => Err("the end of the stream".to_owned()),
+                Err(error) => Err(format!("an error of the read: {error}")),
+            };
+            let _ = tell.send(next);
+        });
+        told
+    }
+
+    /// Waits a try at a time for what `told` tells, doing `each` before every try, and gives what
+    /// came, or `None` where [`TRIES`] tries passed first. The pauses of the tries sum to
+    /// 50 seconds at the least, a hundred times [`SILENCE`].
+    fn within_tries<T>(
+        told: &std::sync::mpsc::Receiver<T>,
+        mut each: impl FnMut(u32),
+    ) -> (Option<T>, u32) {
+        for tried in 1..=TRIES {
+            each(tried);
+            match told.recv_timeout(TRY) {
+                Ok(came) => return (Some(came), tried),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return (None, tried),
+            }
+        }
+        (None, TRIES)
+    }
+
+    #[test]
+    fn a_stream_gets_its_comment_while_the_mock_answers_other_requests() {
+        let api = start_with(|options| options.alive = SILENCE);
+        let (status, mut reader) = open(&api, "/v1/events/live");
+        assert_eq!(status, 200, "the stream is served");
+        frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+        let next = next_on_a_thread(reader);
+        // Each request signals the condition of the mock when its connection ends, a try apart,
+        // a tenth of the silence.
+        let (came, asked) = within_tries(&next, |_| {
+            let answer = get(&api, "/v1/installation");
+            assert_eq!(answer.status, 200, "the mock answers /v1/installation");
+        });
+        assert!(
+            came == Some(Ok(Frame::Alive)),
+            "the stream of a mock that answered {asked} other requests meanwhile, each followed by a pause of {TRY:?}, gave {came:?} after its caught_up (None for no frame), where a comment follows every silence of Options::alive ({SILENCE:?}) whatever else the mock serves: Shared::stream in mock_api/serve.rs measures a silence from the last frame that it wrote, in one wait across every wake-up of its condition"
+        );
+    }
+
+    /// Writes into `folder` the seed log with `more` copies of one of its events after it, and
+    /// gives a run of the seed log that neither the copied event nor any text of its id states: a
+    /// stream narrowed to that run is given nothing of the copies, not even a `left`. A later line
+    /// under the id of an earlier one is a line of the format (`golden.rs`), and a checkpoint at the
+    /// end of the copies, a copy of the last one, reflects the whole log.
+    fn padded(folder: &std::path::Path, more: u32) -> RunId {
+        let events = seed::events();
+        let stated: Vec<Stated> = events
+            .iter()
+            .map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a line of the seed log");
+                Stated::of(&raw).expect("a line of the seed log states its event")
+            })
+            .collect();
+        let (copied, run) = stated
+            .iter()
+            .enumerate()
+            .find_map(|(at, event)| {
+                let once = stated.iter().filter(|other| other.id == event.id).count() == 1;
+                event.run.filter(|_| once).map(|run| (at, run))
+            })
+            .expect("an event of a run in the seed log whose id no other line states");
+        let mut views = seed::views();
+        let mut last = views.checkpoints.last().expect("a last checkpoint").clone();
+        let other = last
+            .views
+            .runs
+            .iter()
+            .map(|view| view.run.id)
+            .find(|id| *id != run)
+            .expect("a second run in the seed log");
+        last.after += more;
+        views.checkpoints.push(last);
+        let mut text = seed::events_text();
+        for _ in 0..more {
+            text.push_str(&events[copied]);
+            text.push('\n');
+        }
+        let views = serde_json::to_string(&views).expect("the views write as JSON");
+        std::fs::create_dir_all(folder).expect("the folder of the padded log");
+        std::fs::write(folder.join(super::super::golden::EVENTS), text)
+            .expect("the events of the padded log");
+        std::fs::write(folder.join(super::super::golden::VIEWS), views)
+            .expect("the views of the padded log");
+        other
+    }
+
+    /// Starts a server on the seed log padded with `more` copies of one event, the seed log
+    /// released and the copies held, with the options changed by `change`, and gives it with a run
+    /// that no copy states.
+    fn start_padded(more: u32, change: impl FnOnce(&mut Options)) -> (Running, RunId, u32) {
+        let mut run = None;
+        let api = start_with(|options| {
+            options.hold = true;
+            options.log = options.home.join("padded");
+            run = Some(padded(&options.log, more));
+            change(options);
+        });
+        let len = u32::try_from(seed::events().len()).expect("a short seed log");
+        api.release(len);
+        (api, run.expect("the padded log names a run"), len)
+    }
+
+    #[test]
+    fn a_stream_gets_its_comment_while_the_releases_give_it_nothing() {
+        let (api, run, len) = start_padded(TRIES, |options| options.alive = SILENCE);
+        let (status, mut reader) = open(&api, &format!("/v1/events/live?run={run}"));
+        assert_eq!(status, 200, "the stream narrowed to a run is served");
+        frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+        let next = next_on_a_thread(reader);
+        // Each try releases one more copy, which the narrowing admits nothing of, a tenth of the
+        // silence after the one before.
+        let (came, released) = within_tries(&next, |tried| api.release(len + tried));
+        assert!(
+            came == Some(Ok(Frame::Alive)),
+            "the stream narrowed to run={run}, while {released} releases that it admits nothing of came {TRY:?} apart, gave {came:?} after its caught_up (None for no frame), where a comment follows every silence of Options::alive ({SILENCE:?}) and a release that gives the stream nothing ends no silence: Shared::stream in mock_api/serve.rs reads a release within its wait and waits on where the release gave it nothing"
+        );
+    }
+
+    #[test]
+    fn settle_returns_once_a_stream_noted_a_release_that_gave_it_nothing() {
+        // No comment and no look of settle of its own comes within the tries of this test: the
+        // silence is four times HELD, and settle looks at the state again at each quarter of a cut
+        // off of sixteen times HELD. The test holds the note. It holds the signal of the note only
+        // where settle waits before the stream notes the release: where the stream notes it first,
+        // settle returns at its first look, and the order of the two threads decides which.
+        let (api, run, len) = start_padded(1, |options| {
+            options.alive = HELD * 4;
+            options.cut_off = HELD * 16;
+        });
+        let (status, mut reader) = open(&api, &format!("/v1/events/live?run={run}"));
+        assert_eq!(status, 200, "the stream narrowed to a run is served");
+        frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+        api.release(len + 1);
+        let (settled, done) = std::sync::mpsc::channel();
+        let (came, given) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                api.settle();
+                let _ = settled.send(());
+            });
+            // A wake of the stream and a read of one position are all that settle waits for: the
+            // pauses of the tries sum to 50 seconds at the least, more than HELD and less than the
+            // silence and the bound of settle.
+            let (came, _) = within_tries(&done, |_| {});
+            let given: Vec<u32> = api.shared.lock().given.values().copied().collect();
+            // The end of the stream ends the wait of settle, where the test failed.
+            drop(reader);
+            (came, given)
+        });
+        assert!(
+            came.is_some() && given == [len + 1],
+            "settle did not return within the tries of the test, or returned before the stream noted the release of a copy that its narrowing admits nothing of: the stream has given {given:?} of {} released. Shared::stream in mock_api/serve.rs notes what it has given within its wait, also where a release gave it nothing, and settle waits for that note",
+            len + 1
+        );
     }
 
     #[test]
