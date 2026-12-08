@@ -74,6 +74,8 @@ How many of each the blocks of the plan name. Each stands for a suite, not for a
 
 `hive-testkit` is a crate for tests only. It is never linked into the release binary. Its first version is block B06, built before the contract freeze, because every later block is tested with it.
 
+The same holds for every feature of a crate of the Cargo workspace, such as `testing` of `hive-core`, which holds the generators of the property tests: a feature is for tests, a manifest names it under `[dev-dependencies]` alone, and no crate turns a feature on by default. `node plan/owners.mjs lint` holds both, and refuses a manifest that names a crate of Hive with a feature under `[dependencies]` or `[build-dependencies]`, or that has a `default` other than `default = []`. Both hold only because the manifest of the Cargo workspace names `resolver = "3"` in `[workspace]`, which keeps the features that a crate names under `[dev-dependencies]` to the builds of its tests, and the same check refuses a manifest of the Cargo workspace that names no resolver, resolver `"1"` or one that it does not know.
+
 | Part | Stands in for | Block |
 |---|---|---|
 | **the fake harness** | a harness and its model. It plays a scenario file: hooks of both types, the status line, the JSON stream, a transcript, telemetry, launch flags, a follow-up prompt, an interrupt, a stop and a resume | B06 |
