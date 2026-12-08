@@ -10,6 +10,7 @@ import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
+import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
@@ -457,24 +458,26 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   const nameOf = (body, entry) => body.match(/^ {4}name: (.+)$/m)[1].replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_, key) => entry[key]);
   assert.equal(nameOf(job("plan"), planWith.at(-1)), MACOS_PLAN);
   assert.equal(nameOf(tests, testWith.at(-1)), MACOS_TEST);
-  // The step that keeps a build is set in two lines and no more, and the step that says the build
-  // was restored whole follows it. The kept build has one name for each system, whatever event
-  // the run is on, so the merge queue restores what a push kept. A build is kept by a run on the
-  // main branch alone, which is why a push is asked to keep it. And the settings of the action
-  // itself stay as they come, so a build that was restored whole is the build of this state of
-  // the toolchain, the manifests and the lock file.
+  // The step that keeps a build is set in three lines and no more, and the step that says the
+  // build was restored whole follows it. The kept build has one name for each system, whatever
+  // event the run is on, so the merge queue restores what a push kept. A build is kept by a run on
+  // the main branch alone, which is why a push is asked to keep it. The other settings of the
+  // action stay as they come, so a build that was restored whole is the build of this state of all
+  // that the action reads, and `prefix-key` adds cargo's build profiles in the root manifest, which
+  // it does not read. The test of the kept builds below holds where that line comes from.
   const keeps = [
     "      - name: Keep what was built between runs",
     "        id: kept",
     "        uses: Swatinem/rust-cache@[0-9a-f]{40} # \\S+",
     "        with:",
+    "          prefix-key: \\$\\{\\{ needs\\.scope\\.outputs\\.kept \\}\\}",
     "          shared-key: test-\\$\\{\\{ matrix\\.system \\}\\}",
     "          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main' && matrix\\.shard == 1 \\}\\}",
     `(?:      # .*\\n)*      - name: ${RESTORED_WHOLE}`,
     "        if: steps\\.kept\\.outputs\\.cache-hit == 'true'",
     "        run: \\S.*",
   ];
-  assert.match(tests, new RegExp(`^${keeps.join("\\n")}$`, "m"));
+  assert.match(tests, new RegExp(`^${keeps.join("\\n")}$`, "m"), `ci.yml, the job \`test\`: the step that keeps a build has these lines and no more, and the step \`${RESTORED_WHOLE}\` follows it. Set it back to them, or change this test in the same change`);
   assert.equal(code.filter((line) => line.includes(RESTORED_WHOLE)).length, 1, "one step has that name");
   assert.equal(code.filter((line) => /^ *id: kept$/.test(line)).length, 1, "one step has that id");
   // The runs of the pushes to the main branch go one after the other, and a newer push does not
@@ -502,6 +505,153 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   assert.match(gate, /\.plan\.result == "success"\n +and all\(\.\[\]; \.result == "success" or \.result == "skipped"\)/);
   assert.match(gate, /^ {10}macos=\$\(jq -r '\.scope\.outputs\.macos' <<<"\$RESULTS"\)$/m);
   assert.match(gate, /^ {10}if \[ "\$EVENT" = merge_group \] && \[ "\$macos" != true \]; then\n(?: {12}.*\n)*? {12}exit 1\n {10}fi$/m);
+});
+
+// ---- the kept builds
+
+// Whether a line of TOML opens a value that it does not close on the same line: an array, an inline
+// table, or a string over several lines. The strings on the line and a comment after it are passed
+// over, and a string that a line does not close counts as open.
+const unclosed = (line) => {
+  let depth = 0;
+  for (let at = 0; at < line.length; at++) {
+    const long = ['"""', "'''"].find((quotes) => line.startsWith(quotes, at));
+    if (long) {
+      const end = line.indexOf(long, at + 3);
+      if (end < 0) return true;
+      at = end + 2;
+    } else if (line[at] === '"' || line[at] === "'") {
+      let end = at + 1;
+      while (end < line.length && line[end] !== line[at]) end += line[at] === '"' && line[end] === "\\" ? 2 : 1;
+      if (end >= line.length) return true;
+      at = end;
+    } else if (line[at] === "#") break;
+    else if ("[{".includes(line[at])) depth++;
+    else if ("]}".includes(line[at])) depth--;
+  }
+  return depth > 0;
+};
+
+// Every step that keeps a build, in any workflow: by this action in any spelling of its owner, or by
+// the action of GitHub that keeps files.
+const KEEPS = /rust-cache@|actions\/cache(\/[\w-]+)?@/i;
+const keeping = (text) => text.split("\n").filter((line) => !line.trimStart().startsWith("#") && KEEPS.test(line));
+
+test("a kept build is named by cargo's build profiles in the root manifest, which the action that keeps it does not read", (t) => {
+  const manifest = '[workspace]\nmembers = ["crates/*"]\n\n[workspace.dependencies]\nserde = "1"\n\n# How a debug build is made.\n[profile.dev]\nopt-level = 1\n';
+  assert.deepEqual(profilesOf(manifest), ["[profile.dev]", "opt-level = 1"]);
+  assert.match(prefixOf(manifest), new RegExp(`^${KEPT}-rust-profiles-[0-9a-f]{8}$`));
+  assert.match(KEPT, /^v\d+$/);
+  // A build profile of cargo that changed, a table below one and one more give another name.
+  assert.notEqual(prefixOf(manifest.replace("opt-level = 1", "opt-level = 2")), prefixOf(manifest));
+  assert.notEqual(prefixOf(`${manifest}\n[profile.dev.package."*"]\nopt-level = 3\n`), prefixOf(manifest));
+  assert.notEqual(prefixOf(`${manifest}\n[profile.release]\nlto = true\n`), prefixOf(manifest));
+  // A new dependency, a comment, a table of another kind and the line ends of another system
+  // give the same one, so a change that adds a crate from outside starts from the build before it.
+  assert.equal(prefixOf(manifest.replace('serde = "1"', 'serde = "1"\nsha2 = "0.11"')), prefixOf(manifest));
+  assert.equal(prefixOf(manifest.replace("# How a debug build is made.", "# Another word about it.\n")), prefixOf(manifest));
+  assert.equal(prefixOf(manifest.replace("opt-level = 1", "# A word inside the table.\n\n  opt-level = 1")), prefixOf(manifest));
+  assert.equal(prefixOf(`${manifest}\n[workspace.lints.rust]\nunsafe_code = "forbid"\n`), prefixOf(manifest));
+  assert.equal(prefixOf(manifest.replace(/\n/g, "\r\n")), prefixOf(manifest));
+  // A manifest without a build profile of cargo has a name as well.
+  assert.deepEqual(profilesOf("[workspace]\n"), []);
+  assert.match(prefixOf("[workspace]\n"), new RegExp(`^${KEPT}-rust-profiles-[0-9a-f]{8}$`));
+  // The other forms in which a manifest can hold a build profile of cargo are read as well: the
+  // table `[profile]` with the build profiles as its keys, a header with spaces in it, and a key
+  // that names its table.
+  const form = "tools/ci/kept.mjs, `profilesOf` reads a form of cargo's build profiles otherwise than it did. Set it back, or change this test in the same change";
+  assert.deepEqual(profilesOf("[profile]\ndev = { opt-level = 1 }\n[workspace]\nresolver = \"3\"\n"), ["[profile]", "dev = { opt-level = 1 }"], form);
+  assert.deepEqual(profilesOf("[ profile . dev ]\nopt-level = 1\n[[bin]]\nname = \"hive\"\n"), ["[ profile . dev ]", "opt-level = 1"], form);
+  assert.deepEqual(profilesOf("profile.dev.opt-level = 1\n[workspace]\nresolver = \"3\"\n"), ["profile.dev.opt-level = 1"], form);
+  // A line is a header only where it is a whole one, `[name]` or `[[name]]` with nothing after it
+  // but a comment. A line of a value that opens with `[` is none, and leaves the table as it was.
+  assert.deepEqual(
+    profilesOf('[profile.dev]\nrustflags = [\n  ["-C", "a"],\n  ["-C", "b"], # a word\n]\nopt-level = 1\n[workspace] # the rest\nresolver = "3"\n[[profile.x]]\nlto = true\n'),
+    ["[profile.dev]", "rustflags = [", '["-C", "a"],', '["-C", "b"], # a word', "]", "opt-level = 1", "[[profile.x]]", "lto = true"],
+    "tools/ci/kept.mjs, `profilesOf`: a line is a header only where it is a whole `[name]` or `[[name]]`, with nothing after it but a comment. Set `HEADER` back to that rule",
+  );
+  // The guard below knows a line that opens a value without closing it, and passes over the
+  // brackets inside strings and comments.
+  for (const line of ["rustflags = [", "dev = { opt-level = 1,", 'description = """', "description = '''", 'x = ["a", [', 'x = "a'])
+    assert.equal(unclosed(line), true, `ci.test.mjs, \`unclosed\` takes \`${line}\` for a line that closes what it opens. Let it count an open bracket, an open brace and an open string`);
+  for (const line of ["[profile.dev]", "[[bin]]", 'rustflags = ["-C", "a]"]', "dev = { opt-level = 1 } # [", 'x = """a[b""" # {', "x = 'a[b'", 'x = "a\\"["'])
+    assert.equal(unclosed(line), false, `ci.test.mjs, \`unclosed\` takes \`${line}\` for a line that opens a value. Let it pass over the strings and the comment of a line`);
+  // And this repository's root manifest is one that the script reads in full. Every line that
+  // names a build profile of cargo is one that the hash reads: a build profile in a form that the
+  // script does not know would leave the name as it is. And no line that the script reads opens a
+  // value that goes on to the next line, which the reading can cut short.
+  const real = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8");
+  const read = profilesOf(real);
+  const missed = real.replace(/\r\n/g, "\n").split("\n").map((line) => line.trim()).filter((line) => !line.startsWith("#") && /\bprofile\b/.test(line) && !read.includes(line));
+  assert.deepEqual(missed, [], "Cargo.toml names a build profile of cargo in a line that tools/ci/kept.mjs does not read, so a change of that line would not start the kept builds anew. Write the build profile as a table `[profile.<name>]`, or teach `profilesOf` the form");
+  assert.deepEqual(read.filter(unclosed), [], "Cargo.toml: a line that tools/ci/kept.mjs reads opens a value and closes it on a later line, and the script can read such a value short, so a change of it would not start the kept builds anew. Write the value on one line");
+
+  // Started as a program, the script writes the name of this repository's manifest for the later
+  // jobs, and says it with the build profiles of cargo that it read.
+  const out = path.join(scratch(t), "output");
+  const said = execFileSync(process.execPath, [path.join(here, "kept.mjs")], { encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: out } });
+  const want = prefixOf(real);
+  assert.equal(fs.readFileSync(out, "utf8"), `prefix=${want}\n`);
+  assert.ok(said.startsWith(`The builds that are kept between runs are named ${want}, by cargo's build profiles in the root manifest`), said);
+  // In a copy of its folder, the script reads the manifest beside that copy. Where there is none, it
+  // ends with an error and writes nothing for the later jobs: an empty name would fall back on the
+  // one that the action gives by itself. A line of the manifest is said as a JSON string, so that no
+  // text of it starts a line of the log, where the runner would read it as a command.
+  const copy = scratch(t);
+  for (const name of ["kept.mjs", "main.mjs"]) write(copy, `tools/ci/${name}`, fs.readFileSync(path.join(here, name), "utf8"));
+  const output = path.join(copy, "output");
+  const started = () => spawnSync(process.execPath, [path.join(copy, "tools", "ci", "kept.mjs")], { encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: output } });
+  const lost = started();
+  assert.notEqual(lost.status, 0, "tools/ci/kept.mjs ends with success where it finds no root manifest. Let it fail there, so that no step keeps a build under an empty name");
+  assert.equal(fs.existsSync(output), false, "tools/ci/kept.mjs writes a name for the later jobs where it finds no root manifest. Let it read the manifest before it writes anything");
+  const loud = "[profile.dev]\nopt-level = 1 # ::notice::a word\n::notice::x = 1\n";
+  write(copy, "Cargo.toml", loud);
+  const found = started();
+  assert.equal(found.status, 0, found.stderr);
+  assert.equal(fs.readFileSync(output, "utf8"), `prefix=${prefixOf(loud)}\n`);
+  assert.equal(found.stdout, `The builds that are kept between runs are named ${prefixOf(loud)}, by cargo's build profiles in the root manifest:\n  "[profile.dev]"\n  "opt-level = 1 # ::notice::a word"\n  "::notice::x = 1"\n`,"tools/ci/kept.mjs says a line of the manifest as it is written. Say each as a JSON string, so that the runner reads none of them as a command");
+  fs.rmSync(output);
+  write(copy, "Cargo.toml", "[workspace]\n");
+  assert.equal(started().stdout, `The builds that are kept between runs are named ${prefixOf("[workspace]\n")}, by cargo's build profiles in the root manifest, which holds none.\n`, "tools/ci/kept.mjs says the name of a manifest without build profiles of cargo in other words. Set the line back, or change this test in the same change");
+
+  // The job `scope` runs the script, and hands on what it wrote. Its step is held to three lines and
+  // no more, so that no `if` or `continue-on-error` lets the job pass without the name, and the job
+  // has no `continue-on-error` of its own. Every step that keeps a build takes the first part of
+  // its name from there, in a job that waits for `scope`: asked of a job that it does not wait for,
+  // the name would be empty, and the action would give its own.
+  const text = fs.readFileSync(path.join(root, ".github", "workflows", CI_WORKFLOW), "utf8").replace(/\r\n/g, "\n");
+  const jobs = new Map([...text.slice(text.indexOf("\njobs:\n")).matchAll(/^ {2}([\w-]+):\n((?:(?: {4}.*)?\n)+)/gm)].map((found) => [found[1], found[2]]));
+  const scope = jobs.get("scope");
+  assert.match(scope, /^ {6}- name: \S.*\n {8}id: named\n {8}run: node tools\/ci\/kept\.mjs\n(?!(?:[ \t]*\n)* {7})/m, "ci.yml, the job `scope`: the step that names the kept builds has its name, `id: named` and `run: node tools/ci/kept.mjs`, and no other line. Set it back to these three lines, so that the job cannot pass without the name");
+  assert.doesNotMatch(scope, /^ *continue-on-error:/m, "ci.yml, the job `scope` may fail without failing the run. Take `continue-on-error` out, so that no job keeps a build under an empty name");
+  assert.match(scope, /^ {6}kept: \$\{\{ steps\.named\.outputs\.prefix \}\}$/m);
+  let steps = 0;
+  for (const [name, body] of jobs) {
+    const lines = keeping(body);
+    assert.deepEqual(lines.filter((line) => /actions\/cache/i.test(line)), [], `ci.yml, the job \`${name}\` keeps a build through actions/cache, under a name that no test holds to cargo's build profiles. Keep it through Swatinem/rust-cache, as the jobs \`lint\` and \`test\` do, with \`prefix-key: \${{ needs.scope.outputs.kept }}\``);
+    const named = [...body.matchAll(/^ {8}uses: Swatinem\/rust-cache@\S+ # \S+\n {8}with:\n {10}prefix-key: \$\{\{ needs\.scope\.outputs\.kept \}\}\n/gm)].length;
+    assert.equal(named, lines.length, `ci.yml, the job \`${name}\`: a step that keeps a build uses \`Swatinem/rust-cache@<commit> # <version>\`, spelt so, has \`with:\` right after \`uses:\`, and \`prefix-key: \${{ needs.scope.outputs.kept }}\` as its first line`);
+    if (lines.length) assert.match(body, /^ {4}needs: (scope|\[(.*, )?scope(, .*)?\])$/m, `ci.yml: the job \`${name}\` keeps a build, so it waits for \`scope\`, which names the build`);
+    steps += lines.length;
+  }
+  assert.equal(steps, 2, "ci.yml: two steps keep a build, the one of the lint and the one of the tests. A step that keeps another is held in this test first");
+  // The step of the lint is held to its lines, as the one of the tests is above: it keeps a build
+  // where the change builds, and on the main branch alone.
+  const lint = [
+    "      - name: Keep what was built between runs",
+    "        if: needs\\.scope\\.outputs\\.rust != 'none'",
+    "        uses: Swatinem/rust-cache@[0-9a-f]{40} # \\S+",
+    "        with:",
+    "          prefix-key: \\$\\{\\{ needs\\.scope\\.outputs\\.kept \\}\\}",
+    "          shared-key: lint",
+    "          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main' \\}\\}",
+  ];
+  assert.match(jobs.get("lint"), new RegExp(`^${lint.join("\\n")}\\n(?=(?:[ \\t]*\\n)* {6}[-#])`, "m"), "ci.yml, the job `lint`: the step that keeps a build has these lines and no more. Set it back to them, or change this test in the same change");
+  // No other workflow keeps a build, by this action or by another.
+  const folder = path.join(root, ".github", "workflows");
+  for (const file of fs.readdirSync(folder).filter((name) => /\.ya?ml$/.test(name) && name !== CI_WORKFLOW)) {
+    assert.deepEqual(keeping(fs.readFileSync(path.join(folder, file), "utf8").replace(/\r\n/g, "\n")), [], `.github/workflows/${file} keeps a build. Only ci.yml keeps one, under the name that tools/ci/kept.mjs makes from cargo's build profiles, and this test holds it there. The test and the script belong to block B02, so a workflow of another block that keeps a build needs a change of B02: ask for it with a contract-change ticket`);
+  }
 });
 
 // ---- crates

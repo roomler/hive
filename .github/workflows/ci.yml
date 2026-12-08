@@ -76,6 +76,7 @@ jobs:
       ui: ${{ steps.scope.outputs.ui }}
       deps: ${{ steps.scope.outputs.deps }}
       macos: ${{ steps.scope.outputs.macos }}
+      kept: ${{ steps.named.outputs.prefix }}
     steps:
       - name: Check out the change, with the commit it lands on
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -93,6 +94,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
         run: node tools/ci/scope.mjs
+      # The action that keeps a build names it by the first part and the shared part of the name,
+      # the system, the toolchain, the variables of the environment that cargo and the compiler
+      # read, `.cargo/config.toml`, `rust-toolchain.toml`, the lock file and the manifests of the
+      # crates of the Cargo workspace. The root manifest is left out, because it is no crate.
+      # Cargo's build profiles in it say how every dependency is built, so the first part of the
+      # name is made here from them, for every job that keeps a build. tools/ci/kept.mjs says what
+      # else changes a build and is in no part of the name.
+      - name: Name the builds that are kept between runs, by cargo's build profiles in the root manifest
+        id: named
+        run: node tools/ci/kept.mjs
 
   lint:
     name: lint
@@ -119,10 +130,17 @@ jobs:
       - name: Install the Rust toolchain that rust-toolchain.toml names
         if: needs.scope.outputs.rust != 'none'
         run: rustup toolchain install
+      # The action that keeps a build names it by the first part and the shared part of the name,
+      # the system, the toolchain, the variables of the environment that cargo and the compiler
+      # read, `.cargo/config.toml`, `rust-toolchain.toml`, the lock file and the manifests of the
+      # crates of the Cargo workspace. The root manifest is left out, because it is no crate.
+      # `prefix-key` is the first part, which carries cargo's build profiles in that manifest, here
+      # and in the test job, as the job `scope` read them.
       - name: Keep what was built between runs
         if: needs.scope.outputs.rust != 'none'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ needs.scope.outputs.kept }}
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Formatting, and clippy with warnings as errors
@@ -204,6 +222,7 @@ jobs:
         id: kept
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          prefix-key: ${{ needs.scope.outputs.kept }}
           shared-key: test-${{ matrix.system }}
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       # Whether this step ran is what the run of a push asks of the run of the merge queue, through
