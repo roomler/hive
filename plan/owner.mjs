@@ -654,6 +654,86 @@ export function judge(head, block, changes, base = null, read = null) {
   return out;
 }
 
+// The lines of a manifest that name a crate of Hive with a feature, under [dependencies] or
+// [build-dependencies], also those of a target. A feature of a crate of Hive is for tests (#152).
+//
+// `readDependencies` refuses every form of a dependency but one line, `name = { path = "../name" }`,
+// and so holds the rule on its own: a manifest that writes a dependency in another form is refused,
+// with or without a feature. This reads the line loosely as well, in each form that a manifest can
+// write a feature in, so that the problem says which rule the line breaks:
+//   hive-core = { path = "../hive-core", features = ["testing"] }     one line, an inline table
+//   [dependencies.hive-core]  with  features = ["testing"]             a table of its own
+//   hive-core.features = ["testing"]                                   a dotted key
+// A key may stand in quotes. The crate is the one that the dependency names: the name it stands
+// under, its `package`, or the last name of its `path`. Lines under [dev-dependencies] are not
+// read. `header` is called with the name of every table, `line` with every line in a table, `end`
+// once at the end, and `featured` then holds { crate, line, table } for each such line.
+function noteFeatures(crates) {
+  const kinds = "dependencies|build-dependencies|dev-dependencies";
+  const table = new RegExp(`^(?:target\\..+\\.)?(${kinds})$`);
+  const tableOfOne = new RegExp(`(?:^|\\.)\\s*(${kinds})\\s*\\.\\s*(["']?)([A-Za-z0-9_-]+)\\2$`);
+  const inline = /^(["']?)([A-Za-z0-9_-]+)\1\s*=\s*\{(.*)\}\s*(?:#.*)?$/;
+  const dotted = /^(["']?)([A-Za-z0-9_-]+)\1\s*\.\s*(["']?)([A-Za-z0-9_-]+)\3\s*=\s*(.*)$/;
+  const plain = /^(["']?)([A-Za-z0-9_-]+)\1\s*=\s*(.*)$/;
+  const inner = (k) => new RegExp(`(?:^|,)\\s*(["']?)${k}\\1\\s*=\\s*(.*)$`);
+  const stringOf = (v) => {
+    const m = /^\s*["']([^"']*)["']/.exec(v);
+    return m ? m[1] : null;
+  };
+  const featured = [];
+  // the table at hand, outside [dev-dependencies]: its name, the dependency it is a table of, and
+  // for each dependency the names of the crate it may be and its lines with `features`
+  let at = null;
+  const note = (dep, key, value, line) => {
+    if (!at.deps.has(dep)) at.deps.set(dep, { names: new Set([dep]), lines: [] });
+    const d = at.deps.get(dep);
+    const s = value === null ? null : stringOf(value);
+    if (key === "features") d.lines.push(line);
+    else if (key === "package" && s !== null) d.names.add(s);
+    else if (key === "path" && s !== null) d.names.add(s.replace(/[\\/]+$/, "").split(/[\\/]/).pop());
+  };
+  const close = () => {
+    if (at) {
+      for (const d of at.deps.values()) {
+        const crate = [...d.names].find((n) => crates.has(n));
+        if (crate) for (const line of d.lines) featured.push({ crate, line, table: at.name });
+      }
+    }
+    at = null;
+  };
+  return {
+    featured,
+    header(name) {
+      close();
+      if (name === null) return;
+      const all = table.exec(name);
+      const one = all ? null : tableOfOne.exec(name);
+      const kind = all ? all[1] : one ? one[1] : null;
+      if (kind && kind !== "dev-dependencies") at = { name, one: one ? one[3] : null, deps: new Map() };
+    },
+    line(line) {
+      if (!at) return;
+      if (at.one) {
+        const m = plain.exec(line);
+        if (m) note(at.one, m[2], m[3], line);
+        return;
+      }
+      const i = inline.exec(line);
+      if (i) {
+        note(i[2], null, null, line);
+        for (const key of ["features", "package", "path"]) {
+          const m = inner(key).exec(i[3]);
+          if (m) note(i[2], key, m[2], line);
+        }
+        return;
+      }
+      const d = dotted.exec(line);
+      if (d) note(d[2], d[4], d[5], line);
+    },
+    end: close,
+  };
+}
+
 // What every crate takes from the workspace, in [package], as `key.workspace = true`.
 const FROM_WORKSPACE = ["version", "edition", "rust-version", "license", "repository", "publish"];
 
@@ -669,13 +749,17 @@ const FROM_WORKSPACE = ["version", "edition", "rust-version", "license", "reposi
 //   name.workspace = true              a crate from outside. Its version is set in the workspace manifest.
 //                                      `name = { workspace = true, optional = true }` is the same, with more said
 //   name = { path = "../name" }        another crate of Hive
-// In the braces, `features`, `default-features` and `optional` may follow, and nothing else.
+// In the braces, `features`, `default-features` and `optional` may follow, and nothing else. A
+// crate of Hive is named with `features` under [dev-dependencies] alone, which `lint` holds.
 // Returns:
 //   problems   the lines that keep to none of this
 //   missing    the lines of [package] and [lints] that every crate has, and this one has not
 //   links      the crates of Hive that this one is built from: its [dependencies]
 //   build      the crates of Hive under its [build-dependencies]
 //   bins       the number of its [[bin]] tables
+//   featured   the lines that name a crate of Hive with a feature outside [dev-dependencies], each
+//              as { crate, line, table }: see `noteFeatures`
+//   defaults   the lines of [features] that turn a feature on by default: anything but `default = []`
 // `crates` is the set of the crates of Hive, and `self` the name of this one, which is the name of
 // its folder.
 //
@@ -693,6 +777,11 @@ export function readDependencies(text, crates, self = null) {
   const build = [];
   const seen = new Set();
   let bins = 0;
+  const features = noteFeatures(crates);
+  const defaults = [];
+  // `default` in [features], with or without quotes, and what it turns on
+  const byDefault = /^(["']?)default\1\s*=\s*(.*)$/;
+  const nothing = /^\[\s*\]\s*(?:#.*)?$/;
   const kinds = "dependencies|dev-dependencies|build-dependencies";
   const dependencyTable = new RegExp(`^(?:target\\..+\\.)?(${kinds})$`);
   const tableOfOne = new RegExp(`(?:^|\\.)(?:${kinds})\\..`);
@@ -745,6 +834,7 @@ export function readDependencies(text, crates, self = null) {
       const head = /^(\[\[?)\s*([^[\]]*?)\s*(\]\]?)\s*(?:#.*)?$/.exec(line);
       const name = head && head[1].length === head[3].length ? head[2] : null;
       const kind = name !== null && head[1].length === 1 ? dependencyTable.exec(name) : null;
+      features.header(head && head[1].length === 1 ? name : null);
       table = null;
       if (kind) section = kind[1];
       else if (name !== null && plain[head[1].length].test(name)) {
@@ -762,8 +852,11 @@ export function readDependencies(text, crates, self = null) {
       problems.push(`${JSON.stringify(line)} stands before the first table. The manifest of a crate starts with [package]`);
       continue;
     }
+    features.line(line);
     if (section === "unknown") continue;
     if (section === "plain") {
+      const d = table === "features" ? byDefault.exec(line) : null;
+      if (d && !nothing.test(d[2])) defaults.push(line);
       const m = entry.exec(line);
       const why = m ? ruleOf(table, m[1], m[2]) : "a line is `name = value`, with the name written plainly and the value on the same line";
       if (why) problems.push(`${JSON.stringify(line)} in [${table === "bin" ? "[bin]" : table === "metadata" ? "package.metadata" : table}]: ${why}`);
@@ -788,7 +881,111 @@ export function readDependencies(text, crates, self = null) {
   // crate would be free of the lint settings of the workspace, and nothing else would say so.
   const missing = ["name", "description", ...FROM_WORKSPACE.map((k) => `${k}.workspace`)].filter((k) => !seen.has(`package.${k}`)).map((k) => `[package] has no ${k.endsWith(".workspace") ? `${k} = true` : k}. The lines of [package] are the same in every crate`);
   if (!seen.has("lints.workspace")) missing.push("there is no [lints] table with workspace = true. Every crate takes the lint settings of the workspace");
-  return { problems, missing, links, build, bins };
+  features.end();
+  return { problems, missing, links, build, bins, featured: features.featured, defaults };
+}
+
+// The feature resolvers of Cargo that keep the features that a crate names under
+// [dev-dependencies] to the builds of its tests. Resolver "1" turns them on in every build of the
+// crate, `cargo build --release` too, so that a feature for tests would be in the binary. A
+// virtual workspace that names no resolver gets "1".
+const RESOLVERS = ["2", "3"];
+const DEV_FEATURES = `Resolver "1" turns on, in every build of a crate, the features that the crate names under [dev-dependencies], so that a feature for tests would be in the binary. ${RESOLVERS.map((r) => `"${r}"`).join(" and ")} keep them to the builds of its tests`;
+
+// A line of TOML with the text of its strings replaced by _ and without its comment, as long as the
+// line up to the comment, and how many more brackets it opens than it closes.
+function masked(line) {
+  let code = "";
+  let open = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === "#") break;
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < line.length && line[j] !== c) j += c === '"' && line[j] === "\\" ? 2 : 1;
+      j = Math.min(j, line.length);
+      code += c + "_".repeat(j - i - 1) + (j < line.length ? c : "");
+      i = j;
+      continue;
+    }
+    if (c === "[" || c === "{") open++;
+    if (c === "]" || c === "}") open--;
+    code += c;
+  }
+  return { code, open };
+}
+
+// The manifest of the Cargo workspace, Cargo.toml at the root, as far as the resolver goes: it
+// names one in [workspace], on one line `resolver = "3"`, and the check knows that resolver to keep
+// the features of [dev-dependencies] out of a build. A `resolver` anywhere else does not count.
+// Returns the problems.
+//
+// Like `readDependencies`, this refuses what it cannot read. A table and a key are named plainly,
+// without quotes, and a string ends on its line, so that the resolver cannot stand under a name
+// that this does not read as one. `resolver` written anywhere but on that line, as a key of another
+// table, as a dotted key, or in an inline table, is refused: the line in [workspace] is the one
+// place that decides.
+export function readResolver(text) {
+  const problems = [];
+  const found = [];
+  const how = 'The check reads the resolver from one line, resolver = "3" in [workspace], and refuses what it cannot read';
+  const plain = /^[A-Za-z0-9_-]+(?:\s*\.\s*[A-Za-z0-9_-]+)*$/;
+  const named = /(?:^|[{,.\s])["']?resolver["']?\s*=/;
+  let table = []; // the names of the table at hand, or null in a table that is refused
+  let shown = ""; // its name as the manifest writes it, in its brackets
+  let depth = 0; // the brackets of a list that runs over several lines
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.includes('"""') || line.includes("'''")) {
+      problems.push(`${JSON.stringify(line)}: a string ends on the line it starts on. ${how}`);
+      continue;
+    }
+    const m = masked(line);
+    if (depth > 0) {
+      depth += m.open;
+      if (named.test(line)) problems.push(`${JSON.stringify(line)}: a resolver counts in [workspace] alone. ${how}`);
+      continue;
+    }
+    if (line.startsWith("[")) {
+      const head = /^(\[\[?)\s*([^[\]]*?)\s*(\]\]?)$/.exec(m.code.trim());
+      if (!head || head[1].length !== head[3].length || !plain.test(head[2])) {
+        problems.push(`${JSON.stringify(line)}: a table is named plainly, without quotes. ${how}`);
+        table = null;
+        continue;
+      }
+      table = head[2].split(".").map((s) => s.trim());
+      shown = `${head[1]}${head[2]}${head[3]}`;
+      // A list of tables is no table of that name.
+      if (head[1].length === 2) table.push("[]");
+      if (table.includes("resolver")) problems.push(`${JSON.stringify(line)}: a resolver counts in [workspace] alone, as a line resolver = "3". ${how}`);
+      continue;
+    }
+    const eq = m.code.indexOf("=");
+    const key = eq < 0 ? "" : m.code.slice(0, eq).trim();
+    if (!plain.test(key)) {
+      problems.push(`${JSON.stringify(line)}: a line is \`name = value\`, with the name written plainly, without quotes. ${how}`);
+      continue;
+    }
+    depth = m.open;
+    if (table === null) continue;
+    const path = [...table, ...key.split(".").map((s) => s.trim())];
+    const value = line.slice(eq + 1).trim();
+    if (table.length === 1 && table[0] === "workspace" && key === "resolver") found.push({ line, value });
+    else if (path.includes("resolver") || named.test(value)) problems.push(`${JSON.stringify(line)}${table.length ? ` in ${shown}` : ""}: a resolver counts in [workspace] alone, as a line resolver = "3". ${how}`);
+    else if (path.length === 1 && path[0] === "workspace") problems.push(`${JSON.stringify(line)}: [workspace] is a table of its own. ${how}`);
+  }
+  if (depth > 0) problems.push(`a list does not end. ${how}`);
+  if (!found.length) problems.push(`[workspace] has no line resolver = "3", and a virtual workspace without one is resolved with resolver "1". ${DEV_FEATURES}. Write resolver = "3" in [workspace]`);
+  for (const f of found.slice(1)) problems.push(`${JSON.stringify(f.line)} in [workspace]: the resolver is named twice. ${how}`);
+  if (found.length === 1) {
+    const { line, value } = found[0];
+    const s = /^"([^"\\]*)"\s*(?:#.*)?$/.exec(value);
+    if (!s) problems.push(`${JSON.stringify(line)} in [workspace]: the resolver is one string in double quotes. ${how}`);
+    else if (s[1] === "1") problems.push(`${JSON.stringify(line)} in [workspace]: ${DEV_FEATURES}. Write resolver = "3"`);
+    else if (!RESOLVERS.includes(s[1])) problems.push(`${JSON.stringify(line)} in [workspace]: the check does not know resolver "${s[1]}", nor whether it keeps the features of [dev-dependencies] out of a build, and it refuses what it does not know. Write resolver = "3", or, once "${s[1]}" is known to keep them out, add it to RESOLVERS in plan/owner.mjs`);
+  }
+  return problems;
 }
 
 // Can Windows not hold a file or a folder of this name? The names of its devices, with any ending,
@@ -928,6 +1125,23 @@ export function lint(map, world) {
     // reaches that crate today or not: a rule that held only along the lines the binary follows
     // could be broken by two changes that each keep to it.
     if (d.links.includes("hive-testkit") || d.build.includes("hive-testkit")) problems.add(`crates/${c}/Cargo.toml names hive-testkit outside [dev-dependencies]. The test kit is for tests, and no crate is built from it, so that it is never linked into the binary`);
+    // A feature of a crate of Hive is for tests (#152): the simulated clock and the seeded source of
+    // randomness are behind one, and a binary built with them would pass every check. So a crate
+    // names a feature of another crate of Hive under [dev-dependencies] alone, and no crate turns a
+    // feature on by default: a feature is then on only where a manifest names it for its tests, or
+    // a command names it. The test kit may name one anywhere, since nothing but a test is built
+    // from it.
+    if (c !== "hive-testkit") {
+      for (const f of d.featured) problems.add(`crates/${c}/Cargo.toml names ${f.crate} with a feature outside [dev-dependencies], in [${f.table}]: ${JSON.stringify(f.line)}. A feature of a crate of Hive is for tests, and a crate names one under [dev-dependencies] alone, so that the binary is built without it. Name the feature on the line of ${f.crate} under [dev-dependencies]`);
+    }
+    for (const line of d.defaults) problems.add(`crates/${c}/Cargo.toml turns a feature on by default, in [features]: ${JSON.stringify(line)}. A feature of a crate of Hive is for tests, and it is on only where a manifest names it for its tests or a command names it. Write default = [], or no default`);
+  }
+  // Both rules hold only under a resolver that keeps the features of [dev-dependencies] to the
+  // builds of the tests, and the manifest of the Cargo workspace names it for every crate.
+  if (crates.length || files.has("Cargo.toml")) {
+    const root = world.read("Cargo.toml");
+    if (root === null) problems.add(`there is no Cargo.toml, and the crates of Hive are built in the Cargo workspace that it makes, with the resolver that it names. ${DEV_FEATURES}. Write Cargo.toml with resolver = "3" in [workspace]`);
+    else for (const p of readResolver(root)) problems.add(`Cargo.toml: ${p}`);
   }
   // Cargo makes a program of every src/main.rs and of every file under src/bin, without being told.
   for (const f of world.files) {

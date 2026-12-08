@@ -58,8 +58,10 @@ publish.workspace = true
 [lints]
 workspace = true
 ${more ? `\n${more}` : ""}`;
+// The manifest of the Cargo workspace, with the resolver that the check knows.
+const ROOT = '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n';
 const FILES = {
-  "Cargo.toml": "",
+  "Cargo.toml": ROOT,
   "Cargo.lock": "",
   "plan/owners.toml": "",
   "ci.yml": "",
@@ -821,8 +823,8 @@ test("a file that names the module of another block has to be shared", () => {
 });
 
 test("a module deep in a crate has to be named at every level above it", () => {
-  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml", "crates/s/src/lib.rs", "crates/s/src/views/mod.rs"]\n[blocks]\nB01 = ["crates/s/src/views/tree/**"]\n`);
-  const files = { "crates/s/Cargo.toml": manifest("s"), "crates/s/src/lib.rs": "pub mod views;\n", "crates/s/src/views/mod.rs": "pub mod tree;\n", "crates/s/src/views/tree/mod.rs": "" };
+  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml", "crates/s/src/lib.rs", "crates/s/src/views/mod.rs"]\n[blocks]\nB01 = ["Cargo.toml", "crates/s/src/views/tree/**"]\n`);
+  const files = { "Cargo.toml": ROOT, "crates/s/Cargo.toml": manifest("s"), "crates/s/src/lib.rs": "pub mod views;\n", "crates/s/src/views/mod.rs": "pub mod tree;\n", "crates/s/src/views/tree/mod.rs": "" };
   const w = (f) => ({ blocks: [{ id: "B01" }], before: () => [], files: Object.keys(f), read: (p) => (p in f ? f[p] : null) });
   assert.deepEqual(lint(m, w(files)), []);
   assert.match(lint(m, w({ ...files, "crates/s/src/lib.rs": "" })).join("\n"), /crates\/s\/src\/lib\.rs does not name the module views/);
@@ -856,7 +858,7 @@ default = []
 `,
     ),
   );
-  assert.deepEqual(good, { problems: [], missing: [], links: ["hive-core"], build: ["hive-core"], bins: 0 });
+  assert.deepEqual(good, { problems: [], missing: [], links: ["hive-core"], build: ["hive-core"], bins: 0, featured: [], defaults: [] });
   const refused = (line, why) => assert.equal(read(`[dependencies]\n${line}\n`).problems.length, 1, why || line);
   refused('serde = "1"', "a version in the manifest of a crate");
   refused('serde = { version = "1", features = ["derive"] }');
@@ -952,10 +954,11 @@ default = []
 });
 
 test("the manifests of the crates are checked with the map, and the test kit stays out of the binary", () => {
-  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml"]\nwithin = "crates/*"\n[blocks]\nB01 = ["crates/hive/**", "crates/hive-api/**", "crates/hive-testkit/**"]\n`);
+  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml"]\nwithin = "crates/*"\n[blocks]\nB01 = ["Cargo.toml", "crates/hive/**", "crates/hive-api/**", "crates/hive-testkit/**"]\n`);
   const kit = 'hive-testkit = { path = "../hive-testkit" }\n';
   const w = (api, binary = "", joined = true) => {
     const f = {
+      "Cargo.toml": ROOT,
       "crates/hive/Cargo.toml": manifest("hive", `[dependencies]\n${joined ? 'hive-api = { path = "../hive-api" }\n' : ""}${binary}\n[dev-dependencies]\n${kit}`),
       "crates/hive-api/Cargo.toml": manifest("hive-api", api),
       "crates/hive-testkit/Cargo.toml": manifest("hive-testkit", '[dependencies]\nhive-api = { path = "../hive-api" }\n'),
@@ -978,10 +981,129 @@ test("the manifests of the crates are checked with the map, and the test kit sta
   assert.deepEqual(lint(m, bare), ["crates/hive-api/Cargo.toml: there is no [lints] table with workspace = true. Every crate takes the lint settings of the workspace"]);
 });
 
+test("a feature of a crate of Hive is for tests: named under [dev-dependencies] alone, and never on by default", () => {
+  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml"]\nwithin = "crates/*"\n[blocks]\nB01 = ["Cargo.toml", "crates/**"]\n`);
+  const core = manifest("hive-core", '[features]\n# for the tests of other crates\ntesting = []\n');
+  const w = (store, more = {}) => {
+    const f = { "Cargo.toml": ROOT, "crates/hive-core/Cargo.toml": core, "crates/hive-store/Cargo.toml": manifest("hive-store", store), "crates/hive-testkit/Cargo.toml": manifest("hive-testkit"), ...more };
+    return { blocks: [{ id: "B01" }], before: () => [], files: Object.keys(f), read: (p) => (p in f ? f[p] : null) };
+  };
+  const featured = (crate, table, line) => `crates/${crate}/Cargo.toml names hive-core with a feature outside [dev-dependencies], in [${table}]: ${JSON.stringify(line)}. A feature of a crate of Hive is for tests, and a crate names one under [dev-dependencies] alone, so that the binary is built without it. Name the feature on the line of hive-core under [dev-dependencies]`;
+  const byDefault = (crate, line) => `crates/${crate}/Cargo.toml turns a feature on by default, in [features]: ${JSON.stringify(line)}. A feature of a crate of Hive is for tests, and it is on only where a manifest names it for its tests or a command names it. Write default = [], or no default`;
+  const inline = 'hive-core = { path = "../hive-core", features = ["testing"] }';
+
+  // What the blocks build: a crate is built from hive-core, and tested with its feature.
+  const good = `[features]\nsuite = ["hive-core/testing"]\n\n[dependencies]\nhive-core = { path = "../hive-core", default-features = false }\nserde = { workspace = true, features = ["derive"] }\n\n[dev-dependencies]\n${inline}\n`;
+  assert.deepEqual(lint(m, w(good)), []);
+  assert.deepEqual(lint(m, w(`[target.'cfg(unix)'.dev-dependencies]\n${inline}\n`)), []);
+
+  // Rule 1, one line: under [dependencies] and [build-dependencies], also those of a target.
+  assert.deepEqual(lint(m, w(`[dependencies]\n${inline}\n`)), [featured("hive-store", "dependencies", inline)]);
+  assert.deepEqual(lint(m, w(`[build-dependencies]\n${inline}\n`)), [featured("hive-store", "build-dependencies", inline)]);
+  assert.deepEqual(lint(m, w(`[target.'cfg(windows)'.dependencies]\n${inline}\n`)), [featured("hive-store", "target.'cfg(windows)'.dependencies", inline)]);
+  assert.deepEqual(lint(m, w(`[target."cfg(unix)".build-dependencies]\n${inline}\n`)), [featured("hive-store", 'target."cfg(unix)".build-dependencies', inline)]);
+  // An empty list is a feature line all the same, and the rule does not weigh what it turns on.
+  const empty = 'hive-core = { path = "../hive-core", features = [] } # none yet';
+  assert.deepEqual(lint(m, w(`[dependencies]\n${empty}\n`)), [featured("hive-store", "dependencies", empty)]);
+
+  // The forms that the reader refuses anyway are refused with this rule as well, so that the
+  // problem says what the line would do.
+  const both = (store, rule, other) => {
+    const found = lint(m, w(store));
+    assert.ok(found.includes(rule), found.join("\n"));
+    assert.ok(found.some((p) => other.test(p)), found.join("\n"));
+  };
+  // a table of its own
+  both(`[dependencies.hive-core]\npath = "../hive-core"\nfeatures = ["testing"]\n`, featured("hive-store", "dependencies.hive-core", 'features = ["testing"]'), /a dependency is written on one line, not as a table of its own/);
+  both(`[target.'cfg(unix)'.build-dependencies."hive-core"]\n"features" = ["testing"]\npath = "../hive-core"\n`, featured("hive-store", `target.'cfg(unix)'.build-dependencies."hive-core"`, '"features" = ["testing"]'), /not as a table of its own/);
+  // dotted keys
+  both(`[dependencies]\nhive-core.path = "../hive-core"\nhive-core.features = ["testing"]\n`, featured("hive-store", "dependencies", 'hive-core.features = ["testing"]'), /is not a dependency line/);
+  both(`[dependencies]\n"hive-core" . 'features' = ["testing"]\n`, featured("hive-store", "dependencies", `"hive-core" . 'features' = ["testing"]`), /is not a dependency line/);
+  // a key in quotes, another name for the crate, the crate through the workspace
+  const quoted = `hive-core = { path = "../hive-core", 'features' = ["testing"] }`;
+  both(`[dependencies]\n${quoted}\n`, featured("hive-store", "dependencies", quoted), /is not a dependency line/);
+  const renamed = 'clock = { path = "../hive-core", package = "hive-core", features = ["testing"] }';
+  both(`[dependencies]\n${renamed}\n`, featured("hive-store", "dependencies", renamed), /is not a dependency line/);
+  both(`[dependencies.clock]\npackage = "hive-core"\nfeatures = ["testing"]\n`, featured("hive-store", "dependencies.clock", 'features = ["testing"]'), /not as a table of its own/);
+  const through = 'hive-core = { workspace = true, features = ["testing"] }';
+  both(`[dependencies]\n${through}\n`, featured("hive-store", "dependencies", through), /hive-core is a crate of Hive, and it is named by its path/);
+  // Under [dev-dependencies], a table of its own is refused for its form alone.
+  assert.equal(lint(m, w('[dev-dependencies.hive-core]\npath = "../hive-core"\nfeatures = ["testing"]\n')).length, 1);
+  // A crate from outside may be named with a feature anywhere.
+  assert.deepEqual(lint(m, w('[dependencies]\nuuid = { workspace = true, features = ["v4"] }\n')), []);
+
+  // The test kit is for tests alone, and nothing but a test is built from it.
+  const kit = (more) => w(good, { "crates/hive-testkit/Cargo.toml": manifest("hive-testkit", more) });
+  assert.deepEqual(lint(m, kit(`[dependencies]\n${inline}\n`)), []);
+  assert.deepEqual(lint(m, kit(`[dependencies.hive-core]\npath = "../hive-core"\nfeatures = ["testing"]\n`)), ["crates/hive-testkit/Cargo.toml: [dependencies.hive-core]: a dependency is written on one line, not as a table of its own"]);
+
+  // Rule 2: [features] holds default = [] or no default, in every crate, the test kit's included.
+  for (const line of ["default = []", "default = [ ] # nothing by default"]) assert.deepEqual(lint(m, w(`[features]\n${line}\nsuite = []\n`)), [], line);
+  assert.deepEqual(lint(m, w('[features]\ndefault = ["suite"]\nsuite = []\n')), [byDefault("hive-store", 'default = ["suite"]')]);
+  assert.deepEqual(lint(m, w('[features]\ndefault = ["hive-core/testing"]\n')), [byDefault("hive-store", 'default = ["hive-core/testing"]')]);
+  assert.deepEqual(lint(m, w('[features]\ndefault = ["dep:serde"]\n')), [byDefault("hive-store", 'default = ["dep:serde"]')]);
+  assert.deepEqual(lint(m, w("", { "crates/hive-core/Cargo.toml": core.replace("testing = []", 'testing = []\ndefault = ["testing"]') })), [byDefault("hive-core", 'default = ["testing"]')]);
+  assert.deepEqual(lint(m, kit('[features]\ndefault = ["fake"]\nfake = []\n')), [byDefault("hive-testkit", 'default = ["fake"]')]);
+  // A list over several lines, and a key in quotes, are refused for their form and by this rule.
+  both('[features]\ndefault = [\n  "suite",\n]\nsuite = []\n', byDefault("hive-store", "default = ["), /a line is `name = value`/);
+  both("[features]\n'default' = [\"suite\"]\nsuite = []\n", byDefault("hive-store", "'default' = [\"suite\"]"), /a line is `name = value`/);
+  // `default` elsewhere is no feature: a key of [package.metadata] is the tool's own.
+  assert.deepEqual(lint(m, w('[package.metadata.x]\ndefault = ["anything"]\n')), []);
+});
+
+test("the Cargo workspace names a resolver that keeps the features of [dev-dependencies] out of a build", () => {
+  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml"]\n[blocks]\nB01 = ["Cargo.toml", "crates/**"]\n`);
+  const w = (root) => {
+    const f = { ...(root === null ? {} : { "Cargo.toml": root }), "crates/hive-core/Cargo.toml": manifest("hive-core") };
+    return { blocks: [{ id: "B01" }], before: () => [], files: Object.keys(f), read: (p) => (p in f ? f[p] : null) };
+  };
+  const why = 'Resolver "1" turns on, in every build of a crate, the features that the crate names under [dev-dependencies], so that a feature for tests would be in the binary. "2" and "3" keep them to the builds of its tests';
+  const how = 'The check reads the resolver from one line, resolver = "3" in [workspace], and refuses what it cannot read';
+  const none = `Cargo.toml: [workspace] has no line resolver = "3", and a virtual workspace without one is resolved with resolver "1". ${why}. Write resolver = "3" in [workspace]`;
+  const elsewhere = (line, table) => `Cargo.toml: ${JSON.stringify(line)}${table ? ` in ${table}` : ""}: a resolver counts in [workspace] alone, as a line resolver = "3". ${how}`;
+
+  // The manifest of this repository passes, and so do the two resolvers that the check knows.
+  assert.deepEqual(lint(m, w(fs.readFileSync(path.join(path.dirname(here), "Cargo.toml"), "utf8"))), []);
+  for (const r of ['"2"', '"3"', '"3" # the resolver of edition 2024']) assert.deepEqual(lint(m, w(`# the workspace\n[workspace]\nmembers = [\n  "crates/hive-core", # one\n]\nresolver = ${r}\n\n[workspace.dependencies]\nserde = { version = "1", features = ["derive"] }\n`)), [], r);
+
+  // No resolver, "1", and a resolver that the check does not know.
+  assert.deepEqual(lint(m, w('[workspace]\nmembers = ["crates/*"]\n')), [none]);
+  assert.deepEqual(lint(m, w("")), [none]);
+  assert.deepEqual(lint(m, w('[workspace]\nresolver = "1"\n')), [`Cargo.toml: "resolver = \\"1\\"" in [workspace]: ${why}. Write resolver = "3"`]);
+  assert.deepEqual(lint(m, w('[workspace]\nresolver = "4"\n')), [
+    `Cargo.toml: "resolver = \\"4\\"" in [workspace]: the check does not know resolver "4", nor whether it keeps the features of [dev-dependencies] out of a build, and it refuses what it does not know. Write resolver = "3", or, once "4" is known to keep them out, add it to RESOLVERS in plan/owner.mjs`,
+  ]);
+  // Without the manifest of the Cargo workspace, nothing says how the crates are resolved.
+  assert.deepEqual(lint(m, w(null)), [`there is no Cargo.toml, and the crates of Hive are built in the Cargo workspace that it makes, with the resolver that it names. ${why}. Write Cargo.toml with resolver = "3" in [workspace]`]);
+
+  // A form that the check does not read is refused, and does not pass.
+  const refused = (root, ...expected) => assert.deepEqual(lint(m, w(root)), expected, root);
+  refused('[workspace]\n"resolver" = "3"\n', `Cargo.toml: "\\"resolver\\" = \\"3\\"": a line is \`name = value\`, with the name written plainly, without quotes. ${how}`, none);
+  refused("[workspace]\n'resolver' = \"1\"\nresolver = \"3\"\n", `Cargo.toml: "'resolver' = \\"1\\"": a line is \`name = value\`, with the name written plainly, without quotes. ${how}`);
+  refused("[workspace]\nresolver = '3'\n", `Cargo.toml: "resolver = '3'" in [workspace]: the resolver is one string in double quotes. ${how}`);
+  refused("[workspace]\nresolver = 3\n", `Cargo.toml: "resolver = 3" in [workspace]: the resolver is one string in double quotes. ${how}`);
+  refused('["workspace"]\nresolver = "3"\n', `Cargo.toml: "[\\"workspace\\"]": a table is named plainly, without quotes. ${how}`, none);
+  refused('[workspace]\nresolver = "3"\nresolver = "1"\n', `Cargo.toml: "resolver = \\"1\\"" in [workspace]: the resolver is named twice. ${how}`);
+  refused('[workspace]\ndescription = """\n[workspace]\nresolver = "3"\n"""\n', `Cargo.toml: "description = \\"\\"\\"": a string ends on the line it starts on. ${how}`, `Cargo.toml: "\\"\\"\\"": a string ends on the line it starts on. ${how}`);
+  // The line under another table does not count: [package], a dotted key, an inline table, a list
+  // of tables, and a table under [workspace].
+  refused('[package]\nname = "x"\nresolver = "3"\n', elsewhere('resolver = "3"', "[package]"), none);
+  refused('[workspace]\nmembers = []\n\n[package]\nresolver = "1"\n', elsewhere('resolver = "1"', "[package]"), none);
+  refused('workspace.resolver = "3"\n', elsewhere('workspace.resolver = "3"', null), none);
+  refused('[workspace]\nresolver = "3"\n\n[package]\nresolver = "1"\n', elsewhere('resolver = "1"', "[package]"));
+  refused('workspace = { resolver = "3" }\n', elsewhere('workspace = { resolver = "3" }', null), none);
+  refused('[[workspace]]\nresolver = "3"\n', elsewhere('resolver = "3"', "[[workspace]]"), none);
+  refused('[workspace.metadata]\nresolver = "3"\n', elsewhere('resolver = "3"', "[workspace.metadata]"), none);
+  // A list over several lines is read to its end, and a table in it is no table.
+  refused('[workspace]\nmembers = [\n  "a",\n[workspace]\n]\n', none);
+  refused('[workspace]\nresolver = "3"\nmembers = [\n  "a",\n', `Cargo.toml: a list does not end. ${how}`);
+});
+
 test("Hive is one program: the lint refuses a second one, and a manifest that it does not read", () => {
-  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml"]\nwithin = "crates/*"\n[blocks]\nB01 = ["crates/**", "fuzz/**", "tools/**"]\n`);
+  const m = parseMap(`scaffold = "B01"\n[[shared]]\nrule = "r"\npaths = ["crates/*/Cargo.toml"]\nwithin = "crates/*"\n[blocks]\nB01 = ["Cargo.toml", "crates/**", "fuzz/**", "tools/**"]\n`);
   const w = (more) => {
     const f = {
+      "Cargo.toml": ROOT,
       "crates/hive/Cargo.toml": manifest("hive"),
       "crates/hive/src/main.rs": "",
       "crates/hive-store/Cargo.toml": manifest("hive-store"),
