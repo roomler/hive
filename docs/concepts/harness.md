@@ -14,7 +14,7 @@ Hive does not contain a loop and never will. Everything Hive knows about a harne
 |---|---|
 | **Observe** | turn what the harness emits into Hive [events](event.md), for sessions Hive started and for sessions the person started by hand |
 | **Launch** | start a session from a placement and a brief, rendering Hive's definitions into the harness's own flags and files |
-| **Steer** | send a follow-up prompt, interrupt, answer a permission or a question, stop |
+| **Steer** | send a follow-up prompt, interrupt, answer a permission, answer a question, stop |
 | **Carry over** | resume a session, or start a fresh one from a handoff or a pack |
 
 Observe comes first. It is the one job that works without changing how the person works, and it is enough to draw the cockpit.
@@ -43,14 +43,16 @@ flowchart TB
 
 ## Capabilities
 
-An adapter declares what its harness can do. The router and the cockpit read the declaration instead of assuming. The table is from each project's documentation in December 2026. Nothing in it has been run against a live harness yet, so each cell is to be confirmed when its adapter is built.
+An adapter declares what its harness can do, by the rows of this table and by no other name. The router and the cockpit read the declaration instead of assuming. The table is from each project's documentation in December 2026. Nothing in it has been run against a live harness yet, so each cell is to be confirmed when its adapter is built. A session can be resumed on every harness, as the level of exec carries a session id to resume.
 
 | Capability | Claude Code | Codex | pi | oh-my-pi | OpenCode |
 |---|---|---|---|---|---|
 | structured event stream | yes | yes | yes | yes | yes |
 | live follow-up prompts | yes | app-server | RPC | RPC | server |
 | steer in the middle of a turn | to confirm | app-server | RPC | RPC | server |
+| interrupt a turn | to confirm | to confirm | to confirm | to confirm | to confirm |
 | answer a permission from outside | yes | app-server | by extension | yes | yes |
+| answer a question from outside | to confirm | to confirm | to confirm | to confirm | to confirm |
 | hooks that can block or rewrite | yes | yes | extensions | extensions | plugins |
 | a hook can change the result of the harness's own tools | MCP tools only, to confirm | to confirm | to confirm | to confirm | to confirm |
 | sub-agents with their own model | yes | yes | no sub-agents | yes | yes |
@@ -61,6 +63,9 @@ An adapter declares what its harness can do. The router and the cockpit read the
 | reads `AGENTS.md` | to confirm | yes | yes | yes | yes |
 | reads Agent Skills | yes | yes | yes | yes | yes |
 | MCP client | yes | yes | yes | yes | yes |
+| resume a session | yes | yes | yes | yes | yes |
+| fork a session | to confirm | to confirm | to confirm | to confirm | to confirm |
+| takes a session id from Hive | to confirm | to confirm | to confirm | to confirm | to confirm |
 
 A missing capability degrades one feature, not the adapter. A harness that reports only tokens still gets a cost, from Hive's price table. A harness with no outside permission answers shows its needs-you items as "attach to the terminal". A harness whose hooks cannot change a tool's result still has the [sanitizer](sanitizer.md) refuse the calls that would read a secret, and has what slips through reported.
 

@@ -28,7 +28,7 @@ flowchart LR
 |---|---|---|---|
 | Sits | inside the harness's lifecycle: prompt submitted, before and after a tool call, sub-agent start and stop, permission request, compaction, stop | between the harness and MCP servers | between the harness and the model provider |
 | Sees | what the harness chooses to tell a hook | every call to the servers behind it | every request and response, in full |
-| Can | block a tool call, rewrite its input, answer a permission, add context, hold a prompt | allow or deny, inject a credential, redact a result | meter, reroute, fail over |
+| Can | block a tool call, rewrite its input, refuse a permission or hold it for an answer, add context, hold a prompt | allow or deny, inject a credential, redact a result | meter, reroute, fail over |
 | Risk | low: documented, and supported by most harnesses | low | high: it carries every prompt, and with subscription logins it comes close to what vendors' terms restrict |
 | Default | **on** | on for [connectors](mcp-and-connector.md) that need a secret or an audit | **off** |
 
@@ -38,7 +38,7 @@ The model gateway is off by default for three reasons. Harnesses already report 
 
 | Use | Where | Does |
 |---|---|---|
-| capture needs-you | hook | a permission request or an idle signal becomes an item in the [inbox](needs-you.md), and the answer goes back the same way |
+| capture needs-you | hook | a permission request or an idle signal becomes an item in the [inbox](needs-you.md). The answer goes back through the adapter's command, as the section on permissions below says |
 | enforce placement | hook | a spawn of a sub-agent is rewritten to the tier the [router](router.md) chose for that role |
 | enforce limits | hook | a spawn beyond the swarm's bounds or the budget is refused, with a reason the coordinator can read |
 | cache guard | hook | a prompt that nobody typed, about to hit a large cold context, is held. Hive rotates the session and replays the prompt. See [Cache](cache.md) |
@@ -66,11 +66,19 @@ A rule's action can be built in, or it can run a [template](template.md): code, 
 
 | Point | Can wait | May run |
 |---|---|---|
-| a prompt is submitted · a tool is about to be called · a tool result comes back | milliseconds. Every request of every session passes here | code only |
-| a worker is about to start · a session is about to be rotated or closed | seconds | code, a script |
+| a prompt is submitted · a tool is about to be called · a tool result comes back · a permission is requested | milliseconds. Every request of every session passes here | code only |
+| a worker is about to start · a worker stopped · the session waits for the person · the session is about to be compacted · a session is about to be rotated · a session is about to be closed | seconds | code, a script |
 | an agent says it is done · a run is about to start · a run has ended | minutes. Nothing runs, or nothing depends on the answer yet | code, a script, an agent |
 
 An agent is never put on the first row. Every session would wait for it and pay for it, on every request. This is the rule "code before models" from the [architecture](../architecture.md#2-principles), applied to the place where breaking it costs the most.
+
+A rule's code returns, and soon. The rule list neither catches a rule that fails nor bounds one that takes too long, because it reads no clock. Whoever asks the list does both, and treats an ask whose answer did not come as one whose daemon cannot be reached: for the whole ask, by what each rule on the point does when it cannot be asked.
+
+## How a permission is answered
+
+A hook never grants a permission. At the point where a permission is requested, a rule can refuse it, or hold it with a [needs-you item](needs-you.md). An answer that lets it go on says only that the rules did not decide, and the harness asks as it would without Hive. A rewrite is no answer there either: a rewritten request is a yes in the harness's own form, so the point takes none, whatever the harness lets a hook do.
+
+The yes is the answer to the needs-you item, given by the person or by a standing rule. It goes back through the adapter's command that answers a permission ([Harness](harness.md), the job steer), never through the reply of the hook. A harness that cannot answer a permission from outside shows the item as "attach to the terminal".
 
 ## Thin on the harness side
 

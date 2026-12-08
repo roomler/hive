@@ -11,4 +11,21 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The contract suite of a store, `hive_store::contract::suite`, the store in memory, the
+# generators of hive-core that the suite draws from, and the hash of bodies that only the store
+# in memory and the suite use. A crate with a store names it under
+# [dev-dependencies] alone, so the binary is built without it.
+suite = ["dep:proptest", "dep:sha2", "hive-core/testing"]
+
 [dependencies]
+hive-core = { path = "../hive-core" }
+proptest = { workspace = true, optional = true }
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+uuid.workspace = true
+
+[dev-dependencies]
+hive-core = { path = "../hive-core", features = ["testing"] }
+proptest.workspace = true
+sha2.workspace = true

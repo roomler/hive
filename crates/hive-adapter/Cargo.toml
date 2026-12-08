@@ -11,4 +11,19 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The contract suite of an adapter, `hive_adapter::suite`, and the generators of hive-core that it
+# draws from. A crate with an adapter names it under [dev-dependencies] alone, so the binary is
+# built without it.
+suite = ["dep:proptest", "dep:serde_json", "hive-core/testing"]
+
 [dependencies]
+hive-core = { path = "../hive-core" }
+hive-rules = { path = "../hive-rules" }
+proptest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+hive-core = { path = "../hive-core", features = ["testing"] }
+proptest.workspace = true
+serde_json.workspace = true

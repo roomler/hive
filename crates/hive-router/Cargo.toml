@@ -11,4 +11,17 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The contract suite of a router, `hive_router::contract::suite`, and the generators of hive-core
+# that it draws from. A crate with a router names it under [dev-dependencies] alone, so the binary
+# is built without it.
+suite = ["dep:proptest", "hive-core/testing"]
+
 [dependencies]
+hive-adapter = { path = "../hive-adapter" }
+hive-core = { path = "../hive-core" }
+proptest = { workspace = true, optional = true }
+
+[dev-dependencies]
+hive-core = { path = "../hive-core", features = ["testing"] }
+proptest.workspace = true

@@ -142,6 +142,12 @@ version = "0.0.0"
 [[package]]
 name = "hive-adapter"
 version = "0.0.0"
+dependencies = [
+ "hive-core",
+ "hive-rules",
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "hive-analyse"
@@ -191,14 +197,31 @@ version = "0.0.0"
 [[package]]
 name = "hive-router"
 version = "0.0.0"
+dependencies = [
+ "hive-adapter",
+ "hive-core",
+ "proptest",
+]
 
 [[package]]
 name = "hive-rules"
 version = "0.0.0"
+dependencies = [
+ "hive-core",
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "hive-store"
 version = "0.0.0"
+dependencies = [
+ "hive-core",
+ "proptest",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
 
 [[package]]
 name = "hive-testkit"
