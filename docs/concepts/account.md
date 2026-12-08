@@ -12,7 +12,7 @@ Three terms keep this area straight:
 - A **profile** is one account as it is signed in on one node for one harness. On disk it is usually a configuration directory. The person creates it with the harness's own login.
 - A **limit** is observed, never computed. The harness reports the used share and the reset time. Hive records them.
 
-Hive identifies an account by a short fingerprint derived from its provider and its organisation id: the first 8 bytes of a SHA-256 over both, as 16 hexadecimal digits. Every adapter derives it with the one function in hive-core. It never needs the token to tell accounts apart.
+Hive identifies an account by a short fingerprint derived from its provider and its organisation id: the first 8 bytes of a SHA-256 over both, as 16 hexadecimal digits. Every adapter derives it with the one function in hive-core. It never needs the token to tell accounts apart. An event names an account as one of the person's own list, or by its fingerprint alone where that is all that is known of it, as of one that the person has not listed. The list of accounts says which listed account has that fingerprint, once the list holds it.
 
 ## What Hive does with accounts
 
@@ -86,7 +86,7 @@ Five things bound what the order can do:
 - **In-session workers share their parent's account.** Only a worker with a session of its own can be placed elsewhere. See [the two ways to host a worker](agent.md#two-ways-to-host-a-worker). A session the person started by hand therefore changes account as a whole, at its rotation.
 - **A reading has an age.** The same account may be in use outside Hive, so headroom can fall without Hive having spent it. That is why the rules are thresholds and not arithmetic. Once a reading's reset time has passed, the window counts as fresh until the next reading.
 - **A project can narrow the list**, by tag: a client's work on the client's account only. A file in a repository never names a person's accounts. It names a tag. See [Project](project.md).
-- **A model class with a meter of its own** is one more window on the account.
+- **A model class with a meter of its own** is one more window on the account. Hive has no name of its own for such a window, and keeps it by the name that the harness reports for it.
 
 `most-headroom` ignores the order and picks the emptiest account. It suits someone who wants every window used evenly.
 
@@ -104,7 +104,7 @@ One step in the order is not taken silently: leaving a subscription account beca
 
 Until an item is answered, nothing moves. New sessions keep starting on the first account while it has room, and wait when it has none.
 
-The question is asked once per window, and the answer covers every agent that has to move until that window resets. Asking once for each agent was the alternative. It would let a person keep one long-lived agent where it is, at the price of a question per agent. Once per window was chosen on 2026-12-05.
+The question is asked once per window, and the answer covers every agent that has to move until that window resets. That is why the item names the window and both accounts: the one that is used up, and the one that the work would move to. Asking once for each agent was the alternative. It would let a person keep one long-lived agent where it is, at the price of a question per agent. Once per window was chosen on 2026-12-05.
 
 The setting can differ per provider. Two steps are never held by it:
 

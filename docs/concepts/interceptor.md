@@ -48,7 +48,7 @@ The model gateway is off by default for three reasons. Harnesses already report 
 | deny dangerous actions | hook | a rule on tool class and pattern, per [role](agent.md) |
 | check before accepting | hook | when an agent says it is done, a [template](template.md) such as the verifier runs the checklist's scripts first |
 
-A tool call that a rule refuses ends as refused, and that end is the fact. The event of the rule that refused it says why, and names the call by the harness's id and the tool.
+A tool call that a rule refuses ends as refused, and that end is the fact. The event of what refused it says why, and names the call by the harness's id and the tool: `secret.caught` where a match of the [sanitizer](sanitizer.md) refused it, and for any other rule, as one on paths or commands or one that enforces a limit, an event of the kind that the block of the rule list adds.
 
 ## One interceptor, ordered rules
 

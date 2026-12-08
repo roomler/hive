@@ -15,7 +15,7 @@ Cost in Hive has two currencies, because accounts come in two kinds:
 
 Money lets a run on a subscription be compared with one on an API key. Limit share is what actually stops work on a subscription. The cockpit shows both.
 
-A **budget** is a cap the person sets. It can sit on a run, an agent, a swarm, a project, a day or an account. A soft budget raises a [needs-you item](needs-you.md). A hard budget stops new spawns and new turns, and lets a running step finish.
+A **budget** is a cap the person sets. It can sit on a run, an agent, a swarm, a project, a day or an account. A soft budget raises a [needs-you item](needs-you.md). A hard budget stops new spawns and new turns, and lets a running step finish. That a budget was reached is an event of a kind that the block of budgets adds.
 
 ## Where money goes: one measured day
 

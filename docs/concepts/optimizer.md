@@ -39,7 +39,7 @@ Where a harness reports this breakdown itself, the adapter uses it. Otherwise Hi
 | **stale reference**: a path, command, flag or function that no longer exists | checked against the repository | no |
 | **duplicate**: the same rule in two layers, or in memory and in an instruction file | text comparison | no |
 | **cache breaker**: a date, a counter or an id in an early layer | pattern | no |
-| **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events | no |
+| **unused**: a skill never loaded, an MCP server whose tools were never called, a memory entry that never applied | events, of which a loaded skill and what a session was given are [not kinds yet](event.md#what-no-kind-holds-yet) | no |
 | **wrong owner**: the same fact in the memory of five projects, or a fact about a machine in a project's memory | comparison along the [project tree](project.md#the-project-tree) | no |
 | **contradiction** between two layers | both are read together | yes |
 | **procedure in the wrong place**: steps for one kind of task, loaded for every task | read and classify | yes |
@@ -72,7 +72,7 @@ Shortening an instruction file is the riskiest edit in a project. A line that lo
 - **Pinned text.** A person can mark a line or a section as load-bearing. The optimizer never proposes to remove, shorten or move pinned text. It may still report what the text costs.
 - **Moves before deletions.** Text that moves to a skill or a path-scoped rule is still there when it is needed.
 - **Small batches.** One file, a few changes, so that an effect can be traced to its cause.
-- **Watched afterwards.** Sessions record the version of each layer. After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file, and proposes the revert when they rise.
+- **Watched afterwards.** The version of each layer comes with what a session was given, which [no kind holds yet](event.md#what-no-kind-holds-yet). After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file, and proposes the revert when they rise.
 - **The personal file belongs to the person.** Proposals for it never come from a project's agents or from a detector that a project added, and are never visible to anyone else.
 
 ## The largest lever is not the file

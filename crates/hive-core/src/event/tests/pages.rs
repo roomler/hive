@@ -8,8 +8,16 @@
 //! page to the words: a table names exactly them in its first column, and a text holds them in its
 //! own words, in their order. So a value added to the type fails here until the page names it, and
 //! a word changed on the page fails here until the list is changed with it.
+//!
+//! Every other type whose values are words has its values said in prose, and each value is held to
+//! the page and the words that say it, so that no value passes without a place on a page.
+//!
+//! The pages also say where something is of a kind that a later block adds, in fixed words, and
+//! `docs/concepts/event.md` lists each such thing with the pages that say so. The test of that list
+//! holds it to the pages both ways: every page and block in those words is on the list, and every
+//! page of a line holds the words that say the thing of the line beside its block.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::de::DeserializeOwned;
@@ -812,6 +820,172 @@ const LISTS: &[List] = &[
         of: "Evidence",
         values: values::<crate::task::Evidence>,
     },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of session, column Carries",
+        form: Form::Text("Reported, each source's report `about` a start, `on` which"),
+        words: &[("a start", "started")],
+        of: "SessionReportOn",
+        values: values::<crate::event::session::ReportOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of turn, column Carries",
+        form: Form::Text("or by a source's report `about` a start, `on` which"),
+        words: &[("a start", "started")],
+        of: "TurnReportOn",
+        values: values::<crate::event::turn::ReportOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of model_request, column Carries",
+        form: Form::Text(
+            "Reported, each source's report `about` a completion, a failure, a retry or a fallback, `on` which",
+        ),
+        words: &[
+            ("a completion", "completed"),
+            ("a failure", "failed"),
+            ("a retry", "retried"),
+            ("a fallback", "fell_back"),
+        ],
+        of: "ModelRequestReportOn",
+        values: values::<crate::event::model_request::ReportOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of tool, column Carries",
+        form: Form::Text("Reported, each source's report `about` an end, `on` which"),
+        words: &[("an end", "finished")],
+        of: "ToolReportOn",
+        values: values::<crate::event::tool::ReportOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of permission, column Carries",
+        form: Form::Text(
+            "Reported, each source's report `about` a request or a decision, `on` which",
+        ),
+        words: &[("a request", "requested"), ("a decision", "decided")],
+        of: "PermissionReportOn",
+        values: values::<crate::event::permission::ReportOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of permission, column Carries",
+        form: Form::Text(
+            "what the harness then did, its `verdict`: `allow` or `deny`, with the `tool`",
+        ),
+        words: &[("`allow`", "allow"), ("`deny`", "deny")],
+        of: "PermissionVerdict",
+        values: values::<crate::event::permission::PermissionVerdict>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of agent, column Carries",
+        form: Form::Text(
+            "the `role`, which is a role of Hive by its name or the name that a harness reported",
+        ),
+        words: &[
+            ("a role of Hive", "role"),
+            ("the name that a harness reported", "reported"),
+        ],
+        of: "AgentRole",
+        values: values::<crate::spine::AgentRole>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of artifact, column Carries",
+        form: Form::Text(
+            "what and where: its `kind`, a `commit` or a `pull_request` with its hash or its id and the `workspace` in whose repository it lies, a `file` with its workspace and its `path` inside it, or a short `name` the recorder gave the kind, with its id in the system that keeps it, `at`",
+        ),
+        words: &[
+            ("`commit`", "commit"),
+            ("`pull_request`", "pull_request"),
+            ("`file`", "file"),
+            ("a short `name` the recorder gave the kind", "reported"),
+        ],
+        of: "ArtifactKind",
+        values: values::<crate::event::artifact::ArtifactKind>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of plan, column Carries",
+        form: Form::Text(
+            "and its `source` (in matched and checked): the definition and its version or the draft",
+        ),
+        words: &[
+            ("the definition and its version", "matched"),
+            ("the draft", "drafted"),
+        ],
+        of: "ShapeSource",
+        values: values::<crate::plan::ShapeSource>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of template, column Carries",
+        form: Form::Text("`at` which `point` or workflow `step`, its `outcome`"),
+        words: &[("`point`", "point"), ("`step`", "step")],
+        of: "Position",
+        values: values::<crate::event::template::Position>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of route, column Carries",
+        form: Form::Text(
+            "what each of its `parts` answered: `up`, `down`, or `no_answer` where it did not answer in time",
+        ),
+        words: &[
+            ("`up`", "up"),
+            ("`down`", "down"),
+            ("`no_answer`", "no_answer"),
+        ],
+        of: "PartAnswer",
+        values: values::<crate::event::route::PartAnswer>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of secret, column Carries",
+        form: Form::Text("the `secret` (in caught and exposed): a handle or the name of a pattern"),
+        words: &[("a handle", "handle"), ("the name of a pattern", "pattern")],
+        of: "SecretRef",
+        values: values::<crate::handle::SecretRef>,
+    },
+    List {
+        page: "docs/concepts/router.md",
+        place: "what a session's record holds, under Three levels of control",
+        form: Form::Text(
+            "A session's record holds the chosen placement where the level is enforce, and else what its start and the reports on it observed",
+        ),
+        words: &[
+            ("the chosen placement", "chosen"),
+            ("what its start and the reports on it observed", "observed"),
+        ],
+        of: "Placement",
+        values: values::<crate::placement::PlacementFields>,
+    },
+    List {
+        page: "docs/concepts/loop.md",
+        place: "what an iteration records, under What it is",
+        form: Form::Text(
+            "Each iteration is an [event](event.md) of that going: whether the condition held or did not hold, how it was checked",
+        ),
+        words: &[("held", "held"), ("did not hold", "not_held")],
+        of: "ConditionResult",
+        values: values::<crate::event::schedule::ConditionResult>,
+    },
+    List {
+        page: "docs/concepts/run.md",
+        place: "the card of a script, under Cards that are not agents",
+        form: Form::Text(
+            "the exit status, which is the exit code or the signal that killed the process",
+        ),
+        words: &[
+            ("the exit code", "code"),
+            ("the signal that killed", "signal"),
+        ],
+        of: "ExitStatus",
+        values: values::<crate::task::ExitStatus>,
+    },
 ];
 
 /// The rungs of the ladder of a template, as the pages name them.
@@ -967,141 +1141,605 @@ fn the_closed_lists_of_the_pages_are_the_values_of_their_types() {
     assert!(breaches.is_empty(), "{breaches:#?}");
 }
 
-/// The lists of words of the exported schema that no page names in full, each with the reason. A
-/// list of words is a type whose values are texts or tagged kinds, and every one of them is in
-/// [`LISTS`] or here, so that a new list cannot be forgotten.
-const UNNAMED: &[(&str, &str)] = &[
-    (
-        "AccountRef",
-        "how an account is named, as listed or by its fingerprint: a form of a reference, which no page lists as values",
-    ),
-    (
-        "AgentRole",
-        "how a role is named, one of Hive or one that a harness reported: a form of a reference",
-    ),
-    (
-        "ArtifactKind",
-        "the event.md row of artifact names its kinds in a sentence with their places, and task-and-checklist.md names commits, pull requests and files as links without the kind a recorder reported",
-    ),
-    (
-        "ConditionResult",
-        "whether a condition held: two values that no page names as a list",
-    ),
-    (
-        "DerivedHow",
-        "how a harness derived a session, named in the prose of session.md and not as one list",
-    ),
-    (
-        "EndCause",
-        "the causes of a session's end; session.md gives them across the arrows of its state diagram, not as one list",
-    ),
-    (
-        "Estimate",
-        "whether an estimate rests on earlier runs: a form of a value, which no page lists",
-    ),
-    (
-        "ExitStatus",
-        "how a process ended, by a code or a signal: a form of a value, which no page lists",
-    ),
-    (
-        "LimitWindow",
-        "the windows of a limit; account.md names the five-hour and weekly windows as examples, and reported ones are open",
-    ),
-    (
-        "ModelRequestReportOn",
-        "the kinds that a report of a model request is about, named in the event.md row as kinds, not as one list",
-    ),
-    (
-        "PartAnswer",
-        "what a part of a route answered, which route pages name in prose",
-    ),
-    (
-        "PermissionReportOn",
-        "the kinds that a report of a permission is about, named in the event.md row as kinds",
-    ),
-    (
-        "PermissionVerdict",
-        "what a harness did with a permission request: two values that no page lists",
-    ),
-    (
-        "Placement",
-        "whether a placement was chosen or observed: a form of a value, which no page lists",
-    ),
-    (
-        "Position",
-        "where a template acted, at a point or a step: a form of a value",
-    ),
-    (
-        "ProposalVerdict",
-        "how a proposal was decided; analyser.md gives accepting and editing first in the arrows of its diagram and rejecting in the paragraph after it, not as one list",
-    ),
-    (
-        "SecretRef",
-        "how a secret is named, by a handle or a pattern: a form of a reference",
-    ),
-    (
-        "ShapeSource",
-        "whether a shape was matched or drafted: a form of a value, which planner.md says in prose",
-    ),
-    (
-        "StepOutcome",
-        "how a step ended; workflow.md says it in prose per kind of step",
-    ),
-    (
-        "Target",
-        "what a proposal changes; analyser.md names the targets in the rows of a table that holds more than them",
-    ),
+/// The fixed words in which a page says that something is of a kind that a block still has to add,
+/// before and after the name of that block, as in "a kind that the block of an adapter adds".
+const A_BLOCK_ADDS: (&str, &str) = ("that the block of ", " adds");
+
+/// The page that lists what the pages call an event, or say is recorded, and no kind holds yet.
+const EVENT_PAGE: &str = "docs/concepts/event.md";
+
+/// The heading of the section of [`EVENT_PAGE`] that holds that list.
+const NOT_YET: &str = "## What no kind holds yet";
+
+/// A thing of the list under [`NOT_YET`] as one page says it: the thing by the words in bold that
+/// begin its line of the list, a page that the line links to, and the words of that page that say
+/// the thing, which a reader would point at.
+struct NotYetSaid {
+    thing: &'static str,
+    page: &'static str,
+    words: &'static str,
+}
+
+/// For every line of the list under [`NOT_YET`] and every page that it links to, the words of that
+/// page that say the thing of the line. They stand in the paragraph, the item or the row of the
+/// page that names the block of the line in the fixed words of [`A_BLOCK_ADDS`].
+const NOT_YET_SAID: &[NotYetSaid] = &[
+    NotYetSaid {
+        thing: "The bodies that an event names",
+        page: EVENT_PAGE,
+        words: "Prompt text, model output and the input and output of a tool are bodies",
+    },
+    NotYetSaid {
+        thing: "A call that a rule refuses without a match of the sanitizer",
+        page: "docs/concepts/sanitizer.md",
+        words: "A call that a rule on paths or commands refuses is no match",
+    },
+    NotYetSaid {
+        thing: "A call that a rule refuses without a match of the sanitizer",
+        page: "docs/concepts/interceptor.md",
+        words: "for any other rule, as one on paths or commands or one that enforces a limit, an event of the kind",
+    },
+    NotYetSaid {
+        thing: "A loaded skill",
+        page: "docs/concepts/skill.md",
+        words: "Loading a skill is an [event](event.md)",
+    },
+    NotYetSaid {
+        thing: "A loaded skill",
+        page: "docs/concepts/run.md",
+        words: "a skill that was loaded",
+    },
+    NotYetSaid {
+        thing: "What a session was given",
+        page: "docs/concepts/run.md",
+        words: "What a session was given, its tools, its MCP servers, the skills offered and the layers of its opening block with their versions",
+    },
+    NotYetSaid {
+        thing: "A hook script that the harness ran",
+        page: "docs/concepts/run.md",
+        words: "a hook script that the harness ran",
+    },
+    NotYetSaid {
+        thing: "A reached budget",
+        page: "docs/concepts/needs-you.md",
+        words: "a [budget](cost.md) is reached. The item names the event that recorded it",
+    },
+    NotYetSaid {
+        thing: "A reached budget",
+        page: "docs/concepts/cost.md",
+        words: "That a budget was reached is an event",
+    },
+    NotYetSaid {
+        thing: "A reached budget",
+        page: EVENT_PAGE,
+        words: "one for a reached `budget` the event that recorded it",
+    },
+    NotYetSaid {
+        thing: "The allowance of a false alarm",
+        page: "docs/concepts/sanitizer.md",
+        words: "The allowance is an event",
+    },
+    NotYetSaid {
+        thing: "A prompt that the person typed and that passed unchecked",
+        page: "docs/concepts/sanitizer.md",
+        words: "A prompt the person typed passes, and is recorded as unchecked",
+    },
+    NotYetSaid {
+        thing: "The plan that a harness reports",
+        page: "docs/concepts/agent.md",
+        words: "what the harness reports as its plan",
+    },
+    NotYetSaid {
+        thing: "The plan that a harness reports",
+        page: "docs/concepts/run.md",
+        words: "What the harness reports as its plan, such as a plan-mode result or a task list",
+    },
+    NotYetSaid {
+        thing: "The plan that a harness reports",
+        page: "docs/concepts/planner.md",
+        words: "What the harness reports as its plan, such as a plan-mode result or a task list",
+    },
+    NotYetSaid {
+        thing: "The pointer to a session's transcript",
+        page: "docs/concepts/session.md",
+        words: "Hive keeps a pointer to the transcript",
+    },
+    NotYetSaid {
+        thing: "The event that created an entry that an agent or a person files in the knowledge base",
+        page: "docs/concepts/knowledge-base.md",
+        words: "for an entry that an agent or a person files an event",
+    },
 ];
 
-/// Every list of words of the exported schema, by the name of its type: a type whose values are
-/// fixed texts, or tagged kinds that each name their `kind`.
-fn word_lists() -> BTreeSet<String> {
-    let schema = crate::schema::event().to_value();
-    let constant = |branch: &serde_json::Value| {
-        branch
-            .get("const")
-            .is_some_and(serde_json::Value::is_string)
-            || branch.pointer("/properties/kind/const").is_some()
-    };
-    schema["$defs"]
-        .as_object()
-        .expect("the schema defines its types")
-        .iter()
-        .filter(|(_, def)| {
-            let words = def["enum"]
-                .as_array()
-                .is_some_and(|values| values.iter().all(serde_json::Value::is_string));
-            let kinds = ["oneOf", "anyOf"].iter().any(|keyword| {
-                def[keyword]
-                    .as_array()
-                    .is_some_and(|branches| branches.len() > 1 && branches.iter().all(constant))
-            });
-            words || kinds
+/// The thing of a line of the list under [`NOT_YET`]: the words in bold that begin the line.
+fn thing_of(line: &str) -> Option<&str> {
+    line.strip_prefix("- **")?
+        .split_once("**")
+        .map(|(thing, _)| thing)
+}
+
+/// The blocks that a text names in the fixed words of [`A_BLOCK_ADDS`], each with the number of its
+/// line, from 1. Where a line holds the first words and not the last, the block is the rest of the
+/// line, which no line of the list names.
+fn blocks_that_add(text: &str) -> Vec<(usize, String)> {
+    let (before, after) = A_BLOCK_ADDS;
+    let mut blocks = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        for (at, _) in line.match_indices(before) {
+            let rest = &line[at + before.len()..];
+            let block = rest.find(after).map_or(rest, |end| &rest[..end]);
+            blocks.push((index + 1, block.to_owned()));
+        }
+    }
+    blocks
+}
+
+/// The pages that a line of a page links to, by their paths from the root of the repository. A
+/// link to an anchor alone is to the page that holds the line, and a link to another site names no
+/// page.
+fn linked_pages(line: &str, page: &str) -> Vec<String> {
+    let folder = page.rsplit_once('/').map_or("", |(folder, _)| folder);
+    line.match_indices("](")
+        .filter_map(|(at, _)| {
+            let target = &line[at + 2..];
+            let target = &target[..target.find(')')?];
+            if target.contains("://") {
+                return None;
+            }
+            let file = target.split('#').next().unwrap_or_default();
+            Some(if file.is_empty() {
+                page.to_owned()
+            } else {
+                format!("{folder}/{file}")
+            })
         })
-        .map(|(name, _)| name.clone())
         .collect()
 }
 
-/// Every list of words of the exported schema is a list of a page in [`LISTS`], or stands in
-/// [`UNNAMED`] with the reason why no page names it, and no line of [`UNNAMED`] is stale. So a
-/// list added to the types fails here until a page names it or the reason is given.
+/// Every Markdown page under a folder, by its path from the root of the repository with `/`
+/// between the names, in order.
+fn pages_under(root: &std::path::Path, folder: &str) -> Vec<String> {
+    let mut pages = Vec::new();
+    let mut folders = vec![folder.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(root.join(&folder)).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = format!("{folder}/{name}");
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(path);
+            } else if name.ends_with(".md") {
+                pages.push(path);
+            }
+        }
+    }
+    pages.sort();
+    pages
+}
+
+/// The list of what no kind holds yet and the concept pages agree, both ways. A concept page that
+/// says something is of a kind that a block still has to add says it in the fixed words of
+/// [`A_BLOCK_ADDS`], and each line of the list under [`NOT_YET`] in [`EVENT_PAGE`] says it in the
+/// same words, with the thing in bold at its start and links to the pages that say so. So every
+/// page and block that a page names in those words is named by a line of the list with that page
+/// and that block. For every line and every page that it links to, [`NOT_YET_SAID`] gives the words
+/// of that page that say the thing of the line, and the words stand in a paragraph, an item or a
+/// row of the page that names the block of the line in those words. No line of [`NOT_YET_SAID`] is
+/// for a thing that no line of the list has, or for a page that its line does not link to.
+///
+/// So a page that gains such a sentence with a block that no line names for it fails here until the
+/// list names it, and a thing that leaves its page fails here until the page is taken from its line
+/// or the words that say it now are given. A further thing that joins a page which already names
+/// its block is not seen here: the review holds that. The section of the list itself is no page
+/// that says so. The check names every page and line that break the rule, with the next step.
 #[test]
-fn every_list_of_words_of_the_schema_is_held_to_a_page_or_said_unnamed() {
-    let lists = word_lists();
-    let named: BTreeSet<&str> = LISTS.iter().map(|list| list.of).collect();
+fn what_no_kind_holds_yet_is_listed_with_the_pages_that_say_so() {
+    const HERE: &str = "crates/hive-core/src/event/tests/pages.rs";
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read = |page: &str| std::fs::read_to_string(root.join(page)).unwrap_or_default();
+    let event = read(EVENT_PAGE);
+    let lines: Vec<&str> = event.lines().collect();
     let mut breaches = Vec::new();
-    for list in &lists {
-        let unnamed = UNNAMED.iter().any(|(name, _)| name == list);
-        if !named.contains(list.as_str()) && !unnamed {
+    let Some(start) = lines.iter().position(|line| *line == NOT_YET) else {
+        panic!(
+            "{EVENT_PAGE}: no section {NOT_YET:?}. Give the page that section back, with a line for each thing that a page says is of a kind that a block adds"
+        );
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|line| line.starts_with("## "))
+        .map_or(lines.len(), |end| start + 1 + end);
+    // The lines of the list, each with its number, its pages, its block and its thing.
+    let mut listed = Vec::new();
+    for (index, line) in lines.iter().enumerate().take(end).skip(start) {
+        if !line.starts_with("- ") {
+            continue;
+        }
+        let at = format!("{EVENT_PAGE}:{}", index + 1);
+        let blocks = blocks_that_add(line);
+        let pages = linked_pages(line, EVENT_PAGE);
+        let [(_, block)] = &blocks[..] else {
             breaches.push(format!(
-                "{list}: a list of words of the exported schema that no list holds. Add the page that names its values to LISTS in crates/hive-core/src/event/tests/pages.rs, or, where no page names them all, the type to UNNAMED there with the reason"
+                "{at}: the line of the list under {NOT_YET:?} names {} blocks in the words \"a kind that the block of <the block> adds\", and names one. Write the line in those words, with the one block that adds its kind",
+                blocks.len()
+            ));
+            continue;
+        };
+        let Some(thing) = thing_of(line) else {
+            breaches.push(format!(
+                "{at}: the line of the list under {NOT_YET:?} does not begin with its thing in bold. Begin it with the thing in bold, as the other lines do"
+            ));
+            continue;
+        };
+        if pages.is_empty() {
+            breaches.push(format!(
+                "{at}: the line of the list under {NOT_YET:?} links to no page. Link to each page that says it is of a kind that the block of {block} adds"
+            ));
+        }
+        listed.push((at, pages, block.clone(), thing.to_owned()));
+    }
+    // The pages, each with its text and the blocks that it names, and the event page without its
+    // list.
+    let mut said: Vec<(String, usize, String)> = Vec::new();
+    let mut texts: BTreeMap<String, String> = BTreeMap::new();
+    for page in pages_under(&root, "docs/concepts") {
+        let mut text = read(&page);
+        if page == EVENT_PAGE {
+            text = lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| {
+                    if (start..end).contains(&index) {
+                        ""
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        for (number, block) in blocks_that_add(&text) {
+            said.push((page.clone(), number, block));
+        }
+        texts.insert(page, text);
+    }
+    for (page, number, block) in &said {
+        let named = listed
+            .iter()
+            .any(|(_, pages, listed, _)| listed == block && pages.contains(page));
+        if !named {
+            breaches.push(format!(
+                "{page}:{number}: the page says that something is of a kind that the block of {block} adds, and no line of the list under {NOT_YET:?} in {EVENT_PAGE} links to the page with that block. Add a link to the page to the line of what it says, or a line of its own with that block, or write the block on the page as the list names it"
             ));
         }
     }
-    for (name, _) in UNNAMED {
-        if !lists.contains(*name) || named.contains(name) {
+    for (at, pages, block, thing) in &listed {
+        for page in pages {
+            let says = said
+                .iter()
+                .any(|(said, _, named)| said == page && named == block);
+            if !says {
+                breaches.push(format!(
+                    "{at}: the line links to {page}, which does not say that something is of a kind that the block of {block} adds. Take the link from the line, or say it on the page in those words"
+                ));
+            }
+            let worded = NOT_YET_SAID
+                .iter()
+                .any(|said| said.thing == thing && said.page == page);
+            if !worded {
+                breaches.push(format!(
+                    "{at}: the line of {thing:?} links to {page}, and NOT_YET_SAID in {HERE} gives no words of that page that say it. Add a line there with the thing, the page and the words of the page that say the thing, in the paragraph, the item or the row that names the block of {block}"
+                ));
+            }
+        }
+    }
+    // Every line of the table is for a line of the list and a page that it links to, and its words
+    // stand on that page beside the block of the line.
+    for said in NOT_YET_SAID {
+        let at = format!("{}, the thing {:?}", said.page, said.thing);
+        let Some((_, pages, block, _)) = listed.iter().find(|(_, _, _, thing)| thing == said.thing)
+        else {
             breaches.push(format!(
-                "{name}: in UNNAMED in crates/hive-core/src/event/tests/pages.rs, and no list of words of the schema that no page names. Take the line out"
+                "{at}: a line of NOT_YET_SAID in {HERE}, and no line of the list under {NOT_YET:?} in {EVENT_PAGE} begins with that thing in bold. Take the line out, or give it the thing of its line of the list as the list now names it"
+            ));
+            continue;
+        };
+        if !pages.iter().any(|page| page == said.page) {
+            breaches.push(format!(
+                "{at}: a line of NOT_YET_SAID in {HERE}, and the line of the thing under {NOT_YET:?} in {EVENT_PAGE} does not link to the page. Take the line out"
+            ));
+            continue;
+        }
+        let text = texts
+            .get(said.page)
+            .cloned()
+            .unwrap_or_else(|| read(said.page));
+        let beside = !said.words.trim().is_empty()
+            && text.lines().any(|line| {
+                line.contains(said.words)
+                    && blocks_that_add(line)
+                        .iter()
+                        .any(|(_, named)| named == block)
+            });
+        if !beside {
+            breaches.push(format!(
+                "{at}: no paragraph, item or row of the page holds the words {:?} that NOT_YET_SAID in {HERE} gives for the thing, together with \"a kind that the block of {block} adds\". Say the thing on the page again beside its block, or give in NOT_YET_SAID the words of the page that say it now, or take the page from the line of the thing in the list",
+                said.words
+            ));
+        }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// A value of a list of words that the pages say in prose and not as one list: the type, the value
+/// as it is stored, the page, and the words of that page that say the value, which a reader would
+/// point at. The words are the page's own, as in [`LISTS`], and not the stored word where the page
+/// does not use it.
+struct Said {
+    of: &'static str,
+    value: &'static str,
+    page: &'static str,
+    words: &'static str,
+}
+
+/// Every value of every list of words of the exported schema that no page names as one list, each
+/// held to the page that says it. A type is in [`LISTS`] or here, and here with every one of its
+/// values, so that a value that no page says cannot pass with a reason in prose.
+const IN_PROSE: &[Said] = &[
+    Said {
+        of: "AccountRef",
+        value: "listed",
+        page: "docs/concepts/account.md",
+        words: "An event names an account as one of the person's own list",
+    },
+    Said {
+        of: "AccountRef",
+        value: "fingerprint",
+        page: "docs/concepts/account.md",
+        words: "by its fingerprint alone where that is all that is known of it",
+    },
+    Said {
+        of: "DerivedHow",
+        value: "resumed",
+        page: "docs/concepts/session.md",
+        words: "Where the harness resumed the conversation under the new id",
+    },
+    Said {
+        of: "DerivedHow",
+        value: "forked",
+        page: "docs/concepts/session.md",
+        words: "Where the harness forked it",
+    },
+    Said {
+        of: "EndCause",
+        value: "rotated",
+        page: "docs/concepts/session.md",
+        words: "An end that Hive caused is written as what Hive meant, `rotated` or `stopped`",
+    },
+    Said {
+        of: "EndCause",
+        value: "stopped",
+        page: "docs/concepts/session.md",
+        words: "An end that Hive caused is written as what Hive meant, `rotated` or `stopped`",
+    },
+    Said {
+        of: "EndCause",
+        value: "closed",
+        page: "docs/concepts/session.md",
+        words: "ends the session as `closed` where the harness shut down in order",
+    },
+    Said {
+        of: "EndCause",
+        value: "crashed",
+        page: "docs/concepts/session.md",
+        words: "Running --> Ended: crashed or killed",
+    },
+    Said {
+        of: "EndCause",
+        value: "killed",
+        page: "docs/concepts/session.md",
+        words: "as `killed` where its process was killed",
+    },
+    Said {
+        of: "EndCause",
+        value: "lost",
+        page: "docs/concepts/session.md",
+        words: "A session is **lost** when its node no longer reports it",
+    },
+    Said {
+        of: "Estimate",
+        value: "no_history",
+        page: "docs/concepts/planner.md",
+        words: "\"No history\" where there is none",
+    },
+    Said {
+        of: "Estimate",
+        value: "history",
+        page: "docs/concepts/planner.md",
+        words: "cost and time, from earlier runs of the same definition",
+    },
+    Said {
+        of: "LimitWindow",
+        value: "five_hour",
+        page: "docs/concepts/account.md",
+        words: "a five-hour window",
+    },
+    Said {
+        of: "LimitWindow",
+        value: "weekly",
+        page: "docs/concepts/account.md",
+        words: "a five-hour window and a weekly one",
+    },
+    Said {
+        of: "LimitWindow",
+        value: "reported",
+        page: "docs/concepts/account.md",
+        words: "keeps it by the name that the harness reports for it",
+    },
+    Said {
+        of: "ProposalVerdict",
+        value: "accepted",
+        page: "docs/concepts/analyser.md",
+        words: "A proposal becomes a change when a person accepts it",
+    },
+    Said {
+        of: "ProposalVerdict",
+        value: "edited",
+        page: "docs/concepts/analyser.md",
+        words: "accepts, or<br/>edits first",
+    },
+    Said {
+        of: "ProposalVerdict",
+        value: "rejected",
+        page: "docs/concepts/analyser.md",
+        words: "A proposal the person rejects ends there",
+    },
+    Said {
+        of: "StepOutcome",
+        value: "passed",
+        page: "docs/concepts/workflow.md",
+        words: "a child that met its goal passes the step",
+    },
+    Said {
+        of: "StepOutcome",
+        value: "failed",
+        page: "docs/concepts/workflow.md",
+        words: "any other end fails it",
+    },
+    Said {
+        of: "StepOutcome",
+        value: "stopped",
+        page: "docs/concepts/workflow.md",
+        words: "a child that was stopped stops it with the same actor",
+    },
+    Said {
+        of: "Target",
+        value: "step",
+        page: "docs/concepts/analyser.md",
+        words: "| **one step** |",
+    },
+    Said {
+        of: "Target",
+        value: "workflow",
+        page: "docs/concepts/analyser.md",
+        words: "| **the workflow or swarm** |",
+    },
+    Said {
+        of: "Target",
+        value: "swarm",
+        page: "docs/concepts/analyser.md",
+        words: "| **the workflow or swarm** |",
+    },
+    Said {
+        of: "Target",
+        value: "beyond",
+        page: "docs/concepts/analyser.md",
+        words: "| **beyond one definition** |",
+    },
+    Said {
+        of: "Target",
+        value: "carried",
+        page: "docs/concepts/analyser.md",
+        words: "What every session carries from its first request",
+    },
+];
+
+/// Every list of words of the exported schema, by the name of its type, with its values as they
+/// are stored: a type whose values are fixed texts, or tagged kinds that each name their `kind`.
+/// A list of one value is a list, as the one kind that a source reports on for a session.
+fn word_lists() -> BTreeMap<String, Vec<String>> {
+    let schema = crate::schema::event().to_value();
+    let word = |branch: &serde_json::Value| {
+        branch
+            .get("const")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                branch
+                    .pointer("/properties/kind/const")
+                    .and_then(serde_json::Value::as_str)
+            })
+            .map(str::to_owned)
+    };
+    let mut lists = BTreeMap::new();
+    for (name, def) in schema["$defs"]
+        .as_object()
+        .expect("the schema defines its types")
+    {
+        let words: Option<Vec<String>> = def["enum"].as_array().and_then(|values| {
+            values
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect()
+        });
+        let kinds = ["oneOf", "anyOf"].iter().find_map(|keyword| {
+            let branches = def[keyword]
+                .as_array()
+                .filter(|branches| !branches.is_empty())?;
+            branches.iter().map(word).collect::<Option<Vec<String>>>()
+        });
+        if let Some(values) = words.or(kinds) {
+            lists.insert(name.clone(), values);
+        }
+    }
+    lists
+}
+
+/// Every value of every list of words of the exported schema is held to a page. A type whose values
+/// a page names as one list stands in [`LISTS`], which holds the list. Every other type has each of
+/// its values in [`IN_PROSE`], with a page and the words of that page that say the value: the words
+/// stand on their page, and no line of [`IN_PROSE`] is for a type of [`LISTS`], a value that the
+/// type does not have, or a type that is no list of words. So a list or a value added to the types
+/// fails here until a page says it, and a sentence taken from a page fails until its value is said
+/// again. The check names every type and value that breaks the rule, with its page and the next
+/// step.
+#[test]
+fn every_value_of_every_list_of_words_is_held_to_a_page() {
+    const HERE: &str = "crates/hive-core/src/event/tests/pages.rs";
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let lists = word_lists();
+    let in_lists: BTreeSet<&str> = LISTS.iter().map(|list| list.of).collect();
+    let mut breaches = Vec::new();
+    for (list, values) in &lists {
+        if in_lists.contains(list.as_str()) {
+            continue;
+        }
+        for value in values {
+            let held = IN_PROSE
+                .iter()
+                .any(|said| said.of == list && said.value == value);
+            if !held {
+                breaches.push(format!(
+                    "{list}, the value {value}: no page names the values of {list} as one list in LISTS, and no line of IN_PROSE holds this value to a page. Say the value on the page where it belongs and add its line to IN_PROSE in {HERE}, with the page and the page's words for the value, or name every value of {list} as one list on a page and hold that list in LISTS there"
+                ));
+            }
+        }
+    }
+    for said in IN_PROSE {
+        let at = format!("{}, the value {}, {}", said.of, said.value, said.page);
+        let stale = match lists.get(said.of) {
+            None => Some(format!(
+                "{} is no list of words of the exported schema",
+                said.of
+            )),
+            Some(_) if in_lists.contains(said.of) => {
+                Some(format!("{} is held as one list in LISTS", said.of))
+            }
+            Some(values) if !values.iter().any(|value| value == said.value) => {
+                Some(format!("{} has no value {}", said.of, said.value))
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = stale {
+            breaches.push(format!(
+                "{at}: a line of IN_PROSE in {HERE}, and {why}. Take the line out"
+            ));
+            continue;
+        }
+        let page = std::fs::read_to_string(root.join(said.page)).unwrap_or_default();
+        if said.words.trim().is_empty() || !page.contains(said.words) {
+            breaches.push(format!(
+                "{at}: the page does not hold the words {:?} that IN_PROSE in {HERE} gives for the value. Say the value on the page again, or give in IN_PROSE the words of the page that say it now",
+                said.words
             ));
         }
     }

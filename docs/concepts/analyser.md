@@ -34,7 +34,7 @@ Two words carry the result:
 | structure | steps that ran in sequence with nothing between them that required it; a fan-out held back by its concurrency cap; a gate answered the same way every time; a permission asked repeatedly for the same pattern |
 | work a script could do | an agent step that ran the same commands in the same order in each of its last runs; a model kept in a loop only to read a status; a template whose agent rung answered what its code rung could have |
 | the plan | the estimate against the outcome; a question that came up in the middle of the run and could have been asked at its start; an assumption that turned out wrong; an input the run had to go and find |
-| what was carried | tools, MCP servers and skills that a session was given and never used. These go to the [optimizer](optimizer.md) |
+| what was carried | tools, MCP servers and skills that a session was given and never used. These go to the [optimizer](optimizer.md). What a session was given [no kind holds yet](event.md#what-no-kind-holds-yet) |
 
 The list under "What the picture shows" in [the content production example](../examples/content-production.md) is such a pass, done by hand. Detectors make it the default, and it is there when the run ends.
 
@@ -86,7 +86,7 @@ For a failed run the diagnosis follows the chain: which step failed, which check
 - **Evidence or nothing.** A finding about one run sits in that run, and a finding over several names them all. A diagnosis over many runs sits in a run of its own, so a finding of it about one run names that run, which is then not the run it sits in. A finding names the agent it concerns, and the envelope of its event names who found it. A proposal names the runs and the numbers it rests on.
 - **Events first.** Detectors never read prompt text. The diagnosis reads transcript content for failed steps only, on the node that holds it.
 - **One run can mislead.** Findings are kept per workflow, step and role. A proposal is weighted by how often its finding recurs: "this step failed its check in four of the last ten runs" counts for more than one bad day.
-- **Checked afterwards.** Every session records the version of the definitions it ran under. After an accepted proposal the analyser compares cost per completed task and failure rate before and after, and says so when the expected effect did not appear.
+- **Checked afterwards.** The versions that a session ran under come with what it was given, which [no kind holds yet](event.md#what-no-kind-holds-yet), and whether an event that names a definition also names its version is [open](event.md#open-questions). After an accepted proposal the analyser compares cost per completed task and failure rate before and after, and says so when the expected effect did not appear.
 - **On a budget.** The analyser's own cost shows on the run. An analyser that costs more than it saves is a finding too.
 - **Placed like any agent.** Where a project pins its work to a tier, the diagnosis agent is pinned with it.
 

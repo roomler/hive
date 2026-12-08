@@ -12,7 +12,7 @@ Three role words are fixed:
 
 - A **coordinator** is the agent at the root of a run. It plans, delegates and integrates. It should stay small: a coordinator that reads every file its workers read pays for that context on every later request. An agent that a step of a [workflow](workflow.md) started is no coordinator: it has no parent, and its record names the step. It gets no role word of its own and is called by its step, as "the agent of the step `review`". Nor is an agent that Hive started for a template: it has no parent, and its record names the template.
 - A **worker** is any agent that another agent started.
-- A **role** is the reusable description behind an agent: purpose, prompts, skills, allowed tool classes, default tier. Typical roles are researcher, analyst, developer, tester and reviewer. A project adds its own. An agent that nothing gave a role, such as the agent of a session that the person started by hand, has none.
+- A **role** is the reusable description behind an agent: purpose, prompts, skills, allowed tool classes, default tier. Typical roles are researcher, analyst, developer, tester and reviewer. A project adds its own. An agent that nothing gave a role, such as the agent of a session that the person started by hand, has none. A worker that a harness started natively comes with the name that the harness gives its kind of worker, such as `Explore`. The record keeps that name as the harness reported it, and does not read it as a role of Hive: no definition stands behind it, so nothing that a role gives follows from it.
 
 A **brief** is what a worker starts from: goal, scope, constraints, definition of done and references. It should be the worker's whole world. A worker that needs the coordinator's conversation to understand its job was briefed badly.
 
@@ -32,7 +32,7 @@ Both appear as agents in the same tree. The hosting is a property on the card.
 
 ## Plan, goal, observe, act
 
-The inner loop belongs to the harness. Hive does not run it. Hive sees its parts as [events](event.md): the goal (the brief), the plan (a plan-mode result or a task list), the acts (tool calls) and the observations (tool results).
+The inner loop belongs to the harness. Hive does not run it. Hive sees its parts as [events](event.md): the goal (the brief), the plan (a plan-mode result or a task list), the acts (tool calls) and the observations (tool results). The plan is not a kind yet: what the harness reports as its plan, the importer records as tasks or as an event of a kind that the block of the importer adds.
 
 Hive owns the outer loop:
 

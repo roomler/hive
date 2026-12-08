@@ -59,7 +59,7 @@ Harnesses read different files (`AGENTS.md` is the most widely read). Hive keeps
 
 ## Versions
 
-A prompt is a file under version control. Hive records the version of each layer on every [session](session.md). Two questions then have answers: "which runs used the old reviewer prompt?" and "did cost per completed task change after the project prompt was shortened?".
+A prompt is a file under version control. The version of each layer is part of what a [session](session.md) was given, and is recorded with it, which [no kind holds yet](event.md#what-no-kind-holds-yet). Two questions then have answers: "which runs used the old reviewer prompt?" and "did cost per completed task change after the project prompt was shortened?".
 
 ## What goes in is checked
 

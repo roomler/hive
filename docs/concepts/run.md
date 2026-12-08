@@ -14,6 +14,7 @@ A run has:
 
 - a **goal**, with a definition of done;
 - a **trigger**: a person's prompt, a [schedule](scheduler.md), a [loop](loop.md), a ticket event or another run;
+- an **owner**: a person, to whom the [needs-you items](needs-you.md) of the run go first. A schedule or a rule may start a run that a person owns, so the owner is not always who started it. With one person it is that person;
 - a **plan**: what the [planner](planner.md) settled before the first agent of the work starts;
 - a **shape**: one agent alone, a [swarm](swarm.md), or a [workflow](workflow.md). It is the shape of its latest checked plan, else of its latest match, else what its start named, which is never corrected. A start where the trigger named no shape names none;
 - one [project](project.md), and optionally one ticket;
@@ -30,7 +31,7 @@ A run that Hive launches opens at its trigger, and the agents of the work start 
 
 Most work today starts with a person typing into a harness in a terminal. Hive does not ask them to stop. The first event from a session that Hive has not seen before opens a run for it: trigger "person", shape "one agent". The run belongs to the project that declares the folder of its session, or the nearest folder above it, on that node. Where no project declares one, Hive keeps a project of its own for that folder. When that session starts workers, the tree grows. When it is rotated with a handoff, the run continues. Nothing about the person's habits changes. They gain the picture.
 
-An adopted run has no planner pass and no event of the plan family, because it is already running when Hive first sees it. What the harness reports as its plan, such as a plan-mode result or a task list, the importer records as tasks or as a kind of its own.
+An adopted run has no planner pass and no event of the plan family, because it is already running when Hive first sees it. What the harness reports as its plan, such as a plan-mode result or a task list, the importer records as tasks or as an event of a kind that the block of the importer adds.
 
 ## The execution graph
 
@@ -70,7 +71,7 @@ The same graph has three renderings: an interactive graph in the browser, a tree
 | Card | Stands for | Shows |
 |---|---|---|
 | **plan** | the [planner](planner.md)'s pass before the first agent of the work starts | which rungs ran, what was asked and assumed, the estimate, who approved, duration, cost |
-| **script** | a workflow step that runs a command | the command, the node, the exit status, the duration, the last lines of output. The duration is the time between the step's start and its end, and the last lines are the tail of the body of its output |
+| **script** | a workflow step that runs a command | the command, the node, the exit status, which is the exit code or the signal that killed the process, the duration, the last lines of output. The duration is the time between the step's start and its end, and the last lines are the tail of the body of its output |
 | **gate** | a workflow step that waits for a decision or a check | what was asked, who decided, how long it waited |
 | **wait** | a workflow step that waits for an event or a time | what it waited for, and how long |
 | **analysis** | the [analyser](analyser.md)'s pass when the run ends or fails | its findings and proposals, which rungs ran, duration, cost |
@@ -94,6 +95,8 @@ A card opens into two things: the timeline of its sessions, and what the agent w
 | **prompts** | the layers of the opening block, with sizes and versions | the text of each layer |
 
 "Given" and "used" are kept apart on purpose. A server whose thirty tool definitions travel with every request and whose tools were never called is a cost with no return, and the [optimizer](optimizer.md) reads exactly this list.
+
+What was used is in the record today, as the calls of tools, each with the tool and its class. What a session was given, its tools, its MCP servers, the skills offered and the layers of its opening block with their versions, is recorded by an event of a kind that the block of an adapter adds, and so are a skill that was loaded and a hook script that the harness ran. See [what no kind holds yet](event.md#what-no-kind-holds-yet).
 
 Everything a preview shows has passed the [sanitizer](sanitizer.md). Output a tool printed is kept on the node where it ran, up to a size limit.
 
