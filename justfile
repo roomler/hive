@@ -113,3 +113,8 @@ cover shard="1" of="1" *packages="--workspace":
 # The examples in the documentation of the crates, which nextest does not run.
 doctest *packages="--workspace":
     cargo test --locked --doc {{ packages }}
+
+# Every example in the documentation of the crates that does not compile has its twin, an example
+# beside it that compiles: docs/testing.md says the rule. Needs Node.
+twins:
+    node tools/ci/twins.mjs
