@@ -24,32 +24,59 @@
 //!   the socket to zero and closes it, sends no byte and waits for nothing. A reset leaves no place
 //!   waiting on either side.
 //!
-//! Both are held by one type, [`Connection`]: it is the one owner of its socket, which the watch
-//! and the reader of a stream hold only weakly, and a connection dropped before its client read
-//! the server's close ends with a reset at that drop. So a stream ends with a reset when the
-//! client lets it go and not when the watch does, and a server that does not close after its
-//! answer fails its case and leaves no port waiting either.
+//! Both are held by one type, [`Connection`]: it is the one owner of its socket, which the reader
+//! of a stream holds only weakly and the watch does not hold at all, and a connection dropped
+//! before its client read the server's close ends with a reset at that drop. So a stream ends with
+//! a reset when the client lets it go and not when the watch ends its wait, and a server that does
+//! not close after its answer fails its case and leaves no port waiting either.
 //!
 //! # Every wait is bounded
 //!
-//! A read waits at most the wait of its request, and the whole of a connection that
-//! [`ask_within`] or [`open`] makes is held to that wait by the watch ([`watch`]): a thread that
-//! waits on a condition with a timeout, a tick at a time, as the reaper of the mock does, reads no
-//! clock, and shuts down a connection that is open longer than its wait. So a server that sends a
-//! byte now and then holds a client no longer than one that sends nothing. Every read is bounded
-//! in bytes as well: the head of an answer by [`HEAD_MOST`], a body and each frame of a stream by
-//! [`ANSWER_MOST`]. A wait that ends so is an error of the kind `TimedOut` that says what did not
-//! come.
+//! A read waits at most the wait of its request, by the timeout of its socket, which is set before
+//! the request is sent. The whole of a connection that [`ask_within`] or [`open`] makes, from the
+//! moment its request is sent, is held to that wait as well, by the watch ([`watch`]): a thread
+//! that waits on a condition with a timeout, a tick at a time, as the reaper of the mock does,
+//! reads no clock, and marks a connection that is open longer than its wait. A reader of a
+//! connection ([`Kept`]) looks at the mark before each read, and does not read a marked
+//! connection: that read is a wait that ran out. So a server that sends a byte now and then holds
+//! a client at the most for the wait of the connection, two ticks of the watch and the wait of one
+//! read, and one that sends nothing for the wait of one read. The watch counts that bound in its
+//! ticks: a busy machine lets each tick run late, as it lets every timeout, and so lets the mark
+//! come later by as much in all, and never sooner.
+//! Every read is bounded in bytes as well: the head of an answer by [`HEAD_MOST`], a body and each
+//! frame of a stream by [`ANSWER_MOST`]. A wait that ends so is an error of the kind `TimedOut`
+//! that says what did not come.
 //!
-//! Two bounds so hold one wait, the timeout of the read under way and the watch, and either may
-//! end it first: a system may let the timeout of a socket run late, and the watch counts ticks.
-//! The shutdown of the watch ends the read under way as the close of a server would, with no
-//! byte. So a reader of a connection ([`Kept`]) gives an end that the watch made as a wait that
-//! ran out, and never as the end of what the server sent: the error of a wait names the same part
-//! of the answer whichever bound ended it.
+//! Two bounds so hold one wait, the timeout of the read under way and the mark of the watch, and
+//! either may come first: a system lets a timeout run late, and the watch counts ticks. One party
+//! notices both, the reader: the mark before a read, and the timeout as the end of that read. No
+//! other code of the client or of the check reads the mark. So neither what the client says nor
+//! what it sends depends on which came first.
+//!
+//! - **What it says.** The error of a wait names the part of the answer that did not come,
+//!   whichever bound ended it ([`waited`]).
+//! - **What it sends.** Nothing. The watch holds no socket, so the connection ends on the wire
+//!   where its client drops it, with a reset, whichever bound ended the wait.
+//!
+//! The watch does not end the read under way, and a change that makes it do so by a shutdown of
+//! the socket brings back what the client was mended of. A shutdown of both sides sends a close of
+//! the client's own while the server still holds the connection, wherever the tick of the watch
+//! comes before the drop: its server read a close in the one order and a reset alone in the other.
+//! A shutdown of the reading side alone sends nothing by itself, and did something else on each of
+//! the two systems that it was measured on. On Linux it ends the read under way, and bytes that
+//! come later are still read. On Windows no shutdown ends a read under way, and a byte that comes
+//! later makes the system reset the connection.
+//!
+//! A read whose wait ran out is the last read of its connection. The reader notes a read that
+//! ran out, and a read of that connection after it is the wait that ran out again and does not
+//! read the socket, whatever its caller does next: so nothing waits in short steps and reads on.
+//! Windows says of a socket whose read timed out that its state is not known and that it is to be
+//! closed (the page on `SO_RCVTIMEO` of its sockets). Measured on a busy machine, it gave the
+//! error of a read that is still under way, 997, for 4 of 109,520 reads whose timeout ran out.
+//! [`ran_out`] takes that error for the timeout that it is.
 
 use std::io::{self, BufRead, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, Weak};
 use std::time::Duration as Wait;
@@ -107,13 +134,28 @@ pub(crate) const ANSWER_MOST: u64 = 16 * 1024 * 1024;
 /// The most bytes of the head of an answer that the client reads.
 pub(crate) const HEAD_MOST: u64 = 64 * 1024;
 
-/// The tick of the watch: it shuts a connection down within one tick after its wait.
+/// The tick of the watch, which counts in whole ticks how long a connection is open ([`watch`]).
 const TICK: Wait = Wait::from_millis(100);
+
+/// The whole ticks that hold `wait`, one at the least.
+fn ticks(wait: Wait) -> u32 {
+    u32::try_from(wait.as_millis().div_ceil(TICK.as_millis()))
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
 
 /// Sends one request as it is given, with no header added but `Content-Length` where it has a body
 /// or is a `POST` and no `Transfer-Encoding` is given, and `Connection: close`: a case of the door
 /// sends no `Host` where it means none, and one with `Transfer-Encoding` frames its body itself.
 /// Its reads and writes wait at most [`CLIENT_WAIT`] each, and no watch holds the whole connection.
+///
+/// A request that could not be sent whole is an error, whatever the server sent before it ended
+/// the connection. A server that answers before it has read its whole request reads on, or closes
+/// its sending side and lingers, before it closes (RFC 9112, 9.6): a close with bytes unread is a
+/// reset on the wire. It fails a write of the client that is still under way, on Windows and Linux
+/// as measured and on macOS by its sources, and on Windows it takes the answer that waited with
+/// it: measured, bytes that came before a reset are lost there and read on Linux. The mock reads
+/// on.
 #[cfg(test)]
 pub(crate) fn send(
     address: &str,
@@ -182,29 +224,28 @@ pub(crate) fn ask_within(
         wait,
     );
     // A stream is ended with a reset when the connection is dropped, at the end of this function.
-    answer_of(&connection, method, wait)
+    answer_from(connection.reader(), method, wait)
 }
 
-/// Reads the answer to the request of `method` that `connection` sent: its head, its body by its
-/// framing, and the close of the server after it. The first part that does not come within the
-/// wait of the connection is the error, said with `wait`, and it is the same part whichever bound
-/// ended the wait (the module doc, Every wait is bounded). Of a stream it reads the head alone.
-fn answer_of(connection: &Connection, method: &str, wait: Wait) -> io::Result<Answer> {
-    let watched = connection.watched();
-    let mut reader = io::BufReader::new(connection.reader());
+/// Reads the answer to a request of `method` from the reader of its connection: its head, its
+/// body by its framing, and the close of the server after it. The first part that does not come
+/// within the wait of the connection is the error, said with `wait`, and it is the same part
+/// whichever bound ended the wait (the module doc, Every wait is bounded). Of a stream it reads
+/// the head alone.
+fn answer_from(reader: impl Read, method: &str, wait: Wait) -> io::Result<Answer> {
+    let mut reader = io::BufReader::new(reader);
     let (status, headers) = read_head(&mut reader)
-        .map_err(|error| headless(waited(error, watched, wait, "the head of the answer")))?;
+        .map_err(|error| headless(waited(error, wait, "the head of the answer")))?;
     let mut body = Vec::new();
     if !is_media(&headers, CONTENT_TYPE) {
         if method != "HEAD" {
             body_of(&mut reader, &headers)
                 .and_then(|framed| framed.take(ANSWER_MOST).read_to_end(&mut body))
-                .map_err(|error| waited(error, watched, wait, "the body of the answer"))?;
+                .map_err(|error| waited(error, wait, "the body of the answer"))?;
         }
         closes(&mut reader).map_err(|error| {
             waited(
                 error,
-                watched,
                 wait,
                 "the close of the connection after the answer, which an HTTP/1.1 server makes once it answered a request that says Connection: close,",
             )
@@ -275,45 +316,54 @@ fn gone(error: &io::Error) -> bool {
 }
 
 /// A connection of the client, under the watch, as the module doc says under "No port of the
-/// client's machine is left waiting". It is the one owner of its socket: the watch and the readers
-/// that [`Connection::reader`] gives hold it weakly, so that the socket closes when the connection
-/// is dropped. Dropped before a read saw the server close it, it ends with a reset.
+/// client's machine is left waiting". It is the one owner of its socket: the readers that
+/// [`Connection::reader`] gives hold it weakly and the watch does not hold it, so that the socket
+/// closes when the connection is dropped. Dropped before a read saw the server close it, it ends
+/// with a reset.
 pub(crate) struct Connection {
     socket: Arc<TcpStream>,
     /// Set by a read of the connection that saw the server close it: an end or a reset.
     closed: Arc<AtomicBool>,
+    /// Set by a read of the connection whose timeout ran out: the connection is read no more.
+    over: Arc<AtomicBool>,
     watched: Watched,
 }
 
 impl Connection {
-    /// The connection of a socket that sent its request, put under the watch for `wait`.
+    /// The connection of a socket that sent its request, put under the watch for `wait`. One read
+    /// of it waits as long as the timeout of the socket says, which [`send_within`] set before it
+    /// sent the request, until [`Connection::read_within`] says otherwise.
     fn new(socket: TcpStream, wait: Wait) -> Self {
-        let socket = Arc::new(socket);
-        let watched = watch(&socket, wait);
         Self {
-            socket,
+            socket: Arc::new(socket),
             closed: Arc::new(AtomicBool::new(false)),
-            watched,
+            over: Arc::new(AtomicBool::new(false)),
+            watched: watch(wait),
         }
     }
 
-    /// A reader of the connection, which notes a close of the server that it reads.
+    /// A reader of the connection, which notes a close of the server that it reads, and a read
+    /// whose timeout ran out.
     pub(crate) fn reader(&self) -> Kept {
         Kept {
             socket: Arc::downgrade(&self.socket),
             closed: Arc::clone(&self.closed),
+            over: Arc::clone(&self.over),
             spent: Arc::clone(&self.watched.spent),
         }
     }
 
-    /// The socket, whose read timeout a reader may shorten.
-    pub(crate) fn socket(&self) -> &TcpStream {
-        &self.socket
-    }
-
-    /// The watch of the connection.
-    pub(crate) fn watched(&self) -> &Watched {
-        &self.watched
+    /// Sets how long one read of the connection waits from now on: the timeout of its socket. The
+    /// watch holds the whole connection to the wait that it was made with, whatever this says.
+    ///
+    /// Where the system refuses the change, the timeout that the socket had last stays, and a read
+    /// is still bounded by it. By its sources, and not measured here, macOS refuses every
+    /// option of a socket that can neither send nor receive any more, as one that its server
+    /// reset: a read of such a socket does not wait at all.
+    pub(crate) fn read_within(&self, wait: Wait) {
+        let _ = self
+            .socket
+            .set_read_timeout(Some(wait.max(Wait::from_millis(1))));
     }
 
     /// Whether a read saw the server close the connection.
@@ -327,23 +377,15 @@ impl Connection {
     /// dropped.
     pub(crate) fn await_close(&self, wait: Wait) -> io::Result<()> {
         let part = "the close of the connection after the answer,";
-        let _ = self.socket.set_read_timeout(Some(wait));
+        self.read_within(wait);
         let mut reader = self.reader();
         let mut rest = [0; 4096];
         loop {
             match reader.read(&mut rest) {
-                Ok(0) if self.closed() => return Ok(()),
-                Ok(_) if !self.watched.spent() => {}
-                Ok(_) => {
-                    return Err(waited(
-                        io::Error::from(io::ErrorKind::TimedOut),
-                        &self.watched,
-                        wait,
-                        part,
-                    ));
-                }
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
                 Err(error) if gone(&error) => return Ok(()),
-                Err(error) => return Err(waited(error, &self.watched, wait, part)),
+                Err(error) => return Err(waited(error, wait, part)),
             }
         }
     }
@@ -353,7 +395,8 @@ impl Drop for Connection {
     /// Ends the connection. Where no read saw the server close it, the linger of the socket is set
     /// to zero first, so that its close is a reset and leaves no port of this machine waiting: a
     /// stream, which the client ends, and a connection whose server did not close after its answer.
-    /// The socket closes as this ends, since the watch and the readers hold it weakly.
+    /// The socket closes as this ends, since the readers hold it weakly and the watch does not hold
+    /// it.
     fn drop(&mut self) {
         if !self.closed() {
             let _ = socket2::SockRef::from(&*self.socket).set_linger(Some(Wait::ZERO));
@@ -387,14 +430,8 @@ pub(crate) fn open(
         wait,
     );
     let mut reader = io::BufReader::new(connection.reader());
-    let (status, headers) = read_head(&mut reader).map_err(|error| {
-        headless(waited(
-            error,
-            connection.watched(),
-            wait,
-            "the head of the stream",
-        ))
-    })?;
+    let (status, headers) = read_head(&mut reader)
+        .map_err(|error| headless(waited(error, wait, "the head of the stream")))?;
     let reader = body_of(reader, &headers)?;
     Ok(Opened {
         status,
@@ -404,15 +441,28 @@ pub(crate) fn open(
     })
 }
 
-/// A reader of a [`Connection`], which holds its socket weakly, so that a timeout set on the
-/// socket holds for it and the socket closes with the connection. A read that sees the server
-/// close the connection, by an end or a reset, notes it. Once the watch shut the connection down,
-/// a read that gives no byte is the wait that ran out, an error of the kind `TimedOut`, whatever
-/// the socket gave: the end that the shutdown makes is not the server's, and no caller is left to
-/// tell the two apart (the module doc, Every wait is bounded).
+/// A reader of a [`Connection`], which holds its socket weakly, so that the socket closes with
+/// the connection. A read that sees the server close the connection, by an end or a reset, notes
+/// it.
+///
+/// It is the one party that notices the end of a wait (the module doc, Every wait is bounded).
+/// Before each read it looks at the mark of the watch, and at its own note of a read whose timeout
+/// ran out: a read of a marked connection, and a read after one that ran out, is the wait that ran
+/// out, an error of the kind `TimedOut`, and does not read the socket. Any other read gives what
+/// the socket gives, its timeout among it, which the reader notes. The reader does not look at the
+/// mark after a read, so what a read gave stands, whenever the mark came. The note is the readers'
+/// own: a read of the connection sets it and the next one sees it, and no other party does either.
+///
+/// A read that a signal interrupted is no end and no wait that ran out: the reader reads again,
+/// and looks at the mark and the note before it as before any read, so that the watch still ends
+/// it. Linux interrupts a read of a socket that has a timeout at every signal that a handler of
+/// the process takes, whatever the handler asked, and at a stop and a continue of the process
+/// (signal(7)). A test process takes such signals wherever anything in it handles one, as a
+/// runtime that waits for its child processes may.
 pub(crate) struct Kept {
     socket: Weak<TcpStream>,
     closed: Arc<AtomicBool>,
+    over: Arc<AtomicBool>,
     spent: Arc<AtomicBool>,
 }
 
@@ -424,35 +474,60 @@ impl Read for Kept {
                 "the connection of this reader was dropped",
             ));
         };
-        let read = Read::read(&mut &*socket, buf);
-        let (nothing, ended) = match &read {
-            Ok(0) => (!buf.is_empty(), !buf.is_empty()),
-            Ok(_) => (false, false),
-            Err(error) => (true, gone(error)),
-        };
-        if nothing && self.spent.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the watch shut the connection down at the end of its wait",
-            ));
-        }
-        if ended {
-            self.closed.store(true, Ordering::SeqCst);
-        }
-        read
+        self.read_from(&mut &*socket, buf)
     }
 }
 
-/// The error of a read whose wait ended, the watch having shut the connection down or one read
-/// having waited the whole wait, said as what did not come within `wait`; any other error as it
-/// is.
-pub(crate) fn waited(error: io::Error, watched: &Watched, wait: Wait, part: &str) -> io::Error {
-    let ended = watched.spent()
-        || matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-        );
-    if ended {
+impl Kept {
+    /// One read of `source`, the socket of the connection, by the rule of the reader.
+    fn read_from(&self, source: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.spent.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the watch marked the connection at the end of its wait",
+                ));
+            }
+            if self.over.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the timeout of a read of the connection ran out before, and it is read no more",
+                ));
+            }
+            let read = source.read(buf);
+            match &read {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Ok(0) if !buf.is_empty() => self.closed.store(true, Ordering::SeqCst),
+                Err(error) if gone(error) => self.closed.store(true, Ordering::SeqCst),
+                Err(error) if ran_out(error) => self.over.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+            return read;
+        }
+    }
+}
+
+/// Whether an error of a read says that its wait ran out: the timeout of its socket, as each
+/// system says it, or what [`Kept`] says as the kind `TimedOut` in place of a read, the mark of the
+/// watch or a read after one whose timeout ran out.
+///
+/// Windows gives one more error for a timeout that ran out: now and then it says that the read is
+/// still under way (the module doc, Every wait is bounded). Its kind has no name in std, so it is
+/// told by its number.
+pub(crate) fn ran_out(error: &io::Error) -> bool {
+    /// `WSA_IO_PENDING`, the error of Windows for an operation that is still under way.
+    const STILL_UNDER_WAY: i32 = 997;
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) || (cfg!(windows) && error.raw_os_error() == Some(STILL_UNDER_WAY))
+}
+
+/// The error of a read whose wait ran out ([`ran_out`]), said as what did not come within `wait`;
+/// any other error as it is. It goes by the error alone and does not look at the mark of the
+/// watch, which may have come after the read gave something else.
+pub(crate) fn waited(error: io::Error, wait: Wait, part: &str) -> io::Error {
+    if ran_out(&error) {
         io::Error::new(
             io::ErrorKind::TimedOut,
             format!("{part} did not come within {wait:?}"),
@@ -462,12 +537,11 @@ pub(crate) fn waited(error: io::Error, watched: &Watched, wait: Wait, part: &str
     }
 }
 
-/// A connection under the watch, shut down once it is open longer than its wait. The watch holds
-/// its socket weakly, so that the socket closes when its client drops it and not when the watch
-/// lets it go.
+/// A connection under the watch, marked once it is open longer than its wait. The watch holds the
+/// mark and no socket, and the reader of the connection alone reads the mark (the module doc,
+/// Every wait is bounded).
 struct Held {
     number: u64,
-    socket: Weak<TcpStream>,
     ticks: u32,
     most: u32,
     spent: Arc<AtomicBool>,
@@ -495,9 +569,10 @@ impl Watch {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Counts a tick for every connection under the watch and shuts down each that is open longer
-    /// than its wait. It waits on its condition, with no timeout while it holds nothing and for a
-    /// whole tick while it holds a connection, and reads no clock.
+    /// Counts a tick for every connection under the watch and marks each that is open longer than
+    /// its wait. It does not touch a socket (the module doc, Every wait is bounded). It waits on
+    /// its condition, with no timeout while it holds nothing and for a whole tick while it holds a
+    /// connection, and reads no clock.
     fn run(&self) {
         let mut holding = self.lock();
         loop {
@@ -512,11 +587,8 @@ impl Watch {
                 .0;
             for held in &mut holding.held {
                 held.ticks = held.ticks.saturating_add(1);
-                if held.ticks > held.most
-                    && !held.spent.swap(true, Ordering::SeqCst)
-                    && let Some(socket) = held.socket.upgrade()
-                {
-                    let _ = socket.shutdown(Shutdown::Both);
+                if held.ticks > held.most {
+                    held.spent.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -542,10 +614,25 @@ pub(crate) struct Watched {
     spent: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 impl Watched {
-    /// Whether the watch shut the connection down at the end of its wait.
-    pub(crate) fn spent(&self) -> bool {
+    /// Whether the watch marked the connection at the end of its wait.
+    fn spent(&self) -> bool {
         self.spent.load(Ordering::SeqCst)
+    }
+
+    /// Starts the wait of the watch anew, with `wait`: a test lets it run out in the part of an
+    /// exchange that it holds, and not before.
+    fn anew(&self, wait: Wait) {
+        let mut holding = the_watch().lock();
+        if let Some(held) = holding
+            .held
+            .iter_mut()
+            .find(|held| held.number == self.number)
+        {
+            held.ticks = 0;
+            held.most = ticks(wait);
+        }
     }
 }
 
@@ -556,11 +643,15 @@ impl Drop for Watched {
     }
 }
 
-/// Puts a connection under the watch, which shuts it down once it is open longer than `wait`:
-/// between `wait` and one [`TICK`] more.
-pub(crate) fn watch(socket: &Arc<TcpStream>, wait: Wait) -> Watched {
-    let socket = Arc::downgrade(socket);
-    let most = u32::try_from(wait.as_millis() / TICK.as_millis()).unwrap_or(u32::MAX);
+/// Puts a connection under the watch, which marks it once it is open longer than `wait`: no
+/// sooner than `wait`, and within two of its ticks after it, as the watch counts. The watch counts
+/// whole ticks, the first of which may be a short one, and a wait that is no whole number of ticks
+/// counts as the next that is. It reads no clock, and each tick lasts at least [`TICK`]: a busy
+/// machine that lets each tick run late lets the mark come later by as much in all, as a timeout
+/// of 100 ms took up to 130 ms on Windows. A reader of the connection sees the mark at its next
+/// read.
+pub(crate) fn watch(wait: Wait) -> Watched {
+    let most = ticks(wait);
     let spent = Arc::new(AtomicBool::new(false));
     let watch = the_watch();
     let mut holding = watch.lock();
@@ -569,7 +660,6 @@ pub(crate) fn watch(socket: &Arc<TcpStream>, wait: Wait) -> Watched {
     let number = holding.numbered;
     holding.held.push(Held {
         number,
-        socket,
         ticks: 0,
         most,
         spent: Arc::clone(&spent),
@@ -794,60 +884,219 @@ mod tests {
 
     use super::*;
 
-    /// What the server of a test read after its answer, while it still held the connection: the
-    /// count of bytes, or the kind of the error.
+    /// How the client of a test ended, as its server saw it: the count of bytes of the read after
+    /// its answer, or the kind of the first error that any call of the server met. One end has
+    /// one saying here, whichever call of the server met it first: Linux gives the error of a
+    /// reset once, to the first read or write that meets it, and a read after it ends with no
+    /// byte, as at a close.
     type After = Result<usize, io::ErrorKind>;
 
+    /// The kind of an error of the server of a test, with a wait that ran out as `TimedOut`
+    /// however the system says it.
+    fn kind(error: io::Error) -> io::ErrorKind {
+        if ran_out(&error) {
+            io::ErrorKind::TimedOut
+        } else {
+            error.kind()
+        }
+    }
+
+    /// The server of one answer of a test.
+    struct Served {
+        /// Where it listens.
+        address: String,
+        /// Signalled once the server has sent its whole answer.
+        written: mpsc::Receiver<()>,
+        /// How the client ended, as the server saw it.
+        tell: mpsc::Receiver<After>,
+    }
+
     /// A server of one answer, on a thread: it reads the head of a request, sends `answer`, and
-    /// then reads on until the client closes or until `held` passes. It gives what that read gave:
-    /// `Ok(0)` where the client closed the connection in the usual way while the server still
-    /// held it, the kind `ConnectionReset` where it reset it, and a timeout where it left it open.
-    fn one_answer(answer: &'static [u8], held: Wait) -> (String, mpsc::Receiver<After>) {
+    /// then reads on until the client ends the connection or until `held` passes. It tells how
+    /// the client ended, by the first end that any of its calls met: `Ok(0)` where it closed the
+    /// connection in the usual way while the server still held it, the error of a reset where it
+    /// reset it (the kind `ConnectionReset` where a read met it, and on macOS, by its sources,
+    /// another kind where a write did), and `TimedOut` where it left it open.
+    fn one_answer(answer: &'static [u8], held: Wait) -> Served {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
         let address = listener
             .local_addr()
             .expect("the address of the listener")
             .to_string();
+        let (wrote, written) = mpsc::channel();
         let (told, tell) = mpsc::channel();
         std::thread::spawn(move || {
-            let Ok((mut connection, _)) = listener.accept() else {
-                return;
-            };
-            let mut head = Vec::new();
-            let mut byte = [0; 1];
-            while !head.ends_with(b"\r\n\r\n") {
-                match connection.read(&mut byte) {
-                    Ok(1) => head.push(byte[0]),
-                    _ => break,
+            let serve = || -> After {
+                let (mut connection, _) = listener.accept().map_err(kind)?;
+                // A system may refuse the timeout of a connection that its client ended already,
+                // and a read of such a connection does not wait: so neither result is held.
+                let _ = connection.set_read_timeout(Some(CLIENT_WAIT));
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if connection.read(&mut byte).map_err(kind)? == 0 {
+                        return Ok(0);
+                    }
+                    head.push(byte[0]);
                 }
-            }
-            let _ = connection.write_all(answer);
-            let _ = connection.set_read_timeout(Some(held));
-            // The client sends nothing more: a read that ends before `held` is its end.
-            let _ = told.send(connection.read(&mut byte).map_err(|error| error.kind()));
+                connection.write_all(answer).map_err(kind)?;
+                let _ = wrote.send(());
+                let _ = connection.set_read_timeout(Some(held));
+                // The client sends nothing more: a read that ends before `held` is its end.
+                connection.read(&mut byte).map_err(kind)
+            };
+            let _ = told.send(serve());
         });
-        (address, tell)
+        Served {
+            address,
+            written,
+            tell,
+        }
     }
 
-    /// Whether the server of a test read nothing but a timeout after its answer: the client left
-    /// the connection to it.
+    /// Whether the server of a test read nothing after its answer until its own wait ran out: the
+    /// client left the connection to it.
     fn left_open(after: After) -> bool {
-        matches!(
-            after,
-            Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-        )
+        after == Err(io::ErrorKind::TimedOut)
+    }
+
+    #[test]
+    fn the_error_of_windows_for_a_read_still_under_way_is_a_wait_that_ran_out_there_alone() {
+        let still_under_way = io::Error::from_raw_os_error(997);
+        assert_eq!(
+            ran_out(&still_under_way),
+            cfg!(windows),
+            "the error 997 is {still_under_way:?}, which Windows now and then gives for a read whose timeout ran out and which means nothing of the kind on another system: ran_out in mock_api/client.rs (the module doc of client.rs, Every wait is bounded)"
+        );
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            assert!(
+                ran_out(&io::Error::from(kind)),
+                "an error of the kind {kind:?} is the timeout of a read that ran out, as Linux and macOS say it or as Windows does: ran_out in mock_api/client.rs"
+            );
+        }
+        assert!(
+            !ran_out(&io::Error::from(io::ErrorKind::ConnectionReset)),
+            "a reset is no wait that ran out: ran_out in mock_api/client.rs"
+        );
+    }
+
+    #[test]
+    fn a_connection_is_read_no_more_after_a_read_whose_timeout_ran_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
+        let address = listener.local_addr().expect("the address of the listener");
+        let socket = TcpStream::connect(address).expect("a connection of the test");
+        let (mut server, _) = listener.accept().expect("the server of the test takes it");
+        let connection = Connection::new(socket, CLIENT_WAIT);
+        let mut reader = connection.reader();
+        let mut byte = [0; 1];
+        // The server sends nothing, so the first read runs out.
+        connection.read_within(Wait::from_millis(100));
+        let first = reader.read(&mut byte).map_err(kind);
+        assert_eq!(
+            first,
+            Err(io::ErrorKind::TimedOut),
+            "a read of a server that sends nothing, with a timeout of 100 ms"
+        );
+        // A byte comes after it, and a read would now wait long enough to take it.
+        server
+            .write_all(b"x")
+            .expect("the server of the test writes a byte");
+        connection.read_within(CLIENT_WAIT);
+        // The same reader, and another reader of the connection, as the wait for a close makes.
+        for (which, read) in [
+            ("the same reader", reader.read(&mut byte).map_err(kind)),
+            (
+                "another reader of the connection",
+                connection.reader().read(&mut byte).map_err(kind),
+            ),
+        ] {
+            assert_eq!(
+                read,
+                Err(io::ErrorKind::TimedOut),
+                "a read by {which} after a read whose timeout ran out, with a byte of the server waiting: Kept::read in mock_api/client.rs notes a read that ran out and does not read the socket of that connection again, since Windows says that the state of such a socket is not known (the module doc of client.rs, Every wait is bounded)"
+            );
+        }
+        assert!(
+            !connection.watched.spent() && !connection.closed(),
+            "the timeout of the read ended the wait: the watch has not marked the connection, and no read saw a close"
+        );
+    }
+
+    #[test]
+    fn a_read_that_a_signal_interrupted_is_read_again_until_the_mark_of_the_watch() {
+        /// A socket whose reads a signal interrupts `left` times, after which it gives a byte. The
+        /// mark of the watch comes at the read numbered `marked`, where one is given.
+        struct Interrupted {
+            left: usize,
+            reads: usize,
+            marked: Option<(usize, Arc<AtomicBool>)>,
+        }
+        impl Read for Interrupted {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                if let Some((at, spent)) = &self.marked
+                    && self.reads == *at
+                {
+                    spent.store(true, Ordering::SeqCst);
+                }
+                if self.left > 0 {
+                    self.left -= 1;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let kept = || Kept {
+            socket: Weak::new(),
+            closed: Arc::new(AtomicBool::new(false)),
+            over: Arc::new(AtomicBool::new(false)),
+            spent: Arc::new(AtomicBool::new(false)),
+        };
+        let mut byte = [0; 1];
+
+        let reader = kept();
+        let mut socket = Interrupted {
+            left: 3,
+            reads: 0,
+            marked: None,
+        };
+        let read = reader.read_from(&mut socket, &mut byte).map_err(kind);
+        assert_eq!(
+            (read, socket.reads),
+            (Ok(1), 4),
+            "a read that a signal interrupts three times gives the byte at its fourth try: Kept::read_from in client.rs reads again after an interrupted read, which is no end and no wait that ran out"
+        );
+        assert!(
+            !reader.closed.load(Ordering::SeqCst) && !reader.over.load(Ordering::SeqCst),
+            "an interrupted read notes neither a close nor a wait that ran out"
+        );
+
+        let reader = kept();
+        let mut socket = Interrupted {
+            left: usize::MAX,
+            reads: 0,
+            marked: Some((5, Arc::clone(&reader.spent))),
+        };
+        let read = reader.read_from(&mut socket, &mut byte).map_err(kind);
+        assert_eq!(
+            (read, socket.reads),
+            (Err(io::ErrorKind::TimedOut), 5),
+            "a read that signals interrupt without end ends at the mark of the watch, which the reader looks at before each try: Kept::read_from in client.rs"
+        );
     }
 
     #[test]
     fn the_client_waits_for_the_server_to_close_after_its_answer() {
         let held = Wait::from_millis(500);
-        let (address, tell) = one_answer(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", held);
-        let answer = ask_within(&address, "GET", "/", &[], b"", Wait::from_secs(20))
+        let served = one_answer(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", held);
+        let answer = ask_within(&served.address, "GET", "/", &[], b"", Wait::from_secs(20))
             .unwrap_or_else(|why| {
                 panic!("the answer of a server that closes in time reads: {why}")
             });
         assert_eq!(answer.body, b"ok", "the body of the answer");
-        let after = tell
+        let after = served
+            .tell
             .recv_timeout(CLIENT_WAIT)
             .expect("the server of the test tells who closed");
         assert!(
@@ -858,11 +1107,11 @@ mod tests {
 
     #[test]
     fn the_client_passes_over_a_chunk_extension_and_drops_a_trailer_section() {
-        let (address, _tell) = one_answer(
+        let served = one_answer(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;name=\"a value that is longer than the sixty-four bytes of a line of a size\"\r\no\r\n1;more\r\nk\r\n0;last\r\nX-Sum: 1\r\nX-More: 2\r\n\r\n",
             Wait::from_millis(200),
         );
-        let answer = ask_within(&address, "GET", "/", &[], b"", Wait::from_secs(20))
+        let answer = ask_within(&served.address, "GET", "/", &[], b"", Wait::from_secs(20))
             .unwrap_or_else(|why| {
                 panic!(
                     "an answer in chunks with extensions and a trailer section does not read: {why}. The client passes over a chunk extension (RFC 9112, 7.1.1) and reads and drops a trailer section (7.1.2): Chunks in mock_api/client.rs"
@@ -912,58 +1161,152 @@ mod tests {
         assert_eq!(
             sent,
             Err(io::ErrorKind::ConnectionReset),
-            "the server of a stream that its client let go reads {sent:?}, where the client ends a stream with a reset at once and sends no byte: Ok(0) is a close in the usual way, which leaves a port of the client's machine waiting, Ok(1) a byte, and a timeout a reset that did not go out. Drop of Connection in mock_api/client.rs sets the linger of the socket to zero, and the watch and the readers hold the socket weakly (the module doc of client.rs)"
+            "the server of a stream that its client let go reads {sent:?}, where the client ends a stream with a reset at once and sends no byte: Ok(0) is a close in the usual way, which leaves a port of the client's machine waiting, Ok(1) a byte, and a timeout a reset that did not go out. Drop of Connection in mock_api/client.rs sets the linger of the socket to zero, the readers hold the socket weakly and the watch does not hold it (the module doc of client.rs)"
         );
     }
 
     #[test]
     fn a_server_that_holds_the_connection_after_its_answer_fails_within_the_wait_and_is_reset() {
-        let (address, tell) = one_answer(
+        let served = one_answer(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
             CLIENT_WAIT,
         );
+        // Both bounds of this ask run from its start. On a machine that holds a thread for the
+        // whole wait, the wait runs out in an earlier part than the close, and the test holds
+        // what is true then as well: the ask fails as a wait that ran out. The test of the two
+        // bounds below holds which part the client names, on a machine however slow.
         let wait = Wait::from_millis(300);
-        let error = ask_within(&address, "GET", "/", &[], b"", wait)
+        let error = ask_within(&served.address, "GET", "/", &[], b"", wait)
             .expect_err("a server that holds the connection after its answer fails the ask");
         assert!(
-            error.kind() == io::ErrorKind::TimedOut && error.to_string().contains("the close"),
-            "a server that holds the connection after its answer gives {error:?}, where the ask ends within its wait and says that the close did not come: closes() and waited() in mock_api/client.rs"
+            error.kind() == io::ErrorKind::TimedOut,
+            "a server that holds the connection after its answer gives {error:?}, where the ask ends within its wait and says what did not come: closes() and waited() in mock_api/client.rs"
         );
-        let after = tell
+        let after = served
+            .tell
             .recv_timeout(CLIENT_WAIT)
             .expect("the server of the test tells how the client ended");
-        assert_eq!(
-            after,
-            Err(io::ErrorKind::ConnectionReset),
-            "the client ended a connection whose server held it after the answer by {after:?}, where it resets it, so that no port of its machine is left waiting: Drop of Connection in mock_api/client.rs"
-        );
-    }
-
-    /// Which of the two bounds of a wait ends it. The other is [`CLIENT_WAIT`], far behind it.
-    #[derive(Clone, Copy, Debug)]
-    enum First {
-        /// The timeout of the read under way.
-        Timeout,
-        /// The watch.
-        Watch,
-    }
-
-    /// Asks the server of a test with a wait that `first` ends, and says what came of it.
-    fn asked_until(address: &str, first: First, wait: Wait) -> String {
-        let (timeout, watch) = match first {
-            First::Timeout => (wait, CLIENT_WAIT),
-            First::Watch => (CLIENT_WAIT, wait),
-        };
-        let asked = send_within(address, "GET", "/", &[], b"", timeout)
-            .and_then(|socket| answer_of(&Connection::new(socket, watch), "GET", wait));
-        match asked {
-            Ok(answer) => format!("an answer of {}", answer.status),
-            Err(error) => format!("{:?}: {error}", error.kind()),
+        // A client that names the close had the whole answer, so its server was at its last
+        // read when the reset came. Where the wait ran out earlier, the reset came before the
+        // server had sent its answer, and which call of the server meets it then, and with which
+        // error, differs by system: the test of the two bounds holds the reset in every part.
+        if error.to_string().contains("the close") {
+            assert_eq!(
+                after,
+                Err(io::ErrorKind::ConnectionReset),
+                "the client ended a connection whose server held it after the answer by {after:?}, where it resets it, so that no port of its machine is left waiting: Drop of Connection in mock_api/client.rs"
+            );
         }
     }
 
+    /// Which of the two bounds of a wait ends it. The other is [`CLIENT_WAIT`], far behind it.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum First {
+        /// The timeout of the read under way.
+        Read,
+        /// The mark of the watch.
+        Watch,
+    }
+
+    /// The reader of a connection of a test, which starts the bound under test at the first read
+    /// that the server has nothing for: once the server has sent all that it sends and the client
+    /// has read all of it. Every read before that one has the long bounds of the connection. So
+    /// the part of the answer in which the wait runs out is the one that the test names, on a
+    /// machine however slow.
+    struct Bounded<'a> {
+        connection: &'a Connection,
+        kept: Kept,
+        /// Signalled once the server has sent all that it sends.
+        written: mpsc::Receiver<()>,
+        /// The bytes that the server sends and the client has not read yet.
+        unread: usize,
+        first: First,
+        wait: Wait,
+        /// Whether the bound under test has begun.
+        begun: bool,
+    }
+
+    /// How long a test lets the watch take for a mark, counted in pauses of [`TICK`]: three
+    /// hundred of them, thirty seconds and a hundred times the wait of 300 ms that the tests give
+    /// the watch.
+    const MARK_TRIES: u32 = 300;
+
+    impl Read for Bounded<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.unread == 0 && !self.begun {
+                self.begun = true;
+                let _ = self.written.recv_timeout(CLIENT_WAIT);
+                match self.first {
+                    First::Read => self.connection.read_within(self.wait),
+                    First::Watch => {
+                        // The watch cannot end a read under way, so the mark is let come first:
+                        // the read below is then the first read of a marked connection.
+                        self.connection.watched.anew(self.wait);
+                        let mut tries = 0;
+                        while !self.connection.watched.spent() && tries < MARK_TRIES {
+                            pause(TICK);
+                            tries += 1;
+                        }
+                    }
+                }
+            }
+            let read = self.kept.read(buf)?;
+            self.unread = self.unread.saturating_sub(read);
+            Ok(read)
+        }
+    }
+
+    /// How an ask of a test ended on the side of its client.
+    #[derive(Debug)]
+    struct Ended {
+        /// What the client said of it.
+        said: String,
+        /// Whether the watch had marked the connection.
+        marked: bool,
+    }
+
+    /// Asks a server of a test that sends `sent` and then holds the connection, with a wait that
+    /// `first` ends in the first part that the server does not send. Says how the ask ended, and
+    /// gives the channel on which the server tells how its client ended.
+    fn asked_until(
+        sent: &'static [u8],
+        first: First,
+        wait: Wait,
+        held: Wait,
+    ) -> (Ended, mpsc::Receiver<After>) {
+        let served = one_answer(sent, held);
+        let ended = match send_within(&served.address, "GET", "/", &[], b"", CLIENT_WAIT) {
+            Ok(socket) => {
+                let connection = Connection::new(socket, CLIENT_WAIT);
+                let mut reader = Bounded {
+                    connection: &connection,
+                    kept: connection.reader(),
+                    written: served.written,
+                    unread: sent.len(),
+                    first,
+                    wait,
+                    begun: false,
+                };
+                let said = match answer_from(&mut reader, "GET", wait) {
+                    Ok(answer) => format!("an answer of {}", answer.status),
+                    Err(error) => format!("{:?}: {error}", error.kind()),
+                };
+                // The connection is dropped here, which ends it on the wire.
+                Ended {
+                    said,
+                    marked: connection.watched.spent(),
+                }
+            }
+            Err(error) => Ended {
+                said: format!("{:?}: {error}", error.kind()),
+                marked: false,
+            },
+        };
+        (ended, served.tell)
+    }
+
     #[test]
-    fn a_wait_that_ran_out_names_the_same_part_of_the_answer_whichever_bound_ended_it() {
+    fn a_wait_that_ran_out_says_the_same_and_ends_with_a_reset_whichever_bound_ended_it() {
         // What a server sends before it holds the connection, and the part that does not come.
         let parts: [(&'static [u8], &str); 5] = [
             (b"", "the head of the answer"),
@@ -982,35 +1325,62 @@ mod tests {
             ),
         ];
         let wait = Wait::from_millis(300);
+        // An ask that neither bound ends fails the test here, and does not hold it for the other
+        // bound of CLIENT_WAIT. The server of an ask holds its connection as long, so that it
+        // tells of a client that left the connection open.
+        let within = Wait::from_secs(20);
         // Each ask runs on a thread of its own against a server of its own, so that the test takes
         // one wait and not ten.
-        std::thread::scope(|scope| {
-            let asked: Vec<_> = parts
-                .iter()
-                .map(|&(sent, part)| {
-                    let by = |first: First| {
-                        scope.spawn(move || {
-                            let (address, _tell) = one_answer(sent, CLIENT_WAIT);
-                            asked_until(&address, first, wait)
-                        })
-                    };
-                    (sent, part, by(First::Timeout), by(First::Watch))
-                })
-                .collect();
-            for (sent, part, by_timeout, by_watch) in asked {
-                let by_timeout = by_timeout.join().expect("the ask that its timeout ends");
-                let by_watch = by_watch.join().expect("the ask that the watch ends");
-                let says = |said: &str| {
-                    said.starts_with(&format!("TimedOut: {part}"))
-                        && said.ends_with(&format!("did not come within {wait:?}"))
+        let asked: Vec<_> = parts
+            .iter()
+            .map(|&(sent, part)| {
+                let by = |first: First| {
+                    let (told, tell) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = told.send(asked_until(sent, first, wait, within));
+                    });
+                    tell
                 };
-                assert!(
-                    says(&by_timeout) && by_watch == by_timeout,
-                    "a server that sends {:?} and then holds the connection gives {by_timeout:?} where the timeout of the read ends the wait, and {by_watch:?} where the watch does, where both say that {part} did not come within {wait:?}: Kept::read in mock_api/client.rs gives an end that the watch made as a wait that ran out, and never as the end of what the server sent (the module doc of client.rs, Every wait is bounded)",
-                    String::from_utf8_lossy(sent)
+                (sent, part, by(First::Read), by(First::Watch))
+            })
+            .collect();
+        for (sent, part, by_read, by_watch) in asked {
+            let sent = String::from_utf8_lossy(sent);
+            let ended = |tell: mpsc::Receiver<(Ended, mpsc::Receiver<After>)>, first: First| {
+                let (ended, server) = tell.recv_timeout(within).unwrap_or_else(|_| {
+                    panic!(
+                        "a server that sends {sent:?} and then holds the connection holds the client past {within:?}, where {first:?} ends the wait after {wait:?} and the other bound is {CLIENT_WAIT:?}: the timeout of the socket bounds a read (Connection::read_within in mock_api/client.rs), the watch marks a connection after its wait (watch()), and Kept::read does not read a marked connection (the module doc of client.rs, Every wait is bounded)"
+                    )
+                });
+                // The test holds each order only where it made that order.
+                assert_eq!(
+                    ended.marked,
+                    first == First::Watch,
+                    "the ask of a server that sends {sent:?} and then holds the connection ended as {ended:?}, where {first:?} ends its wait: the watch marks the connection in the one order and has not marked it in the other"
                 );
-            }
-        });
+                (ended, server)
+            };
+            let (by_read, read_server) = ended(by_read, First::Read);
+            let (by_watch, watch_server) = ended(by_watch, First::Watch);
+            let says = |said: &str| {
+                said.starts_with(&format!("TimedOut: {part}"))
+                    && said.ends_with(&format!("did not come within {wait:?}"))
+            };
+            assert!(
+                says(&by_read.said) && by_watch.said == by_read.said,
+                "a server that sends {sent:?} and then holds the connection gives {:?} where the timeout of the read ends the wait, and {:?} where the mark of the watch does, where both say that {part} did not come within {wait:?}: waited() in mock_api/client.rs says a wait that ran out alike whichever bound ended it (the module doc of client.rs, Every wait is bounded)",
+                by_read.said,
+                by_watch.said
+            );
+            // A server whose client left the connection open tells so after `within`.
+            let saw = |tell: mpsc::Receiver<After>| tell.recv_timeout(CLIENT_WAIT).ok();
+            let (read_server, watch_server) = (saw(read_server), saw(watch_server));
+            let reset = Some(Err(io::ErrorKind::ConnectionReset));
+            assert!(
+                read_server == reset && watch_server == reset,
+                "a server that sends {sent:?} and then holds the connection saw its client end by {read_server:?} where the timeout of the read ends the wait, and by {watch_server:?} where the mark of the watch does, where it reads a reset and nothing before it in both: Ok(0) is a close of the client's own, which a watch that shuts the socket down sends before the reset of the drop, and TimedOut a client that left the connection open. The watch marks a connection and holds no socket: Watch::run in mock_api/client.rs (the module doc of client.rs, Every wait is bounded)"
+            );
+        }
     }
 
     #[test]
@@ -1026,10 +1396,13 @@ mod tests {
                 return;
             };
             let _ = connection.write_all(b"HTTP/1.1 200 OK\r\nX-Slow: ");
-            // One byte of a header every 100 ms, shorter than the wait of each read, until the
-            // test ends: the channel is the timer, since no code sleeps.
+            // One byte of a header every 20 ms, far inside the wait of each read, until the test
+            // ends: no read of the client runs out, so the mark of the watch alone can end the
+            // ask. The channel is the timer, since no code sleeps. On a machine that holds this
+            // thread longer than the wait of a read, the timeout of that read ends the ask, with
+            // the same error.
             while let Err(mpsc::RecvTimeoutError::Timeout) =
-                stopped.recv_timeout(Wait::from_millis(100))
+                stopped.recv_timeout(Wait::from_millis(20))
             {
                 if connection.write_all(b"x").is_err() {
                     return;
@@ -1048,13 +1421,13 @@ mod tests {
         let error = ended
             .unwrap_or_else(|_| {
                 panic!(
-                    "a server that sends a byte of its head now and then holds the client past 20s, where the watch shuts the connection down at the end of its wait of {wait:?}: watch() in mock_api/client.rs"
+                    "a server that sends a byte of its head now and then holds the client past 20s, where the watch marks the connection at the end of its wait of {wait:?} and the reader looks at the mark before each read: a read of a marked connection is the wait that ran out. watch() and Kept::read in mock_api/client.rs"
                 )
             })
             .expect_err("a server that never ends its head fails the ask");
         assert!(
             error.kind() == io::ErrorKind::TimedOut,
-            "a server that sends a byte of its head now and then gives {error:?}, where the watch shuts the connection down at the end of its wait: watch() in mock_api/client.rs"
+            "a server that sends a byte of its head now and then gives {error:?}, where the watch marks the connection at the end of its wait and a read of a marked connection is the wait that ran out: watch() and Kept::read in mock_api/client.rs"
         );
     }
 }

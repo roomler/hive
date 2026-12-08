@@ -21,17 +21,29 @@
 //! It holds at most [`CONNECTIONS_MOST`] connections, and closes one more unanswered. A thread of
 //! its own, the reaper, wakes every quarter of [`Options::request`] on a condition with that
 //! timeout and counts a tick on every connection that is not a stream; at the fifth tick it shuts
-//! the connection down, which ends any read or write of it at once. So a connection that is read
-//! or answered holds its thread at most five quarters of [`REQUEST_MOST_MS`], 37.5 seconds. A
-//! stream holds its thread while its client takes its frames, and is cut off when a frame waits
-//! [`CUT_OFF_MS`] to be taken; at most [`STREAMS_MOST`] are served at once.
+//! the connection down, both sides, five quarters of [`REQUEST_MOST_MS`] after the mock took the
+//! connection at the latest, 37.5 seconds. What follows was measured on Linux and on Windows, and
+//! not on macOS. A client that sends nothing more reads the shutdown as a close on both. A client
+//! that sends a byte after it still reads the close on Linux. On Windows it reads the close where
+//! a read of the mock was under way on the connection, and an error, the connection aborted,
+//! where none was. What the shutdown does to the thread of the connection differs as well. On
+//! Linux it ends a read under way at once, so a thread that reads is held no longer than its
+//! client. On Windows no shutdown ends a read under way: that read ends when the client ends the
+//! connection in its turn or at its own timeout, [`Options::cut_off`] at the most, and every read
+//! after it at once, so the thread is held that much longer there at the most. What a shutdown
+//! does to a write under way was measured on neither, and a write ends at its own timeout, which
+//! is [`Options::cut_off`] as well. A stream holds its thread while its client takes its frames,
+//! and is cut off when a frame waits [`CUT_OFF_MS`] to be taken; at most [`STREAMS_MOST`] are
+//! served at once.
 //!
 //! A thread of each stream reads its connection, and the mock ends the stream, and gives its
 //! place back, as soon as that read ends: at the client's close, at its reset, and at the first
 //! byte that the client sends. A client sends nothing on a stream, and the mock ends one whose
 //! client sends bytes all the same, as a server may. It counts the streams whose client ended them
 //! by a close and not by a reset ([`MockApi::closed_streams`]): a close in the usual way leaves a
-//! port of the client's machine waiting, and one run of the check makes none.
+//! port of the client's machine waiting, and one run of the check makes none. The count is of the
+//! least. A reset is never counted, and a close may go uncounted where the server wrote to the
+//! stream after it, since the answer to that write is a reset ([`closed_by_its_client`]).
 //!
 //! # It waits for nothing without a bound
 //!
@@ -235,8 +247,12 @@ impl std::error::Error for StartError {}
 /// port that the system chooses.
 const BIND: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 
-/// A running mock server. Dropping it stops the server: it takes no new connection, ends every
-/// stream and connection, waits for their threads, and removes [`API_FILE`] from the home.
+/// A running mock server. Dropping it stops the server: it takes no new connection, shuts every
+/// stream and connection down, waits within a bound for their threads, and removes [`API_FILE`]
+/// from the home. A thread whose read the shutdown does not end, as on Windows (the module doc,
+/// What a client can hold), ends after the drop: the thread of a request when its client ends the
+/// connection or its read runs out, and the watch of a stream, which reads with no timeout, when
+/// its client ends the connection or sends a byte.
 pub struct MockApi {
     address: SocketAddr,
     token: Token,
@@ -413,11 +429,13 @@ impl MockApi {
         self.shared.lock().accepted
     }
 
-    /// Every stream whose client ended it by a close of the connection and not by a reset, since
-    /// the server started. A close in the usual way leaves a port of the client's machine waiting
-    /// for minutes, and the client of the check ends every stream with a reset, so one run of the
-    /// check against the mock makes none. A stream whose end is under way may not be counted yet:
-    /// [`MockApi::drain`] waits for it.
+    /// The streams whose client ended them by a close of the connection and not by a reset, since
+    /// the server started, at the least. A close in the usual way leaves a port of the client's
+    /// machine waiting for minutes, and the client of the check ends every stream with a reset, so
+    /// one run of the check against the mock makes none. A reset is never counted. A close may go
+    /// uncounted where the server wrote to the stream after it: a stream that is closed at its
+    /// head, before its first frames are written, may be one. A stream whose end is under way may
+    /// not be counted yet: [`MockApi::drain`] waits for it.
     pub fn closed_streams(&self) -> u64 {
         self.shared.lock().closed_streams
     }
@@ -534,22 +552,38 @@ struct State {
     connected: u64,
     /// Every connection that the accept took, those closed unanswered beyond the most among them.
     accepted: u64,
-    /// The streams whose client ended them by a close and not by a reset.
+    /// The streams whose client ended them by a close and not by a reset, at the least.
     closed_streams: u64,
     /// When the mock notices that the client of a stream is gone, as a test sets it.
     #[cfg(test)]
     notice: Notice,
+    /// The streams that the mock has answered `503 busy`, which [`Notice::AfterBusy`] waits for.
+    #[cfg(test)]
+    refused_busy: u64,
 }
 
 /// When a mock of a test notices that the client of a stream is gone, so that a test of the check
 /// sees a server that takes a moment, or for ever.
+///
+/// It is the read of the connection that the mock holds back: the watch of a stream. A write to a
+/// stream whose client reset it fails, and gives the place back at once whatever a test set here.
+/// So a test that needs the place held reads each of its streams up to `caught_up` before it
+/// ends them, on a mock that sends no comment meanwhile (`start_still` of the tests): the mock
+/// then writes nothing to them.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Notice {
     /// As soon as its read of the connection ends, as the mock does.
     AtOnce,
-    /// That long after its read of the connection ended.
-    After(Wait),
+    /// Not before it has answered this many more streams `503 busy` after its read of the
+    /// connection ended: so late that a client meets that many refusals, whatever the times of a
+    /// run are. No time stands for "late" here, since a wait of any length may run out on a slow
+    /// machine before the client asks. The count starts where the watch takes the lock of the
+    /// mock, so a watch that a busy machine lets run late waits for more refusals than this. A
+    /// watch that waits so keeps its place until the mock has refused that many or stops, and the
+    /// mock refuses none while it has a place free: a test that sets this asks for streams while
+    /// every place is taken.
+    AfterBusy(u64),
     /// Never: the stream keeps its place until the server writes to it.
     Never,
 }
@@ -653,6 +687,8 @@ impl Shared {
                 closed_streams: 0,
                 #[cfg(test)]
                 notice: Notice::AtOnce,
+                #[cfg(test)]
+                refused_busy: 0,
             }),
             changed: Condvar::new(),
             alive: options.alive,
@@ -1371,7 +1407,14 @@ impl Shared {
         let mut out = connection;
         let mut state = self.lock();
         if state.streams >= STREAMS_MOST {
+            #[cfg(test)]
+            {
+                state.refused_busy += 1;
+            }
             drop(state);
+            // A watch that a test holds back until a stream was refused goes on now.
+            #[cfg(test)]
+            self.changed.notify_all();
             let busy = Problem::new(
                 ErrorCode::Busy,
                 format!("The server serves {STREAMS_MOST} streams already: connect again later."),
@@ -1475,10 +1518,14 @@ impl Shared {
     }
 
     /// Watches the connection of the stream `number` for its end, on a thread that reads one byte
-    /// of it: the read ends at the client's close, at its reset, at a byte that it sends, and when
-    /// the server shuts the connection down itself. The stream then ends. A read that ends in a
-    /// close while the stream still runs and the server does not stop is a close of the client in
-    /// the usual way, and is counted. The thread reads no more than that byte.
+    /// of it: the read ends at the client's close, at its reset and at a byte that it sends. The
+    /// stream then ends. A read that shows a close of the client in the usual way
+    /// ([`closed_by_its_client`]) while the stream still runs and the server does not stop is
+    /// counted. The thread reads no more than that byte.
+    ///
+    /// Where the server ends the stream itself and shuts the connection down, the read ends at
+    /// once on Linux. On Windows no shutdown ends a read under way, and the thread ends when the
+    /// client ends the connection in its turn, as a client does that read the close.
     fn watch(self: &Arc<Self>, connection: &TcpStream, number: u64, closed: Arc<Mutex<bool>>) {
         let Ok(mut watched) = connection.try_clone() else {
             return;
@@ -1490,18 +1537,29 @@ impl Shared {
             .spawn(move || {
                 let mut byte = [0; 1];
                 let read = watched.read(&mut byte);
+                // Judged at once: a write of the server to a client that closed is answered with
+                // a reset, after which a close looks like one.
+                let closed_by_client = closed_by_its_client(&read, &watched);
                 #[cfg(test)]
                 {
-                    let notice = shared.lock().notice;
-                    match notice {
+                    let mut state = shared.lock();
+                    match state.notice {
                         Notice::AtOnce => {}
-                        Notice::After(wait) => super::client::pause(wait),
+                        Notice::AfterBusy(more) => {
+                            let until = state.refused_busy.saturating_add(more);
+                            while state.refused_busy < until && !state.stopping {
+                                state = shared
+                                    .changed
+                                    .wait(state)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            }
+                        }
                         Notice::Never => return,
                     }
                 }
                 let mut state = shared.lock();
                 let runs = state.given.contains_key(&number) && !state.stopping;
-                if runs && matches!(read, Ok(0)) {
+                if runs && closed_by_client {
                     state.closed_streams += 1;
                 }
                 *lock_flag(&closed) = true;
@@ -1545,6 +1603,27 @@ impl Drop for Accepted {
 
 fn lock_flag(flag: &Mutex<bool>) -> MutexGuard<'_, bool> {
     flag.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the read of a watch shows a close of the client in the usual way: an end with no byte,
+/// on a connection that still has its peer.
+///
+/// An end with no byte is not enough on every system. Linux gives the error of a reset once, to
+/// the first read or write that meets it. Where a write of the stream met the reset first, the
+/// read of the watch ends there with no byte and no error, as it does at a close. What tells the
+/// two apart on Linux does not depend on which of them came first: after a reset the connection
+/// has no peer, and after a close in the usual way it has one, until the server writes to it and
+/// the client's side answers with a reset.
+///
+/// On Windows a read after a reset is an error whatever met the reset before it, so an end with
+/// no byte is a close there, and the peer says nothing more: Windows names it after a reset as
+/// well. macOS was not measured before this was written. As its sources read, the first read
+/// after a reset is the error there too.
+///
+/// So a close of a stream that the server still wrote to may be taken for a reset, and a reset is
+/// never taken for a close.
+fn closed_by_its_client(read: &io::Result<usize>, connection: &TcpStream) -> bool {
+    matches!(read, Ok(0)) && connection.peer_addr().is_ok()
 }
 
 /// Counts a stream down when it ends, however it ends, and takes it off what the streams have
@@ -1842,10 +1921,7 @@ pub(crate) mod tests {
         match read {
             Ok(0) => true,
             Ok(_) => false,
-            Err(error) => !matches!(
-                error.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-            ),
+            Err(error) => !client::ran_out(&error),
         }
     }
 
@@ -1854,7 +1930,7 @@ pub(crate) mod tests {
     const HELD: Wait = Wait::from_secs(20);
 
     #[test]
-    fn a_request_that_is_not_sent_in_time_is_shut_down_and_never_holds_its_thread() {
+    fn a_request_that_is_not_sent_in_time_is_shut_down_and_the_server_answers_on() {
         let api = start_with(|options| options.request = Wait::from_millis(200));
         // The body of a request that passes the door, which the mock reads and waits for.
         let open = format!(
@@ -2015,9 +2091,18 @@ Authorization: Bearer {}
     }
 
     /// Starts a server whose streams send no comment while a test runs, so that only the read of
-    /// the connection can tell the server that the client of a stream is gone.
-    pub(crate) fn start_still() -> Running {
-        start_with(|options| options.alive = HELD * 4)
+    /// the connection can tell the server that the client of a stream is gone, once the stream has
+    /// given its `caught_up`. Before that the server still writes to the stream, and a write that
+    /// meets a reset tells it as well. With `hold` it starts with nothing of the log released, as
+    /// [`start`] does.
+    ///
+    /// A test of such a server still rests on its silence, four times [`HELD`]: one that takes
+    /// longer than that between the `caught_up` of a stream and its end meets a comment after all.
+    pub(crate) fn start_still(hold: bool) -> Running {
+        start_with(|options| {
+            options.hold = hold;
+            options.alive = HELD * 4;
+        })
     }
 
     /// Opens the stream with the client of the check and reads it up to `caught_up`, so that
@@ -2041,7 +2126,7 @@ Authorization: Bearer {}
 
     #[test]
     fn the_mock_counts_a_stream_that_its_client_closes_and_not_one_that_it_resets() {
-        let api = start_still();
+        let api = start_still(false);
         let (status, mut reader) = open(&api, "/v1/events/live");
         assert_eq!(status, 200, "the stream is served");
         frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
@@ -2057,14 +2142,74 @@ Authorization: Bearer {}
         assert_eq!(
             api.closed_streams(),
             1,
-            "of a stream closed by its client and one reset, the mock counts {} as closed, where it counts the close alone: watch() in mock_api/serve.rs counts a read that ends in Ok(0) while the stream runs",
+            "of a stream closed by its client and one reset, the mock counts {} as closed, where it counts the close alone: watch() in mock_api/serve.rs counts a stream whose read shows a close of its client (closed_by_its_client) while the stream runs",
             api.closed_streams()
         );
     }
 
     #[test]
+    fn a_reset_is_no_close_of_the_client_whichever_of_a_write_and_a_read_met_it_first() {
+        /// The two ends of a connection of the machine: the server's and the client's.
+        fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port to listen");
+            let address = listener.local_addr().expect("the address of the port");
+            let client = TcpStream::connect(address).expect("a connection to the port");
+            let (server, _) = listener.accept().expect("the connection");
+            server
+                .set_read_timeout(Some(HELD))
+                .expect("a timeout of a read");
+            (server, client)
+        }
+        /// Ends the connection with a reset, as the client of the check ends a stream.
+        fn reset(client: TcpStream) {
+            socket2::SockRef::from(&client)
+                .set_linger(Some(Wait::ZERO))
+                .expect("the linger of a socket");
+            drop(client);
+        }
+
+        // A write meets the reset first: it fails once the reset has arrived. On Linux it takes
+        // the error with it, and the read after it ends with no byte and no error.
+        let (mut server, client) = pair();
+        reset(client);
+        let tick = Wait::from_millis(1);
+        let mut waited = Wait::ZERO;
+        while server.write(b"x").is_ok() && waited < HELD {
+            client::pause(tick);
+            waited += tick;
+        }
+        assert!(
+            waited < HELD,
+            "a write to a connection that its client reset still succeeds after {HELD:?}"
+        );
+        let read = server.read(&mut [0; 1]);
+        assert!(
+            !closed_by_its_client(&read, &server),
+            "a read that ends in {read:?} after a write met the reset of the client counts as a close in the usual way: closed_by_its_client() in mock_api/serve.rs asks for the peer of the connection as well, since a system may give the error of a reset once"
+        );
+
+        // The read meets the reset first.
+        let (mut server, client) = pair();
+        reset(client);
+        let read = server.read(&mut [0; 1]);
+        assert!(
+            !closed_by_its_client(&read, &server),
+            "a read that ends in {read:?} at the reset of the client counts as a close in the usual way: closed_by_its_client() in mock_api/serve.rs"
+        );
+
+        // A close in the usual way, with nothing unread.
+        let (mut server, client) = pair();
+        drop(client);
+        let read = server.read(&mut [0; 1]);
+        assert!(
+            closed_by_its_client(&read, &server),
+            "a read that ends in {read:?} at a close of the client in the usual way does not count as one: closed_by_its_client() in mock_api/serve.rs"
+        );
+    }
+
+    #[test]
     fn the_mock_gives_the_place_of_a_stream_back_after_a_reset() {
-        let api = start_still();
+        let api = start_still(false);
         let mut held: Vec<client::Opened> = (0..STREAMS_MOST).map(|_| caught_up(&api)).collect();
         let address = api.address().to_string();
         let busy = client::open(&address, "/v1/events/live", &passing(&api), HELD)
