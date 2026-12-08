@@ -1,0 +1,59 @@
+{
+  "route": "agents.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/agents/01a24a9e-0640-7007-8002-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "item": {
+        "agent": {
+          "end": null,
+          "hosting": "own_session",
+          "id": "01a24a9e-0640-7007-8002-000000000000",
+          "name": "editor-1",
+          "parent": "01a24a95-c8e0-7007-8001-000000000000",
+          "role": {
+            "kind": "role",
+            "role": "editor"
+          },
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "step": null,
+          "template": null
+        },
+        "cost": {
+          "money": 90000,
+          "unpriced": 0
+        },
+        "current": "01a24a9f-db00-7008-8002-000000000000",
+        "generations": 1,
+        "project": "01a1b016-1680-7003-8001-000000000000",
+        "requests": 1,
+        "started_at": "2026-12-06T09:12:00.000Z",
+        "tasks": null,
+        "time": {
+          "model": 120000,
+          "tools": 0,
+          "total": 2880000,
+          "waiting": 2760000
+        },
+        "tokens": {
+          "cache_read": 0,
+          "cache_write": [
+            {
+              "lifetime": 3600000,
+              "tokens": 6000
+            }
+          ],
+          "input": 900,
+          "output": 400
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "route": "events.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/events/a601965a-c417-8ea9-bbc4-3ea178ceeec3",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "item": {
+        "again": false,
+        "cursor": "$cursor:26",
+        "event": {
+          "actor": null,
+          "agent": "01a24a9e-0640-7007-8002-000000000000",
+          "at": "2026-12-06T09:50:00.000Z",
+          "data": {
+            "billing": {
+              "conditions": [],
+              "uses": []
+            },
+            "harness_id": "req-2",
+            "model": "claude-sonnet-4-5",
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ],
+              "input": 900,
+              "output": 400
+            }
+          },
+          "id": "a601965a-c417-8ea9-bbc4-3ea178ceeec3",
+          "kind": "model_request.completed",
+          "node": "01a1b016-1680-7002-8001-000000000000",
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "session": "01a24a9f-db00-7008-8002-000000000000",
+          "source": "transcript_import",
+          "turn": "01a24aa0-c560-7009-8002-000000000000",
+          "version": 1
+        },
+        "state": "read",
+        "stored_version": 1
+      }
+    }
+  }
+}

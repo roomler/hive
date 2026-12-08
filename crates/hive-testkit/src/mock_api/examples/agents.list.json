@@ -1,0 +1,63 @@
+{
+  "route": "agents.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/agents?project=01a1b016-1680-7003-8002-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "agent": {
+            "end": {
+              "at": "2026-12-06T09:42:00.000Z",
+              "outcome": "done"
+            },
+            "hosting": "own_session",
+            "id": "01a24ab1-4020-7007-8003-000000000000",
+            "name": "cutter",
+            "parent": null,
+            "role": {
+              "kind": "role",
+              "role": "cutter"
+            },
+            "run": "01a24ab0-55c0-7006-8002-000000000000",
+            "step": null,
+            "template": null
+          },
+          "cost": {
+            "money": 0,
+            "unpriced": 1
+          },
+          "current": "01a24ab2-2a80-7008-8003-000000000000",
+          "generations": 1,
+          "project": "01a1b016-1680-7003-8002-000000000000",
+          "requests": 1,
+          "started_at": "2026-12-06T09:32:00.000Z",
+          "tasks": null,
+          "time": {
+            "model": 120000,
+            "tools": 0,
+            "total": 600000,
+            "waiting": 480000
+          },
+          "tokens": {
+            "cache_read": 0,
+            "cache_write": [],
+            "input": 3200,
+            "output": 200
+          }
+        }
+      ],
+      "narrowed": [
+        "01a1b016-1680-7003-8002-000000000000"
+      ],
+      "next": null
+    }
+  }
+}

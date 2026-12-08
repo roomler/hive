@@ -1,0 +1,27 @@
+{
+  "route": "agents.uses",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/agents/01a24a95-c8e0-7007-8001-000000000000/uses",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "item": {
+        "tools": [
+          {
+            "calls": 1,
+            "class": "execute",
+            "failures": 0,
+            "time": 60000,
+            "tool": "Bash"
+          }
+        ]
+      }
+    }
+  }
+}

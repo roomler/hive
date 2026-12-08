@@ -1,0 +1,3387 @@
+//! The check that both servers of the API run over the wire: the mock server against itself, and
+//! the daemon (B14) against its own server. One call, [`run`], checks a server that answers from
+//! the seed log, and gives what failed.
+//!
+//! # What it checks
+//!
+//! - **The door.** Every case of the door's table ([`door::table`]) on every route, on a path of no
+//!   route and on every reserved resource and a path below it, under every method of
+//!   [`door::METHODS`], with the token of `api.json` and with the credential of a page that the
+//!   check opens with a code. A case that the door refuses is answered with its status, its problem
+//!   and the headers of every answer, and an answer to `HEAD` with no body. A case that passes is
+//!   answered by anything but a refusal of the door. The cases are read from the table, so a route
+//!   added later is checked with no change here. The door comes before the body: the first case of
+//!   each rule of the door is asked again with a body in chunks whose size is none, and is refused
+//!   by the door all the same.
+//! - **The paths.** Paths near the path of every route that no route has: with a slash at the end,
+//!   with two more segments, in capitals, with an empty segment, and under `/v2`. Each is `404`,
+//!   since a server takes its route from what passed the door and from nothing else.
+//! - **The refusals.** Every code that a client can provoke, each refusal asked on every route of
+//!   the class that it holds for, built from [`ROUTES`] and the descriptors of the queries
+//!   (`check/refusals.rs`): `501` on every reserved resource, `404` for an id that names nothing on
+//!   every route with an id, `405` on the path of every route under each method that it does not
+//!   take, each method of the contract in lower and in mixed case as a method that is none; on
+//!   every route a name that it does not take, its first name twice, and on every parameter a value
+//!   that does not read, each as the reader of the route's query refuses it; each bound of each
+//!   parameter that has bounds, past it and at it; a page token that no page made and a project
+//!   that names nothing wherever a route takes one; a body on every route that takes none, a body
+//!   past `BODY_MOST` on every route, a body that is no JSON on every route that takes one, and the
+//!   codes of a route that takes a code, `401 code_refused` for a code that the server did not make
+//!   and for one used twice; a cursor ahead of the log on every route that takes a cursor, `410` on
+//!   a list and a `reset` on a stream, by `Last-Event-ID` as well; and `503 busy` for one stream
+//!   past [`STREAMS_MOST`]. The codes that no request provokes stand in [`refusals::UNPROVOKABLE`]
+//!   with their reasons.
+//! - **The narrowing.** Every list narrowed by every parameter of its route, the project to a
+//!   parent, a leaf and a project with no run, and each other parameter alone and beside a project,
+//!   each held to the seed log with its `narrowed`; a narrowed stream with its `caught_up`. The
+//!   parameters that the seed log cannot show stand in [`narrowing::SEED_CANNOT_SHOW`].
+//! - **The follower.** Every narrowing case of the log, and the read that is not narrowed,
+//!   followed from each cut of the log to its end, by pages of each of `follow::LIMITS` and by
+//!   the backlog of the stream: a client that takes each item in place of what it keeps of its id
+//!   and drops the id of each `left` ends with what a new reader of the narrowing gets, and each
+//!   read keeps to the bounds of a `left` (`check/follow.rs`).
+//! - **The pages.** Every list that pages is walked one item at a time, and the log a few events at
+//!   a time, and each walk gives the whole list, once.
+//! - **The order of a read.** The positions of the items of every read of events that the check
+//!   makes rise strictly: within a page, across the pages of a walk, and on a stream from its
+//!   cursor on. The check places each item by its cursor in the whole log, whose items it holds to
+//!   the seed log (`Check::rising`), so a `left` stands at the position of its id's last change
+//!   among the events.
+//! - **The examples.** Every example of [`examples`], asked as it says, and its answer held to it.
+//! - **The stream and the log.** The backlog and then `caught_up` with the id of its cursor; a
+//!   reconnect with the last id that repeats nothing and misses nothing; an unknown cursor and a
+//!   malformed one, on the stream and on the list; every stored text as it is stored, byte for
+//!   byte, the unread one among them; and an id that comes again, with its flag. After `caught_up`
+//!   the check listens [`LISTEN_MS`] for a frame, or for [`LISTEN_COMMENTS`] comments, and takes
+//!   any event as a failure, since the log is still.
+//! - **The framing.** Every answer is read by its framing, `Content-Length` or
+//!   `Transfer-Encoding: chunked`, and a stream through the same decoding.
+//! - **Every `405`.** Whatever case asked it, every `405` is held to its `Allow` in one place
+//!   (`Check::allow_held`): `GET, POST` where the door refused the method, one that no route
+//!   takes as it came, and else the methods that [`ROUTES`] gives for the path.
+//!
+//! # What it cannot hold on a still log
+//!
+//! A server under check has the whole log released and never adds to it, so the check sees no live
+//! phase: an event released after `caught_up` that comes on an open stream, narrowed as the backlog
+//! is. It sees a comment `: alive` only where the server's silence is shorter than its listening,
+//! and never the cut-off of a client that does not take its frames, which takes
+//! [`CUT_OFF_MS`](hive_api::contract::live::CUT_OFF_MS). The check of the daemon (B06) holds those
+//! on a log that grows: the mock's [`MockApi::release`](super::MockApi::release) shows each, and
+//! its tests in `serve.rs` hold them.
+//!
+//! Nor does it see an event leave a narrowed read because the project tree moved: the seed log
+//! has one tree at every checkpoint, since no event moves a project, and its runs of the second
+//! project start after its middle checkpoint, so no earlier text of a moved project could be
+//! replaced after a move. Its ids leave by what a later text states (`leaving` in `seed.rs`). A
+//! golden log of B06 that moves a project needs a checkpoint at the move, and a narrowing case
+//! that names the parent of before the move; the follower then judges each text by the tree as it
+//! stood there, as the server does.
+//!
+//! # Every wait is bounded
+//!
+//! A server of the real API runs this check as well, so the check ends whatever the server does.
+//! Each connection is held to the wait of the check, `CLIENT_WAIT` of `client.rs`, by the watch of
+//! the client: a server that never answers, that holds the connection after its answer, whose
+//! stream never reaches `caught_up`, or that sends a byte now and then, fails at the end of that
+//! wait with what did not come. A request to which the server gives no head at all, its connection
+//! closed or reset before a whole head came, counts as such a wait: its failure names the request
+//! and says that the server gave no answer. The first wait that runs out stops the check, since
+//! every later case asks the server again: its failure says what the check waited for and where,
+//! and one line more says that the check stopped there. A run as a whole takes at most
+//! [`RUN_MOST`], ten minutes; a server that answers every request slowly, each within its wait,
+//! stops the check there with what it found and a failure that says so. A walk through pages ends
+//! where a `next` names a place that the walk read before, and after as many pages as the list has
+//! items.
+//!
+//! # The connections of a run
+//!
+//! A run opens one connection for each request and each stream. Every request says
+//! `Connection: close`, and the check waits for the server's close after every answer, so the
+//! place that a closed connection keeps for minutes (`TIME_WAIT`) lies on the server's port. It
+//! ends every stream with a reset, which leaves no place waiting on either side. So a run leaves
+//! no ephemeral port of its machine waiting, however many it opens (the module doc of
+//! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
+//! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
+//! Against the mock it opens 5,403, of which 955 are streams.
+//!
+//! # The place of an ended stream
+//!
+//! A server serves at most [`STREAMS_MOST`] streams at once, and gives the place of a stream back
+//! when it notices that its client is gone. After a reset the check cannot see that moment, and a
+//! server may take a moment to notice, so a stream that the check opens right after others it
+//! ended may find every place still taken. So where a server answers `503 busy` to a stream while
+//! the check holds fewer than [`STREAMS_MOST`] streams of its own, the check asks again, after a
+//! pause that starts at 5 ms and doubles up to half a second, for at most the wait of the check.
+//! The case of one stream past the most holds [`STREAMS_MOST`] streams when it asks for one more,
+//! so it is never asked again and sees the refusal. A server that never gives a place back fails
+//! there with a failure that says so, and the check stops, as at any wait that ran out. So a run
+//! gives the same failures whether a server notices a reset at once or a moment later, and it
+//! counts the streams that it asked again in [`Asked::again`].
+//!
+//! # The server under check
+//!
+//! It answers from the seed log ([`super::seed`]), the whole log released, at the time of the
+//! last checkpoint of its views, and was started with the origin of development [`DEV_ORIGIN`].
+//! The daemon ingests the file `events.jsonl` of the seed log and sets its clock there.
+//!
+//! The check takes the address and the token as text, and no type of the mock or of the contract.
+//! The tests of `hive-api` depend on this crate, which depends on `hive-api`: a cycle of
+//! development dependencies, which cargo builds as two copies of `hive-api`. A type of `hive-api`
+//! that this crate sees is not the type that the unit tests of `hive-api` see, so a function that
+//! took one could not be called from them. So the check takes std types only, and the daemon calls
+//! it from a test under its `tests/`, which sees one `hive-api`.
+//!
+//! The token appears in no failure: every text that the check gives has the token, and every text
+//! of 43 characters of base64url that could be a code or a credential, written as `<secret>`.
+//!
+//! # A case that waits
+//!
+//! An event stored in an older version of its kind comes up to the current version, with the
+//! version that it was stored in beside it. No kind has a second version until the freeze, so no
+//! event of the seed log can show it, and the check has no case for it yet. The case
+//! `older_stored_version_comes_up_with_stored_version` joins the check with the first kind that
+//! has a second version, with an event of that kind in the seed log in its first version.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::io::{self, BufRead};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration as Wait;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use hive_api::contract::cost::CostTable;
+use hive_api::contract::door::{self, CodeView, Credential, Token};
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::live::{
+    self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
+    ResetReason, STREAMS_MOST,
+};
+use hive_api::contract::routes::{Method, ROUTES, Route};
+use hive_api::contract::views::{
+    AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
+    ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
+};
+use hive_core::event::Stated;
+
+use super::client::{self, Answer};
+use super::golden::GoldenLog;
+use super::seed;
+
+/// The origin of development that a server under check was started with. The door admits it.
+pub const DEV_ORIGIN: &str = "http://localhost:5173";
+
+/// A cursor of no store that a server has, well formed, for the cases of an unknown cursor.
+const UNKNOWN_CURSOR: &str = "check-unknown.0";
+
+/// The most connections that one run of the check opens against a server of the seed log that
+/// keeps the contract, besides those that ask for a stream again (the module doc, "The
+/// connections of a run").
+pub const RUN_CONNECTIONS_MOST: u64 = 5_550;
+
+/// The longest that one run of the check may take: ten minutes, where a run against the mock
+/// takes seconds. When it runs out, the check stops with what it found and a failure that says so
+/// (the module doc, "Every wait is bounded").
+pub const RUN_MOST: Wait = Wait::from_secs(600);
+
+/// The first pause before the check asks for a stream again after a `503 busy`. Each pause after
+/// it is twice the one before, up to [`AGAIN_MOST`].
+const AGAIN_FIRST: Wait = Wait::from_millis(5);
+
+/// The longest pause before the check asks for a stream again.
+const AGAIN_MOST: Wait = Wait::from_millis(500);
+
+/// How long the check listens on a stream after `caught_up` for a frame that a still log never
+/// gives, in milliseconds.
+pub const LISTEN_MS: u64 = 300;
+
+/// The most comments that the check takes while it listens, so that a server whose silence is
+/// shorter than [`LISTEN_MS`] ends the listening too.
+pub const LISTEN_COMMENTS: usize = 5;
+
+mod follow;
+mod narrowing;
+mod refusals;
+
+pub use narrowing::SEED_CANNOT_SHOW;
+pub use refusals::UNPROVOKABLE;
+
+/// One thing that failed: where, and what, with the next step.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Failure {
+    /// The route, the case or the example.
+    pub place: String,
+    /// What the server answered, what the contract asks, and where to look.
+    pub what: String,
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.place, self.what)
+    }
+}
+
+/// An example's file as a message names it: by its name among the examples of the kit, never by a
+/// path of the machine that runs the check.
+fn shown(file: &Path) -> String {
+    let name = file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!("mock_api/examples/{name}")
+}
+
+/// The folder of the examples: one for each route, `<route-id>.json`, each made from the seed log.
+pub fn examples() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mock_api")
+        .join("examples")
+}
+
+/// One example: a request to one route of a server that answers from a golden log, and its
+/// answer.
+///
+/// Its values are those of the log, but for what a server makes: a text of the form
+/// `$cursor:newest` is the newest cursor of the log, `$cursor:<k>` the cursor of the `k`th item of
+/// the whole log (`GET /v1/events?limit=1000`), `$next` a page token, `$drawn` a code or a
+/// credential that the server drew, and `$build` the version of its build. Each is compared by its
+/// role, and the rest as it is. The answer of the stream is the list of its frames up to
+/// `caught_up`, each as `{"retry":2000}`, `{"id":...,"event":...,"data":...}` or
+/// `{"comment":"alive"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Example {
+    /// The id of the route.
+    pub route: String,
+    /// The golden log that the server answers from.
+    pub log: String,
+    /// The request.
+    pub request: ExampleRequest,
+    /// The answer.
+    pub answer: ExampleAnswer,
+}
+
+/// The request of an example. It passes the door: the check adds the `Host` and the credential.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExampleRequest {
+    /// The method.
+    pub method: String,
+    /// The path and the query.
+    pub target: String,
+    /// The body, or `null` for none.
+    pub body: Option<Value>,
+}
+
+/// The answer of an example.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExampleAnswer {
+    /// The status.
+    pub status: u16,
+    /// The body, or the frames of the stream.
+    pub body: Value,
+}
+
+/// Runs the whole check against the server at `address` (`127.0.0.1:<port>`) whose `api.json`
+/// holds `token`, and gives every failure, the token written as `<secret>`.
+pub fn run(address: &str, token: &str) -> Vec<Failure> {
+    run_asking(address, token).0
+}
+
+/// What a run of the check asked: the codes that its cases provoked, the parameters that it
+/// narrowed by, each by its route, the parameters of `events.list` by which a read gave a `left`,
+/// and how often it asked for a stream again.
+#[derive(Debug, Default)]
+pub struct Asked {
+    /// The names of the codes.
+    pub codes: BTreeSet<&'static str>,
+    /// The route and the name of each parameter.
+    pub params: BTreeSet<(&'static str, &'static str)>,
+    /// The names of the parameters of `events.list` by which a read after a cut gave a `left`.
+    pub lefts: BTreeSet<&'static str>,
+    /// How many times it asked for a stream again after a `503 busy` while it held fewer than
+    /// [`STREAMS_MOST`] streams itself (the module doc, "The place of an ended stream"). Each is a
+    /// connection beyond [`RUN_CONNECTIONS_MOST`].
+    pub again: u64,
+}
+
+/// Runs the whole check as [`run`] does, and gives what it asked beside its failures.
+pub fn run_asking(address: &str, token: &str) -> (Vec<Failure>, Asked) {
+    run_within(address, token, client::CLIENT_WAIT, RUN_MOST)
+}
+
+/// Runs the whole check as [`run_asking`] does, each connection held to `wait` and the whole run
+/// to `run_most`.
+fn run_within(address: &str, token: &str, wait: Wait, run_most: Wait) -> (Vec<Failure>, Asked) {
+    let mut check = Check::new(address, token);
+    check.wait = wait;
+    let running = bound_run(check.stall.clone(), run_most);
+    check.all();
+    drop(running);
+    // A wait that ran out at the end of the last stream, or a run that ran out after its last
+    // case, has no later case to tell it.
+    if let Some(why) = check.stall.why() {
+        check.fail("the end of the check", why);
+    }
+    let failures = check
+        .failures
+        .into_iter()
+        .map(|failure| Failure {
+            place: scrub(&failure.place, token),
+            what: scrub(&failure.what, token),
+        })
+        .collect();
+    let asked = Asked {
+        codes: check.asked,
+        params: check.narrowed_by,
+        lefts: check.lefts,
+        again: check.again,
+    };
+    (failures, asked)
+}
+
+/// Stops the check through `stall` once `most` has passed, unless the run ended before: the run
+/// drops what this gives when it ends. A thread waits on a channel with a timeout for it, and reads
+/// no clock.
+fn bound_run(stall: Stall, most: Wait) -> std::sync::mpsc::Sender<()> {
+    let (running, ended) = std::sync::mpsc::channel::<()>();
+    let _ = std::thread::Builder::new()
+        .name("check-run-bound".to_owned())
+        .spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(most) {
+                stall.set(&format!(
+                    "the run of the check did not end within RUN_MOST, {most:?}: the server answers too slowly for one run (the module doc of check.rs, Every wait is bounded)"
+                ));
+            }
+        });
+    running
+}
+
+/// The text with the token, and every run of 43 characters of base64url, written as `<secret>`.
+pub fn scrub(text: &str, token: &str) -> String {
+    let text = if token.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(token, "<secret>")
+    };
+    let alphabet = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut run = String::new();
+    for c in text.chars().chain(core::iter::once('\0')) {
+        if alphabet(c) {
+            run.push(c);
+            continue;
+        }
+        if run.len() == 43 {
+            out.push_str("<secret>");
+        } else {
+            out.push_str(&run);
+        }
+        run.clear();
+        if c != '\0' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A check under way.
+struct Check {
+    address: String,
+    token: String,
+    failures: Vec<Failure>,
+    /// The names of the codes that its cases asked.
+    asked: BTreeSet<&'static str>,
+    /// The parameters that it narrowed by or walked, by route.
+    narrowed_by: BTreeSet<(&'static str, &'static str)>,
+    /// The parameters of `events.list` by which a read of its follower gave a `left`.
+    lefts: BTreeSet<&'static str>,
+    /// How long it waits for each connection: [`client::CLIENT_WAIT`], unless a test shortens it.
+    wait: Wait,
+    /// Set by the first wait that ran out: the check asks nothing more.
+    stall: Stall,
+    /// Whether the failure of that wait is recorded, after which the check records no more.
+    stopped: bool,
+    /// The streams that it holds.
+    holding: Holding,
+    /// How many times it asked for a stream again after a `503 busy`.
+    again: u64,
+}
+
+impl Check {
+    fn new(address: &str, token: &str) -> Self {
+        Self {
+            address: address.to_owned(),
+            token: token.to_owned(),
+            failures: Vec::new(),
+            asked: BTreeSet::new(),
+            narrowed_by: BTreeSet::new(),
+            lefts: BTreeSet::new(),
+            wait: client::CLIENT_WAIT,
+            stall: Stall::default(),
+            stopped: false,
+            holding: Holding::default(),
+            again: 0,
+        }
+    }
+
+    /// Whether a wait ran out, so that the check asks nothing more.
+    fn stalled(&self) -> bool {
+        self.stall.why().is_some()
+    }
+}
+
+/// What the first wait that ran out waited for, shared by the check and its open streams.
+#[derive(Clone, Default)]
+struct Stall(Arc<Mutex<Option<String>>>);
+
+impl Stall {
+    /// Notes a wait that ran out, unless one did before.
+    fn set(&self, why: &str) {
+        let mut first = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        first.get_or_insert_with(|| why.to_owned());
+    }
+
+    /// What the first wait that ran out waited for, if one did.
+    fn why(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// The whole log as the server gives it, with what the check knows of the seed log beside it.
+struct Whole {
+    /// The newest cursor.
+    newest: String,
+    /// The items, in their order.
+    items: Vec<EventItem>,
+    /// The text of each item as it came, in the order of the items.
+    texts: Vec<String>,
+    /// The position in the seed log of each item: the last place of its id.
+    positions: Vec<usize>,
+    /// The seed log.
+    seed: GoldenLog,
+}
+
+impl Whole {
+    /// The cursor of the `k`th item, from 1.
+    fn cursor(&self, k: usize) -> Option<String> {
+        self.items
+            .get(k.checked_sub(1)?)
+            .map(|item| item.cursor().as_str().to_owned())
+    }
+
+    /// The position in the seed log of the item of the whole log that has `cursor`.
+    fn position_of(&self, cursor: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .zip(&self.positions)
+            .find(|(item, _)| item.cursor().as_str() == cursor)
+            .map(|(_, position)| *position)
+    }
+
+    /// The text of a placeholder of a cursor, or `None` where the text is none.
+    fn resolve(&self, placeholder: &str) -> Option<String> {
+        let role = placeholder.strip_prefix("$cursor:")?;
+        if role == "newest" {
+            return Some(self.newest.clone());
+        }
+        self.cursor(role.parse().ok()?)
+    }
+
+    /// The target of an example with each cursor in its place.
+    fn target(&self, target: &str) -> String {
+        let mut out = String::new();
+        let mut rest = target;
+        while let Some(at) = rest.find("$cursor:") {
+            out.push_str(&rest[..at]);
+            let tail = &rest[at..];
+            let end = tail.find(['&', '/']).unwrap_or(tail.len());
+            out.push_str(
+                &self
+                    .resolve(&tail[..end])
+                    .unwrap_or_else(|| tail[..end].to_owned()),
+            );
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// The cursors of the items of a read, in their order.
+fn cursors_of(items: &[EventItem]) -> impl Iterator<Item = &str> {
+    items.iter().map(|item| item.cursor().as_str())
+}
+
+/// The cursors of the events of a backlog, in their order.
+fn backlog_cursors(frames: &[(Frame, String)]) -> impl Iterator<Item = &str> {
+    frames.iter().filter_map(|(frame, _)| match frame {
+        Frame::Event(item) => Some(item.cursor().as_str()),
+        _ => None,
+    })
+}
+
+/// The cursor that a target of a read starts after, if it names one.
+fn after_in(target: &str) -> Option<&str> {
+    target
+        .split(['?', '&'])
+        .find_map(|pair| pair.strip_prefix("after="))
+}
+
+/// The `Allow` of a `405` to `method` on `target`: the one of [`door::refused`], `GET, POST`, where
+/// the door refused the method, one that no route takes as it came; else the methods that
+/// [`ROUTES`] gives for the path, in the order of [`Method::ALL`]. Of the routes whose path fits,
+/// the one with a static segment where another has a parameter comes first, at the first segment
+/// where they differ, as the module doc of `routes.rs` says. `None` where no route has the path, or
+/// where it lies under a reserved resource, which is `501` under any method.
+fn allow_of(method: &str, target: &str) -> Option<String> {
+    if Method::from_name(method).is_none() {
+        return door::refused(ErrorCode::MethodNotAllowed)
+            .into_iter()
+            .find(|(name, _)| *name == "Allow")
+            .map(|(_, value)| value);
+    }
+    let path = target.split('?').next().unwrap_or(target);
+    let segments: Vec<&str> = path.strip_prefix("/v1/")?.split('/').collect();
+    if hive_api::contract::resource::Resource::named(segments[0]).is_some_and(|r| r.reserved()) {
+        return None;
+    }
+    let fits = |route: &Route| -> Option<Vec<bool>> {
+        let template: Vec<&str> = route.path.strip_prefix("/v1/")?.split('/').collect();
+        (template.len() == segments.len()).then_some(())?;
+        template
+            .iter()
+            .zip(&segments)
+            .map(|(part, segment)| {
+                let param = part.starts_with('{');
+                (param && !segment.is_empty() || *part == *segment).then_some(param)
+            })
+            .collect()
+    };
+    let (_, template) = ROUTES
+        .iter()
+        .filter_map(|route| fits(route).map(|rank| (rank, route.path)))
+        .min_by(|(a, _), (b, _)| a.cmp(b))?;
+    let methods: Vec<&str> = Method::ALL
+        .into_iter()
+        .filter(|method| {
+            ROUTES
+                .iter()
+                .any(|route| route.path == template && route.method == *method)
+        })
+        .map(Method::name)
+        .collect();
+    Some(methods.join(", "))
+}
+
+/// The seed log, as the check reads it from the files of the test kit.
+fn seed_log() -> Result<GoldenLog, String> {
+    GoldenLog::read(&seed::folder()).map_err(|why| why.to_string())
+}
+
+/// What a line of the log states.
+fn stated(text: &str) -> Option<Stated> {
+    let raw = serde_json::value::RawValue::from_string(text.to_owned()).ok()?;
+    Stated::of(&raw).ok()
+}
+
+/// The positions of the seed log, from 1, that the whole log gives: the last place of each id.
+fn last_places(texts: &[String]) -> Vec<usize> {
+    let ids: Vec<Option<String>> = texts
+        .iter()
+        .map(|text| stated(text).map(|stated| stated.id.to_string()))
+        .collect();
+    (1..=ids.len())
+        .filter(|&position| {
+            ids[position..]
+                .iter()
+                .all(|later| *later != ids[position - 1])
+        })
+        .collect()
+}
+
+/// The text of each item of a page as it came, read from the text of the answer.
+fn item_texts(body: &[u8]) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Texts<'a> {
+        #[serde(borrow)]
+        items: Vec<&'a serde_json::value::RawValue>,
+    }
+    let read: Texts<'_> = serde_json::from_slice(body).map_err(|why| why.to_string())?;
+    Ok(read.items.iter().map(|raw| raw.get().to_owned()).collect())
+}
+
+/// The stored text that an item carries: the event of a read item, the text of an unread one.
+fn carried(item_text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Carried<'a> {
+        #[serde(borrow)]
+        event: Option<&'a serde_json::value::RawValue>,
+        unread: Option<UnreadText>,
+    }
+    #[derive(Deserialize)]
+    struct UnreadText {
+        text: String,
+    }
+    let read: Carried<'_> = serde_json::from_str(item_text).ok()?;
+    read.event
+        .map(|raw| raw.get().to_owned())
+        .or(read.unread.map(|unread| unread.text))
+}
+
+/// A stream as the check reads it: its body through the decoding of its framing.
+struct Stream {
+    status: u16,
+    headers: Vec<(String, String)>,
+    reader: Box<dyn BufRead>,
+    /// The connection, whose timeout the listening shortens. Dropped, it ends a stream with a
+    /// reset.
+    connection: client::Connection,
+    /// The wait of the check.
+    wait: Wait,
+    /// The stop of the check, which a backlog or an end that does not come sets.
+    stall: Stall,
+    /// The streams that the check holds, which this one is counted among while it is a stream.
+    holding: Holding,
+}
+
+/// How many streams of `200` the check holds at once, shared by the check and its open streams.
+#[derive(Clone, Default)]
+struct Holding(Arc<AtomicUsize>);
+
+impl Holding {
+    fn now(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// The most comments that a backlog may carry before its `caught_up`: a server comments after a
+/// silence of `ALIVE_AFTER_MS`, and the backlog of a still log comes at once.
+const BACKLOG_COMMENTS: usize = 100;
+
+impl Stream {
+    /// The frames up to `caught_up`, with the text of each event frame, or what went wrong. A
+    /// comment is passed over. A backlog that does not reach `caught_up` within the wait of the
+    /// check, or within [`BACKLOG_COMMENTS`], stops the check.
+    fn backlog(&mut self, most: usize) -> Result<Vec<(Frame, String)>, String> {
+        let mut frames = Vec::new();
+        let mut comments = 0;
+        while frames.len() <= most + 3 {
+            if comments >= BACKLOG_COMMENTS {
+                self.stall.set(&format!(
+                    "caught_up, after {BACKLOG_COMMENTS} comments of a backlog"
+                ));
+                break;
+            }
+            // A read that the watch ended, by an end or by an error, is the wait that ran out.
+            let watched = self.connection.watched();
+            let text = match client::next_frame(&mut self.reader) {
+                Ok(Some(text)) if !watched.spent() => text,
+                Ok(None) if !watched.spent() => {
+                    return Err("the server closed the stream before caught_up".to_owned());
+                }
+                read => {
+                    let error = read
+                        .err()
+                        .unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
+                    let why = client::waited(error, watched, self.wait, "caught_up");
+                    if why.kind() == io::ErrorKind::TimedOut {
+                        self.stall.set(&why.to_string());
+                    }
+                    return Err(format!(
+                        "the stream gives {} frames and {comments} comments, and then {why}",
+                        frames.len()
+                    ));
+                }
+            };
+            let frame = Frame::read(&text)
+                .map_err(|why| format!("{text:?} is no frame: {why}"))?
+                .ok_or_else(|| format!("{text:?} is a frame of no name of this build"))?;
+            if frame == Frame::Alive {
+                comments += 1;
+                continue;
+            }
+            let caught_up = matches!(frame, Frame::CaughtUp(_));
+            frames.push((frame, text));
+            if caught_up {
+                return Ok(frames);
+            }
+        }
+        Err(format!(
+            "the stream gives {} frames and {comments} comments and no caught_up, where the backlog has at most {most} items and caught_up comes after them",
+            frames.len()
+        ))
+    }
+}
+
+impl Drop for Stream {
+    /// Ends the stream as the module doc of `client.rs` says: a stream with a reset, at once, as
+    /// its connection drops right after this, and any other answer by the close of the server,
+    /// which the check waits for within its wait. A close that does not come stops the check, and
+    /// that connection ends with a reset as well. After a stop, or where the watch cut the
+    /// connection, it waits for nothing.
+    fn drop(&mut self) {
+        if self.status == 200 {
+            self.holding.0.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        if self.stall.why().is_some()
+            || self.connection.watched().spent()
+            || self.connection.closed()
+        {
+            return;
+        }
+        if let Err(why) = self.connection.await_close(self.wait)
+            && why.kind() == io::ErrorKind::TimedOut
+        {
+            self.stall.set(&why.to_string());
+        }
+    }
+}
+
+impl Check {
+    /// Records a failure. After a wait ran out, or the run did, the first failure is the one that
+    /// says what the check waited for and where; the check records it and one line that says that
+    /// it stops, and nothing after them, since every later case went unasked. Where the first
+    /// failure after the stop is of a case that the stop did not end, as a run that ran out while a
+    /// case failed or a stream that its drop waited for, a line of the stop's own says what the
+    /// check waited for before the line that it stops.
+    fn fail(&mut self, place: impl Into<String>, what: impl Into<String>) {
+        if self.stopped {
+            return;
+        }
+        let what = what.into();
+        let said = self.stall.why().filter(|why| !what.contains(why.as_str()));
+        self.failures.push(Failure {
+            place: place.into(),
+            what,
+        });
+        if self.stalled() {
+            self.stopped = true;
+            if let Some(why) = said {
+                self.failures.push(Failure {
+                    place: "the stop of the check".to_owned(),
+                    what: why,
+                });
+            }
+            self.failures.push(Failure {
+                place: "the check".to_owned(),
+                what: format!(
+                    "it stops at the failure above and asks nothing more, the wait of each request being {:?}: every later case asks the server again, and a server that gave no answer, or one too slow for a run, would hold each as long (the module doc of check.rs, Every wait is bounded)",
+                    self.wait
+                ),
+            });
+        }
+    }
+
+    /// The headers of a request that passes the door.
+    fn passing(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("Host", self.address.clone()),
+            ("Authorization", format!("Bearer {}", self.token)),
+        ]
+    }
+
+    /// Asks the server within the wait of the check, or says why it could not. A wait that ran
+    /// out stops the check; once it stopped, nothing is asked.
+    fn exchange(
+        &mut self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Result<Answer, String> {
+        if let Some(why) = self.stall.why() {
+            return Err(format!(
+                "not asked: the check stopped at a wait that ran out, where {why}"
+            ));
+        }
+        let answer = client::ask_within(&self.address, method, target, headers, body, self.wait)
+            .map_err(|why| {
+                if why.kind() == io::ErrorKind::TimedOut || client::gave_no_answer(&why) {
+                    let said = format!("{method} {target}: {why}");
+                    self.stall.set(&said);
+                    said
+                } else {
+                    format!(
+                        "{method} {target} got no answer: {why}. Is the server running on {}?",
+                        self.address
+                    )
+                }
+            })?;
+        self.allow_held(method, target, answer.status, &answer.headers);
+        Ok(answer)
+    }
+
+    /// The one place where the check holds a `405` to its `Allow`, whatever case asked it: every
+    /// answer and every stream passes here.
+    fn allow_held(
+        &mut self,
+        method: &str,
+        target: &str,
+        status: u16,
+        headers: &[(String, String)],
+    ) {
+        if status != ErrorCode::MethodNotAllowed.status() {
+            return;
+        }
+        let allow: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Allow"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let allow = allow.join(", ");
+        let place = format!("the 405 of {method} {target}");
+        match allow_of(method, target) {
+            Some(want) if allow == want => {}
+            Some(want) => self.fail(
+                place,
+                format!(
+                    "it has Allow {allow:?}, where it has {want:?}: a 405 names in Allow GET, POST where the door refused the method, and else the methods that ROUTES gives for its path (the module doc of routes.rs, door::refused and door::headers)"
+                ),
+            ),
+            None => self.fail(
+                place,
+                "no route has the path, where only the path of a route is answered 405 under GET or POST, and a path of no route is 404 (the module doc of routes.rs)",
+            ),
+        }
+    }
+
+    /// Asks the server, or records why it could not.
+    fn ask(
+        &mut self,
+        place: &str,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+    ) -> Option<Answer> {
+        match self.exchange(method, target, headers, body) {
+            Ok(answer) => Some(answer),
+            Err(why) => {
+                self.fail(place, why);
+                None
+            }
+        }
+    }
+
+    /// Asks with a request that passes the door and reads a body of `T`, or records why not.
+    fn get<T: DeserializeOwned>(&mut self, place: &str, target: &str) -> Option<(T, Answer)> {
+        let passing = self.passing();
+        let answer = self.ask(place, "GET", target, &passing, b"")?;
+        if answer.status != 200 {
+            self.fail(
+                place,
+                format!(
+                    "GET {target} is {} with {}, where it is 200",
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body)
+                ),
+            );
+            return None;
+        }
+        match serde_json::from_slice(&answer.body) {
+            Ok(read) => Some((read, answer)),
+            Err(why) => {
+                self.fail(
+                    place,
+                    format!("the body of GET {target} does not read as its type: {why}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Opens the stream with the headers of a request that passes the door and `more`.
+    fn open(&mut self, place: &str, target: &str, more: &[(&str, String)]) -> Option<Stream> {
+        if let Some(why) = self.stall.why() {
+            self.fail(
+                place,
+                format!("not asked: the check stopped at a wait that ran out, where {why}"),
+            );
+            return None;
+        }
+        let mut headers = self.passing();
+        headers.extend(more.iter().cloned());
+        let mut pause = AGAIN_FIRST;
+        let mut paused = Wait::ZERO;
+        loop {
+            let opened = match client::open(&self.address, target, &headers, self.wait) {
+                Ok(opened) => opened,
+                Err(why) => {
+                    let said = format!("GET {target} got no answer: {why}");
+                    if why.kind() == io::ErrorKind::TimedOut || client::gave_no_answer(&why) {
+                        self.stall.set(&said);
+                    }
+                    self.fail(place, said);
+                    return None;
+                }
+            };
+            self.allow_held("GET", target, opened.status, &opened.headers);
+            if opened.status == 200 {
+                self.holding.0.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut stream = Stream {
+                status: opened.status,
+                headers: opened.headers,
+                reader: opened.reader,
+                connection: opened.connection,
+                wait: self.wait,
+                stall: self.stall.clone(),
+                holding: self.holding.clone(),
+            };
+            let held = self.holding.now();
+            if stream.status != 503 || held >= STREAMS_MOST {
+                return Some(stream);
+            }
+            // A 503 busy while the check holds fewer than the most: the server still counts a
+            // stream that the check reset a moment ago, and is asked again.
+            let mut body = Vec::new();
+            let read = io::Read::read_to_end(&mut stream.reader, &mut body);
+            let busy = serde_json::from_slice::<Problem>(&body)
+                .is_ok_and(|problem| problem.error == ErrorCode::Busy);
+            stream.reader = Box::new(io::Cursor::new(body));
+            if read.is_err() || !busy {
+                return Some(stream);
+            }
+            drop(stream);
+            if self.stalled() {
+                self.fail(
+                    place,
+                    format!(
+                        "not asked: the check stopped at a wait that ran out, where {}",
+                        self.stall.why().unwrap_or_default()
+                    ),
+                );
+                return None;
+            }
+            if paused >= self.wait {
+                let why = format!(
+                    "GET {target} is 503 busy for {paused:?} while the check holds {held} streams of the server, fewer than STREAMS_MOST, {STREAMS_MOST}: the server does not give the place of a stream back once its client reset it (the module doc of door.rs, The connection, and of check.rs, The place of an ended stream)"
+                );
+                self.stall.set(&why);
+                self.fail(place, why);
+                return None;
+            }
+            client::pause(pause);
+            paused += pause;
+            self.again += 1;
+            pause = (pause * 2).min(AGAIN_MOST);
+        }
+    }
+
+    fn all(&mut self) {
+        if Token::try_from(self.token.clone()).is_err() {
+            self.fail(
+                "the token",
+                "the token given is not 43 characters of base64url: pass the token of the api.json of the server under check",
+            );
+            return;
+        }
+        self.door();
+        self.paths();
+        self.pages();
+        let Some(whole) = self.whole() else {
+            return;
+        };
+        self.examples(&whole);
+        self.stored_texts(&whole);
+        self.again(&whole);
+        self.cursors(&whole);
+        self.refusals(&whole);
+        self.narrowing(&whole);
+        self.follow(&whole);
+        self.stream(&whole);
+    }
+
+    /// Listens on a stream after its `caught_up` for [`LISTEN_MS`] with no frame, or for
+    /// [`LISTEN_COMMENTS`] comments, and fails for any other frame: the log is still.
+    fn listen(&mut self, place: &str, stream: &mut Stream) {
+        if stream
+            .connection
+            .socket()
+            .set_read_timeout(Some(Wait::from_millis(LISTEN_MS)))
+            .is_err()
+        {
+            return;
+        }
+        for _ in 0..LISTEN_COMMENTS {
+            match client::next_frame(&mut stream.reader) {
+                Ok(Some(text)) => match Frame::read(&text) {
+                    Ok(Some(Frame::Alive)) => {}
+                    _ => {
+                        self.fail(
+                            place,
+                            format!(
+                                "the stream gives {text:?} after caught_up, where a still log gives nothing but comments: the backlog ends at caught_up"
+                            ),
+                        );
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    self.fail(place, "the server closed the stream after caught_up");
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Holds that the positions of the items of a read rise strictly from `from`: the position of
+    /// the cursor that the read starts after, 0 for a read from the beginning, or the position of
+    /// the last item of the page before in a walk. Each item is placed by the index of the golden
+    /// log: the position in the seed log of the item of the whole log that has its cursor. Gives
+    /// the position of the last item, from which the next page of a walk rises, or `from` where the
+    /// read gives none. One failure at most for a read.
+    fn rising<'a>(
+        &mut self,
+        place: &str,
+        whole: &Whole,
+        from: usize,
+        cursors: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
+        let mut last = from;
+        for cursor in cursors {
+            let Some(position) = whole.position_of(cursor) else {
+                self.fail(
+                    place,
+                    format!(
+                        "the read gives an item at {cursor}, which no item of the whole log has: on a still log each item of a read stands at the last change of its id, which the whole log gives"
+                    ),
+                );
+                return last;
+            };
+            if position <= last {
+                self.fail(
+                    place,
+                    format!(
+                        "the read gives the item at line {position} of the seed log ({cursor}) after the one at line {last}, where the positions of a read rise strictly: within a page, across the pages of a walk, and on a stream from its cursor on. Each item comes in the order of the log, a left at the position of its id's last change among the events (the module doc of live.rs, The promise)"
+                    ),
+                );
+                return last;
+            }
+            last = position;
+        }
+        last
+    }
+
+    /// The headers that every answer carries, and none that no answer carries.
+    fn answer_headers(&mut self, place: &str, answer: &Answer) {
+        let wants = [
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ];
+        for (name, value) in wants {
+            if answer.header(name) != [value] {
+                self.fail(
+                    place,
+                    format!(
+                        "the answer has {name}: {:?}, where every answer has {value}: the headers come from door::headers",
+                        answer.header(name)
+                    ),
+                );
+            }
+        }
+        let challenge = answer.header("WWW-Authenticate");
+        if (answer.status == 401) != (challenge == ["Bearer"]) {
+            self.fail(
+                place,
+                format!(
+                    "a {} has WWW-Authenticate {challenge:?}, where a 401 and only a 401 has Bearer",
+                    answer.status
+                ),
+            );
+        }
+        let banned = answer.headers.iter().find(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name.starts_with("access-control-") || name == "set-cookie"
+        });
+        if let Some((name, _)) = banned {
+            self.fail(
+                place,
+                format!("the answer has the header {name}, where no answer has a header of CORS or a Set-Cookie"),
+            );
+        }
+    }
+
+    /// The credential of a page that the check opens on the server: a code from `POST /v1/codes`
+    /// with the token, handed to `POST /v1/open`.
+    fn open_page(&mut self) -> Option<Token> {
+        let place = "a page opened for the door";
+        let code = match self.draw_code() {
+            Ok(code) => code,
+            Err(why) => {
+                self.fail(place, why);
+                return None;
+            }
+        };
+        let host = [("Host", self.address.clone())];
+        let body = serde_json::json!({ "code": code }).to_string();
+        let answer = self.ask(place, "POST", "/v1/open", &host, body.as_bytes())?;
+        match serde_json::from_slice::<Credential>(&answer.body) {
+            Ok(credential) if answer.status == 200 => Some(credential.token),
+            _ => {
+                self.fail(
+                    place,
+                    format!(
+                        "POST /v1/open with a code just drawn is {} {}, where it is 200 with a credential",
+                        answer.status,
+                        String::from_utf8_lossy(&answer.body)
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// Every case of the door's table.
+    fn door(&mut self) {
+        let Some(port) = self
+            .address
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+        else {
+            self.fail(
+                "the address",
+                format!("{:?} is not 127.0.0.1:<port>", self.address),
+            );
+            return;
+        };
+        let Ok(token) = Token::try_from(self.token.clone()) else {
+            return;
+        };
+        let Some(page) = self.open_page() else {
+            return;
+        };
+        let door_codes = [
+            ErrorCode::HostRefused,
+            ErrorCode::OriginRefused,
+            ErrorCode::TokenMissing,
+            ErrorCode::TokenRefused,
+            ErrorCode::TokenNeeded,
+            ErrorCode::MethodNotAllowed,
+        ];
+        let under = door::Under {
+            port,
+            token: &token,
+            page: &page,
+            dev: DEV_ORIGIN,
+        };
+        let table = door::table(&under);
+        self.door_before_body(&table, &door_codes);
+        for case in table {
+            if let Err(code) = case.expect {
+                self.asked.insert(code.name());
+            }
+            let place = format!(
+                "the door, {} {}, case {:?}",
+                case.method,
+                case.target.split('?').next().unwrap_or(""),
+                case.name
+            );
+            let Some(answer) = self.ask(&place, case.method, &case.target, &case.headers, b"")
+            else {
+                continue;
+            };
+            self.answer_headers(&place, &answer);
+            let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+            // The door refuses with 405 only a method that no route takes as it came, so a 405 to
+            // GET or POST is the route's. The Allow of a 405 is held where every answer passes, by
+            // allow_held.
+            let refused = problem
+                .as_ref()
+                .map(|problem| problem.error)
+                .filter(|code| door_codes.contains(code))
+                .filter(|code| {
+                    *code != ErrorCode::MethodNotAllowed || Method::from_name(case.method).is_none()
+                });
+            // An answer to HEAD has no body, so its status alone says the refusal.
+            let head = case.method == "HEAD";
+            match case.expect {
+                Ok(()) => {
+                    if let Some(code) = refused {
+                        self.fail(
+                            &place,
+                            format!(
+                                "the request is refused with {code}, where it passes the door: the server decides by door::admit"
+                            ),
+                        );
+                    }
+                }
+                Err(code) => {
+                    let said = if head {
+                        answer.body.is_empty()
+                    } else {
+                        refused == Some(code)
+                    };
+                    if answer.status != code.status() || !said {
+                        self.fail(
+                            &place,
+                            format!(
+                                "the request is answered {} {}, where the door refuses it with {} {code}{}: the server decides by door::admit before any route and answers with door::refusal and door::refused",
+                                answer.status,
+                                String::from_utf8_lossy(&answer.body),
+                                code.status(),
+                                if head { " and no body, as an answer to HEAD has none" } else { "" }
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The door comes before the body (the module doc of `door.rs`, "The request as a whole"): for
+    /// each rule of the door, its first case of the table that is no `HEAD` is asked again with a
+    /// body in chunks whose framing does not read, a chunk size that is none, and is answered with
+    /// the refusal of the door all the same.
+    fn door_before_body(&mut self, table: &[door::Case], codes: &[ErrorCode]) {
+        for code in codes {
+            let Some(case) = table
+                .iter()
+                .find(|case| case.expect == Err(*code) && case.method != "HEAD")
+            else {
+                self.fail(
+                    "the door before the body",
+                    format!("the table of the door has no case of {code} but on HEAD: door::table"),
+                );
+                continue;
+            };
+            let place = format!(
+                "the door before the body, {} {}, case {:?} with a chunk size that is none",
+                case.method,
+                case.target.split('?').next().unwrap_or(""),
+                case.name
+            );
+            let mut headers = case.headers.clone();
+            headers.push(("Transfer-Encoding", "chunked".to_owned()));
+            let Some(answer) = self.ask(&place, case.method, &case.target, &headers, b"zz\r\n")
+            else {
+                continue;
+            };
+            let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+            if answer.status != code.status() || problem.map(|problem| problem.error) != Some(*code)
+            {
+                self.fail(
+                    &place,
+                    format!(
+                        "the request is answered {} {}, where the door refuses it with {} {code} whatever its body is: a server judges the door on the head, before it reads a body (the module doc of door.rs, The request as a whole)",
+                        answer.status,
+                        String::from_utf8_lossy(&answer.body),
+                        code.status()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Paths near the path of every route, which no route has.
+    fn paths(&mut self) {
+        let passing = self.passing();
+        for route in ROUTES {
+            let path = route.example_path();
+            let variants = [
+                format!("{path}/"),
+                format!("{path}/more/deeper"),
+                path.to_uppercase(),
+                path.replacen("/v1/", "/v1//", 1),
+                path.replacen("/v1/", "/v2/", 1),
+            ];
+            let (method, want) = (route.method.name(), ErrorCode::NotFound);
+            self.asked.insert(want.name());
+            for variant in variants {
+                let place = format!("the path {method} {variant}, near {}", route.id);
+                let Some(answer) = self.ask(&place, method, &variant, &passing, b"") else {
+                    continue;
+                };
+                let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+                if answer.status != want.status()
+                    || problem.map(|problem| problem.error) != Some(want)
+                {
+                    self.fail(
+                        &place,
+                        format!(
+                            "the path is answered {}, where no route has it and it is {} {want}: the server takes the route from what passed door::admit, never from a path that it parsed itself",
+                            answer.status,
+                            want.status()
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Walks a list one item at a time, and holds the walk to the whole list.
+    fn walk<T: DeserializeOwned + PartialEq + fmt::Debug>(&mut self, path: &str) {
+        let place = format!("the pages of {path}");
+        let Some((whole, _)) =
+            self.get::<hive_api::contract::views::Page<T>>(&place, &format!("{path}?limit=1000"))
+        else {
+            return;
+        };
+        let mut walked = Vec::new();
+        let mut next: Option<String> = None;
+        let mut asked = BTreeSet::new();
+        for _ in 0..=whole.items.len() + 1 {
+            let target = match &next {
+                None => format!("{path}?limit=1"),
+                Some(token) => format!("{path}?limit=1&next={token}"),
+            };
+            let Some((page, _)) = self.get::<hive_api::contract::views::Page<T>>(&place, &target)
+            else {
+                return;
+            };
+            walked.extend(page.items);
+            match page.next {
+                Some(token) if !asked.insert(token.as_str().to_owned()) => {
+                    self.fail(
+                        &place,
+                        format!(
+                            "the pages come back to the token {}, which the walk asked already: a page token names where the next page starts, after the page that gave it",
+                            token.as_str()
+                        ),
+                    );
+                    return;
+                }
+                Some(token) => next = Some(token.as_str().to_owned()),
+                None => break,
+            }
+        }
+        if walked != whole.items {
+            self.fail(
+                &place,
+                format!(
+                    "a walk of one item a page gives {} items, where the whole list has {}, each once and in its order: a page token names where the next page starts",
+                    walked.len(),
+                    whole.items.len()
+                ),
+            );
+        }
+    }
+
+    fn pages(&mut self) {
+        for route in [
+            "runs.list",
+            "agents.list",
+            "sessions.list",
+            "placements.list",
+        ] {
+            self.narrowed_by.insert((route, "limit"));
+            self.narrowed_by.insert((route, "next"));
+        }
+        self.walk::<RunView>("/v1/runs");
+        self.walk::<AgentView>("/v1/agents");
+        self.walk::<SessionView>("/v1/sessions");
+        self.walk::<hive_api::contract::views::PlacementView>("/v1/placements");
+    }
+
+    /// The whole log, and its items held to the seed log by their order.
+    fn whole(&mut self) -> Option<Whole> {
+        let place = "the whole log, GET /v1/events?limit=1000";
+        let seed = match seed_log() {
+            Ok(seed) => seed,
+            Err(why) => {
+                self.fail(place, why);
+                return None;
+            }
+        };
+        let (page, answer) = self.get::<EventPage>(place, "/v1/events?limit=1000")?;
+        let texts = match item_texts(&answer.body) {
+            Ok(texts) => texts,
+            Err(why) => {
+                self.fail(place, why);
+                return None;
+            }
+        };
+        let positions = last_places(&seed.texts);
+        if page.items.len() != positions.len() || page.next.is_some() {
+            self.fail(
+                place,
+                format!(
+                    "the server gives {} items, where the seed log holds {} ids: does the server answer from the whole seed log?",
+                    page.items.len(),
+                    positions.len()
+                ),
+            );
+            return None;
+        }
+        Some(Whole {
+            newest: page.cursor.as_str().to_owned(),
+            items: page.items,
+            texts,
+            positions,
+            seed,
+        })
+    }
+
+    /// Every example of the folder.
+    fn examples(&mut self, whole: &Whole) {
+        let read = match read_examples(&examples()) {
+            Ok(read) => read,
+            Err(why) => {
+                self.fail("the examples", why);
+                return;
+            }
+        };
+        for (file, example) in read {
+            let place = format!("the example {}", shown(&file));
+            if example.log != seed::NAME {
+                continue;
+            }
+            match self.answer_of(whole, &example.request, &example.route) {
+                Err(why) => self.fail(&place, why),
+                Ok((status, body)) => {
+                    if status != example.answer.status {
+                        self.fail(
+                            &place,
+                            format!(
+                                "the answer is {status}, where the example has {}",
+                                example.answer.status
+                            ),
+                        );
+                    }
+                    if let Err(why) = same(&example.answer.body, &body, whole, "") {
+                        self.fail(
+                            &place,
+                            format!("{why}. The example holds the answer of the mock: if the contract changed, make the examples again as the module doc of mock_api says"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The answer to the request of an example: its status and its body, or its frames up to
+    /// `caught_up`.
+    fn answer_of(
+        &mut self,
+        whole: &Whole,
+        request: &ExampleRequest,
+        route: &str,
+    ) -> Result<(u16, Value), String> {
+        let target = whole.target(&request.target);
+        if route == "events.live" {
+            let mut stream = self
+                .open("the example of events.live", &target, &[])
+                .ok_or("the stream does not open")?;
+            let status = stream.status;
+            let frames = stream.backlog(whole.items.len())?;
+            let from = after_in(&target)
+                .and_then(|after| whole.position_of(after))
+                .unwrap_or(0);
+            self.rising(
+                "the example of events.live",
+                whole,
+                from,
+                backlog_cursors(&frames),
+            );
+            let frames = frames.iter().map(|(_, text)| frame_value(text)).collect();
+            return Ok((status, Value::Array(frames)));
+        }
+        let mut body = request.body.clone();
+        if let Some(body) = &mut body {
+            let code = self.draw_code()?;
+            replace_drawn(body, &code);
+        }
+        let bytes = body
+            .map(|body| serde_json::to_vec(&body))
+            .transpose()
+            .map_err(|why| why.to_string())?
+            .unwrap_or_default();
+        let passing = self.passing();
+        let answer = self.exchange(&request.method, &target, &passing, &bytes)?;
+        if route == "events.list" && answer.status == 200 {
+            let from = after_in(&target)
+                .and_then(|after| whole.position_of(after))
+                .unwrap_or(0);
+            if let Ok(page) = serde_json::from_slice::<EventPage>(&answer.body) {
+                self.rising(
+                    "the example of events.list",
+                    whole,
+                    from,
+                    cursors_of(&page.items),
+                );
+            }
+        }
+        let body = serde_json::from_slice(&answer.body)
+            .map_err(|why| format!("the body is no JSON: {why}"))?;
+        Ok((answer.status, body))
+    }
+
+    /// A one-time code of the server, for the example of `POST /v1/open`.
+    fn draw_code(&mut self) -> Result<String, String> {
+        let passing = self.passing();
+        let answer = self.exchange("POST", "/v1/codes", &passing, b"")?;
+        let code: CodeView = serde_json::from_slice(&answer.body)
+            .map_err(|why| format!("POST /v1/codes gives no code: {why}"))?;
+        Ok(code.code.as_str().to_owned())
+    }
+
+    /// Every item carries its stored text as it is stored, byte for byte: the unread one as the
+    /// text that came, and every read one as this build writes it, which the seed log is written
+    /// in.
+    fn stored_texts(&mut self, whole: &Whole) {
+        for (at, (text, position)) in whole.texts.iter().zip(&whole.positions).enumerate() {
+            let stored = &whole.seed.texts[position - 1];
+            let place = format!(
+                "the item {} of the whole log, line {position} of the seed log",
+                at + 1
+            );
+            match carried(text) {
+                Some(carried) if carried == *stored => {}
+                Some(carried) => {
+                    let differs = carried
+                        .bytes()
+                        .zip(stored.bytes())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(carried.len().min(stored.len()));
+                    self.fail(
+                        &place,
+                        format!(
+                            "the text of the event differs from the stored line from byte {differs} on: an item carries its text by EventItem::of, the unread one byte for byte"
+                        ),
+                    );
+                }
+                None => self.fail(&place, "the item carries no event and no unread text"),
+            }
+        }
+        if !whole
+            .items
+            .iter()
+            .any(|item| matches!(item, EventItem::Unread { .. }))
+        {
+            self.fail(
+                "the whole log",
+                "no item is unread, where the seed log holds an event of a kind that no build knows",
+            );
+        }
+        if let Some(EventItem::Unread { unread, .. }) = whole
+            .items
+            .iter()
+            .find(|item| matches!(item, EventItem::Unread { .. }))
+        {
+            let target = format!("/v1/events/{}", unread.id.0);
+            let place = format!("GET {target}");
+            if let Some((one, answer)) = self.get::<One<EventItem>>(&place, &target) {
+                let unread_text = item_text_of_one(&answer.body).and_then(|text| carried(&text));
+                let stored = whole
+                    .items
+                    .iter()
+                    .zip(&whole.texts)
+                    .find(|(item, _)| **item == one.item)
+                    .and_then(|(_, text)| carried(text));
+                if unread_text.is_none() || unread_text != stored {
+                    self.fail(
+                        &place,
+                        "the unread event by its id is not the text that the whole log gives",
+                    );
+                }
+            }
+        }
+    }
+
+    /// An id at two places of the log comes once, at its last place, and says `again` after a
+    /// cursor that lies after its first place.
+    fn again(&mut self, whole: &Whole) {
+        let ids: Vec<Option<String>> = whole
+            .seed
+            .texts
+            .iter()
+            .map(|text| stated(text).map(|stated| stated.id.to_string()))
+            .collect();
+        let twice = (1..=ids.len()).find(|&first| {
+            ids[first..]
+                .iter()
+                .any(|later| ids[first - 1].is_some() && *later == ids[first - 1])
+        });
+        let Some(first) = twice else {
+            self.fail("again", "the seed log holds no id at two places");
+            return;
+        };
+        let place = "again, an id that comes at a second place".to_owned();
+        if whole.items.iter().any(EventItem::again) {
+            self.fail(
+                &place,
+                "an item of the whole log from its start says again, where none held an earlier place at or before the start",
+            );
+        }
+        let Some(k) = whole.positions.iter().position(|&p| p > first) else {
+            return;
+        };
+        let Some(after) = whole.cursor(k + 1) else {
+            return;
+        };
+        let target = format!("/v1/events?limit=1000&after={after}");
+        let Some((page, _)) = self.get::<EventPage>(&place, &target) else {
+            return;
+        };
+        let again: Vec<bool> = page.items.iter().map(EventItem::again).collect();
+        let cut = whole.positions[k];
+        self.rising(&place, whole, cut, cursors_of(&page.items));
+        let want: Vec<bool> = whole.positions[k + 1..]
+            .iter()
+            .map(|&p| ids[..cut].contains(&ids[p - 1]))
+            .collect();
+        if again != want {
+            self.fail(
+                &place,
+                format!(
+                    "after the cursor of the item at line {cut} the flags are {again:?}, where they are {want:?}: an id says again where it held a place at or before the cursor that the read started after, as the id of line {first} does"
+                ),
+            );
+        }
+        if let Some(mut stream) = self.open(&place, &format!("/v1/events/live?after={after}"), &[])
+        {
+            match stream.backlog(whole.items.len()) {
+                Ok(frames) => {
+                    self.rising(
+                        &format!("{place}, on the stream"),
+                        whole,
+                        cut,
+                        backlog_cursors(&frames),
+                    );
+                    let again: Vec<bool> = frames
+                        .iter()
+                        .filter_map(|(frame, _)| match frame {
+                            Frame::Event(item) => Some(item.again()),
+                            _ => None,
+                        })
+                        .collect();
+                    if again != want {
+                        self.fail(
+                            format!("{place}, on the stream"),
+                            format!(
+                                "the flags of the backlog are {again:?}, where they are {want:?}, as on the list: the backlog is read as the list is, after the cursor that the stream starts after"
+                            ),
+                        );
+                    }
+                }
+                Err(why) => self.fail(&place, why),
+            }
+        }
+    }
+
+    /// An unknown cursor and a malformed one, on the list, and the list walked a few events at a
+    /// time.
+    fn cursors(&mut self, whole: &Whole) {
+        self.asked.insert(ErrorCode::CursorUnknown.name());
+        self.asked.insert(ErrorCode::CursorMalformed.name());
+        for walked in [
+            ("events.list", "after"),
+            ("events.list", "limit"),
+            ("events.live", "after"),
+        ] {
+            self.narrowed_by.insert(walked);
+        }
+        let passing = self.passing();
+        let place = "an unknown cursor on GET /v1/events";
+        let target = format!("/v1/events?after={UNKNOWN_CURSOR}");
+        if let Some(answer) = self.ask(place, "GET", &target, &passing, b"") {
+            let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+            let cursor = problem
+                .as_ref()
+                .and_then(|problem| problem.cursor.as_ref())
+                .map(|cursor| cursor.as_str().to_owned());
+            if answer.status != 410
+                || problem.map(|problem| problem.error) != Some(ErrorCode::CursorUnknown)
+                || cursor.as_deref() != Some(whole.newest.as_str())
+            {
+                self.fail(
+                    place,
+                    format!(
+                        "the answer is {}, where it is 410 cursor_unknown with the newest cursor, from which a client starts again",
+                        answer.status
+                    ),
+                );
+            }
+        }
+        for (place, target, headers, parameter) in [
+            (
+                "a malformed cursor on GET /v1/events",
+                "/v1/events?after=%20".to_owned(),
+                passing.clone(),
+                "after",
+            ),
+            (
+                "a malformed cursor on GET /v1/events/live",
+                "/v1/events/live?after=%20".to_owned(),
+                passing.clone(),
+                "after",
+            ),
+            (
+                "a malformed Last-Event-ID on GET /v1/events/live",
+                "/v1/events/live".to_owned(),
+                [
+                    passing.clone(),
+                    vec![(LAST_EVENT_ID, "no cursor".to_owned())],
+                ]
+                .concat(),
+                LAST_EVENT_ID,
+            ),
+        ] {
+            let Some(answer) = self.ask(place, "GET", &target, &headers, b"") else {
+                continue;
+            };
+            let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+            let named = problem
+                .as_ref()
+                .and_then(|problem| problem.parameter.clone());
+            if answer.status != 400
+                || problem.map(|problem| problem.error) != Some(ErrorCode::CursorMalformed)
+                || named.as_deref() != Some(parameter)
+            {
+                self.fail(
+                    place,
+                    format!(
+                        "the answer is {}, where it is 400 cursor_malformed naming {parameter}",
+                        answer.status
+                    ),
+                );
+            }
+        }
+        let place = "GET /v1/events, a few at a time";
+        let mut walked = Vec::new();
+        let mut after: Option<String> = None;
+        let mut asked = BTreeSet::new();
+        let mut last = 0;
+        for _ in 0..=whole.items.len() {
+            let target = match &after {
+                None => "/v1/events?limit=3".to_owned(),
+                Some(after) => format!("/v1/events?limit=3&after={after}"),
+            };
+            let Some((page, _)) = self.get::<EventPage>(place, &target) else {
+                return;
+            };
+            last = self.rising(place, whole, last, cursors_of(&page.items));
+            walked.extend(page.items);
+            match page.next {
+                Some(next) if !asked.insert(next.as_str().to_owned()) => {
+                    self.fail(
+                        place,
+                        format!(
+                            "the pages come back to {}, after which the walk read already: next is the cursor of the last event that a page read, so each page starts after the one before it",
+                            next.as_str()
+                        ),
+                    );
+                    return;
+                }
+                Some(next) => after = Some(next.as_str().to_owned()),
+                None => break,
+            }
+        }
+        let cursors = |items: &[EventItem]| -> Vec<String> {
+            items
+                .iter()
+                .map(|item| item.cursor().as_str().to_owned())
+                .collect()
+        };
+        if cursors(&walked) != cursors(&whole.items) {
+            self.fail(
+                place,
+                format!(
+                    "a walk of three events a page gives {} items, where the whole log has {}: next is the cursor of the last event that a page read",
+                    walked.len(),
+                    whole.items.len()
+                ),
+            );
+        }
+    }
+
+    /// The rules of the stream.
+    fn stream(&mut self, whole: &Whole) {
+        let most = whole.items.len();
+        let newest = whole.newest.clone();
+        let place = "GET /v1/events/live, with no cursor";
+        if let Some(mut stream) = self.open(place, "/v1/events/live", &[]) {
+            let head = Answer {
+                status: stream.status,
+                headers: stream.headers.clone(),
+                body: Vec::new(),
+            };
+            self.answer_headers(place, &head);
+            if stream.status != 200 || !client::is_media(&head.headers, CONTENT_TYPE) {
+                self.fail(
+                    place,
+                    format!(
+                        "the stream is answered {} {:?}, where it is 200 {CONTENT_TYPE}: a stream that passed the door is answered with door::headers and live::CONTENT_TYPE",
+                        stream.status,
+                        head.header("Content-Type")
+                    ),
+                );
+            }
+            match stream.backlog(most) {
+                Ok(frames) => {
+                    let frames: Vec<Frame> = frames.into_iter().map(|(frame, _)| frame).collect();
+                    let want = [
+                        Frame::Retry,
+                        Frame::CaughtUp(CaughtUp {
+                            cursor: cursor_of(&newest),
+                            narrowed: None,
+                        }),
+                    ];
+                    if frames != want {
+                        self.fail(
+                            place,
+                            format!(
+                                "the stream gives {} frames before caught_up, where it gives retry and caught_up with the newest cursor: a stream without a cursor starts after the newest event",
+                                frames.len()
+                            ),
+                        );
+                    }
+                }
+                Err(why) => self.fail(place, why),
+            }
+        }
+        let Some(first) = whole.cursor(1) else {
+            return;
+        };
+        let target = format!("/v1/events/live?after={first}");
+        let place = format!("GET {target}");
+        let backlog: Vec<EventItem> = whole.items[1..].to_vec();
+        let mut taken = Vec::new();
+        if let Some(mut stream) = self.open(&place, &target, &[]) {
+            match stream.backlog(most) {
+                Ok(frames) => {
+                    self.rising(&place, whole, whole.positions[0], backlog_cursors(&frames));
+                    let frames: Vec<Frame> = frames.into_iter().map(|(frame, _)| frame).collect();
+                    let mut want = vec![Frame::Retry];
+                    want.extend(backlog.iter().cloned().map(Frame::Event));
+                    want.push(Frame::CaughtUp(CaughtUp {
+                        cursor: cursor_of(&newest),
+                        narrowed: None,
+                    }));
+                    if frames != want {
+                        self.fail(
+                            &place,
+                            format!(
+                                "the stream gives {} frames up to caught_up, where it gives retry, the {} items of the whole log after the cursor, and caught_up: the backlog is every released event after the cursor, each id once at its last place as on the list, and caught_up names the newest cursor",
+                                frames.len(),
+                                backlog.len()
+                            ),
+                        );
+                    }
+                }
+                Err(why) => self.fail(&place, why),
+            }
+        }
+        let place = format!("a reconnect to {target}");
+        if let Some(mut stream) = self.open(&place, &target, &[]) {
+            for _ in 0..6 {
+                match client::next_frame(&mut stream.reader) {
+                    Ok(Some(text)) => {
+                        if let Ok(Some(Frame::Event(item))) = Frame::read(&text) {
+                            taken.push(item);
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        self.rising(&place, whole, whole.positions[0], cursors_of(&taken));
+        let Some(last) = taken.last() else {
+            self.fail(&place, "the first connection gave no event");
+            return;
+        };
+        let header = [(LAST_EVENT_ID, last.cursor().as_str().to_owned())];
+        let from = whole.position_of(last.cursor().as_str()).unwrap_or(0);
+        if let Some(mut stream) = self.open(&place, &target, &header) {
+            match stream.backlog(most) {
+                Ok(frames) => {
+                    self.rising(&place, whole, from, backlog_cursors(&frames));
+                    let mut all: Vec<EventItem> = taken.clone();
+                    all.extend(frames.into_iter().filter_map(|(frame, _)| match frame {
+                        Frame::Event(item) => Some(item),
+                        _ => None,
+                    }));
+                    let cursors = |items: &[EventItem]| -> Vec<String> {
+                        items
+                            .iter()
+                            .map(|item| item.cursor().as_str().to_owned())
+                            .collect()
+                    };
+                    let (got, want) = (cursors(&all), cursors(&backlog));
+                    if got != want {
+                        let twice: Vec<&String> = got
+                            .iter()
+                            .enumerate()
+                            .filter(|(at, cursor)| got[..*at].contains(cursor))
+                            .map(|(_, cursor)| cursor)
+                            .collect();
+                        let missed: Vec<&String> =
+                            want.iter().filter(|cursor| !got.contains(cursor)).collect();
+                        self.fail(
+                            &place,
+                            format!(
+                                "the {} items before the reconnect and the backlog after it with {LAST_EVENT_ID} make {} items, where they make the {} of the backlog; twice: {twice:?}, missed: {missed:?}. The stream starts after live::start_after(headers, after), the header before after, and gives every released event after it once, up to the newest",
+                                taken.len(),
+                                all.len(),
+                                backlog.len()
+                            ),
+                        );
+                    }
+                }
+                Err(why) => self.fail(&place, why),
+            }
+        }
+        let target = format!("/v1/events/live?after={UNKNOWN_CURSOR}");
+        let place = format!("GET {target}");
+        if let Some(mut stream) = self.open(&place, &target, &[]) {
+            match stream.backlog(most) {
+                Ok(frames) => {
+                    let frames: Vec<Frame> = frames.into_iter().map(|(frame, _)| frame).collect();
+                    let want = [
+                        Frame::Retry,
+                        Frame::Reset(Reset {
+                            reason: ResetReason::CursorUnknown,
+                            cursor: cursor_of(&newest),
+                        }),
+                        Frame::CaughtUp(CaughtUp {
+                            cursor: cursor_of(&newest),
+                            narrowed: None,
+                        }),
+                    ];
+                    if frames != want {
+                        self.fail(
+                            &place,
+                            "the stream does not give retry, reset with the newest cursor, and caught_up: an unknown cursor gets a reset and never a silent gap",
+                        );
+                    }
+                }
+                Err(why) => self.fail(&place, why),
+            }
+        }
+    }
+}
+
+/// A cursor of a text that a server gave.
+fn cursor_of(text: &str) -> hive_api::contract::cursor::Cursor {
+    text.parse()
+        .unwrap_or_else(|_| "malformed".parse().expect("a cursor"))
+}
+
+/// The text of the item of `{"item":...}`, as it came.
+fn item_text_of_one(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        #[serde(borrow)]
+        item: &'a serde_json::value::RawValue,
+    }
+    let read: Item<'_> = serde_json::from_slice(body).ok()?;
+    Some(read.item.get().to_owned())
+}
+
+/// A frame as an example holds it.
+fn frame_value(text: &str) -> Value {
+    let mut frame = serde_json::Map::new();
+    for line in live::lines(text)
+        .into_iter()
+        .filter(|line| !line.is_empty())
+    {
+        if let Some(comment) = line.strip_prefix(':') {
+            frame.insert("comment".to_owned(), Value::from(comment.trim()));
+            continue;
+        }
+        let (name, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        let value = match name {
+            "data" => serde_json::from_str(value).unwrap_or(Value::from(value)),
+            "retry" => value
+                .parse::<u64>()
+                .map(Value::from)
+                .unwrap_or(Value::from(value)),
+            _ => Value::from(value),
+        };
+        frame.insert(name.to_owned(), value);
+    }
+    Value::Object(frame)
+}
+
+/// The text of a frame that an example holds, as the server writes it.
+fn frame_text(frame: &Value) -> String {
+    let mut text = String::new();
+    if let Some(comment) = frame.get("comment").and_then(Value::as_str) {
+        text.push_str(&format!(": {comment}\n"));
+    }
+    for name in ["retry", "id", "event"] {
+        match frame.get(name) {
+            Some(Value::String(value)) => text.push_str(&format!("{name}: {value}\n")),
+            Some(value @ Value::Number(_)) => text.push_str(&format!("{name}: {value}\n")),
+            _ => {}
+        }
+    }
+    if let Some(data) = frame.get("data") {
+        text.push_str(&format!("data: {data}\n"));
+    }
+    text.push('\n');
+    text
+}
+
+/// Puts the code drawn for an example in place of `$drawn` in a body.
+fn replace_drawn(body: &mut Value, code: &str) {
+    match body {
+        Value::String(text) if text == "$drawn" => *text = code.to_owned(),
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|value| replace_drawn(value, code)),
+        Value::Object(map) => map
+            .values_mut()
+            .for_each(|value| replace_drawn(value, code)),
+        _ => {}
+    }
+}
+
+/// Whether a text is 43 characters of base64url, as a code or a credential is.
+fn drawn(text: &str) -> bool {
+    text.len() == 43
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Whether an answer is what an example holds, each placeholder compared by its role, or the
+/// first place where it is not.
+fn same(want: &Value, got: &Value, whole: &Whole, at: &str) -> Result<(), String> {
+    let differ = |what: &str| Err(format!("at {at:?} the answer {what}"));
+    match (want, got) {
+        (Value::String(placeholder), _) if placeholder.starts_with('$') => {
+            let Some(got) = got.as_str() else {
+                return differ("has no text where the example has a placeholder");
+            };
+            let fits = match placeholder.as_str() {
+                "$next" => !got.is_empty(),
+                "$drawn" => drawn(got),
+                "$build" => !got.is_empty(),
+                cursor => whole.resolve(cursor).is_some_and(|want| want == got),
+            };
+            if fits {
+                Ok(())
+            } else {
+                differ(&format!("does not fill the role {placeholder}"))
+            }
+        }
+        (Value::Object(want), Value::Object(got)) => {
+            let names: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+            for name in names {
+                match (want.get(name), got.get(name)) {
+                    (Some(want), Some(got)) => same(want, got, whole, &format!("{at}/{name}"))?,
+                    (Some(_), None) => return differ(&format!("has no field {name}")),
+                    (None, Some(_)) => {
+                        return differ(&format!("has the field {name}, which the example has not"));
+                    }
+                    (None, None) => {}
+                }
+            }
+            Ok(())
+        }
+        (Value::Array(want), Value::Array(got)) => {
+            if want.len() != got.len() {
+                return differ(&format!(
+                    "has {} values, where the example has {}",
+                    got.len(),
+                    want.len()
+                ));
+            }
+            for (n, (want, got)) in want.iter().zip(got).enumerate() {
+                same(want, got, whole, &format!("{at}/{n}"))?;
+            }
+            Ok(())
+        }
+        _ if want == got => Ok(()),
+        _ => differ(&format!("is {got}, where the example has {want}")),
+    }
+}
+
+/// Reads every example of a folder, by its file, in the order of the files.
+pub fn read_examples(folder: &Path) -> Result<Vec<(PathBuf, Example)>, String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
+        .map_err(|why| format!("the folder of examples does not read: {why}"))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    files.sort();
+    let mut examples = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file)
+            .map_err(|why| format!("{} does not read: {why}", shown(&file)))?;
+        let example: Example = serde_json::from_str(&text)
+            .map_err(|why| format!("{} is no example: {why}", shown(&file)))?;
+        examples.push((file, example));
+    }
+    Ok(examples)
+}
+
+/// A value read as `T` and written back, through text, as a client in Rust reads it.
+fn through<T: Serialize + DeserializeOwned>(value: &Value) -> Result<Value, String> {
+    let read: T = serde_json::from_str(&value.to_string()).map_err(|why| why.to_string())?;
+    let text = serde_json::to_string(&read).map_err(|why| why.to_string())?;
+    serde_json::from_str(&text).map_err(|why| why.to_string())
+}
+
+/// The body of an example with a value of its role in place of each placeholder.
+fn filled(value: &Value) -> Value {
+    match value {
+        Value::String(text) if text.starts_with("$cursor:") => Value::from("m1-0000000000000000.1"),
+        Value::String(text) if text == "$next" => Value::from("p.next"),
+        Value::String(text) if text == "$drawn" => Value::from("A".repeat(43)),
+        Value::String(text) if text == "$build" => Value::from("0.0.0"),
+        Value::Array(values) => Value::Array(values.iter().map(filled).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(name, value)| (name.clone(), filled(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Holds the answer of an example to the type of its route: the body, its placeholders filled,
+/// read as that type and written back, is the same value. The frames of the stream are each read
+/// as a frame and written back.
+pub fn held_to_route(example: &Example) -> Result<(), String> {
+    let body = filled(&example.answer.body);
+    let again = match example.route.as_str() {
+        "installation.get" => through::<Installation>(&body),
+        "actor.get" => through::<ActorView>(&body),
+        "projects.list" => through::<ProjectPage>(&body),
+        "runs.list" => through::<RunPage>(&body),
+        "runs.get" => through::<One<RunView>>(&body),
+        "runs.tree" => through::<One<RunTree>>(&body),
+        "agents.list" => through::<AgentPage>(&body),
+        "agents.get" => through::<One<AgentView>>(&body),
+        "agents.uses" => through::<One<Uses>>(&body),
+        "sessions.list" => through::<SessionPage>(&body),
+        "sessions.get" => through::<One<SessionView>>(&body),
+        "events.list" => through::<EventPage>(&body),
+        "events.get" => through::<One<EventItem>>(&body),
+        "placements.list" => through::<PlacementPage>(&body),
+        "accounts.list" => through::<AccountPage>(&body),
+        "nodes.list" => through::<NodePage>(&body),
+        "cost.get" => through::<CostTable>(&body),
+        "codes.make" => through::<CodeView>(&body),
+        "open.redeem" => through::<Credential>(&body),
+        "events.live" => {
+            let frames = body
+                .as_array()
+                .ok_or("the frames of the stream are a list")?;
+            frames
+                .iter()
+                .map(|frame| {
+                    let text = frame_text(frame);
+                    let read = Frame::read(&text)
+                        .map_err(|why| why.to_string())?
+                        .ok_or("a frame of no name of this build")?;
+                    Ok(frame_value(&read.text()))
+                })
+                .collect::<Result<Vec<Value>, String>>()
+                .map(Value::Array)
+        }
+        other => Err(format!(
+            "the route {other} has no type in held_to_route of mock_api/check.rs: add it"
+        )),
+    }?;
+    if again == body {
+        Ok(())
+    } else {
+        Err(format!(
+            "the answer of the example of {} is not what its type writes back: {again}",
+            example.route
+        ))
+    }
+}
+
+/// Writes each example of `made` into `folder` where no file of its route is there, and never
+/// writes a file that is there. Gives the files that it wrote.
+pub fn add_examples(folder: &Path, made: &[Example]) -> std::io::Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(folder)?;
+    let mut written = Vec::new();
+    for example in made {
+        let file = folder.join(format!("{}.json", example.route));
+        if file.exists() {
+            continue;
+        }
+        let mut text = serde_json::to_string_pretty(example)?;
+        text.push('\n');
+        std::fs::write(&file, text)?;
+        written.push(file);
+    }
+    Ok(written)
+}
+
+/// The requests that the examples are made from, one for each route, against the seed log.
+#[cfg(test)]
+fn requests() -> Vec<(&'static str, ExampleRequest)> {
+    let views = seed::views();
+    let last = &views.checkpoints[views.checkpoints.len() - 1].views;
+    let run = |name: &str| {
+        last.runs
+            .iter()
+            .find(|view| view.run.name.as_str() == name)
+            .map(|view| view.run.id.to_string())
+            .unwrap_or_default()
+    };
+    let agent = |name: &str| {
+        last.agents
+            .iter()
+            .find(|view| view.agent.name.as_str() == name)
+            .map(|view| view.agent.id.to_string())
+            .unwrap_or_default()
+    };
+    let project = |name: &str| {
+        last.projects
+            .iter()
+            .find(|view| view.project.name.as_str() == name)
+            .map(|view| view.project.id.to_string())
+            .unwrap_or_default()
+    };
+    let session = last
+        .sessions
+        .last()
+        .map(|view| view.session.id.to_string())
+        .unwrap_or_default();
+    let again = seed_log()
+        .ok()
+        .and_then(|log| {
+            let ids: Vec<String> = log
+                .texts
+                .iter()
+                .filter_map(|text| stated(text).map(|stated| stated.id.to_string()))
+                .collect();
+            ids.iter()
+                .enumerate()
+                .find(|(at, id)| ids[at + 1..].contains(id))
+                .map(|(_, id)| id.clone())
+        })
+        .unwrap_or_default();
+    let get = |target: String| ExampleRequest {
+        method: "GET".to_owned(),
+        target,
+        body: None,
+    };
+    let post = |target: &str, body: Option<Value>| ExampleRequest {
+        method: "POST".to_owned(),
+        target: target.to_owned(),
+        body,
+    };
+    vec![
+        ("installation.get", get("/v1/installation".to_owned())),
+        ("actor.get", get("/v1/actor".to_owned())),
+        ("projects.list", get("/v1/projects".to_owned())),
+        ("runs.list", get("/v1/runs?limit=1".to_owned())),
+        ("runs.get", get(format!("/v1/runs/{}", run("ep-7")))),
+        ("runs.tree", get(format!("/v1/runs/{}/tree", run("ep-7")))),
+        (
+            "agents.list",
+            get(format!("/v1/agents?project={}", project("clips"))),
+        ),
+        (
+            "agents.get",
+            get(format!("/v1/agents/{}", agent("editor-1"))),
+        ),
+        (
+            "agents.uses",
+            get(format!("/v1/agents/{}/uses", agent("coordinator"))),
+        ),
+        (
+            "sessions.list",
+            get("/v1/sessions?needs_you=true".to_owned()),
+        ),
+        ("sessions.get", get(format!("/v1/sessions/{session}"))),
+        // An event that comes again and a `left`, after a cursor where no server may give a
+        // `left` more: every id that comes again in the read and is not admitted now was
+        // admitted at or before the cursor, so every server answers alike.
+        (
+            "events.list",
+            get(format!(
+                "/v1/events?after=$cursor:26&run={}&limit=2",
+                run("trailer-2")
+            )),
+        ),
+        (
+            "events.live",
+            get("/v1/events/live?after=$cursor:24".to_owned()),
+        ),
+        ("events.get", get(format!("/v1/events/{again}"))),
+        ("placements.list", get("/v1/placements".to_owned())),
+        (
+            "accounts.list",
+            get(format!("/v1/accounts?project={}", project("media"))),
+        ),
+        (
+            "nodes.list",
+            get(format!("/v1/nodes?project={}", project("clips"))),
+        ),
+        ("cost.get", get("/v1/cost?by=project,model".to_owned())),
+        ("codes.make", post("/v1/codes", None)),
+        (
+            "open.redeem",
+            post("/v1/open", Some(serde_json::json!({ "code": "$drawn" }))),
+        ),
+    ]
+}
+
+/// The body of an answer with the values that a server makes written as their placeholders: the
+/// cursors by their role, page tokens, drawn codes and credentials, and the build.
+#[cfg(test)]
+fn placeholders(value: &Value, whole: &Whole, name: &str, top: bool) -> Value {
+    match value {
+        Value::String(text) => {
+            let item = whole
+                .items
+                .iter()
+                .position(|item| item.cursor().as_str() == text)
+                .map(|k| format!("$cursor:{}", k + 1));
+            let newest = (text == &whole.newest).then(|| "$cursor:newest".to_owned());
+            let role = match name {
+                "cursor" if top => newest.or(item),
+                "cursor" | "id" | "next" => item.or(newest),
+                "code" | "token" if drawn(text) => Some("$drawn".to_owned()),
+                "build" => Some("$build".to_owned()),
+                _ => None,
+            };
+            let role = match (name, role) {
+                ("next", None) => Some("$next".to_owned()),
+                (_, role) => role,
+            };
+            Value::from(role.unwrap_or_else(|| text.clone()))
+        }
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| placeholders(value, whole, name, false))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let frame = map.contains_key("event") && map.contains_key("data");
+            Value::Object(
+                map.iter()
+                    .map(|(field, value)| {
+                        let nested = match field.as_str() {
+                            "data" if frame => {
+                                let reset_or_caught_up = map
+                                    .get("event")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|event| event != "event");
+                                placeholders(value, whole, "", reset_or_caught_up)
+                            }
+                            "id" if frame => {
+                                let reset =
+                                    map.get("event").and_then(Value::as_str) == Some("reset");
+                                placeholders(value, whole, if reset { "" } else { "id" }, false)
+                                    .as_str()
+                                    .map(Value::from)
+                                    .map(|value| {
+                                        if reset {
+                                            Value::from("$cursor:newest")
+                                        } else {
+                                            value
+                                        }
+                                    })
+                                    .unwrap_or_default()
+                            }
+                            "event" | "unread" if !frame => value.clone(),
+                            _ => placeholders(value, whole, field, top && !frame),
+                        };
+                        (field.clone(), nested)
+                    })
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+/// Makes the example of each route from a server on the seed log, as [`requests`] asks it.
+#[cfg(test)]
+fn make_examples(address: &str, token: &str) -> Result<Vec<Example>, String> {
+    let mut check = Check::new(address, token);
+    let whole = check
+        .whole()
+        .ok_or_else(|| format!("{:?}", check.failures))?;
+    let mut made = Vec::new();
+    for (route, request) in requests() {
+        let (status, body) = check.answer_of(&whole, &request, route)?;
+        let top = route != "events.live";
+        made.push(Example {
+            route: route.to_owned(),
+            log: seed::NAME.to_owned(),
+            request,
+            answer: ExampleAnswer {
+                status,
+                body: placeholders(&body, &whole, "", top),
+            },
+        });
+    }
+    Ok(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use super::super::serve::Notice;
+    use super::super::serve::tests::{start, start_still};
+    use super::super::{MockApi, Options, draw};
+    use super::*;
+
+    /// The command that adds the examples that are missing.
+    const ADD: &str = "HIVE_GOLDEN=add cargo test -p hive-testkit --lib mock_api::check";
+
+    /// Whether the test adds the examples that are missing, by the value of `HIVE_GOLDEN` and of
+    /// `NEXTEST`, or why it must not run.
+    fn may_add(golden: Option<OsString>, nextest: Option<OsString>) -> Result<bool, String> {
+        let adding = golden.is_some_and(|value| value == "add");
+        if adding && nextest.is_some() {
+            return Err(format!(
+                "HIVE_GOLDEN=add runs under cargo test and not under nextest, which runs every test in a process of its own. Nothing was written. Run {ADD}"
+            ));
+        }
+        Ok(adding)
+    }
+
+    /// A server on the seed log, started as the check asks: with the origin of development.
+    fn checked() -> super::super::serve::tests::Running {
+        start(false)
+    }
+
+    #[test]
+    fn no_case_of_the_check_holds_a_bound_of_the_mock_alone() {
+        let folder = super::super::logs()
+            .parent()
+            .expect("the folder of the mock")
+            .to_owned();
+        let sources = [
+            folder.join("check.rs"),
+            folder.join("client.rs"),
+            folder.join("check").join("follow.rs"),
+            folder.join("check").join("narrowing.rs"),
+            folder.join("check").join("refusals.rs"),
+        ];
+        for source in sources {
+            let text = std::fs::read_to_string(&source)
+                .unwrap_or_else(|why| panic!("{} reads: {why}", source.display()));
+            // The names are written in two parts, so that this test does not name them itself.
+            for name in [
+                ["CONNECTIONS", "_MOST"].concat(),
+                ["REQUEST", "_MOST_MS"].concat(),
+            ] {
+                let named = text
+                    .match_indices(name.as_str())
+                    .any(|(at, _)| !text[..at].ends_with("RUN_"));
+                assert!(
+                    !named,
+                    "mock_api/{} names {name}, a bound of the mock's own: the contract leaves how long a server reads a request and how many connections it holds to each server, so no case of the check that both servers run holds either (the module doc of door.rs, The request as a whole, and of serve.rs)",
+                    source.strip_prefix(&folder).unwrap_or(&source).display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adding_runs_under_cargo_test_and_never_under_nextest() {
+        let set = |value: &str| Some(OsString::from(value));
+        assert_eq!(may_add(None, None), Ok(false));
+        assert_eq!(may_add(set("add"), None), Ok(true));
+        assert_eq!(may_add(None, set("1")), Ok(false));
+        let refusal = may_add(set("add"), set("1")).expect_err("writing under nextest is refused");
+        assert!(refusal.contains(ADD), "{refusal}");
+    }
+
+    #[test]
+    fn the_mock_passes_its_own_check_and_the_check_asks_every_code_and_every_parameter() {
+        let api = checked();
+        let (failures, asked) = run_asking(&api.address().to_string(), api.token().as_str());
+        let opened = api.accepted();
+        assert!(
+            opened <= RUN_CONNECTIONS_MOST + asked.again,
+            "one run of the check opens {opened} connections to the mock, more than RUN_CONNECTIONS_MOST, {RUN_CONNECTIONS_MOST}, and the {} streams that it asked again: the check asks fewer requests for its cases, or the module doc of check.rs says why a run needs more",
+            asked.again
+        );
+        let drained = api.drain();
+        let closed = api.closed_streams();
+        assert!(
+            drained && closed == 0,
+            "one run of the check ends {closed} streams of the mock by a close in the usual way, where it ends every stream with a reset, so that no port of its machine is left waiting{}: a path of client.rs or check.rs ends a stream without Drop of Connection, which sets the linger of the socket to zero (the module doc of client.rs)",
+            if drained {
+                ""
+            } else {
+                ", and the mock still serves streams after the run"
+            }
+        );
+        const SHOWN: usize = 20;
+        let more = match failures.len().saturating_sub(SHOWN) {
+            0 => String::new(),
+            more => format!("\nand {more} cases more"),
+        };
+        assert!(
+            failures.is_empty(),
+            "the mock fails {} cases of its own check. Each line names the case, what the mock gave and what the contract wants; the mock makes its answers in mock_api/serve.rs from the parts of hive_api::contract that the module doc of mock_api/check.rs names for each case:\n{}{more}",
+            failures.len(),
+            failures
+                .iter()
+                .take(SHOWN)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        every_code_that_a_client_can_provoke_is_asked_by_a_case(&asked);
+        every_parameter_of_every_route_is_asked_by_a_case(&asked);
+        an_id_leaves_a_read_narrowed_by_every_parameter_of_the_log(&asked);
+    }
+
+    /// Holds that the follower of the check saw a `left` under every parameter that narrows the
+    /// log, so that the seed shows the rule of a `left` by each.
+    fn an_id_leaves_a_read_narrowed_by_every_parameter_of_the_log(asked: &Asked) {
+        let Some(route) = ROUTES.iter().find(|route| route.id == "events.list") else {
+            panic!("the table of routes has events.list");
+        };
+        for param in route.query.params {
+            if ["limit", "after"].contains(&param.name) {
+                continue;
+            }
+            assert!(
+                asked.lefts.contains(param.name),
+                "no read of events narrowed by {} gives a left in the check, which saw one by {:?}: add to leaving() in mock_api/seed.rs an id whose later text that parameter does not admit",
+                param.name,
+                asked.lefts
+            );
+        }
+    }
+
+    /// The failures of a run, one a line, for a message.
+    fn listed(failures: &[Failure]) -> String {
+        failures
+            .iter()
+            .take(20)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Holds that every code that a client can provoke is asked by a case of a run.
+    fn every_code_that_a_client_can_provoke_is_asked_by_a_case(asked: &Asked) {
+        for code in ErrorCode::ALL {
+            let unprovokable = UNPROVOKABLE.iter().find(|(named, _)| *named == code);
+            let asks = asked.codes.contains(code.name());
+            assert!(
+                asks != unprovokable.is_some(),
+                "the code {code} is {} of the check and {} in UNPROVOKABLE: a code that a client can provoke has a case in check/refusals.rs, and one that no request provokes stands in UNPROVOKABLE with its reason, and never both",
+                if asks {
+                    "asked by a case"
+                } else {
+                    "asked by no case"
+                },
+                if unprovokable.is_some() {
+                    "named"
+                } else {
+                    "not named"
+                },
+            );
+            if let Some((_, reason)) = unprovokable {
+                assert!(
+                    !reason.is_empty(),
+                    "{code} stands in UNPROVOKABLE with no reason"
+                );
+            }
+        }
+    }
+
+    /// Holds that every parameter of every route is asked by a case of a run.
+    fn every_parameter_of_every_route_is_asked_by_a_case(asked: &Asked) {
+        for route in ROUTES {
+            for param in route.query.params {
+                let cannot = SEED_CANNOT_SHOW
+                    .iter()
+                    .find(|(id, name, _)| *id == route.id && *name == param.name);
+                let asks = asked.params.contains(&(route.id, param.name));
+                assert!(
+                    asks != cannot.is_some(),
+                    "the parameter {} of {} is {} of the check and {} in SEED_CANNOT_SHOW: every parameter is narrowed by a case of check/narrowing.rs or walked, or stands in SEED_CANNOT_SHOW with the reason that the seed log cannot show it, and never both. Add to the seed what a case needs",
+                    param.name,
+                    route.id,
+                    if asks {
+                        "asked by a case"
+                    } else {
+                        "asked by no case"
+                    },
+                    if cannot.is_some() {
+                        "named"
+                    } else {
+                        "not named"
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_check_reads_a_server_that_sends_its_answers_and_its_streams_in_chunks() {
+        let api = super::super::serve::tests::start_with(|options| options.chunked = true);
+        let failures = run(&api.address().to_string(), api.token().as_str());
+        assert!(
+            failures.is_empty(),
+            "the check fails a mock that sends in chunks, where an answer is read by its framing in client.rs:\n{}",
+            listed(&failures)
+        );
+    }
+
+    #[test]
+    fn the_check_reads_every_right_server_whatever_its_line_ends_its_chunks_and_its_media_parameters()
+     {
+        for line_end in ["\n", "\r\n", "\r"] {
+            let wire = super::super::Wire {
+                line_end,
+                charset: true,
+                chunk_most: 1,
+            };
+            let api = super::super::serve::tests::start_with(|options| {
+                options.chunked = true;
+                options.wire = wire;
+            });
+            let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+            if let Some(whole) = check.whole() {
+                check.again(&whole);
+                check.cursors(&whole);
+                check.stream(&whole);
+            }
+            check.streams_most();
+            assert!(
+                check.failures.is_empty(),
+                "the cases of the stream fail a right server whose lines end in {line_end:?}, whose chunks are of one byte and whose every Content-Type carries ; charset=utf-8: a client reads a media type by its type and subtype (is_media in client.rs) and splits lines at LF, CRLF and CR alone (LineEnds in live.rs, through next_frame in client.rs):\n{}",
+                listed(&check.failures)
+            );
+        }
+    }
+
+    #[test]
+    fn the_listening_after_caught_up_takes_an_event_as_a_failure() {
+        let api = start(true);
+        let len = u32::try_from(seed::events().len()).expect("a short seed log");
+        api.release(len - 1);
+        for (release, fails) in [(false, false), (true, true)] {
+            let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+            let place = "a stream that listens";
+            let mut stream = check
+                .open(place, "/v1/events/live", &[])
+                .unwrap_or_else(|| panic!("the stream opens: {:?}", check.failures));
+            if let Err(why) = stream.backlog(0) {
+                panic!("the stream gives its backlog: {why}");
+            }
+            if release {
+                api.release(len);
+            }
+            check.listen(place, &mut stream);
+            assert_eq!(
+                !check.failures.is_empty(),
+                fails,
+                "the listening after caught_up {} an event released after it: listen() in check.rs fails for any frame but a comment. Failures: {:?}",
+                if release {
+                    "takes no failure for"
+                } else {
+                    "fails with no"
+                },
+                check.failures
+            );
+        }
+    }
+
+    #[test]
+    fn every_route_has_an_example() {
+        let adding = may_add(std::env::var_os("HIVE_GOLDEN"), std::env::var_os("NEXTEST"))
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+        if adding {
+            let api = checked();
+            let made = make_examples(&api.address().to_string(), api.token().as_str())
+                .unwrap_or_else(|why| panic!("the examples are made: {why}"));
+            add_examples(&examples(), &made).expect("the examples are written");
+        }
+        let read = read_examples(&examples()).unwrap_or_else(|why| panic!("{why}"));
+        let routes: BTreeSet<&str> = read
+            .iter()
+            .map(|(_, example)| example.route.as_str())
+            .collect();
+        for route in ROUTES {
+            assert!(
+                routes.contains(route.id),
+                "the route {} has no example in mock_api/examples: run {ADD}, which adds the example of each route that has none, and read it",
+                route.id
+            );
+        }
+        for (file, example) in &read {
+            let name = file.file_stem().and_then(|stem| stem.to_str());
+            assert_eq!(
+                name,
+                Some(example.route.as_str()),
+                "{} holds the example of {}: an example lies in the file named by the id of its route",
+                shown(file),
+                example.route
+            );
+        }
+    }
+
+    #[test]
+    fn every_example_is_held_to_its_route() {
+        for (file, example) in read_examples(&examples()).unwrap_or_else(|why| panic!("{why}")) {
+            held_to_route(&example).unwrap_or_else(|why| panic!("{}: {why}", shown(&file)));
+            let route = hive_api::contract::routes::route(&example.route)
+                .unwrap_or_else(|| panic!("{} names the route {}, which the table of routes does not have: remove the example of a route that is gone", shown(&file), example.route));
+            assert_eq!(
+                example.request.method,
+                route.method.name(),
+                "{}: an example asks by the method of its route",
+                shown(&file)
+            );
+            assert_eq!(
+                example.answer.status,
+                route.answer.status(),
+                "{}: an example shows the success of its route",
+                shown(&file)
+            );
+        }
+    }
+
+    #[test]
+    fn adding_examples_never_writes_one_that_is_there() {
+        let folder = std::env::temp_dir().join(format!(
+            "hive-mock-api-examples-{}",
+            draw()[..6]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let held = folder.join("runs.list.json");
+        std::fs::write(&held, "held as it is\n").expect("a file");
+        let example = |route: &str| Example {
+            route: route.to_owned(),
+            log: seed::NAME.to_owned(),
+            request: ExampleRequest {
+                method: "GET".to_owned(),
+                target: "/v1/runs".to_owned(),
+                body: None,
+            },
+            answer: ExampleAnswer {
+                status: 200,
+                body: Value::Null,
+            },
+        };
+        let written = add_examples(&folder, &[example("runs.list"), example("runs.get")])
+            .expect("the examples are added");
+        let kept = std::fs::read_to_string(&held).expect("the file is there");
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(
+            kept, "held as it is\n",
+            "add_examples in mock_api/check.rs wrote an example that was there: it skips a route whose file exists, and a test never writes an example again; one made anew is removed by hand first, as the module doc of mock_api says"
+        );
+        assert_eq!(written, [folder.join("runs.get.json")]);
+    }
+
+    #[test]
+    fn the_token_is_in_no_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a socket");
+        let address = listener.local_addr().expect("an address").to_string();
+        let echo = std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(mut connection) = connection else {
+                    continue;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    match connection.read(&mut byte) {
+                        Ok(1) => head.push(byte[0]),
+                        _ => break,
+                    }
+                }
+                if head.starts_with(b"STOP") {
+                    return;
+                }
+                let body = format!(
+                    "{{\"error\":\"internal\",\"message\":{:?},\"parameter\":null,\"cursor\":null}}",
+                    String::from_utf8_lossy(&head)
+                );
+                let _ = write!(
+                    connection,
+                    "HTTP/1.1 418 Echo\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let token = Token::from_bytes(draw());
+        let failures = run(&address, token.as_str());
+        if let Ok(mut stop) = TcpStream::connect(&address) {
+            let _ = stop.write_all(b"STOP\r\n\r\n");
+        }
+        let _ = echo.join();
+        assert!(!failures.is_empty(), "a server that echoes fails the check");
+        for failure in &failures {
+            let text = format!("{failure} {failure:?}");
+            assert!(
+                !text.contains(token.as_str()),
+                "a failure of the check holds the token: {}. Every text of run goes through scrub in mock_api/check.rs",
+                scrub(&text, token.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn a_secret_is_scrubbed_and_nothing_else() {
+        let token = "A".repeat(43);
+        assert_eq!(
+            scrub(
+                &format!("Bearer {token}, cursor m1-0000000000000001.2"),
+                &token
+            ),
+            "Bearer <secret>, cursor m1-0000000000000001.2"
+        );
+        let other = "b".repeat(43);
+        assert_eq!(scrub(&format!("code {other}."), "x"), "code <secret>.");
+        assert_eq!(
+            scrub("019af463-8f9b-7001-8203-040506070809", ""),
+            "019af463-8f9b-7001-8203-040506070809"
+        );
+    }
+
+    #[test]
+    fn the_check_needs_the_origin_of_development() {
+        let home = std::env::temp_dir().join(format!(
+            "hive-mock-api-{}",
+            draw()[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ));
+        let api = MockApi::start(Options {
+            origins: Vec::new(),
+            ..Options::new(seed::folder(), home.clone(), draw())
+        })
+        .expect("a server");
+        let failures = run(&api.address().to_string(), api.token().as_str());
+        drop(api);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.place.contains("the origin of development")),
+            "a server that was started without DEV_ORIGIN passes the case of the origin of development"
+        );
+    }
+
+    /// How a wrong server in front of the mock makes its client wait.
+    #[derive(Clone, Copy, Debug)]
+    enum Wrong {
+        /// It takes every request and answers none.
+        Silent,
+        /// It takes every connection and closes it unanswered once it read the request.
+        Closes,
+        /// It answers as the mock does, each request [`SLOW`] late.
+        Slow,
+        /// It answers as the mock does, and then holds the connection open.
+        Holds,
+        /// Its streams never give `caught_up`: it passes every frame of the mock but that one.
+        NoCaughtUp,
+        /// The `next` of a page of events names the cursor that the page started after, so that
+        /// its pages come back.
+        Back,
+        /// It gives every `left` of a read after the events of the read, on a page and on the
+        /// backlog of a stream, each item as the mock gave it.
+        LeftsLast,
+        /// As [`Wrong::LeftsLast`] on the backlog of a stream only, so that the check meets it
+        /// there.
+        StreamLeftsLast,
+        /// The `405` of a route, to a `GET` or a `POST` on the path of a route that takes the other
+        /// method, has an empty `Allow`.
+        EmptyAllow,
+    }
+
+    /// The wait of the check against a wrong server: shorter than [`client::CLIENT_WAIT`], so that
+    /// a test of it ends soon, and long enough for an answer of the mock through the wrong server
+    /// on a machine under load.
+    const WRONG_WAIT: Wait = Wait::from_secs(10);
+
+    /// The last failures of a run, one a line, for a message: the end of the check is where it
+    /// stopped.
+    fn last(failures: &[Failure]) -> String {
+        failures[failures.len().saturating_sub(8)..]
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// How long a test waits for the check against a wrong server to end: far past what the check
+    /// takes, and bounded, so that a check that waits for ever fails the test and does not hang it.
+    const WRONG_ENDS: Wait = Wait::from_secs(150);
+
+    /// A wrong server in front of `api`, on a thread of its own: its address.
+    fn wrong(api: &MockApi, how: Wrong) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener of the wrong server");
+        let address = listener
+            .local_addr()
+            .expect("the address of the wrong server")
+            .to_string();
+        let upstream = api.address();
+        let own = address.clone();
+        std::thread::spawn(move || {
+            for connection in listener.incoming() {
+                let Ok(connection) = connection else {
+                    continue;
+                };
+                let own = own.clone();
+                std::thread::spawn(move || relay(connection, &own, upstream, how));
+            }
+        });
+        address
+    }
+
+    /// Takes one request of a client and answers it from the mock at `upstream`, as `how` says. A
+    /// `Host` that names the wrong server, `own`, names the mock on its way there.
+    fn relay(mut client: TcpStream, own: &str, upstream: std::net::SocketAddr, how: Wrong) {
+        let Ok(reading) = client.try_clone() else {
+            return;
+        };
+        let mut reader = io::BufReader::new(reading);
+        let mut request = Vec::new();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                if name.eq_ignore_ascii_case("host") && value.trim() == own {
+                    line = format!("{name}: {upstream}\r\n");
+                }
+            }
+            request.extend_from_slice(line.as_bytes());
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        request.extend_from_slice(&body);
+        // A client that waits is held until it closes: the wrong server reads on to the close.
+        let hold = |reader: &mut io::BufReader<TcpStream>| {
+            let _ = io::copy(reader, &mut io::sink());
+        };
+        if matches!(how, Wrong::Silent) {
+            return hold(&mut reader);
+        }
+        if matches!(how, Wrong::Closes) {
+            return;
+        }
+        if matches!(how, Wrong::Slow) {
+            client::pause(SLOW);
+        }
+        let first = String::from_utf8_lossy(&request)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let Ok(mut up) = TcpStream::connect(upstream) else {
+            return;
+        };
+        if up.write_all(&request).is_err() {
+            return;
+        }
+        if first.starts_with("GET /v1/events/live") {
+            // What the client sends on the stream goes to the mock, and its close as well, so that
+            // the stream of the mock ends as it would without the wrong server between them.
+            if let Ok(mut ending) = up.try_clone() {
+                std::thread::spawn(move || {
+                    let _ = io::copy(&mut reader, &mut ending);
+                    let _ = ending.shutdown(std::net::Shutdown::Both);
+                });
+            }
+            let mut up = io::BufReader::new(up);
+            let mut stream = false;
+            loop {
+                let mut line = String::new();
+                if up.read_line(&mut line).unwrap_or(0) == 0
+                    || client.write_all(line.as_bytes()).is_err()
+                {
+                    break;
+                }
+                stream |= line.to_ascii_lowercase().contains("text/event-stream");
+                if line == "\r\n" {
+                    if stream {
+                        let mut lefts = String::new();
+                        while let Ok(Some(frame)) = client::next_frame(&mut up) {
+                            if matches!(how, Wrong::LeftsLast | Wrong::StreamLeftsLast) {
+                                if matches!(
+                                    Frame::read(&frame),
+                                    Ok(Some(Frame::Event(EventItem::Left { .. })))
+                                ) {
+                                    lefts.push_str(&frame);
+                                    continue;
+                                }
+                                if frame.contains("event: caught_up")
+                                    && client.write_all(lefts.as_bytes()).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let wanted = !(matches!(how, Wrong::NoCaughtUp)
+                                && frame.contains("event: caught_up"));
+                            if wanted && client.write_all(frame.as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                    } else {
+                        // A refusal passes as the mock gave it.
+                        let _ = io::copy(&mut up, &mut client);
+                    }
+                    break;
+                }
+            }
+            // The close of the client ends the thread that waits for it.
+            let _ = client.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        let mut answer = Vec::new();
+        if up.read_to_end(&mut answer).is_err() {
+            return;
+        }
+        if matches!(how, Wrong::Back) && first.starts_with("GET /v1/events?") {
+            answer = back(&answer, &first);
+        }
+        if matches!(how, Wrong::LeftsLast) && first.starts_with("GET /v1/events?") {
+            answer = lefts_last(&answer);
+        }
+        if matches!(how, Wrong::EmptyAllow)
+            && (first.starts_with("GET ") || first.starts_with("POST "))
+            && answer.starts_with(b"HTTP/1.1 405")
+        {
+            answer = empty_allow(&answer);
+        }
+        if client.write_all(&answer).is_err() {
+            return;
+        }
+        // A server that does not hold the connection closes it in stages, as the mock does: a
+        // body that it did not pass on, such as one in chunks, is read on to the client's close.
+        if !matches!(how, Wrong::Holds) {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+        }
+        hold(&mut reader);
+    }
+
+    /// An answer of the mock to a page of events whose `next` names the cursor that the page
+    /// started after, where the request names one.
+    fn back(answer: &[u8], first: &str) -> Vec<u8> {
+        let text = String::from_utf8_lossy(answer);
+        let after = first
+            .split(['?', '&', ' '])
+            .find_map(|pair| pair.strip_prefix("after="));
+        let (Some(after), Some((head, body))) = (after, text.split_once("\r\n\r\n")) else {
+            return answer.to_vec();
+        };
+        let Ok(mut page) = serde_json::from_str::<Value>(body) else {
+            return answer.to_vec();
+        };
+        if !page["next"].is_string() {
+            return answer.to_vec();
+        }
+        page["next"] = Value::from(after);
+        let body = page.to_string();
+        let head: Vec<String> = head
+            .split("\r\n")
+            .map(|line| match line.split_once(':') {
+                Some((name, _)) if name.eq_ignore_ascii_case("content-length") => {
+                    format!("{name}: {}", body.len())
+                }
+                _ => line.to_owned(),
+            })
+            .collect();
+        format!("{}\r\n\r\n{body}", head.join("\r\n")).into_bytes()
+    }
+
+    /// An answer of the mock to a page of events with every `left` of the page moved after its
+    /// events, each item in the bytes that the mock gave it, so that the length of the body stands.
+    fn lefts_last(answer: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(answer);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return answer.to_vec();
+        };
+        let Ok(items) = item_texts(body.as_bytes()) else {
+            return answer.to_vec();
+        };
+        let (lefts, events): (Vec<&String>, Vec<&String>) = items.iter().partition(|item| {
+            matches!(
+                serde_json::from_str::<EventItem>(item),
+                Ok(EventItem::Left { .. })
+            )
+        });
+        let listed = |items: &[&String]| -> String {
+            items
+                .iter()
+                .map(|item| item.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let was = listed(&items.iter().collect::<Vec<_>>());
+        let now = listed(&[events, lefts].concat());
+        format!("{head}\r\n\r\n{}", body.replacen(&was, &now, 1)).into_bytes()
+    }
+
+    /// An answer of the mock with an empty `Allow`.
+    fn empty_allow(answer: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(answer);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return answer.to_vec();
+        };
+        let head: Vec<String> = head
+            .split("\r\n")
+            .map(|line| match line.split_once(':') {
+                Some((name, _)) if name.eq_ignore_ascii_case("allow") => format!("{name}: "),
+                _ => line.to_owned(),
+            })
+            .collect();
+        format!("{}\r\n\r\n{body}", head.join("\r\n")).into_bytes()
+    }
+
+    /// How late the wrong server [`Wrong::Slow`] answers each request.
+    const SLOW: Wait = Wait::from_millis(200);
+
+    /// The bound of a run against [`Wrong::Slow`]: a few seconds, where a run at its pace would
+    /// take many minutes.
+    const SLOW_RUN_MOST: Wait = Wait::from_secs(3);
+
+    /// Runs the check against a wrong server on a thread, and gives its failures once it ended
+    /// within [`WRONG_ENDS`].
+    fn checked_against(how: Wrong) -> Vec<Failure> {
+        let api = start(false);
+        let address = wrong(&api, how);
+        let token = api.token().as_str().to_owned();
+        let run_most = if matches!(how, Wrong::Slow) {
+            SLOW_RUN_MOST
+        } else {
+            RUN_MOST
+        };
+        let (told, tell) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = told.send(run_within(&address, &token, WRONG_WAIT, run_most).0);
+        });
+        tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
+            panic!(
+                "the check against a server that is wrong as {how:?} still runs after {WRONG_ENDS:?}: each wait of the check is held to its wait by the watch of client.rs, and the first wait that runs out stops it (the module doc of check.rs, Every wait is bounded)"
+            )
+        })
+    }
+
+    /// Holds that the check ended at a wait that ran out: its last failure says that it stops, and
+    /// the one before says `waited`.
+    fn stopped_at(how: Wrong, waited: &str) {
+        let failures = checked_against(how);
+        let ends = match failures.as_slice() {
+            [.., said, stop] => {
+                stop.place == "the check"
+                    && stop.what.starts_with("it stops")
+                    && said.what.contains(waited)
+            }
+            _ => false,
+        };
+        assert!(
+            ends,
+            "the check against a server that is wrong as {how:?} does not end with a failure that says {waited:?} and one line that it stops there: fail() and exchange() in check.rs, and the watch of client.rs. Failures:\n{}",
+            last(&failures)
+        );
+    }
+
+    #[test]
+    fn the_check_ends_at_a_server_that_never_answers() {
+        stopped_at(Wrong::Silent, "the head of the answer did not come within");
+    }
+
+    #[test]
+    fn the_stop_of_the_check_says_what_stopped_it_whatever_case_fails_first_after_it() {
+        let mut check = Check::new("127.0.0.1:9", "token");
+        let why = "the run of the check did not end within RUN_MOST";
+        check.stall.set(why);
+        check.fail("a case asked before the stop", "a failure of its own");
+        check.fail("a later case", "never recorded");
+        let places: Vec<&str> = check
+            .failures
+            .iter()
+            .map(|failure| failure.place.as_str())
+            .collect();
+        assert!(
+            places
+                == [
+                    "a case asked before the stop",
+                    "the stop of the check",
+                    "the check"
+                ]
+                && check.failures[1].what == why
+                && check.failures[2].what.starts_with("it stops"),
+            "the first failure after a stop, of a case that the stop did not end, is not followed by a line that says what stopped the check and one that it stops: fail() in check.rs. Failures: {:?}",
+            check.failures
+        );
+    }
+
+    #[test]
+    fn the_check_ends_at_a_server_that_closes_every_connection_unanswered() {
+        stopped_at(Wrong::Closes, "the server gave no answer");
+    }
+
+    #[test]
+    fn the_check_ends_at_a_server_that_is_slow_on_every_request_within_the_bound_of_a_run() {
+        stopped_at(Wrong::Slow, "did not end within RUN_MOST");
+    }
+
+    #[test]
+    fn the_check_ends_at_a_server_that_holds_the_connection_after_its_answer() {
+        stopped_at(Wrong::Holds, "the close of the connection after the answer");
+    }
+
+    #[test]
+    fn the_check_ends_at_a_stream_that_never_reaches_caught_up() {
+        stopped_at(Wrong::NoCaughtUp, "caught_up");
+    }
+
+    #[test]
+    fn a_server_that_notices_a_reset_a_moment_later_gives_the_check_the_same_result() {
+        let api = start_still();
+        // Each place of a stream comes back a second after its client reset it: far longer than
+        // the check takes to open its next stream, so that the case is met on every run.
+        api.notice(Notice::After(Wait::from_secs(1)));
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let place = "streams of a server that notices a reset late";
+        let held: Vec<Stream> = (0..STREAMS_MOST)
+            .filter_map(|_| check.open(place, "/v1/events/live", &[]))
+            .filter(|stream| stream.status == 200)
+            .collect();
+        assert_eq!(
+            held.len(),
+            STREAMS_MOST,
+            "the mock serves the most streams at once: {:?}",
+            check.failures
+        );
+        drop(held);
+        let status = check
+            .open(place, "/v1/events/live", &[])
+            .map(|stream| stream.status);
+        assert!(
+            status == Some(200) && check.again > 0,
+            "a stream opened right after the check reset {STREAMS_MOST} others is {status:?} after {} times asked again, where a 503 busy while the check holds fewer than STREAMS_MOST is asked again until the server gives a place back: open() in check.rs (the module doc, The place of an ended stream). Failures: {:?}",
+            check.again,
+            check.failures
+        );
+        // The case of one stream past the most sees its refusal at the most, the places of the
+        // streams before it coming back late.
+        check.streams_most();
+        assert!(
+            check.failures.is_empty(),
+            "the case of one stream past the most fails against a server that notices a reset late: {:?}",
+            check.failures
+        );
+    }
+
+    #[test]
+    fn the_check_ends_at_a_server_that_never_gives_the_place_of_a_stream_back() {
+        let api = start_still();
+        api.notice(Notice::Never);
+        let address = api.address().to_string();
+        let token = api.token().as_str().to_owned();
+        let (told, tell) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = told.send(run_within(&address, &token, WRONG_WAIT, RUN_MOST).0);
+        });
+        let failures = tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
+            panic!(
+                "the check against a server that never gives the place of a stream back still runs after {WRONG_ENDS:?}: open() in check.rs asks a stream again for at most the wait of the check"
+            )
+        });
+        let ends = match failures.as_slice() {
+            [.., said, stop] => {
+                stop.place == "the check"
+                    && stop.what.starts_with("it stops")
+                    && said
+                        .what
+                        .contains("does not give the place of a stream back")
+            }
+            _ => false,
+        };
+        assert!(
+            ends,
+            "the check against a server that never gives the place of a stream back does not end with a failure that says so and one line that it stops there: open() in check.rs. Failures:\n{}",
+            last(&failures)
+        );
+    }
+
+    /// Holds that the check against a server wrong as `how` fails a read whose place says `read`
+    /// for positions that do not rise.
+    fn fails_rising(how: Wrong, read: &str) {
+        let failures = checked_against(how);
+        assert!(
+            failures.iter().any(|failure| {
+                failure.place.contains(read)
+                    && failure
+                        .what
+                        .contains("where the positions of a read rise strictly")
+            }),
+            "the check against a server wrong as {how:?} does not fail a read {read} for positions that do not rise: Check::rising in check.rs, called on every read of events. Failures:\n{}",
+            last(&failures)
+        );
+    }
+
+    #[test]
+    fn the_check_fails_a_server_that_gives_every_left_of_a_read_after_its_events() {
+        fails_rising(Wrong::LeftsLast, "by pages of 1000");
+    }
+
+    #[test]
+    fn the_check_fails_a_stream_that_gives_every_left_of_its_backlog_after_its_events() {
+        fails_rising(Wrong::StreamLeftsLast, "by the backlog of the stream");
+    }
+
+    #[test]
+    fn the_check_fails_a_405_of_a_route_with_an_empty_allow() {
+        let failures = checked_against(Wrong::EmptyAllow);
+        assert!(
+            failures.iter().any(|failure| {
+                failure.place.starts_with("the 405 of GET ")
+                    && failure
+                        .what
+                        .starts_with("it has Allow \"\", where it has \"")
+            }),
+            "the check against a server whose 405 of a route has an empty Allow does not say so: Check::allow_held in check.rs, where every answer passes. Failures:\n{}",
+            last(&failures)
+        );
+    }
+
+    #[test]
+    fn the_check_ends_at_pages_whose_cursors_come_back() {
+        let failures = checked_against(Wrong::Back);
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.what.contains("come back to")),
+            "the check against a server whose next comes back does not say so: the walks of check.rs and check/follow.rs end where a next names a place that they read after already. Failures:\n{}",
+            last(&failures)
+        );
+    }
+}

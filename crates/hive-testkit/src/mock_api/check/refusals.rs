@@ -1,0 +1,825 @@
+//! The part of the check that asks every refusal that a client can provoke, each answered with its
+//! status and its code, and the one list of the codes that no request provokes.
+//!
+//! A refusal holds for a class of routes, and the check asks it on every route of its class
+//! ([`Class`]). The cases are built by [`cases`] from the table of routes and the descriptors of
+//! their queries, so a route added to the table is asked every case of its classes with no change
+//! here, and a test of this module holds it so. Where the contract decides a refusal by the reader
+//! of a route's query, the case expects what that reader gives: its code and the parameter that it
+//! names.
+
+use hive_api::contract::cursor::Cursor;
+use hive_api::contract::door::{BODY_MOST, Code};
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::live::{CaughtUp, Frame, LAST_EVENT_ID, Reset, ResetReason, STREAMS_MOST};
+use hive_api::contract::query::Param;
+use hive_api::contract::resource::Resource;
+use hive_api::contract::routes::{Answer, Method, ROUTES, Route, Takes};
+use serde_json::Value;
+
+use super::{Answer as Answered, Check, Whole, cursor_of};
+
+/// The codes that no request of a client provokes from a server without faults, each with the
+/// reason. Every other code of [`ErrorCode::ALL`] is asked by a case of the check, and a test of
+/// the check holds it so.
+pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[(
+    ErrorCode::Internal,
+    "a fault of the server, which no request provokes from a server without faults",
+)];
+
+/// An id of the form of every id of the API that the seed log holds nowhere.
+const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";
+
+/// A value that no parameter reads: no number, no flag, no id, no name, no kind, no day, no value
+/// of a closed list, and no cursor or page token, whose alphabet it lies outside.
+const UNREADABLE: &str = "~";
+
+/// The class of routes that a refusal holds for. The check asks each refusal on every route of its
+/// class.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Class {
+    /// Every reserved resource, at its path and at a path below it: `501 not_built`.
+    Reserved,
+    /// Every route with an id in its path: an id that names nothing, `404 not_found`.
+    WithId,
+    /// The path of every route under each method of the contract that the path does not take:
+    /// `405`, with the methods of the path in `Allow`.
+    OtherMethod,
+    /// Each method of the contract, in lower case and in mixed case, on the first route that takes
+    /// its capital form: a method that is none, `405` with `Allow: GET, POST`.
+    MethodCase,
+    /// Every route: a parameter name that the route does not take.
+    UnknownName,
+    /// Every route that takes a parameter: its first parameter given twice.
+    NameTwice,
+    /// Every parameter of every route: a value that does not read.
+    Unreadable,
+    /// Each bound of each parameter that has bounds, on each route that takes it: the value past
+    /// the bound is refused, and the value at it is answered.
+    Bound,
+    /// Every route that takes a page token: one that no page made.
+    PageToken,
+    /// Every route that takes projects: one that names nothing.
+    UnknownProject,
+    /// Every route that takes no body, every `GET` and `POST /v1/codes`: a body.
+    BodyOnNone,
+    /// Every route: a body past [`BODY_MOST`].
+    BodyTooLarge,
+    /// Every route that takes a body: one that is no JSON.
+    BodyNoJson,
+    /// Every route that takes a one-time code in its body: a body that names none, and codes that
+    /// the server did not make.
+    Code,
+    /// Every route that takes a cursor: one ahead of the log, by its parameter, and on a stream by
+    /// `Last-Event-ID` as well. A list refuses it with `410 cursor_unknown`, and a stream answers
+    /// it with a `reset`.
+    CursorAhead,
+}
+
+/// What a case expects.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) enum Expect {
+    /// The refusal with this code, naming this parameter where it is given.
+    Refused {
+        code: ErrorCode,
+        parameter: Option<String>,
+    },
+    /// The answer of the route, a stream for a route of a stream: a request within every bound.
+    Answered,
+    /// A stream that gives `retry`, a `reset` of `cursor_unknown` with the newest cursor, and
+    /// `caught_up` with it.
+    Reset,
+}
+
+impl Expect {
+    fn refused(code: ErrorCode) -> Self {
+        Self::Refused {
+            code,
+            parameter: None,
+        }
+    }
+
+    fn naming(code: ErrorCode, parameter: &str) -> Self {
+        Self::Refused {
+            code,
+            parameter: Some(parameter.to_owned()),
+        }
+    }
+}
+
+/// One case of a refusal.
+#[derive(Clone, Debug)]
+pub(super) struct Refusal {
+    /// The class that it holds for.
+    pub(super) class: Class,
+    /// The route that it is asked on, by its id, or the reserved resource by its name.
+    pub(super) on: &'static str,
+    /// What the case tries.
+    pub(super) name: String,
+    method: String,
+    target: String,
+    /// The headers beside those of a request that passes the door.
+    more: Vec<(&'static str, String)>,
+    body: Vec<u8>,
+    /// Whether the route answers a stream.
+    stream: bool,
+    expect: Expect,
+}
+
+impl Refusal {
+    fn on(
+        class: Class,
+        route: &Route,
+        name: impl Into<String>,
+        target: String,
+        expect: Expect,
+    ) -> Self {
+        Self {
+            class,
+            on: route.id,
+            name: name.into(),
+            method: route.method.name().to_owned(),
+            target,
+            more: Vec::new(),
+            body: Vec::new(),
+            stream: matches!(route.answer, Answer::Stream(_)),
+            expect,
+        }
+    }
+
+    fn with_body(self, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            body: body.into(),
+            ..self
+        }
+    }
+
+    fn under(self, method: impl Into<String>) -> Self {
+        Self {
+            method: method.into(),
+            stream: false,
+            ..self
+        }
+    }
+}
+
+/// The schema of one value of a parameter, of each value for a list, with a reference replaced by
+/// the schema that it names, and the name of that schema.
+fn value_schema(param: &Param) -> (Option<String>, Value) {
+    let mut generator = hive_core::schema::settings().into_generator();
+    let schema = (param.value)(&mut generator).to_value();
+    let name = schema
+        .get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|reference| reference.rsplit('/').next())
+        .map(str::to_owned);
+    let resolved = name
+        .as_ref()
+        .and_then(|name| generator.definitions().get(name).cloned())
+        .unwrap_or(schema);
+    (name, resolved)
+}
+
+/// The bounds of a number that a schema states, each as what it is, the value past it, and the
+/// value at it where the bound takes one.
+fn bounds(schema: &Value) -> Vec<(&'static str, i64, Option<i64>)> {
+    let bound = |key: &str| schema.get(key).and_then(Value::as_i64);
+    let mut bounds = Vec::new();
+    if let Some(least) = bound("minimum") {
+        bounds.push(("the least", least - 1, Some(least)));
+    }
+    if let Some(most) = bound("maximum") {
+        bounds.push(("the most", most + 1, Some(most)));
+    }
+    if let Some(above) = bound("exclusiveMinimum") {
+        bounds.push(("the bound below", above, None));
+    }
+    if let Some(below) = bound("exclusiveMaximum") {
+        bounds.push(("the bound above", below, None));
+    }
+    bounds
+}
+
+/// What the reader of a route's query gives for `pairs`: its refusal, or `None` where it reads
+/// them, so that the case is not one of a refusal.
+fn read(route: &Route, pairs: &[(&str, &str)]) -> Option<Expect> {
+    (route.query.read)(pairs)
+        .err()
+        .map(|refused| Expect::naming(refused.error, &refused.parameter))
+}
+
+/// The target of a route with a query.
+fn with_query(route: &Route, query: &str) -> String {
+    format!("{}?{query}", route.example_path())
+}
+
+/// A method written with its letters in capitals and in lower case by turns, from a capital.
+fn mixed(capital: &str) -> String {
+    capital
+        .chars()
+        .enumerate()
+        .map(|(at, letter)| {
+            if at % 2 == 0 {
+                letter
+            } else {
+                letter.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// Every case of a refusal on the routes of `routes`, with `ahead` a cursor ahead of the log. The
+/// check asks them on [`ROUTES`]; a test builds them on a scratch copy with a route more.
+pub(super) fn cases(routes: &[Route], ahead: Option<&str>) -> Vec<Refusal> {
+    let mut cases = Vec::new();
+    for reserved in Resource::ALL.into_iter().filter(|r| r.reserved()) {
+        for path in [
+            format!("/v1/{}", reserved.name()),
+            format!("/v1/{}/x", reserved.name()),
+        ] {
+            cases.push(Refusal {
+                class: Class::Reserved,
+                on: reserved.name(),
+                name: format!("the reserved resource {}", reserved.name()),
+                method: "GET".to_owned(),
+                target: path,
+                more: Vec::new(),
+                body: Vec::new(),
+                stream: false,
+                expect: Expect::refused(ErrorCode::NotBuilt),
+            });
+        }
+    }
+    for route in routes.iter().filter(|route| route.path.contains('{')) {
+        let mut path = String::new();
+        for segment in route.path.split('/').skip(1) {
+            path.push('/');
+            path.push_str(if segment.starts_with('{') {
+                UNKNOWN_ID
+            } else {
+                segment
+            });
+        }
+        cases.push(Refusal::on(
+            Class::WithId,
+            route,
+            format!("an id that names nothing on {}", route.id),
+            path,
+            Expect::refused(ErrorCode::NotFound),
+        ));
+    }
+    let mut paths: Vec<&str> = Vec::new();
+    for route in routes {
+        if paths.contains(&route.path) {
+            continue;
+        }
+        paths.push(route.path);
+        for method in Method::ALL {
+            if routes
+                .iter()
+                .any(|other| other.path == route.path && other.method == method)
+            {
+                continue;
+            }
+            cases.push(
+                Refusal::on(
+                    Class::OtherMethod,
+                    route,
+                    format!("the path of {} under {}", route.id, method.name()),
+                    route.example_path(),
+                    Expect::refused(ErrorCode::MethodNotAllowed),
+                )
+                .under(method.name()),
+            );
+        }
+    }
+    for method in Method::ALL {
+        let Some(route) = routes.iter().find(|route| route.method == method) else {
+            continue;
+        };
+        let capital = method.name();
+        for (form, written) in [
+            ("lower", capital.to_ascii_lowercase()),
+            ("mixed", mixed(capital)),
+        ] {
+            cases.push(
+                Refusal::on(
+                    Class::MethodCase,
+                    route,
+                    format!(
+                        "the method {capital} in {form} case, {written}, on {}",
+                        route.id
+                    ),
+                    route.example_path(),
+                    Expect::refused(ErrorCode::MethodNotAllowed),
+                )
+                .under(written),
+            );
+        }
+    }
+    for route in routes {
+        query_cases(&mut cases, route, ahead);
+        body_cases(&mut cases, route);
+    }
+    cases
+}
+
+/// The cases of the query of a route.
+fn query_cases(cases: &mut Vec<Refusal>, route: &Route, ahead: Option<&str>) {
+    let id = route.id;
+    let mut found: Vec<(Class, String, String, Option<Expect>)> = vec![(
+        Class::UnknownName,
+        format!("a parameter that {id} does not take"),
+        "nothing=1".to_owned(),
+        read(route, &[("nothing", "1")]),
+    )];
+    if let Some(first) = route.query.params.first() {
+        found.push((
+            Class::NameTwice,
+            format!("the parameter {} twice on {id}", first.name),
+            format!("{0}=1&{0}=1", first.name),
+            read(route, &[(first.name, "1"), (first.name, "1")]),
+        ));
+    }
+    for param in route.query.params {
+        let name = param.name;
+        found.push((
+            Class::Unreadable,
+            format!("a value of {name} that does not read, on {id}"),
+            format!("{name}={UNREADABLE}"),
+            read(route, &[(name, UNREADABLE)]),
+        ));
+        let (schema_name, schema) = value_schema(param);
+        for (bound, past, at) in bounds(&schema) {
+            let past = past.to_string();
+            found.push((
+                Class::Bound,
+                format!("{name} past {bound}, on {id}"),
+                format!("{name}={past}"),
+                read(route, &[(name, &past)]),
+            ));
+            if let Some(at) = at {
+                found.push((
+                    Class::Bound,
+                    format!("{name} at {bound}, on {id}"),
+                    format!("{name}={at}"),
+                    Some(Expect::Answered),
+                ));
+            }
+        }
+        match schema_name.as_deref() {
+            Some("PageToken") => found.push((
+                Class::PageToken,
+                format!("a page token that no page made, on {id}"),
+                format!("{name}=x"),
+                Some(Expect::naming(ErrorCode::BadParameter, name)),
+            )),
+            Some("ProjectId") => found.push((
+                Class::UnknownProject,
+                format!("a project that names nothing, on {id}"),
+                format!("{name}={UNKNOWN_ID}"),
+                Some(Expect::naming(ErrorCode::BadParameter, name)),
+            )),
+            Some("Cursor") => {
+                let Some(ahead) = ahead else {
+                    continue;
+                };
+                let stream = matches!(route.answer, Answer::Stream(_));
+                let expect = if stream {
+                    Expect::Reset
+                } else {
+                    Expect::refused(ErrorCode::CursorUnknown)
+                };
+                found.push((
+                    Class::CursorAhead,
+                    format!("a cursor ahead of the log by {name}, on {id}"),
+                    format!("{name}={ahead}"),
+                    Some(expect.clone()),
+                ));
+                if stream {
+                    cases.push(Refusal {
+                        more: vec![(LAST_EVENT_ID, ahead.to_owned())],
+                        ..Refusal::on(
+                            Class::CursorAhead,
+                            route,
+                            format!("a cursor ahead of the log by {LAST_EVENT_ID}, on {id}"),
+                            route.example_path(),
+                            expect,
+                        )
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    for (class, name, query, expect) in found {
+        if let Some(expect) = expect {
+            cases.push(Refusal::on(
+                class,
+                route,
+                name,
+                with_query(route, &query),
+                expect,
+            ));
+        }
+    }
+}
+
+/// The cases of the body of a route.
+fn body_cases(cases: &mut Vec<Refusal>, route: &Route) {
+    let id = route.id;
+    let path = route.example_path();
+    let on = |class: Class, name: String, code: ErrorCode| {
+        Refusal::on(class, route, name, path.clone(), Expect::refused(code))
+    };
+    cases.push(
+        on(
+            Class::BodyTooLarge,
+            format!("a body past BODY_MOST, on {id}"),
+            ErrorCode::BodyTooLarge,
+        )
+        .with_body(vec![b' '; BODY_MOST + 1]),
+    );
+    if route.request.is_none() {
+        cases.push(
+            on(
+                Class::BodyOnNone,
+                format!("a body on {id}, which takes none"),
+                ErrorCode::BadBody,
+            )
+            .with_body(*b"{}"),
+        );
+        return;
+    }
+    cases.push(
+        on(
+            Class::BodyNoJson,
+            format!("a body that is no JSON, on {id}"),
+            ErrorCode::BadBody,
+        )
+        .with_body(*b"code"),
+    );
+    if route.takes != Takes::Code {
+        return;
+    }
+    cases.push(
+        on(
+            Class::Code,
+            format!("a body that names no code, on {id}"),
+            ErrorCode::BadBody,
+        )
+        .with_body(*b"{}"),
+    );
+    let made = Code::from_bytes([7; 32]);
+    for (form, text) in [
+        ("that the server did not make", made.as_str().to_owned()),
+        (
+            "of another length",
+            made.as_str()[..made.as_str().len() - 1].to_owned(),
+        ),
+        ("of another alphabet", format!("{}=", made.as_str())),
+        ("the empty one", String::new()),
+    ] {
+        cases.push(
+            on(
+                Class::Code,
+                format!("a code {form}, on {id}"),
+                ErrorCode::CodeRefused,
+            )
+            .with_body(serde_json::json!({ "code": text }).to_string().into_bytes()),
+        );
+    }
+}
+
+impl Check {
+    /// Every refusal that a client can provoke, on every route of its class, beside those of the
+    /// door and of the cursors, which their own parts ask.
+    pub(super) fn refusals(&mut self, whole: &Whole) {
+        let ahead = ahead_of(&whole.newest);
+        for case in cases(ROUTES, ahead.as_deref()) {
+            self.refuse(&case, whole);
+        }
+        for route in ROUTES.iter().filter(|route| route.takes == Takes::Code) {
+            self.code_twice(route);
+        }
+        self.streams_most();
+    }
+
+    /// Asks one case and holds its answer to what it expects.
+    fn refuse(&mut self, case: &Refusal, whole: &Whole) {
+        let place = format!(
+            "{}, {} {} (the class {:?} on {})",
+            case.name, case.method, case.target, case.class, case.on
+        );
+        match &case.expect {
+            Expect::Refused { code, parameter } => {
+                self.asked.insert(code.name());
+                let mut headers = self.passing();
+                headers.extend(case.more.iter().cloned());
+                let Some(answer) =
+                    self.ask(&place, &case.method, &case.target, &headers, &case.body)
+                else {
+                    return;
+                };
+                self.answer_headers(&place, &answer);
+                self.refused_as(&place, &answer, *code, parameter.as_deref());
+            }
+            Expect::Answered if case.stream => {
+                if let Some(stream) = self.open(&place, &case.target, &case.more)
+                    && stream.status != 200
+                {
+                    self.fail(
+                        &place,
+                        format!(
+                            "the stream is answered {}, where a request within every bound is 200",
+                            stream.status
+                        ),
+                    );
+                }
+            }
+            Expect::Answered => {
+                let passing = self.passing();
+                let Some(answer) =
+                    self.ask(&place, &case.method, &case.target, &passing, &case.body)
+                else {
+                    return;
+                };
+                if !(200..300).contains(&answer.status) {
+                    self.fail(
+                        &place,
+                        format!(
+                            "the answer is {} {}, where a request within every bound is answered by its route",
+                            answer.status,
+                            String::from_utf8_lossy(&answer.body)
+                        ),
+                    );
+                }
+            }
+            Expect::Reset => {
+                self.asked.insert(ErrorCode::CursorUnknown.name());
+                let Some(mut stream) = self.open(&place, &case.target, &case.more) else {
+                    return;
+                };
+                let frames = match stream.backlog(0) {
+                    Ok(frames) => frames,
+                    Err(why) => {
+                        self.fail(&place, why);
+                        return;
+                    }
+                };
+                let frames: Vec<Frame> = frames.into_iter().map(|(frame, _)| frame).collect();
+                let want = [
+                    Frame::Retry,
+                    Frame::Reset(Reset {
+                        reason: ResetReason::CursorUnknown,
+                        cursor: cursor_of(&whole.newest),
+                    }),
+                    Frame::CaughtUp(CaughtUp {
+                        cursor: cursor_of(&whole.newest),
+                        narrowed: None,
+                    }),
+                ];
+                if frames != want {
+                    self.fail(
+                        &place,
+                        "the stream does not give retry, reset of cursor_unknown with the newest cursor, and caught_up: a cursor that the server did not give gets a reset on the stream, and never a silent gap",
+                    );
+                }
+            }
+        }
+    }
+
+    /// Holds an answer to a refusal: its status, its code, and the parameter that it names where
+    /// one is given.
+    fn refused_as(
+        &mut self,
+        place: &str,
+        answer: &Answered,
+        code: ErrorCode,
+        parameter: Option<&str>,
+    ) {
+        let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+        let given = problem.as_ref().map(|problem| problem.error);
+        let named = problem
+            .as_ref()
+            .and_then(|problem| problem.parameter.clone());
+        if answer.status != code.status()
+            || given != Some(code)
+            || (parameter.is_some() && named.as_deref() != parameter)
+        {
+            self.fail(
+                place,
+                format!(
+                    "the answer is {} {}, where it is {} {code}{}: ErrorCode in error.rs says when each code is given, and the reader of the route's query in routes.rs decides a query",
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body),
+                    code.status(),
+                    parameter
+                        .map(|name| format!(" naming the parameter {name}"))
+                        .unwrap_or_default()
+                ),
+            );
+        }
+    }
+
+    /// A code used twice on a route that takes a code: the second use is refused.
+    fn code_twice(&mut self, route: &Route) {
+        let path = route.example_path();
+        let place = format!("a code used twice, {} {path}", route.method.name());
+        self.asked.insert(ErrorCode::CodeRefused.name());
+        let code = match self.draw_code() {
+            Ok(code) => code,
+            Err(why) => {
+                self.fail(&place, why);
+                return;
+            }
+        };
+        let host = [("Host", self.address.clone())];
+        let body = serde_json::json!({ "code": code }).to_string();
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let Some(answer) = self.ask(&place, route.method.name(), &path, &host, body.as_bytes())
+            else {
+                return;
+            };
+            let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+            statuses.push((answer.status, problem.map(|problem| problem.error)));
+        }
+        if statuses.get(1) != Some(&(401, Some(ErrorCode::CodeRefused))) {
+            self.fail(
+                &place,
+                format!(
+                    "the two uses of one code are answered {statuses:?}, where the second is 401 code_refused: a code is used once"
+                ),
+            );
+        }
+    }
+
+    /// The most streams at once, and one more, which is `503 busy`. The streams are opened one by
+    /// one, each held, until one is refused. A server may still count a stream that the check
+    /// reset a moment before, so `open` asks again for a stream refused while the check holds
+    /// fewer than the most (the module doc of `check.rs`, "The place of an ended stream"), and the
+    /// refusal comes at the most.
+    pub(super) fn streams_most(&mut self) {
+        let place = format!("{STREAMS_MOST} streams and one more, GET /v1/events/live");
+        self.asked.insert(ErrorCode::Busy.name());
+        let mut open = Vec::new();
+        for _ in 0..=STREAMS_MOST {
+            let Some(mut stream) = self.open(&place, "/v1/events/live", &[]) else {
+                return;
+            };
+            if stream.status == 200 {
+                match stream.backlog(0) {
+                    Ok(_) => {
+                        open.push(stream);
+                        continue;
+                    }
+                    Err(why) => {
+                        self.fail(&place, why);
+                        return;
+                    }
+                }
+            }
+            let mut body = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stream.reader, &mut body);
+            let problem: Option<Problem> = serde_json::from_slice(&body).ok();
+            if stream.status != 503 || problem.map(|problem| problem.error) != Some(ErrorCode::Busy)
+            {
+                self.fail(
+                    &place,
+                    format!(
+                        "the stream after {} open ones is answered {} {}, where it is 200 within the most and 503 busy past it",
+                        open.len(),
+                        stream.status,
+                        String::from_utf8_lossy(&body)
+                    ),
+                );
+            }
+            return;
+        }
+        self.fail(
+            &place,
+            format!(
+                "the server serves {} streams at once, where it serves at most STREAMS_MOST and answers one more 503 busy",
+                open.len()
+            ),
+        );
+    }
+}
+
+/// A cursor of the store of `newest` at a position past it, which no server has given.
+fn ahead_of(newest: &str) -> Option<String> {
+    let cursor = Cursor::try_from(newest.to_owned()).ok()?;
+    let (store, text) = cursor.parts()?;
+    let ahead = match text.parse::<u64>() {
+        Ok(position) => (position + 1).to_string(),
+        Err(_) => format!("{text}0"),
+    };
+    Cursor::of(store, &ahead)
+        .ok()
+        .map(|cursor| cursor.as_str().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use hive_api::contract::routes::route;
+
+    use super::*;
+
+    /// A cursor ahead of the log, of the form of a cursor of the mock.
+    const AHEAD: &str = "m1-0123456789abcdef.99";
+
+    /// How many cases of each class a route is asked, by its id.
+    fn classes(cases: &[Refusal], id: &str) -> BTreeMap<Class, usize> {
+        let mut classes = BTreeMap::new();
+        for case in cases.iter().filter(|case| case.on == id) {
+            *classes.entry(case.class).or_insert(0) += 1;
+        }
+        classes
+    }
+
+    #[test]
+    fn a_route_added_to_the_table_is_asked_every_case_of_its_classes() {
+        let table = cases(ROUTES, Some(AHEAD));
+        for (like, id, path) in [
+            ("runs.list", "scratch.list", "/v1/scratch"),
+            ("runs.get", "scratch.get", "/v1/scratch/{run}"),
+            ("events.live", "scratch.live", "/v1/scratch/live"),
+            ("open.redeem", "scratch.open", "/v1/scratch/open"),
+            ("codes.make", "scratch.codes", "/v1/scratch/codes"),
+        ] {
+            let like = route(like).expect("a route of the table");
+            let mut scratch: Vec<Route> = ROUTES.to_vec();
+            scratch.push(Route { id, path, ..*like });
+            let added = cases(&scratch, Some(AHEAD));
+            // A method in another case is asked on the first route that takes it, so a route
+            // added after it does not get those cases.
+            let mut want = classes(&table, like.id);
+            want.remove(&Class::MethodCase);
+            assert!(
+                !want.is_empty() && classes(&added, id) == want,
+                "the route {id}, added to a scratch copy of ROUTES as {} is, is asked {:?}, where {} is asked {want:?}: cases() in check/refusals.rs builds every case from the table and the descriptors of the queries",
+                like.id,
+                classes(&added, id),
+                like.id
+            );
+        }
+    }
+
+    #[test]
+    fn every_class_of_a_route_is_asked_on_it_and_a_value_that_does_not_read_on_every_parameter() {
+        let table = cases(ROUTES, Some(AHEAD));
+        let of = |id: &str| classes(&table, id);
+        for route in ROUTES {
+            let classes = of(route.id);
+            let mut want = vec![Class::UnknownName, Class::BodyTooLarge];
+            want.push(if route.request.is_none() {
+                Class::BodyOnNone
+            } else {
+                Class::BodyNoJson
+            });
+            if !route.query.params.is_empty() {
+                want.push(Class::NameTwice);
+            }
+            assert!(
+                want.iter().all(|class| classes.contains_key(class))
+                    && classes.get(&Class::Unreadable).copied().unwrap_or(0)
+                        == route.query.params.len(),
+                "{} is asked {classes:?}, where it is asked every case of {want:?} and a value that does not read for each of its {} parameters: cases() in check/refusals.rs",
+                route.id,
+                route.query.params.len()
+            );
+        }
+        for (id, class, count) in [
+            ("runs.list", Class::Bound, 4),
+            ("events.list", Class::Bound, 4),
+            ("events.list", Class::CursorAhead, 1),
+            ("events.live", Class::CursorAhead, 2),
+            ("runs.list", Class::PageToken, 1),
+            ("cost.get", Class::UnknownProject, 1),
+            ("runs.get", Class::WithId, 1),
+            ("open.redeem", Class::Code, 5),
+        ] {
+            assert_eq!(
+                of(id).get(&class).copied(),
+                Some(count),
+                "{id} is not asked {count} cases of {class:?}: cases() in check/refusals.rs"
+            );
+        }
+        let lower: Vec<&Refusal> = table
+            .iter()
+            .filter(|case| case.class == Class::MethodCase)
+            .collect();
+        assert!(
+            Method::ALL.iter().all(|method| {
+                let capital = method.name();
+                [capital.to_ascii_lowercase(), mixed(capital)]
+                    .iter()
+                    .all(|form| lower.iter().any(|case| case.method == *form))
+            }),
+            "the methods of the contract are not each asked in lower case and in mixed case: {lower:?}"
+        );
+    }
+}

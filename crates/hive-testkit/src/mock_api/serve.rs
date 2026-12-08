@@ -1,0 +1,2739 @@
+//! The mock server: the routes of the contract answered from a golden log, on `127.0.0.1`, with a
+//! thread for each connection.
+//!
+//! It answers only through the contract. The route comes from what passed the door
+//! ([`admit`], then [`Passed::reach`](hive_api::contract::door::Passed::reach)), every item of the
+//! log from [`EventItem::of`] and every `left` from [`EventItem::left`], every frame from
+//! [`Frame::text`], every cursor from [`Cursor::of`], the start of a stream from [`start_after`],
+//! what a read admits, now and at each earlier text of an id, from [`Narrowing`], the headers of
+//! every answer from [`headers`], and every sum of cost from [`cost::table`].
+//!
+//! Its clock is the log's: the answers made from a checkpoint carry the time of the checkpoint, and
+//! one-time codes are made and redeemed at it. The times of the stream are waits on a socket or on
+//! a condition, of the lengths that [`Options`] names, and nothing in the mock reads a clock.
+//!
+//! # What a client can hold
+//!
+//! Both bounds below are the mock's own: the contract leaves to each server how long it reads one
+//! request and how many connections it holds (the module doc of `door.rs`, "The request as a
+//! whole"), and no case of the check that both servers run holds either.
+//!
+//! It holds at most [`CONNECTIONS_MOST`] connections, and closes one more unanswered. A thread of
+//! its own, the reaper, wakes every quarter of [`Options::request`] on a condition with that
+//! timeout and counts a tick on every connection that is not a stream; at the fifth tick it shuts
+//! the connection down, which ends any read or write of it at once. So a connection that is read
+//! or answered holds its thread at most five quarters of [`REQUEST_MOST_MS`], 37.5 seconds. A
+//! stream holds its thread while its client takes its frames, and is cut off when a frame waits
+//! [`CUT_OFF_MS`] to be taken; at most [`STREAMS_MOST`] are served at once.
+//!
+//! A thread of each stream reads its connection, and the mock ends the stream, and gives its
+//! place back, as soon as that read ends: at the client's close, at its reset, and at the first
+//! byte that the client sends. A client sends nothing on a stream, and the mock ends one whose
+//! client sends bytes all the same, as a server may. It counts the streams whose client ended them
+//! by a close and not by a reset ([`MockApi::closed_streams`]): a close in the usual way leaves a
+//! port of the client's machine waiting, and one run of the check makes none.
+//!
+//! # It waits for nothing without a bound
+//!
+//! The mock keeps no connection for a second request: it closes each once it answered, as a server
+//! does after a request that says `Connection: close`, so that the place that a closed connection
+//! keeps for minutes lies on its own port and not on an ephemeral port of its client.
+//! Its drop wakes its accept with a connection of its own, which can fail on a machine with no
+//! ephemeral port left: it waits at most five quarters of [`Options::request`] for the accept and
+//! the connections to end, and then leaves the accept to end at its next connection.
+//! [`MockApi::settle`] waits at most five quarters of [`Options::cut_off`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration as Wait;
+
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+use hive_api::contract::cost::{self, CostBy, CostKey, CostTable};
+use hive_api::contract::cursor::{AnyUuid, Cursor};
+use hive_api::contract::door::{
+    API_FILE, ApiFile, Asked, Door, OpenRequest, Passed, Reached, Token, admit, headers, no_body,
+    read_body, refusal,
+};
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::live::{
+    ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, CaughtUp, EventItem, EventPage, Frame, Narrowing,
+    Reset, ResetReason, STREAMS_MOST, start_after,
+};
+use hive_api::contract::query::{
+    self, AgentsQuery, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, Paging,
+    PlacementsQuery, ProjectSet, ProjectsQuery, RunsQuery, SessionsQuery,
+};
+use hive_api::contract::resource::Resource;
+use hive_api::contract::routes::{Method, Route, path_value};
+use hive_api::contract::views::{
+    ActorView, AgentView, ApiVersion, Installation, One, Page, RunTree, SessionView, Uses,
+};
+use hive_api::contract::{MAJOR, REVISION};
+use hive_core::actor::Actor;
+use hive_core::event::Stated;
+use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
+use hive_core::placement::PlacementFields;
+use hive_core::spine::Project;
+
+use super::golden::{Checkpoint, GoldenLog, LogError};
+use super::http::{self, Body, Framing, JSON, Unread};
+
+/// The most connections that the mock holds at once, its streams among them. It closes one more
+/// unanswered, at once. A number of the mock's own: the contract binds no server to it.
+pub const CONNECTIONS_MOST: usize = 64;
+
+/// How long the mock takes at most to read one request and answer it, in milliseconds, from the
+/// moment it takes the connection, unless a test shortens it ([`Options::request`]). Its reaper
+/// shuts a connection that is still read or answered then down at the latest five quarters of it
+/// after it took the connection, 37.5 seconds. A stream is held to [`CUT_OFF_MS`] once its head is
+/// written. A number of the mock's own: the contract binds no server to it.
+pub const REQUEST_MOST_MS: u64 = 30_000;
+
+// The mock holds every stream that it serves within its connections.
+const _: () = assert!(
+    STREAMS_MOST < CONNECTIONS_MOST,
+    "the streams fit within the connections"
+);
+
+/// How the mock server starts. It prints no token: its `Debug` shows `token: (..)`.
+#[derive(Clone)]
+pub struct Options {
+    /// The folder of the golden log that it answers from.
+    pub log: PathBuf,
+    /// The home that it writes [`API_FILE`] into when it starts, and removes it from when it stops.
+    pub home: PathBuf,
+    /// The 32 bytes of its token, which the caller draws, as with [`draw`].
+    pub token: [u8; 32],
+    /// Whether it starts with nothing of the log released, until [`MockApi::release`]. Without it,
+    /// the whole log is released from the start.
+    pub hold: bool,
+    /// The origins of development that its door admits, such as `http://localhost:5173`.
+    pub origins: Vec<String>,
+    /// The longest silence of a stream, after which a comment follows: [`ALIVE_AFTER_MS`] unless a
+    /// test shortens it.
+    pub alive: Wait,
+    /// How long it waits for a client to take a frame before it cuts the client off, and for a
+    /// request to come: [`CUT_OFF_MS`] unless a test shortens it.
+    pub cut_off: Wait,
+    /// How long a connection may take to send its request and take its answer before it is shut
+    /// down, a stream once its head is written apart: [`REQUEST_MOST_MS`] unless a test shortens
+    /// it. The reaper shuts it down between this and five quarters of it.
+    pub request: Wait,
+    /// Whether it sends every answer and every stream in chunks, `Transfer-Encoding: chunked`, and
+    /// not with a `Content-Length`: a test of the check sets it, since a server may frame either
+    /// way.
+    pub chunked: bool,
+    /// How it writes what the contract leaves to each server: a test of the check sets it, so that
+    /// the check is seen to read every right server.
+    pub wire: Wire,
+}
+
+/// How the mock writes what the contract leaves to each server. Each way is right, and a client
+/// reads all of them alike.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Wire {
+    /// The end of each line of a frame of the stream: `"\n"`, `"\r\n"` or `"\r"`.
+    pub line_end: &'static str,
+    /// Whether every `Content-Type` carries the parameter `; charset=utf-8`.
+    pub charset: bool,
+    /// The most bytes of one chunk, where it sends in chunks ([`Options::chunked`]): one byte, or
+    /// as many as it writes at once.
+    pub chunk_most: usize,
+}
+
+impl Default for Wire {
+    /// Lines that end with a line feed, no parameter of a media type, and a chunk for each write.
+    fn default() -> Self {
+        Self {
+            line_end: "\n",
+            charset: false,
+            chunk_most: usize::MAX,
+        }
+    }
+}
+
+impl Options {
+    /// The options of a server on the log `log` with the home `home` and the token of `token`, the
+    /// whole log released, no origin of development, and the times of the contract.
+    pub fn new(log: PathBuf, home: PathBuf, token: [u8; 32]) -> Self {
+        Self {
+            log,
+            home,
+            token,
+            hold: false,
+            origins: Vec::new(),
+            alive: Wait::from_millis(ALIVE_AFTER_MS),
+            cut_off: Wait::from_millis(CUT_OFF_MS),
+            request: Wait::from_millis(REQUEST_MOST_MS),
+            chunked: false,
+            wire: Wire::default(),
+        }
+    }
+}
+
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("log", &self.log)
+            .field("home", &self.home)
+            .field("token", &format_args!("(..)"))
+            .field("hold", &self.hold)
+            .field("origins", &self.origins)
+            .field("alive", &self.alive)
+            .field("cut_off", &self.cut_off)
+            .field("request", &self.request)
+            .field("chunked", &self.chunked)
+            .field("wire", &self.wire)
+            .finish()
+    }
+}
+
+/// Thirty-two bytes drawn from the randomness that std seeds its hash maps with: keys that the
+/// system draws once per thread, each new one moved on by one, put through SipHash with a count
+/// that never repeats. Enough for the token and the codes of a test server, and no more.
+pub fn draw() -> [u8; 32] {
+    static DRAWN: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0; 32];
+    for chunk in bytes.chunks_mut(8) {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(DRAWN.fetch_add(1, Ordering::Relaxed));
+        chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+    }
+    bytes
+}
+
+/// Why the mock server did not start: the next step is in its words.
+#[derive(Debug)]
+pub enum StartError {
+    /// The golden log does not read.
+    Log(LogError),
+    /// The socket or the file [`API_FILE`] failed.
+    Io(&'static str, io::Error),
+}
+
+impl fmt::Display for StartError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Log(error) => write!(f, "the golden log does not read: {error}"),
+            Self::Io(what, error) => write!(f, "{what} failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StartError {}
+
+/// The address the mock server binds: the loopback address of IPv4, as the contract says, with a
+/// port that the system chooses.
+const BIND: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
+
+/// A running mock server. Dropping it stops the server: it takes no new connection, ends every
+/// stream and connection, waits for their threads, and removes [`API_FILE`] from the home.
+pub struct MockApi {
+    address: SocketAddr,
+    token: Token,
+    shared: Arc<Shared>,
+    accept: Option<JoinHandle<()>>,
+    reaper: Option<JoinHandle<()>>,
+    api_file: PathBuf,
+    /// Whether the connection that wakes the accept at the drop fails, as a test sets it.
+    #[cfg(test)]
+    wake_fails: bool,
+}
+
+impl fmt::Debug for MockApi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MockApi")
+            .field("address", &self.address)
+            .field("api_file", &self.api_file)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MockApi {
+    /// Reads the golden log, binds `127.0.0.1` on a port that the system chooses, writes
+    /// [`API_FILE`] into the home, and serves.
+    pub fn start(options: Options) -> Result<Self, StartError> {
+        let log = GoldenLog::read(&options.log).map_err(StartError::Log)?;
+        let listener = TcpListener::bind(BIND).map_err(|e| StartError::Io("binding", e))?;
+        let address = listener
+            .local_addr()
+            .map_err(|e| StartError::Io("reading the address", e))?;
+        let token = Token::from_bytes(options.token);
+        let shared = Arc::new(Shared::new(log, &options, address.port(), token.clone()));
+        let api_file = options.home.join(API_FILE);
+        write_api_file(&api_file, address.port(), &token)
+            .map_err(|e| StartError::Io("writing api.json", e))?;
+        let accepting = Arc::clone(&shared);
+        let accept = std::thread::Builder::new()
+            .name("mock-api-accept".to_owned())
+            .spawn(move || accepting.accept(listener))
+            .map_err(|e| StartError::Io("starting the thread", e))?;
+        let reaping = Arc::clone(&shared);
+        let reaper = std::thread::Builder::new()
+            .name("mock-api-reaper".to_owned())
+            .spawn(move || reaping.reap())
+            .map_err(|e| StartError::Io("starting the thread", e));
+        let mut api = Self {
+            address,
+            token,
+            shared,
+            accept: Some(accept),
+            reaper: None,
+            api_file,
+            #[cfg(test)]
+            wake_fails: false,
+        };
+        api.reaper = Some(reaper?);
+        Ok(api)
+    }
+
+    /// The address it listens on, `127.0.0.1:<port>`.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The token of [`API_FILE`], for the header `Authorization: Bearer <token>`. It prints as
+    /// `Token(..)`.
+    pub fn token(&self) -> &Token {
+        &self.token
+    }
+
+    /// The file [`API_FILE`] in the home, which lies there while the server runs.
+    pub fn api_file(&self) -> &PathBuf {
+        &self.api_file
+    }
+
+    /// Releases the log up to its `n`th event, or up to its end where it is shorter. A release
+    /// never takes back what was released: a smaller `n` changes nothing. Every stream wakes and
+    /// gives what came.
+    pub fn release(&self, n: u32) {
+        let mut state = self.shared.lock();
+        state.released = state.released.max(n.min(self.shared.log.len()));
+        drop(state);
+        self.shared.changed.notify_all();
+    }
+
+    /// How many events of the log are released.
+    pub fn released(&self) -> u32 {
+        self.shared.lock().released
+    }
+
+    /// Waits until every open stream has given what was released: it has read the log up to
+    /// [`MockApi::released`], and written to its client the frames of every release after it
+    /// opened. So a test that releases one event at a time and settles after each sees every
+    /// stream take each release on its own, and never two in one read. A stream whose client takes
+    /// no frame is cut off after [`Options::cut_off`] and counts no more; the wait ends then, and
+    /// after five quarters of [`Options::cut_off`] whatever the streams did.
+    pub fn settle(&self) {
+        let tick = self.shared.cut_off / TICKS;
+        let mut state = self.shared.lock();
+        for _ in 0..=TICKS {
+            state = self
+                .shared
+                .changed
+                .wait_timeout_while(state, tick, |state| {
+                    !state.stopping && state.given.values().any(|given| *given < state.released)
+                })
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+            if state.stopping || state.given.values().all(|given| *given >= state.released) {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for MockApi {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.stopping = true;
+        for held in &state.connections {
+            let _ = held.stream.shutdown(Shutdown::Both);
+        }
+        drop(state);
+        self.shared.changed.notify_all();
+        // The accept wakes on a connection of its own, made to the address that it is bound to,
+        // so that a server bound to another address than the contract's still stops and its test
+        // fails with a message rather than hanging. That connection can fail, as every connection
+        // of a machine does while it has no ephemeral port left: then nothing wakes the accept,
+        // and the drop leaves it to end at its next connection and says so, rather than wait for
+        // a thread that it could not wake. It waits at most `TICKS + 1` ticks of the reaper for
+        // the accept and the connections to end.
+        let woken = self.wake();
+        if let Err(why) = &woken {
+            eprintln!(
+                "the mock server on {} leaves its accept running: the connection that wakes it failed ({why}), so the accept ends at its next connection",
+                self.address
+            );
+        }
+        let tick = self.shared.request / TICKS;
+        let mut state = self.shared.lock();
+        for _ in 0..=TICKS {
+            let waits = |state: &mut State| {
+                (woken.is_ok() && state.accepting) || !state.connections.is_empty()
+            };
+            state = self
+                .shared
+                .changed
+                .wait_timeout_while(state, tick, waits)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+            if !waits(&mut state) {
+                break;
+            }
+        }
+        let accepted = !state.accepting;
+        drop(state);
+        if let Some(accept) = self.accept.take()
+            && accepted
+        {
+            let _ = accept.join();
+        }
+        if let Some(reaper) = self.reaper.take() {
+            let _ = reaper.join();
+        }
+        let _ = std::fs::remove_file(&self.api_file);
+    }
+}
+
+impl MockApi {
+    /// Every connection that the server took since it started, a connection beyond
+    /// [`CONNECTIONS_MOST`] that it closed unanswered among them, and not the one of its own that
+    /// wakes its accept at the drop.
+    pub fn accepted(&self) -> u64 {
+        self.shared.lock().accepted
+    }
+
+    /// Every stream whose client ended it by a close of the connection and not by a reset, since
+    /// the server started. A close in the usual way leaves a port of the client's machine waiting
+    /// for minutes, and the client of the check ends every stream with a reset, so one run of the
+    /// check against the mock makes none. A stream whose end is under way may not be counted yet:
+    /// [`MockApi::drain`] waits for it.
+    pub fn closed_streams(&self) -> u64 {
+        self.shared.lock().closed_streams
+    }
+
+    /// Waits until the server serves no stream, at most five quarters of [`Options::cut_off`], and
+    /// says whether it serves none.
+    pub fn drain(&self) -> bool {
+        let tick = self.shared.cut_off / TICKS;
+        let mut state = self.shared.lock();
+        for _ in 0..=TICKS {
+            state = self
+                .shared
+                .changed
+                .wait_timeout_while(state, tick, |state| state.streams > 0)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+            if state.streams == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Sets when the server notices that the client of a stream is gone, for a test of a server
+    /// that takes a moment, or for ever.
+    #[cfg(test)]
+    pub(crate) fn notice(&self, notice: Notice) {
+        self.shared.lock().notice = notice;
+    }
+
+    /// The streams that the server serves now.
+    #[cfg(test)]
+    pub(crate) fn streams(&self) -> usize {
+        self.shared.lock().streams
+    }
+
+    /// Connects to the address that the server is bound to, to wake its accept, and says whether
+    /// that connection was made.
+    fn wake(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self.wake_fails {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "the test makes the wake fail",
+            ));
+        }
+        TcpStream::connect(waker(self.address)).map(drop)
+    }
+}
+
+/// The address that a connection of the server's own goes to, to wake its accept: the address
+/// that it is bound to, or the loopback address of its family where that is unspecified, which no
+/// connection can go to.
+fn waker(bound: SocketAddr) -> SocketAddr {
+    let ip = match bound.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, bound.port())
+}
+
+/// Writes [`API_FILE`], readable by its owner only where the system has such modes.
+fn write_api_file(file: &std::path::Path, port: u16, token: &Token) -> io::Result<()> {
+    if let Some(home) = file.parent() {
+        std::fs::create_dir_all(home)?;
+    }
+    let text = serde_json::to_string(&ApiFile {
+        api: MAJOR,
+        port,
+        token: token.clone(),
+    })?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(file)?.write_all(text.as_bytes())
+}
+
+/// What the threads of a server share.
+struct Shared {
+    log: GoldenLog,
+    /// What each line of the log states, by its position less one.
+    stated: Vec<Stated>,
+    /// The name of the store in a cursor, which tells this log apart from another.
+    store: String,
+    door: Mutex<Door>,
+    state: Mutex<State>,
+    /// Signalled when the log is released further, when the server stops, and when a connection
+    /// ends.
+    changed: Condvar,
+    alive: Wait,
+    cut_off: Wait,
+    request: Wait,
+    /// The most bytes of a chunk where it sends in chunks, or `None` where it sends by length.
+    chunks: Option<usize>,
+    wire: Wire,
+}
+
+/// What changes while a server runs.
+struct State {
+    released: u32,
+    stopping: bool,
+    /// Whether the thread of the accept still runs.
+    accepting: bool,
+    streams: usize,
+    /// How far each open stream has given the log, by the number of its connection: the released
+    /// position up to which it has read and written its frames.
+    given: BTreeMap<u64, u32>,
+    connections: Vec<Held>,
+    connected: u64,
+    /// Every connection that the accept took, those closed unanswered beyond the most among them.
+    accepted: u64,
+    /// The streams whose client ended them by a close and not by a reset.
+    closed_streams: u64,
+    /// When the mock notices that the client of a stream is gone, as a test sets it.
+    #[cfg(test)]
+    notice: Notice,
+}
+
+/// When a mock of a test notices that the client of a stream is gone, so that a test of the check
+/// sees a server that takes a moment, or for ever.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Notice {
+    /// As soon as its read of the connection ends, as the mock does.
+    AtOnce,
+    /// That long after its read of the connection ended.
+    After(Wait),
+    /// Never: the stream keeps its place until the server writes to it.
+    Never,
+}
+
+/// A connection that a server holds.
+struct Held {
+    /// Its number, from 1, in the order the server took it.
+    number: u64,
+    stream: TcpStream,
+    /// The ticks of the reaper that it was read or answered for, or `None` once it is a stream.
+    ticks: Option<u32>,
+}
+
+/// The ticks of the reaper in one [`Options::request`]: it wakes every quarter, and shuts a
+/// connection down at the tick after the fourth.
+const TICKS: u32 = 4;
+
+/// An answer before it is written.
+enum Reply {
+    /// A body of JSON with its status.
+    Json(u16, String),
+    /// A refusal, with the methods for `Allow`.
+    Problem(Problem, Vec<Method>),
+    /// The live stream, from a start and through a narrowing.
+    Stream(Live),
+}
+
+/// Where a stream starts and what it admits.
+struct Live {
+    after: Option<Cursor>,
+    query: LiveQuery,
+}
+
+impl From<Problem> for Reply {
+    fn from(problem: Problem) -> Self {
+        Self::Problem(problem, Vec::new())
+    }
+}
+
+/// The answer of a route, or the refusal of one of its steps.
+type Answered = Result<Reply, Problem>;
+
+/// A body of `T` with its status.
+fn json<T: Serialize>(status: u16, body: &T) -> Answered {
+    serde_json::to_string(body)
+        .map(|text| Reply::Json(status, text))
+        .map_err(|why| Problem::new(ErrorCode::Internal, format!("the answer is no JSON: {why}")))
+}
+
+fn not_found(what: &str) -> Problem {
+    Problem::new(ErrorCode::NotFound, format!("No {what} has this id."))
+}
+
+/// One thing, from the views of a checkpoint whose cursor and time are given.
+fn one<T>(cursor: &Cursor, at: hive_core::time::Timestamp, item: T) -> One<T> {
+    One {
+        cursor: cursor.clone(),
+        at,
+        item,
+    }
+}
+
+/// The 64-bit FNV-1a hash of a text, which names a log in its cursors.
+fn fnv(text: &[u8]) -> u64 {
+    text.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+impl Shared {
+    fn new(log: GoldenLog, options: &Options, port: u16, token: Token) -> Self {
+        let stated = log
+            .texts
+            .iter()
+            .map(|text| {
+                RawValue::from_string(text.clone())
+                    .ok()
+                    .and_then(|raw| Stated::of(&raw).ok())
+                    .expect("a golden log that reads states each of its events")
+            })
+            .collect();
+        let joined: String = log.texts.iter().map(|text| format!("{text}\n")).collect();
+        let actor = Actor::Person {
+            person: log.views.installation.person,
+        };
+        let released = if options.hold { 0 } else { log.len() };
+        Self {
+            stated,
+            store: format!("m1-{:016x}", fnv(joined.as_bytes())),
+            door: Mutex::new(Door::new(port, token, actor, options.origins.clone())),
+            log,
+            state: Mutex::new(State {
+                released,
+                stopping: false,
+                accepting: true,
+                streams: 0,
+                given: BTreeMap::new(),
+                connections: Vec::new(),
+                connected: 0,
+                accepted: 0,
+                closed_streams: 0,
+                #[cfg(test)]
+                notice: Notice::AtOnce,
+            }),
+            changed: Condvar::new(),
+            alive: options.alive,
+            cut_off: options.cut_off,
+            request: options.request,
+            chunks: options.chunked.then_some(options.wire.chunk_most),
+            wire: options.wire,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn door(&self) -> MutexGuard<'_, Door> {
+        self.door
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The cursor of a position of the log.
+    fn cursor(&self, position: u32) -> Cursor {
+        Cursor::of(&self.store, &position.to_string())
+            .expect("a store of the mock and a number make a cursor")
+    }
+
+    /// The position of a cursor, where it is of this log and released.
+    fn position(&self, cursor: &Cursor, released: u32) -> Option<u32> {
+        let (store, text) = cursor.parts()?;
+        let position: u32 = text.parse().ok()?;
+        let ours = store == self.store && position.to_string() == text;
+        (ours && position <= released).then_some(position)
+    }
+
+    /// Takes connections until the server stops, and says when it ended, also where it panics.
+    fn accept(self: Arc<Self>, listener: TcpListener) {
+        let _ended = Accepted(Arc::clone(&self));
+        for connection in listener.incoming() {
+            if self.lock().stopping {
+                break;
+            }
+            let Ok(connection) = connection else {
+                continue;
+            };
+            let mut state = self.lock();
+            state.accepted += 1;
+            if state.connections.len() >= CONNECTIONS_MOST {
+                drop(state);
+                let _ = connection.shutdown(Shutdown::Both);
+                continue;
+            }
+            let Ok(kept) = connection.try_clone() else {
+                continue;
+            };
+            state.connected += 1;
+            let number = state.connected;
+            state.connections.push(Held {
+                number,
+                stream: kept,
+                ticks: Some(0),
+            });
+            drop(state);
+            let serving = Arc::clone(&self);
+            let spawned = std::thread::Builder::new()
+                .name("mock-api-connection".to_owned())
+                .spawn(move || {
+                    let _closing = Closing {
+                        shared: Arc::clone(&serving),
+                        connection: &connection,
+                        number,
+                    };
+                    serving.serve(&connection, number);
+                });
+            if spawned.is_err() {
+                self.lock().connections.retain(|held| held.number != number);
+            }
+        }
+    }
+
+    /// Shuts down every connection that is still read or answered after the fourth tick of
+    /// [`TICKS`], until the server stops. It waits on the condition of the server with a timeout,
+    /// and reads no clock.
+    fn reap(&self) {
+        let tick = self.request / TICKS;
+        let mut state = self.lock();
+        loop {
+            state = self
+                .changed
+                .wait_timeout_while(state, tick, |state| !state.stopping)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+            if state.stopping {
+                return;
+            }
+            for held in &mut state.connections {
+                if let Some(ticks) = &mut held.ticks {
+                    *ticks += 1;
+                    if *ticks > TICKS {
+                        let _ = held.stream.shutdown(Shutdown::Both);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reads one request from a connection and answers it: its head, the door on the head, and the
+    /// body only of a request that passed (the module doc of `http.rs`). An answer given before
+    /// the end of the request is followed by a close in stages ([`Shared::close_in_stages`]).
+    fn serve(self: &Arc<Self>, connection: &TcpStream, number: u64) {
+        let _ = connection.set_write_timeout(Some(self.cut_off));
+        let _ = connection.set_read_timeout(Some(self.cut_off));
+        let mut buffered = BufReader::new(connection);
+        let mut reader = http::Bounded::new(&mut buffered);
+        let mut out = connection;
+        let head = match http::read_head(&mut reader) {
+            Ok(head) => head,
+            Err(Unread::Gone) => return,
+            Err(unread) => {
+                let status = if matches!(unread, Unread::HeadTooLong) {
+                    431
+                } else {
+                    400
+                };
+                let _ = http::write_answer(
+                    &mut out,
+                    status,
+                    headers(status, &[]),
+                    None,
+                    b"",
+                    false,
+                    self.chunks,
+                );
+                Self::close_in_stages(connection, &mut reader);
+                return;
+            }
+        };
+        let answers_head = head.method == "HEAD";
+        let (path, query) = head
+            .target
+            .split_once('?')
+            .unwrap_or((head.target.as_str(), ""));
+        let pairs: Vec<(&str, &str)> = head
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        let asked = Asked {
+            method: &head.method,
+            path,
+            headers: &pairs,
+        };
+        let door = self.door();
+        let admitted = admit(&door, &asked);
+        drop(door);
+        let passed = match admitted {
+            Ok(passed) => passed,
+            Err(code) => {
+                let refused = Reply::Problem(refusal(code), Method::ALL.to_vec());
+                let _ = self.write_reply(&mut out, refused, answers_head);
+                if head.framing != Framing::None {
+                    Self::close_in_stages(connection, &mut reader);
+                }
+                return;
+            }
+        };
+        let body = match http::read_body(&mut reader, head.framing) {
+            Ok(body) => body,
+            Err(Unread::Framing(why)) => {
+                let problem = Problem::new(ErrorCode::BadBody, format!("{why}."));
+                let _ = self.write_reply(&mut out, Reply::from(problem), answers_head);
+                Self::close_in_stages(connection, &mut reader);
+                return;
+            }
+            Err(_) => return,
+        };
+        match self.answer(passed, query, &pairs, &body) {
+            Reply::Stream(live) => self.stream(connection, number, live),
+            reply => {
+                let _ = self.write_reply(&mut out, reply, answers_head);
+                if matches!(body, Body::TooLong) {
+                    Self::close_in_stages(connection, &mut reader);
+                }
+            }
+        }
+    }
+
+    /// Closes a connection in stages after an answer that the mock gave before the end of its
+    /// request (RFC 9112, 9.6): it stops writing, so that the client reads the answer and its end,
+    /// then reads on and drops what comes until the client closes, [`http::DRAIN_MOST`] bytes came,
+    /// or a read waits past the timeout of the socket, [`Options::cut_off`]. The reaper bounds the
+    /// whole of it as it bounds every connection that is not a stream. The guard of the thread
+    /// closes the connection then.
+    fn close_in_stages<R: io::BufRead>(connection: &TcpStream, reader: &mut http::Bounded<'_, R>) {
+        let _ = connection.shutdown(Shutdown::Write);
+        reader.drain(http::DRAIN_MOST);
+    }
+
+    /// The answer to a request that passed the door: the steps of its route.
+    fn answer(
+        &self,
+        passed: Passed<'_>,
+        query: &str,
+        headers: &[(&str, &str)],
+        body: &Body,
+    ) -> Reply {
+        let ask = |route: &'static Route, params| Ask {
+            route,
+            params,
+            query,
+            headers,
+            body,
+        };
+        let answered = match passed.reach() {
+            Reached::Refused { problem, allow } => return Reply::Problem(problem, allow),
+            Reached::Credential {
+                route,
+                params,
+                actor,
+            } => self.route(&ask(route, params), Some(actor)),
+            Reached::Code { route, params } => self.route(&ask(route, params), None),
+        };
+        answered.unwrap_or_else(Reply::from)
+    }
+
+    /// The steps of a route after the door, in the order of the contract: the values of the path,
+    /// the query, the body, and the route itself.
+    fn route(&self, ask: &Ask<'_>, actor: Option<Actor>) -> Answered {
+        let released = self.lock().released;
+        let checkpoint = self.log.checkpoint(released);
+        let cursor = self.cursor(checkpoint.after);
+        let now = checkpoint.at;
+        let views = &checkpoint.views;
+        match ask.route.id {
+            "installation.get" => {
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let facts = &self.log.views.installation;
+                json(
+                    200,
+                    &Installation {
+                        api: ApiVersion {
+                            major: MAJOR,
+                            revision: REVISION,
+                        },
+                        build: env!("CARGO_PKG_VERSION").to_owned(),
+                        node: facts.node,
+                        person: facts.person,
+                        zone: facts.zone.clone(),
+                        serves: Resource::ALL
+                            .into_iter()
+                            .filter(|resource| !resource.reserved())
+                            .collect(),
+                        reserved: Resource::ALL
+                            .into_iter()
+                            .filter(|resource| resource.reserved())
+                            .collect(),
+                    },
+                )
+            }
+            "actor.get" => {
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let actor = actor.ok_or_else(|| refusal(ErrorCode::TokenMissing))?;
+                json(200, &ActorView { actor })
+            }
+            "projects.list" => {
+                let query: ProjectsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items = views
+                    .projects
+                    .iter()
+                    .filter(|view| within(set.as_ref(), view.project.id))
+                    .cloned()
+                    .collect();
+                json(200, &self.whole(checkpoint, set, items))
+            }
+            "runs.list" => {
+                let query: RunsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<_> = views
+                    .runs
+                    .iter()
+                    .filter(|view| {
+                        within(set.as_ref(), view.run.project)
+                            && query
+                                .ended
+                                .is_none_or(|ended| view.run.end.is_some() == ended)
+                            && query
+                                .name
+                                .as_ref()
+                                .is_none_or(|name| *name == view.run.name)
+                    })
+                    .cloned()
+                    .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::newest_first(view.run.started_at, view.run.id)
+                })?;
+                json(200, &page)
+            }
+            "runs.get" => {
+                let run: RunId = path_value(&ask.params, "run").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let view = views.runs.iter().find(|view| view.run.id == run);
+                json(
+                    200,
+                    &one(&cursor, now, view.ok_or_else(|| not_found("run"))?.clone()),
+                )
+            }
+            "runs.tree" => {
+                let run: RunId = path_value(&ask.params, "run").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let view = views.runs.iter().find(|view| view.run.id == run);
+                let view = view.ok_or_else(|| not_found("run"))?.clone();
+                json(200, &one(&cursor, now, tree(view, views)))
+            }
+            "agents.list" => {
+                let query: AgentsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<_> = views
+                    .agents
+                    .iter()
+                    .filter(|view| {
+                        within(set.as_ref(), view.project)
+                            && query.run.is_none_or(|run| run == view.agent.run)
+                            && query
+                                .name
+                                .as_ref()
+                                .is_none_or(|name| *name == view.agent.name)
+                    })
+                    .cloned()
+                    .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::oldest_first(view.started_at, view.agent.id)
+                })?;
+                json(200, &page)
+            }
+            "agents.get" | "agents.uses" => {
+                let agent: AgentId =
+                    path_value(&ask.params, "agent").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let view = views.agents.iter().find(|view| view.agent.id == agent);
+                let view = view.ok_or_else(|| not_found("agent"))?.clone();
+                if ask.route.id == "agents.get" {
+                    return json(200, &one(&cursor, now, view));
+                }
+                let uses = views
+                    .uses
+                    .iter()
+                    .find(|uses| uses.agent == agent)
+                    .map(|uses| uses.uses.clone())
+                    .unwrap_or(Uses { tools: Vec::new() });
+                json(200, &one(&cursor, now, uses))
+            }
+            "sessions.list" => {
+                let query: SessionsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<_> = views
+                    .sessions
+                    .iter()
+                    .filter(|view| {
+                        within(set.as_ref(), view.project)
+                            && query.run.is_none_or(|run| run == view.run)
+                            && query.agent.is_none_or(|agent| agent == view.session.agent)
+                            && query.node.is_none_or(|node| node == node_of(view))
+                            && query
+                                .state
+                                .as_ref()
+                                .is_none_or(|states| states.contains(&view.state))
+                            && query
+                                .needs_you
+                                .is_none_or(|needs| needs == view.needs_you())
+                    })
+                    .cloned()
+                    .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::newest_first(view.session.started_at, view.session.id)
+                })?;
+                json(200, &page)
+            }
+            "sessions.get" => {
+                let session: SessionId =
+                    path_value(&ask.params, "session").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let view = views
+                    .sessions
+                    .iter()
+                    .find(|view| view.session.id == session);
+                json(
+                    200,
+                    &one(
+                        &cursor,
+                        now,
+                        view.ok_or_else(|| not_found("session"))?.clone(),
+                    ),
+                )
+            }
+            "placements.list" => {
+                let query: PlacementsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<_> = views
+                    .placements
+                    .iter()
+                    .filter(|view| {
+                        within(set.as_ref(), view.project)
+                            && query.run.is_none_or(|run| run == view.run)
+                            && query.session.is_none_or(|session| session == view.session)
+                    })
+                    .cloned()
+                    .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::newest_first(view.at, view.event)
+                })?;
+                json(200, &page)
+            }
+            "accounts.list" => {
+                let query: MarkedQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let mut items = views.accounts.clone();
+                if let Some(set) = &set {
+                    let today = CostQuery {
+                        by: vec![CostBy::Account],
+                        from: Some(checkpoint.today.clone()),
+                        to: Some(checkpoint.today.clone()),
+                        ..CostQuery::default()
+                    };
+                    let projects: Vec<ProjectId> = set.iter().copied().collect();
+                    let (rows, _) = cost::table(&views.cost_lines, &today, Some(&projects))
+                        .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
+                    for item in &mut items {
+                        let row = rows.iter().find(|row| {
+                            row.key
+                                == [CostKey::Account {
+                                    account: Some(item.reference.clone()),
+                                }]
+                        });
+                        item.narrowed_today =
+                            Some(row.map(|row| row.amounts.cost).unwrap_or_default());
+                    }
+                }
+                json(200, &self.whole(checkpoint, set, items))
+            }
+            "nodes.list" => {
+                let query: MarkedQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let mut items = views.nodes.clone();
+                if let Some(set) = &set {
+                    for item in &mut items {
+                        let live = views.sessions.iter().filter(|view| {
+                            view.session.end.is_none()
+                                && node_of(view) == item.node
+                                && set.contains(&view.project)
+                        });
+                        item.narrowed_sessions = Some(u32::try_from(live.count()).unwrap_or(0));
+                    }
+                }
+                json(200, &self.whole(checkpoint, set, items))
+            }
+            "cost.get" => {
+                let query: CostQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let projects: Option<Vec<ProjectId>> =
+                    set.as_ref().map(|set| set.iter().copied().collect());
+                let (rows, total) = cost::table(&views.cost_lines, &query, projects.as_deref())
+                    .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
+                json(
+                    200,
+                    &CostTable {
+                        cursor,
+                        at: now,
+                        narrowed: projects,
+                        zone: self.log.views.installation.zone.clone(),
+                        by: query.by,
+                        rows,
+                        total,
+                    },
+                )
+            }
+            "events.list" => {
+                let query: EventsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let after = match &query.after {
+                    None => 0,
+                    Some(after) => self
+                        .position(after, released)
+                        .ok_or_else(|| self.unknown(released))?,
+                };
+                let narrowing = Narrowing::of_list(&query);
+                let limit = usize::try_from(query.limit).unwrap_or(usize::MAX);
+                let (items, read) = self.read(after, released, &narrowing, limit)?;
+                json(
+                    200,
+                    &EventPage {
+                        cursor: self.cursor(released),
+                        at: now,
+                        narrowed: set.map(|set| set.into_iter().collect()),
+                        items,
+                        next: (read < released).then(|| self.cursor(read)),
+                    },
+                )
+            }
+            "events.get" => {
+                let id: hive_api::contract::cursor::AnyUuid =
+                    path_value(&ask.params, "event").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let id = id.0.to_string();
+                let position = (1..=released)
+                    .rev()
+                    .find(|position| self.id(*position) == id)
+                    .ok_or_else(|| not_found("event"))?;
+                let item = self.item(position, false)?.0;
+                json(
+                    200,
+                    &One {
+                        cursor: self.cursor(released),
+                        at: now,
+                        item,
+                    },
+                )
+            }
+            "events.live" => {
+                let query: LiveQuery = ask.query()?;
+                ask.no_body()?;
+                expand(query.project.as_ref(), views)?;
+                let after =
+                    start_after(ask.headers, query.after.as_ref()).map_err(|why| why.problem())?;
+                Ok(Reply::Stream(Live { after, query }))
+            }
+            "codes.make" => {
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let actor = actor.ok_or_else(|| refusal(ErrorCode::TokenMissing))?;
+                let code = self.door().codes.make(actor, draw(), now);
+                json(201, &code)
+            }
+            "open.redeem" => {
+                ask.query::<NoQuery>()?;
+                let request: OpenRequest = read_body(&ask.body.bytes())?;
+                let credential = self.door().open(&request, draw(), now).map_err(refusal)?;
+                json(200, &credential)
+            }
+            other => Err(Problem::new(
+                ErrorCode::Internal,
+                format!("The mock server serves no route {other}: add it to serve.rs."),
+            )),
+        }
+    }
+
+    /// The refusal of a cursor that is not of this log, or of a position not released.
+    fn unknown(&self, released: u32) -> Problem {
+        Problem {
+            cursor: Some(self.cursor(released)),
+            ..Problem::new(
+                ErrorCode::CursorUnknown,
+                "The cursor is of another store or of a position that this store does not have: start again from the cursor of this answer.",
+            )
+        }
+    }
+
+    /// The id of the event at a position, as its text states it.
+    fn id(&self, position: u32) -> String {
+        self.stated[position as usize - 1].id.to_string()
+    }
+
+    /// The item of the event at a position, with what its text states.
+    fn item(&self, position: u32, again: bool) -> Result<(EventItem, &Stated), Problem> {
+        let text = RawValue::from_string(self.log.texts[position as usize - 1].clone())
+            .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
+        let (item, _) = EventItem::of(self.cursor(position), text, again)
+            .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
+        Ok((item, &self.stated[position as usize - 1]))
+    }
+
+    /// Whether `narrowing` admits the text at `position`, by what it states and by the tree and the
+    /// projects of the runs as they stand at that position ([`GoldenLog::standing`]), and by
+    /// nothing that was released after it. Every text that an id held is judged so, the earlier
+    /// ones for a `left`.
+    fn admits(&self, narrowing: &Narrowing, position: u32) -> bool {
+        let standing = &self.log.standing(position).views;
+        let project_of = |run: RunId| {
+            standing
+                .runs
+                .iter()
+                .find(|view| view.run.id == run)
+                .map(|view| view.run.project)
+        };
+        narrowing.admits(
+            &self.stated[position as usize - 1],
+            &tree_of(standing),
+            project_of,
+        )
+    }
+
+    /// The items after `after` up to `upto`, each id once, at its last change up to `upto`, at
+    /// most `limit` of them; and the last position read. An id whose text there `narrowing` admits
+    /// is its event, with the flag `again` where it held a place at or before `after`. An id whose
+    /// text there it does not admit, and one of whose texts at or before `after` it admitted, is a
+    /// `left` ([`EventItem::left`], the module doc of `live.rs`). The log holds every text that an
+    /// id held at its position, so each is judged as it stood. A read from the beginning, `after`
+    /// 0, and a read that is not narrowed give no `left`.
+    fn read(
+        &self,
+        after: u32,
+        upto: u32,
+        narrowing: &Narrowing,
+        limit: usize,
+    ) -> Result<(Vec<EventItem>, u32), Problem> {
+        let mut items = Vec::new();
+        let mut read = after;
+        for position in after + 1..=upto {
+            if items.len() >= limit {
+                break;
+            }
+            read = position;
+            let id = self.id(position);
+            let last = (position + 1..=upto).all(|later| self.id(later) != id);
+            if !last {
+                continue;
+            }
+            let held: Vec<u32> = (1..=after)
+                .filter(|earlier| self.id(*earlier) == id)
+                .collect();
+            if self.admits(narrowing, position) {
+                items.push(self.item(position, !held.is_empty())?.0);
+            } else if held.iter().any(|earlier| self.admits(narrowing, *earlier)) {
+                let id = self.stated[position as usize - 1].id;
+                items.push(EventItem::left(self.cursor(position), AnyUuid(id)));
+            }
+        }
+        Ok((items, read))
+    }
+
+    /// A whole list, with no page after it.
+    fn whole<T>(
+        &self,
+        checkpoint: &Checkpoint,
+        set: Option<BTreeSet<ProjectId>>,
+        items: Vec<T>,
+    ) -> Page<T> {
+        Page {
+            cursor: self.cursor(checkpoint.after),
+            at: checkpoint.at,
+            narrowed: set.map(|set| set.into_iter().collect()),
+            items,
+            next: None,
+        }
+    }
+
+    /// One page of a list: the items after the place that the token names, at most the limit of
+    /// the paging, with the token of the place of the last one where more follow. A token names a
+    /// place in the order of the list, `p.<key>.<id>`, and never a row: the next page starts at the
+    /// first item after that place, whether a row is still there or not (the walk promise of
+    /// `cursor.rs`).
+    fn page<T>(
+        &self,
+        checkpoint: &Checkpoint,
+        set: Option<BTreeSet<ProjectId>>,
+        items: Vec<T>,
+        paging: &Paging,
+        place: impl Fn(&T) -> Place,
+    ) -> Result<Page<T>, Problem> {
+        let items: Vec<T> = match &paging.next {
+            None => items,
+            Some(token) => {
+                let newest_first = items.first().is_none_or(|item| place(item).newest_first);
+                let named = Place::read(token.as_str(), newest_first).ok_or_else(|| {
+                    query::BadParameter::new(
+                        "next",
+                        "the token names no place of a list: hand back the next of a page as it came, or start from the first page",
+                    )
+                    .problem()
+                })?;
+                items
+                    .into_iter()
+                    .filter(|item| place(item).after(&named))
+                    .collect()
+            }
+        };
+        let limit = usize::try_from(paging.limit).unwrap_or(usize::MAX);
+        let mut items = items;
+        let more = items.len() > limit;
+        items.truncate(limit);
+        let next = match items.last() {
+            Some(last) if more => Some(
+                place(last)
+                    .token()
+                    .parse()
+                    .map_err(|_| Problem::new(ErrorCode::Internal, "a page token"))?,
+            ),
+            _ => None,
+        };
+        Ok(Page {
+            next,
+            ..self.whole(checkpoint, set, items)
+        })
+    }
+
+    /// Serves the live stream on a connection: its head, one `retry`, the backlog or a `reset`, one
+    /// `caught_up`, and then each event as the log is released, with a comment after each silence.
+    fn stream(self: &Arc<Self>, connection: &TcpStream, number: u64, live: Live) {
+        let mut out = connection;
+        let mut state = self.lock();
+        if state.streams >= STREAMS_MOST {
+            drop(state);
+            let busy = Problem::new(
+                ErrorCode::Busy,
+                format!("The server serves {STREAMS_MOST} streams already: connect again later."),
+            );
+            let _ = self.write_reply(&mut out, Reply::from(busy), false);
+            return;
+        }
+        state.streams += 1;
+        for held in &mut state.connections {
+            if held.number == number {
+                held.ticks = None;
+            }
+        }
+        let released = state.released;
+        state.given.insert(number, released);
+        drop(state);
+        let _guard = StreamGuard(self.as_ref(), number);
+        let closed = Arc::new(Mutex::new(false));
+        self.watch(connection, number, Arc::clone(&closed));
+        let mut head = headers(200, &[]);
+        head.push(("Content-Type", self.media(CONTENT_TYPE)));
+        if self.chunks.is_some() {
+            head.push(("Transfer-Encoding", "chunked".to_owned()));
+        }
+        if http::write_head(&mut out, 200, &head).is_err() {
+            return;
+        }
+        let mut frames = vec![Frame::Retry];
+        let narrowing = Narrowing::of_live(&live.query);
+        let narrowed = live.query.project.as_ref().map(|set| {
+            set.expand(&tree_of(&self.log.standing(released).views))
+                .unwrap_or_default()
+                .into_iter()
+                .collect()
+        });
+        let mut sent = released;
+        match live
+            .after
+            .as_ref()
+            .map(|after| self.position(after, released))
+        {
+            None => {}
+            Some(None) => frames.push(Frame::Reset(Reset {
+                reason: ResetReason::CursorUnknown,
+                cursor: self.cursor(released),
+            })),
+            Some(Some(after)) => match self.read(after, released, &narrowing, usize::MAX) {
+                Ok((items, _)) => frames.extend(items.into_iter().map(Frame::Event)),
+                Err(_) => return,
+            },
+        }
+        frames.push(Frame::CaughtUp(CaughtUp {
+            cursor: self.cursor(released),
+            narrowed,
+        }));
+        if self.write_frames(&mut out, &frames).is_err() {
+            return;
+        }
+        loop {
+            let mut state = self.lock();
+            let mut silent = true;
+            while state.released == sent && !state.stopping && !*lock_flag(&closed) {
+                let (woken, timeout) = self
+                    .changed
+                    .wait_timeout(state, self.alive)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = woken;
+                if timeout.timed_out() {
+                    silent = false;
+                    break;
+                }
+            }
+            if state.stopping || *lock_flag(&closed) {
+                return;
+            }
+            let upto = state.released;
+            drop(state);
+            if !silent {
+                if self.write_frames(&mut out, &[Frame::Alive]).is_err() {
+                    return;
+                }
+                continue;
+            }
+            let frames = match self.read(sent, upto, &narrowing, usize::MAX) {
+                Ok((items, _)) => items.into_iter().map(Frame::Event).collect::<Vec<_>>(),
+                Err(_) => return,
+            };
+            sent = upto;
+            if self.write_frames(&mut out, &frames).is_err() {
+                return;
+            }
+            self.given(number, sent);
+        }
+    }
+
+    /// Notes that the stream of the connection `number` has given the log up to `sent`, and wakes
+    /// whoever waits for the streams to settle ([`MockApi::settle`]).
+    fn given(&self, number: u64, sent: u32) {
+        self.lock().given.insert(number, sent);
+        self.changed.notify_all();
+    }
+
+    /// Watches the connection of the stream `number` for its end, on a thread that reads one byte
+    /// of it: the read ends at the client's close, at its reset, at a byte that it sends, and when
+    /// the server shuts the connection down itself. The stream then ends. A read that ends in a
+    /// close while the stream still runs and the server does not stop is a close of the client in
+    /// the usual way, and is counted. The thread reads no more than that byte.
+    fn watch(self: &Arc<Self>, connection: &TcpStream, number: u64, closed: Arc<Mutex<bool>>) {
+        let Ok(mut watched) = connection.try_clone() else {
+            return;
+        };
+        let _ = watched.set_read_timeout(None);
+        let shared = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("mock-api-watch".to_owned())
+            .spawn(move || {
+                let mut byte = [0; 1];
+                let read = watched.read(&mut byte);
+                #[cfg(test)]
+                {
+                    let notice = shared.lock().notice;
+                    match notice {
+                        Notice::AtOnce => {}
+                        Notice::After(wait) => super::client::pause(wait),
+                        Notice::Never => return,
+                    }
+                }
+                let mut state = shared.lock();
+                let runs = state.given.contains_key(&number) && !state.stopping;
+                if runs && matches!(read, Ok(0)) {
+                    state.closed_streams += 1;
+                }
+                *lock_flag(&closed) = true;
+                drop(state);
+                shared.changed.notify_all();
+            });
+    }
+}
+
+/// Closes a connection when its thread ends, and takes it off the list, also where the thread
+/// panics: else its client would wait for a close that never comes, and the drop of the server for
+/// a list that never empties.
+struct Closing<'a> {
+    shared: Arc<Shared>,
+    connection: &'a TcpStream,
+    number: u64,
+}
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        let _ = self.connection.shutdown(Shutdown::Both);
+        let number = self.number;
+        self.shared
+            .lock()
+            .connections
+            .retain(|held| held.number != number);
+        self.shared.changed.notify_all();
+    }
+}
+
+/// Notes that the thread of the accept ended, however it ended, and wakes the drop that waits for
+/// it.
+struct Accepted(Arc<Shared>);
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        self.0.lock().accepting = false;
+        self.0.changed.notify_all();
+    }
+}
+
+fn lock_flag(flag: &Mutex<bool>) -> MutexGuard<'_, bool> {
+    flag.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Counts a stream down when it ends, however it ends, and takes it off what the streams have
+/// given: the stream of the connection of its number.
+struct StreamGuard<'a>(&'a Shared, u64);
+
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.streams -= 1;
+        state.given.remove(&self.1);
+        drop(state);
+        self.0.changed.notify_all();
+    }
+}
+
+/// What the steps of a route read of a request.
+struct Ask<'a> {
+    route: &'static Route,
+    params: Vec<(&'static str, &'a str)>,
+    query: &'a str,
+    headers: &'a [(&'a str, &'a str)],
+    body: &'a Body,
+}
+
+impl Ask<'_> {
+    /// The query, read by the reader of the route in the table and then as `Q`.
+    fn query<Q: FromPairs>(&self) -> Result<Q, Problem> {
+        let pairs = query::split(self.query).map_err(|why| why.problem())?;
+        let pairs: Vec<(&str, &str)> = pairs
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        (self.route.query.read)(&pairs).map_err(|why| why.problem())?;
+        Q::from_pairs(&pairs).map_err(|why| why.problem())
+    }
+
+    /// The body of a route that takes none.
+    fn no_body(&self) -> Result<(), Problem> {
+        no_body(&self.body.bytes())
+    }
+}
+
+/// The place of an item in the order of its list: the key of the order in unix milliseconds and
+/// the id that breaks a tie, with the way the list runs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Place {
+    key: i64,
+    id: String,
+    newest_first: bool,
+}
+
+impl Place {
+    /// The place in a list that runs newest first, by `at` and then by id, both descending.
+    fn newest_first(at: hive_core::time::Timestamp, id: impl fmt::Display) -> Self {
+        Self {
+            key: at.unix_millis(),
+            id: id.to_string(),
+            newest_first: true,
+        }
+    }
+
+    /// The place in a list that runs oldest first, by `at` with no time last and then by id, both
+    /// ascending.
+    fn oldest_first(at: Option<hive_core::time::Timestamp>, id: impl fmt::Display) -> Self {
+        Self {
+            key: at.map_or(i64::MAX, hive_core::time::Timestamp::unix_millis),
+            id: id.to_string(),
+            newest_first: false,
+        }
+    }
+
+    /// The text of a page token: `p.<key>.<id>`.
+    fn token(&self) -> String {
+        format!("p.{}.{}", self.key, self.id)
+    }
+
+    /// The place that a page token names in a list that runs as this place does, or `None` for a
+    /// text that no page of the mock made.
+    fn read(text: &str, newest_first: bool) -> Option<Self> {
+        let (key_text, id) = text.strip_prefix("p.")?.split_once('.')?;
+        let key: i64 = key_text.parse().ok()?;
+        let written = key.to_string() == key_text && !id.is_empty() && !id.contains('.');
+        written.then(|| Self {
+            key,
+            id: id.to_owned(),
+            newest_first,
+        })
+    }
+
+    /// Whether this place comes after `named` in the order of the list.
+    fn after(&self, named: &Self) -> bool {
+        let (mine, theirs) = ((self.key, &self.id), (named.key, &named.id));
+        if self.newest_first {
+            mine < theirs
+        } else {
+            mine > theirs
+        }
+    }
+}
+
+/// The projects of the views as records, for the expansion of a set.
+fn tree_of(views: &super::golden::Views) -> Vec<Project> {
+    views
+        .projects
+        .iter()
+        .map(|view| view.project.clone())
+        .collect()
+}
+
+/// The set of a request expanded by the tree, or the refusal of an id that names no project.
+fn expand(
+    set: Option<&ProjectSet>,
+    views: &super::golden::Views,
+) -> Result<Option<BTreeSet<ProjectId>>, Problem> {
+    set.map(|set| {
+        set.expand(&tree_of(views))
+            .map_err(|unknown| ProjectSet::unknown(unknown).problem())
+    })
+    .transpose()
+}
+
+/// Whether a project is in the set, or the request named none.
+fn within(set: Option<&BTreeSet<ProjectId>>, project: ProjectId) -> bool {
+    set.is_none_or(|set| set.contains(&project))
+}
+
+/// The node of a session, by its placement.
+fn node_of(view: &SessionView) -> NodeId {
+    match &*view.session.placement {
+        PlacementFields::Observed { node, .. } | PlacementFields::Chosen { node, .. } => *node,
+    }
+}
+
+/// A run with its agents, each parent before its children and siblings in the order of the list,
+/// and their sessions, by agent in that order and then by generation.
+fn tree(run: hive_api::contract::views::RunView, views: &super::golden::Views) -> RunTree {
+    let of_run: Vec<&AgentView> = views
+        .agents
+        .iter()
+        .filter(|view| view.agent.run == run.run.id)
+        .collect();
+    let mut agents = Vec::new();
+    let mut stack: Vec<&AgentView> = of_run
+        .iter()
+        .rev()
+        .filter(|view| view.agent.parent.is_none())
+        .copied()
+        .collect();
+    while let Some(agent) = stack.pop() {
+        agents.push(agent.clone());
+        stack.extend(
+            of_run
+                .iter()
+                .rev()
+                .filter(|view| view.agent.parent == Some(agent.agent.id))
+                .copied(),
+        );
+    }
+    let mut sessions = Vec::new();
+    for agent in &agents {
+        let mut its: Vec<SessionView> = views
+            .sessions
+            .iter()
+            .filter(|view| view.session.agent == agent.agent.id)
+            .cloned()
+            .collect();
+        its.sort_by_key(|view| view.session.generation);
+        sessions.extend(its);
+    }
+    RunTree {
+        run,
+        agents,
+        sessions,
+    }
+}
+
+impl Shared {
+    /// Writes an answer that is not a stream: with its body, or with its head alone where it
+    /// answers `HEAD`, which the door refuses; in chunks where the server was started so.
+    fn write_reply(&self, out: &mut impl Write, reply: Reply, head: bool) -> io::Result<()> {
+        let (status, allow, body) = match reply {
+            Reply::Json(status, body) => (status, Vec::new(), body),
+            Reply::Problem(problem, allow) => {
+                let body = serde_json::to_string(&problem).unwrap_or_default();
+                (problem.error.status(), allow, body)
+            }
+            Reply::Stream(_) => return Ok(()),
+        };
+        let set = headers(status, &allow);
+        http::write_answer(
+            out,
+            status,
+            set,
+            Some(self.media(JSON)),
+            body.as_bytes(),
+            head,
+            self.chunks,
+        )
+    }
+
+    /// The `Content-Type` of a body of the media type `media`, with `; charset=utf-8` where the
+    /// server was started so.
+    fn media(&self, media: &str) -> String {
+        if self.wire.charset {
+            format!("{media}; charset=utf-8")
+        } else {
+            media.to_owned()
+        }
+    }
+
+    /// Writes frames of the stream, each as [`Frame::text`] makes it with its lines ended as the
+    /// server was started, in chunks where it was started so.
+    fn write_frames(&self, out: &mut impl Write, frames: &[Frame]) -> io::Result<()> {
+        let mut text: String = frames.iter().map(Frame::text).collect();
+        if self.wire.line_end != "\n" {
+            text = text.replace('\n', self.wire.line_end);
+        }
+        if let Some(most) = self.chunks {
+            http::write_chunks(out, text.as_bytes(), most)?;
+        } else {
+            out.write_all(text.as_bytes())?;
+        }
+        out.flush()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::ops::Deref;
+
+    use serde::de::DeserializeOwned;
+
+    use hive_api::contract::views::{RunPage, RunView};
+
+    use super::super::golden::GoldenViews;
+    use super::super::{client, seed};
+    use super::*;
+
+    /// A home of its own for one server, in the folder of temporary files.
+    fn home() -> PathBuf {
+        let bytes = draw();
+        let name: String = bytes[..8].iter().map(|b| format!("{b:02x}")).collect();
+        std::env::temp_dir().join(format!("hive-mock-api-{name}"))
+    }
+
+    /// A server of a test on the seed log, with a home of its own that goes when it stops.
+    pub(crate) struct Running {
+        api: Option<MockApi>,
+        home: PathBuf,
+    }
+
+    impl Deref for Running {
+        type Target = MockApi;
+
+        fn deref(&self) -> &MockApi {
+            self.api.as_ref().expect("a server that runs")
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            drop(self.api.take());
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    /// Starts a server on the seed log, the whole log released unless `hold`, with the origin of
+    /// development of the check and a silence of the stream shortened so that a test sees its
+    /// comment.
+    pub(crate) fn start(hold: bool) -> Running {
+        start_with(|options| options.hold = hold)
+    }
+
+    /// Starts a server as [`start`] does, with the options changed by `change`.
+    pub(crate) fn start_with(change: impl FnOnce(&mut Options)) -> Running {
+        let home = home();
+        let mut options = Options {
+            alive: Wait::from_millis(20),
+            origins: vec![super::super::check::DEV_ORIGIN.to_owned()],
+            ..Options::new(seed::folder(), home.clone(), draw())
+        };
+        change(&mut options);
+        let api = MockApi::start(options)
+            .unwrap_or_else(|why| panic!("the mock server starts on the seed log: {why}"));
+        Running {
+            api: Some(api),
+            home,
+        }
+    }
+
+    /// Whether the server closed a connection, as a read of it says: an end or a reset, and not
+    /// the timeout of the read, which says that the connection is still held.
+    fn closed(read: io::Result<usize>) -> bool {
+        match read {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => !matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+        }
+    }
+
+    /// How long a test waits on a read before it takes the connection to be held: far past the
+    /// shortened limits of the tests, and bounded, so that a test fails and never hangs.
+    const HELD: Wait = Wait::from_secs(20);
+
+    #[test]
+    fn a_request_that_is_not_sent_in_time_is_shut_down_and_never_holds_its_thread() {
+        let api = start_with(|options| options.request = Wait::from_millis(200));
+        // The body of a request that passes the door, which the mock reads and waits for.
+        let open = format!(
+            "POST /v1/open HTTP/1.1\r\nHost: {}\r\nContent-Length: 10\r\n\r\nab",
+            api.address()
+        );
+        for sent in [
+            &b""[..],
+            b"GET /v1/actor HTTP/1.1\r\nHost: 1",
+            open.as_bytes(),
+        ] {
+            let mut connection =
+                TcpStream::connect(api.address()).expect("a connection to the mock");
+            connection
+                .set_read_timeout(Some(HELD))
+                .expect("a timeout of the read");
+            connection.write_all(sent).expect("the client writes");
+            let mut byte = [0; 1];
+            let read = connection.read(&mut byte);
+            assert!(
+                closed(read),
+                "a client that sent {:?} and then nothing is still held after {HELD:?}, where the reaper shuts it down after five quarters of Options::request: reap() in mock_api/serve.rs",
+                String::from_utf8_lossy(sent)
+            );
+        }
+        let answer = get(&api, "/v1/installation");
+        assert_eq!(
+            answer.status, 200,
+            "the server answers no more after it shut slow connections down"
+        );
+    }
+
+    #[test]
+    fn a_connection_beyond_the_most_is_closed_unanswered() {
+        let api = start(false);
+        let mut held = Vec::new();
+        for _ in 1..CONNECTIONS_MOST {
+            held.push(TcpStream::connect(api.address()).expect("a connection to the mock"));
+        }
+        // The last connection within the most opens a stream, whose head says that the server
+        // took it and every one before it, and which it holds.
+        let request = |target: &str| {
+            format!(
+                "GET {target} HTTP/1.1
+Host: {}
+Authorization: Bearer {}
+
+",
+                api.address(),
+                api.token().as_str()
+            )
+        };
+        let mut stream = TcpStream::connect(api.address()).expect("a connection to the mock");
+        stream
+            .set_read_timeout(Some(HELD))
+            .expect("a timeout of the read");
+        stream
+            .write_all(request("/v1/events/live").as_bytes())
+            .expect("the client writes");
+        let mut head = [0; 12];
+        stream
+            .read_exact(&mut head)
+            .expect("the last connection within CONNECTIONS_MOST is answered");
+        assert_eq!(&head, b"HTTP/1.1 200");
+        let mut beyond = TcpStream::connect(api.address()).expect("a connection to the mock");
+        beyond
+            .set_read_timeout(Some(HELD))
+            .expect("a timeout of the read");
+        let _ = beyond.write_all(request("/v1/installation").as_bytes());
+        let mut byte = [0; 1];
+        let read = beyond.read(&mut byte);
+        assert!(
+            closed(read),
+            "a connection beyond CONNECTIONS_MOST is answered or held, where accept() in mock_api/serve.rs closes it unanswered"
+        );
+        drop(held);
+    }
+
+    #[test]
+    fn the_drop_wakes_an_accept_on_the_address_that_it_is_bound_to() {
+        let mut bound = vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+        ];
+        if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            bound.push(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
+        }
+        for address in bound {
+            let listener = TcpListener::bind(address).expect("a listener of the test");
+            let at = listener.local_addr().expect("the address of the listener");
+            let (woken, wake) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = listener.accept();
+                let _ = woken.send(());
+            });
+            let _ = TcpStream::connect(waker(at));
+            assert!(
+                wake.recv_timeout(HELD).is_ok(),
+                "an accept on {at} does not wake on a connection to {}: Drop of MockApi connects to waker(address) in mock_api/serve.rs, the bound address or the loopback of its family",
+                waker(at)
+            );
+        }
+    }
+
+    #[test]
+    fn the_drop_gives_up_an_accept_that_it_could_not_wake() {
+        // The bound of the drop, five quarters of the wait of a request, lies past HELD: a drop
+        // that waited for the accept would fail this test.
+        let mut running = start_with(|options| options.request = HELD * 2);
+        let mut api = running.api.take().expect("a server that runs");
+        let address = api.address();
+        api.wake_fails = true;
+        let (dropped, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(api);
+            let _ = dropped.send(());
+        });
+        let ended = done.recv_timeout(HELD).is_ok();
+        // The accept that the drop left ends at this connection.
+        let _ = TcpStream::connect(address);
+        assert!(
+            ended,
+            "the drop of a server whose accept no connection wakes, as on a machine with no ephemeral port left, still waits after {HELD:?}: Drop of MockApi in mock_api/serve.rs joins the accept only where the connection that wakes it was made, and otherwise says so and leaves it"
+        );
+    }
+
+    #[test]
+    fn a_stream_ends_at_the_first_byte_that_its_client_sends() {
+        let api = start(false);
+        let mut connection = TcpStream::connect(api.address()).expect("a connection to the mock");
+        connection
+            .set_read_timeout(Some(HELD))
+            .expect("a timeout of the read");
+        let request = format!(
+            "GET /v1/events/live HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+            api.address(),
+            api.token().as_str()
+        );
+        connection
+            .write_all(request.as_bytes())
+            .expect("the client writes");
+        let mut reader = BufReader::new(connection.try_clone().expect("a second handle"));
+        let (status, _) = client::read_head(&mut reader).expect("the head of the stream");
+        assert_eq!(status, 200);
+        connection
+            .write_all(b"more and more")
+            .expect("the client writes on its stream");
+        let mut rest = Vec::new();
+        let read = io::Read::take(&mut reader, 4096).read_to_end(&mut rest);
+        assert!(
+            read.is_ok() || closed(read.map(|_| 0)),
+            "a stream whose client sent bytes is still held after {HELD:?}: watch() in mock_api/serve.rs ends the stream at the first byte, as a server may"
+        );
+        assert!(
+            rest.len() < 4096,
+            "a stream whose client sent bytes goes on without end"
+        );
+    }
+
+    /// Starts a server whose streams send no comment while a test runs, so that only the read of
+    /// the connection can tell the server that the client of a stream is gone.
+    pub(crate) fn start_still() -> Running {
+        start_with(|options| options.alive = HELD * 4)
+    }
+
+    /// Opens the stream with the client of the check and reads it up to `caught_up`, so that
+    /// nothing is left unread when its client ends it: a close with bytes unread is a reset. The
+    /// watch of the client holds it for four times [`HELD`], so that within `HELD` only its client
+    /// ends it.
+    fn caught_up(api: &MockApi) -> client::Opened {
+        let mut opened = client::open(
+            &api.address().to_string(),
+            "/v1/events/live",
+            &passing(api),
+            HELD * 4,
+        )
+        .expect("the stream opens");
+        assert_eq!(opened.status, 200, "the stream is served");
+        frames_until(&mut opened.reader, |frame| {
+            matches!(frame, Frame::CaughtUp(_))
+        });
+        opened
+    }
+
+    #[test]
+    fn the_mock_counts_a_stream_that_its_client_closes_and_not_one_that_it_resets() {
+        let api = start_still();
+        let (status, mut reader) = open(&api, "/v1/events/live");
+        assert_eq!(status, 200, "the stream is served");
+        frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+        // A close in the usual way.
+        drop(reader);
+        // A reset: the client of the check drops its connection.
+        drop(caught_up(&api));
+        assert!(
+            api.drain(),
+            "the mock still serves {} streams whose clients are gone: watch() in mock_api/serve.rs ends a stream at its client's close and at its reset",
+            api.streams()
+        );
+        assert_eq!(
+            api.closed_streams(),
+            1,
+            "of a stream closed by its client and one reset, the mock counts {} as closed, where it counts the close alone: watch() in mock_api/serve.rs counts a read that ends in Ok(0) while the stream runs",
+            api.closed_streams()
+        );
+    }
+
+    #[test]
+    fn the_mock_gives_the_place_of_a_stream_back_after_a_reset() {
+        let api = start_still();
+        let mut held: Vec<client::Opened> = (0..STREAMS_MOST).map(|_| caught_up(&api)).collect();
+        let address = api.address().to_string();
+        let busy = client::open(&address, "/v1/events/live", &passing(&api), HELD)
+            .expect("one stream past the most is answered");
+        assert_eq!(busy.status, 503, "one stream past STREAMS_MOST is 503 busy");
+        drop(busy);
+        drop(held.pop());
+        // The reset reaches the mock a moment later: it serves fewer than the most within HELD.
+        let tick = Wait::from_millis(10);
+        let mut waited = Wait::ZERO;
+        while api.streams() >= STREAMS_MOST && waited < HELD {
+            client::pause(tick);
+            waited += tick;
+        }
+        assert!(
+            api.streams() < STREAMS_MOST,
+            "the mock still serves {STREAMS_MOST} streams {HELD:?} after the client of one reset it, where it gives the place of a stream back at once at its client's reset: watch() in mock_api/serve.rs ends the stream when its read ends in an error"
+        );
+        let again = caught_up(&api);
+        drop((again, held));
+    }
+
+    #[test]
+    fn a_start_replaces_a_stale_api_file() {
+        let home = home();
+        std::fs::create_dir_all(&home).expect("a home of the test");
+        let file = home.join(API_FILE);
+        std::fs::write(&file, r#"{"api":1,"port":1,"token":"stale"}"#)
+            .expect("a stale api.json of a killed server");
+        let api = MockApi::start(Options::new(seed::folder(), home.clone(), draw()))
+            .expect("a server starts over a stale api.json");
+        let text = std::fs::read_to_string(&file).expect("api.json lies in the home");
+        let port = api.address().port();
+        drop(api);
+        let _ = std::fs::remove_dir_all(&home);
+        let read: ApiFile = serde_json::from_str(&text).unwrap_or_else(|why| {
+            panic!("the api.json of a start over a stale one does not read: {why}: {text}")
+        });
+        assert_eq!(
+            read.port, port,
+            "a start leaves the stale api.json of a killed server: write_api_file in mock_api/serve.rs writes it anew"
+        );
+    }
+
+    #[test]
+    fn an_answer_to_head_has_its_head_and_no_body_in_either_framing() {
+        for chunked in [false, true] {
+            let api = start_with(|options| options.chunked = chunked);
+            let mut connection =
+                TcpStream::connect(api.address()).expect("a connection to the mock");
+            connection
+                .set_read_timeout(Some(HELD))
+                .expect("a timeout of the read");
+            let request = format!(
+                "HEAD /v1/installation HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+                api.address(),
+                api.token().as_str()
+            );
+            connection
+                .write_all(request.as_bytes())
+                .expect("the client writes");
+            let mut text = Vec::new();
+            connection
+                .read_to_end(&mut text)
+                .expect("the answer to HEAD is read to its close");
+            let text = String::from_utf8_lossy(&text);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            assert!(
+                head.starts_with("HTTP/1.1 405") && head.contains("\r\nAllow: GET, POST"),
+                "HEAD is not 405 with Allow: GET, POST (chunked: {chunked}): {head}"
+            );
+            assert_eq!(
+                body, "",
+                "the answer to HEAD has a body (chunked: {chunked}): write_reply in mock_api/serve.rs writes the head alone"
+            );
+        }
+    }
+
+    /// The headers of a request that passes the door.
+    fn passing(api: &MockApi) -> Vec<(&'static str, String)> {
+        vec![
+            ("Host", api.address().to_string()),
+            ("Authorization", format!("Bearer {}", api.token().as_str())),
+        ]
+    }
+
+    fn get(api: &MockApi, target: &str) -> client::Answer {
+        client::ask(
+            &api.address().to_string(),
+            "GET",
+            target,
+            &passing(api),
+            b"",
+        )
+        .unwrap_or_else(|why| panic!("GET {target} is answered: {why}"))
+    }
+
+    fn body<T: DeserializeOwned>(answer: &client::Answer) -> T {
+        serde_json::from_slice(&answer.body).unwrap_or_else(|why| {
+            panic!(
+                "the answer {} reads: {why}: {}",
+                answer.status,
+                String::from_utf8_lossy(&answer.body)
+            )
+        })
+    }
+
+    /// The position that a cursor of the mock names.
+    fn position(cursor: &Cursor) -> u32 {
+        cursor
+            .parts()
+            .and_then(|(_, position)| position.parse().ok())
+            .expect("a cursor of the mock names a position")
+    }
+
+    #[test]
+    fn the_server_listens_on_the_loopback_address_only() {
+        let api = start(false);
+        let ip = api.address().ip();
+        assert!(
+            ip == std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "the mock server listens on {ip}, where the door of the contract has it bind 127.0.0.1 and no other address: see BIND in mock_api/serve.rs"
+        );
+    }
+
+    #[test]
+    fn api_json_lies_in_the_home_while_the_server_runs() {
+        let mut running = start(false);
+        let api = running.api.take().expect("a server that runs");
+        let file = api.api_file().clone();
+        let text = std::fs::read_to_string(&file).expect("api.json is written at the start");
+        let read: ApiFile = serde_json::from_str(&text).expect("api.json reads");
+        assert_eq!(
+            (read.api, read.port),
+            (MAJOR, api.address().port()),
+            "api.json names another major or port than the server's: write_api_file in mock_api/serve.rs writes them"
+        );
+        assert!(
+            read.token == *api.token(),
+            "api.json holds another token than the server's: write_api_file in mock_api/serve.rs writes the token of the door"
+        );
+        drop(api);
+        assert!(
+            !file.exists(),
+            "{} is left after the server stopped: Drop of MockApi removes it",
+            file.display()
+        );
+    }
+
+    /// The checkpoint that the views name for `released` events, found here and not by the reader
+    /// of the format, so that a server that answers from another one fails.
+    fn expected(views: &GoldenViews, released: u32) -> &Checkpoint {
+        views
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.after <= released)
+            .max_by_key(|checkpoint| checkpoint.after)
+            .expect("a checkpoint at 0")
+    }
+
+    #[test]
+    fn nothing_is_released_until_release_and_each_answer_comes_from_its_checkpoint() {
+        let api = start(true);
+        let views = seed::views();
+        let len = u32::try_from(seed::events().len()).expect("a short log");
+        for released in 0..=len {
+            api.release(released);
+            assert_eq!(api.released(), released);
+            let page: RunPage = body(&get(&api, "/v1/runs"));
+            let want = expected(&views, released);
+            assert!(
+                position(&page.cursor) == want.after
+                    && page.at == want.at
+                    && page.items == want.views.runs,
+                "after release({released}) runs.list answers from the views after {} events at {}, where the greatest checkpoint at or below {released} is after {} at {}: the mock answers from GoldenLog::checkpoint(released) in mock_api/serve.rs",
+                position(&page.cursor),
+                page.at,
+                want.after,
+                want.at
+            );
+            let events: EventPage = body(&get(&api, "/v1/events?limit=1000"));
+            assert_eq!(position(&events.cursor), released);
+            assert!(
+                events
+                    .items
+                    .iter()
+                    .all(|item| position(item.cursor()) <= released),
+                "events.list gives an event past release({released}): the mock reads the log up to what was released and no further, in Shared::read of mock_api/serve.rs"
+            );
+        }
+        api.release(0);
+        assert_eq!(
+            api.released(),
+            len,
+            "release(0) took back what was released: MockApi::release keeps the greater of the two"
+        );
+    }
+
+    #[test]
+    fn the_door_refuses_before_any_route() {
+        let api = start(false);
+        let address = api.address().to_string();
+        let token = format!("Bearer {}", api.token().as_str());
+        let refused = |headers: Vec<(&str, String)>, code: ErrorCode| {
+            let answer =
+                client::ask(&address, "GET", "/v1/runs", &headers, b"").expect("an answer");
+            let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+            assert!(
+                answer.status == code.status()
+                    && problem
+                        .as_ref()
+                        .is_some_and(|problem| problem.error == code),
+                "GET /v1/runs with {:?} is {} {}, where the door refuses it with {code}: the mock takes every route from admit(...)?.reach() in mock_api/serve.rs",
+                headers.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                answer.status,
+                problem.map_or_else(
+                    || "with no problem".to_owned(),
+                    |problem| problem.error.to_string()
+                )
+            );
+            let challenge = answer.header("WWW-Authenticate");
+            assert_eq!(
+                challenge.is_empty(),
+                code.status() != 401,
+                "a refusal {code} has WWW-Authenticate {challenge:?}, where a 401 and only a 401 has one: the mock answers a refusal with door::headers"
+            );
+        };
+        refused(vec![("Host", address.clone())], ErrorCode::TokenMissing);
+        refused(
+            vec![
+                ("Host", format!("evil.example:{}", api.address().port())),
+                ("Authorization", token),
+            ],
+            ErrorCode::HostRefused,
+        );
+    }
+
+    /// How many times each case of the close in stages runs: often enough that a reset, which
+    /// loses the answer, would show.
+    const STAGED_RUNS: usize = 25;
+
+    #[test]
+    fn an_answer_given_before_the_end_of_a_request_arrives_while_its_client_still_sends() {
+        let api = start(false);
+        let address = api.address().to_string();
+        // The body that the client sends after the head, in pieces, without reading: past
+        // BODY_MOST and within what the mock reads on after its answer.
+        let sent = 40_000;
+        let open = |more: &str| format!("POST /v1/open HTTP/1.1\r\nHost: {address}\r\n{more}\r\n");
+        let cases = [
+            (
+                "a refusal at the door before a body",
+                format!(
+                    "POST /v1/codes HTTP/1.1\r\nHost: {address}\r\nContent-Length: {sent}\r\n\r\n"
+                ),
+                ErrorCode::TokenMissing,
+            ),
+            (
+                "a body declared past BODY_MOST by its length",
+                open(&format!("Content-Length: {sent}\r\n")),
+                ErrorCode::BodyTooLarge,
+            ),
+            (
+                "a chunked body past BODY_MOST",
+                format!("{}{sent:x}\r\n", open("Transfer-Encoding: chunked\r\n")),
+                ErrorCode::BodyTooLarge,
+            ),
+        ];
+        let piece = [b'a'; 4096];
+        for (case, head, code) in cases {
+            for run in 1..=STAGED_RUNS {
+                let mut connection =
+                    TcpStream::connect(api.address()).expect("a connection to the mock");
+                connection
+                    .set_read_timeout(Some(HELD))
+                    .expect("a timeout of the read");
+                connection
+                    .set_write_timeout(Some(HELD))
+                    .expect("a timeout of the write");
+                connection
+                    .write_all(head.as_bytes())
+                    .expect("the client writes the head");
+                let mut written = 0;
+                let mut write_error = None;
+                while written < sent {
+                    let size = piece.len().min(sent - written);
+                    if let Err(error) = connection.write_all(&piece[..size]) {
+                        write_error = Some(error.kind());
+                        break;
+                    }
+                    written += size;
+                }
+                let mut answer = Vec::new();
+                let read = connection.read_to_end(&mut answer);
+                let _ = socket2::SockRef::from(&connection).set_linger(Some(Wait::ZERO));
+                let status = format!("HTTP/1.1 {} ", code.status());
+                assert!(
+                    read.is_ok() && answer.starts_with(status.as_bytes()),
+                    "{case}, run {run} of {STAGED_RUNS}: the client that is still sending reads {:?} with {:?} after {written} bytes of its body (its write ended {write_error:?}), where it reads the answer {} {code}: the mock closes in stages after an answer given before the end of a request (close_in_stages in mock_api/serve.rs; RFC 9112, 9.6)",
+                    String::from_utf8_lossy(&answer[..answer.len().min(60)]),
+                    read.map_err(|error| error.kind()),
+                    code.status()
+                );
+            }
+        }
+    }
+
+    /// Reads the frames of a stream up to and with the first that `until` takes.
+    fn frames_until(reader: &mut impl io::BufRead, until: impl Fn(&Frame) -> bool) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        loop {
+            let text = client::next_frame(reader)
+                .expect("the stream reads")
+                .expect("the stream goes on");
+            let frame = Frame::read(&text)
+                .unwrap_or_else(|why| panic!("{text:?} is a frame: {why}"))
+                .expect("a frame of this build");
+            let done = until(&frame);
+            frames.push(frame);
+            if done {
+                return frames;
+            }
+        }
+    }
+
+    fn open(api: &MockApi, target: &str) -> (u16, BufReader<TcpStream>) {
+        let stream = client::send(
+            &api.address().to_string(),
+            "GET",
+            target,
+            &passing(api),
+            b"",
+        )
+        .expect("the stream is asked");
+        let mut reader = BufReader::new(stream);
+        let (status, _) = client::read_head(&mut reader).expect("the head of the stream");
+        (status, reader)
+    }
+
+    #[test]
+    fn the_stream_gives_the_backlog_then_caught_up_then_each_release() {
+        let api = start(true);
+        let first: RunPage = body(&get(&api, "/v1/runs"));
+        api.release(5);
+        let target = format!("/v1/events/live?after={}", first.cursor.as_str());
+        let (status, mut reader) = open(&api, &target);
+        assert_eq!(status, 200);
+        let frames = frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+        assert_eq!(frames.first(), Some(&Frame::Retry));
+        let positions: Vec<u32> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::Event(item) => Some(position(item.cursor())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [1, 2, 3, 4, 5],
+            "the backlog after position 0, with 5 released, is not positions 1 to 5 once each: the mock starts the stream at live::start_after and reads up to what was released, in Shared::stream of mock_api/serve.rs"
+        );
+        api.release(8);
+        let frames = frames_until(
+            &mut reader,
+            |frame| matches!(frame, Frame::Event(item) if position(item.cursor()) == 8),
+        );
+        let positions: Vec<u32> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                Frame::Event(item) => Some(position(item.cursor())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [6, 7, 8],
+            "what came after the backlog, on release(8), is not positions 6 to 8 once each: the mock wakes each stream on a release and reads from what it sent last, in Shared::stream of mock_api/serve.rs"
+        );
+        frames_until(&mut reader, |frame| *frame == Frame::Alive);
+    }
+
+    #[test]
+    fn one_stream_more_than_the_most_is_busy() {
+        let api = start(false);
+        let mut open_streams = Vec::new();
+        for _ in 0..STREAMS_MOST {
+            let (status, mut reader) = open(&api, "/v1/events/live");
+            assert_eq!(status, 200);
+            frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+            open_streams.push(reader);
+        }
+        let busy = get(&api, "/v1/events/live");
+        let problem: Problem = body(&busy);
+        assert_eq!((busy.status, problem.error), (503, ErrorCode::Busy));
+    }
+
+    #[test]
+    fn the_options_print_no_token() {
+        let bytes = draw();
+        let options = Options::new(seed::folder(), home(), bytes);
+        let printed = format!("{options:?}");
+        let token = Token::from_bytes(bytes);
+        assert!(
+            !printed.contains(token.as_str()) && !printed.contains(&format!("{bytes:?}")),
+            "the Debug of Options prints its token: it prints token: (..) in mock_api/serve.rs"
+        );
+        let api = start(false);
+        let printed = format!("{:?}", *api);
+        assert!(
+            !printed.contains(api.token().as_str()),
+            "the Debug of MockApi prints its token: it prints the address and the file api.json only, in mock_api/serve.rs"
+        );
+    }
+
+    #[test]
+    fn the_mock_reads_no_clock_and_never_sleeps() {
+        let banned = [
+            ["SystemTime", "::now"].concat(),
+            ["Instant", "::now"].concat(),
+            ["thread", "::sleep"].concat(),
+        ];
+        let dir = super::super::logs()
+            .parent()
+            .expect("the folder of the mock")
+            .to_owned();
+        let mut read = 0;
+        for entry in std::fs::read_dir(&dir).expect("the folder of the mock") {
+            let path = entry.expect("an entry").path();
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("a file of the mock");
+            read += 1;
+            for name in &banned {
+                assert!(
+                    !source.contains(name.as_str()),
+                    "{} calls {name}: the mock's clock is the time of its checkpoint, and the times of the stream are waits on a socket or a condition of the lengths in Options",
+                    path.display()
+                );
+            }
+        }
+        assert!(read >= 5, "{read} files under {}", dir.display());
+    }
+
+    #[test]
+    fn a_run_view_reads_back_as_it_was_served() {
+        let api = start(false);
+        let views = seed::views();
+        let last = views.checkpoints.last().expect("a last checkpoint");
+        for run in &last.views.runs {
+            let answer = get(&api, &format!("/v1/runs/{}", run.run.id));
+            let one: One<RunView> = body(&answer);
+            assert_eq!(&one.item, run);
+        }
+    }
+
+    /// What a follower keeps of a page of events: the position of each id's item.
+    fn kept(page: &EventPage, query: &str) -> BTreeMap<String, u32> {
+        page.items
+            .iter()
+            .map(|item| {
+                assert!(
+                    !matches!(item, EventItem::Left { .. }),
+                    "the list narrowed by {query} from the beginning gives a left: a read from the beginning gives none, in Shared::read of mock_api/serve.rs"
+                );
+                (id_of(item), position(item.cursor()))
+            })
+            .collect()
+    }
+
+    /// The id that a client keeps an item by.
+    fn id_of(item: &EventItem) -> String {
+        item.id()
+            .map(|id| id.0.to_string())
+            .unwrap_or_else(|| panic!("the item {item:?} names no id"))
+    }
+
+    /// Takes the frames of a stream on a thread of their own, so that the server never waits on
+    /// its client, up to the close of the stream: the items, each with its position.
+    fn take_frames(
+        mut reader: BufReader<TcpStream>,
+        query: String,
+    ) -> std::thread::JoinHandle<Vec<EventItem>> {
+        std::thread::spawn(move || {
+            let mut items = Vec::new();
+            while let Ok(Some(text)) = client::next_frame(&mut reader) {
+                match Frame::read(&text) {
+                    Ok(Some(Frame::Event(item))) => items.push(item),
+                    Ok(Some(_)) => {}
+                    other => panic!(
+                        "the stream narrowed by {query} gives {text:?}, which reads as {other:?}"
+                    ),
+                }
+            }
+            items
+        })
+    }
+
+    #[test]
+    fn a_narrowed_read_admits_each_event_alike_whatever_was_released_when_it_is_read() {
+        let views = seed::views();
+        let last = views
+            .checkpoints
+            .last()
+            .unwrap_or_else(|| panic!("the seed log has a checkpoint"));
+        let len = u32::try_from(seed::events().len()).expect("a short seed log");
+        let mut queries = Vec::new();
+        for project in &last.views.projects {
+            for installation in [true, false] {
+                queries.push(format!(
+                    "project={}&installation={installation}",
+                    project.project.id
+                ));
+            }
+        }
+        for run in &last.views.runs {
+            queries.push(format!("run={}", run.run.id));
+        }
+        for agent in &last.views.agents {
+            queries.push(format!("agent={}", agent.agent.id));
+        }
+        for session in &last.views.sessions {
+            queries.push(format!("session={}", session.session.id));
+        }
+        for kind in ["run", "session", "agent.started", "account", "later.mark"] {
+            queries.push(format!("kind={kind}"));
+        }
+        let mut lefts = 0;
+        for query in queries {
+            let api = start(true);
+            let (status, mut reader) = open(&api, &format!("/v1/events/live?{query}"));
+            assert_eq!(status, 200, "the narrowed stream {query} opens");
+            frames_until(&mut reader, |frame| matches!(frame, Frame::CaughtUp(_)));
+            let taking = take_frames(reader, query.clone());
+            let mut lists = Vec::new();
+            for released in 1..=len {
+                api.release(released);
+                api.settle();
+                let narrowed: EventPage =
+                    body(&get(&api, &format!("/v1/events?limit=1000&{query}")));
+                lists.push((released, kept(&narrowed, &query)));
+            }
+            drop(api);
+            let items = taking.join().unwrap_or_else(|_| {
+                panic!("the frames of the stream narrowed by {query} are taken")
+            });
+            let at: Vec<u32> = items.iter().map(|item| position(item.cursor())).collect();
+            assert!(
+                at.windows(2).all(|pair| pair[0] < pair[1]),
+                "the stream narrowed by {query} gives the positions {at:?}, not each once in order"
+            );
+            lefts += items
+                .iter()
+                .filter(|item| matches!(item, EventItem::Left { .. }))
+                .count();
+            for (released, narrowed) in lists {
+                let mut follower: BTreeMap<String, u32> = BTreeMap::new();
+                for item in items
+                    .iter()
+                    .filter(|item| position(item.cursor()) <= released)
+                {
+                    match item {
+                        EventItem::Left { .. } => follower.remove(&id_of(item)),
+                        _ => follower.insert(id_of(item), position(item.cursor())),
+                    };
+                }
+                assert_eq!(
+                    follower, narrowed,
+                    "with {released} events released, the list narrowed by {query} is not what the stream that was open while they were released leaves to a follower that takes each item in place of its id and drops the id of each left: a narrowed read admits each event by the tree and the projects of the runs as they stand at that event (GoldenLog::standing), whatever was released when it is read, and gives a left where an id that it admitted leaves (Shared::read)"
+                );
+            }
+        }
+        assert!(
+            lefts > 0,
+            "no stream of the seed log gives a left: the ids of leaving() in seed.rs leave the reads narrowed by run, agent, session and kind"
+        );
+    }
+
+    /// The place of an item of a list in its order, and its id, read from its JSON.
+    fn placed(item: &serde_json::Value, key: &str, id: &str) -> (String, String) {
+        let text = |pointer: &str| {
+            item.pointer(pointer)
+                .map(ToString::to_string)
+                .unwrap_or_default()
+        };
+        (text(key), text(id))
+    }
+
+    #[test]
+    fn a_walk_over_a_list_that_changes_gives_each_row_that_kept_its_place_exactly_once() {
+        let views = seed::views();
+        let middle = views
+            .checkpoints
+            .iter()
+            .find(|checkpoint| {
+                checkpoint.after > 0
+                    && checkpoint.after < views.checkpoints[views.checkpoints.len() - 1].after
+            })
+            .unwrap_or_else(|| {
+                panic!("the seed log has a checkpoint between its first and its last")
+            })
+            .after;
+        let len = u32::try_from(seed::events().len()).expect("a short seed log");
+        let lists = [
+            ("/v1/runs", "/run/started_at", "/run/id"),
+            ("/v1/agents", "/started_at", "/agent/id"),
+            ("/v1/sessions", "/session/started_at", "/session/id"),
+            ("/v1/placements", "/at", "/event"),
+        ];
+        let mut changed = 0;
+        for (path, key, id) in lists {
+            let whole = |api: &MockApi| -> Vec<(String, String)> {
+                let page: serde_json::Value = body(&get(api, &format!("{path}?limit=1000")));
+                page["items"]
+                    .as_array()
+                    .map(|items| items.iter().map(|item| placed(item, key, id)).collect())
+                    .unwrap_or_default()
+            };
+            for turn in 1..=4 {
+                let api = start(true);
+                api.release(middle);
+                let before = whole(&api);
+                let mut walked = Vec::new();
+                let mut next: Option<String> = None;
+                for page_number in 1..=12 {
+                    if page_number == turn {
+                        api.release(len);
+                    }
+                    let target = match &next {
+                        None => format!("{path}?limit=1"),
+                        Some(token) => format!("{path}?limit=1&next={token}"),
+                    };
+                    let page: serde_json::Value = body(&get(&api, &target));
+                    let cursor = page["cursor"].as_str().unwrap_or_default().to_owned();
+                    assert!(
+                        !cursor.is_empty(),
+                        "the page {target} says no cursor that it was read at"
+                    );
+                    if let Some(items) = page["items"].as_array() {
+                        walked.extend(items.iter().map(|item| placed(item, key, id)));
+                    }
+                    match page["next"].as_str() {
+                        Some(token) => next = Some(token.to_owned()),
+                        None => break,
+                    }
+                }
+                let after = whole(&api);
+                if before != after {
+                    changed += 1;
+                }
+                for row in before.iter().filter(|row| after.contains(row)) {
+                    let times = walked.iter().filter(|walked| *walked == row).count();
+                    assert_eq!(
+                        times, 1,
+                        "the row {row:?} of {path} kept its place while the list changed before page {turn}, and the walk gives it {times} times: a page token names a place in the order (Place in mock_api/serve.rs), and a row that kept its place comes exactly once"
+                    );
+                }
+                for row in &walked {
+                    let times = walked.iter().filter(|walked| *walked == row).count();
+                    assert!(
+                        times <= 2,
+                        "the walk of {path} gives the row {row:?} {times} times"
+                    );
+                }
+            }
+        }
+        assert!(
+            changed > 0,
+            "no list of the seed log changes between the checkpoint after {middle} events and the last: the walk shows nothing"
+        );
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "route": "open.redeem",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/open",
+    "body": {
+      "code": "$drawn"
+    }
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "token": "$drawn"
+    }
+  }
+}

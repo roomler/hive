@@ -1,0 +1,191 @@
+{
+  "route": "events.live",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/events/live?after=$cursor:24",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": [
+      {
+        "retry": 2000
+      },
+      {
+        "data": {
+          "again": true,
+          "cursor": "$cursor:25",
+          "state": "unread",
+          "unread": {
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "at": "2026-12-06T09:46:00.000Z",
+            "id": "01a24ab3-ff40-700f-8001-000000000000",
+            "kind": "later.mark",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "reason": "this build does not know the kind",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": "01a24a9f-db00-7008-8002-000000000000",
+            "source": "hook",
+            "text": "{\"id\":\"01a24ab3-ff40-700f-8001-000000000000\",\"at\":\"2026-12-06T09:46:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":\"01a24a94-de80-7006-8001-000000000000\",\"agent\":\"01a24a9e-0640-7007-8002-000000000000\",\"session\":\"01a24a9f-db00-7008-8002-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":1,\"data\":{\"step\":2}}",
+            "turn": null,
+            "version": 1,
+            "why": "kind"
+          }
+        },
+        "event": "event",
+        "id": "$cursor:25"
+      },
+      {
+        "data": {
+          "again": true,
+          "cursor": "$cursor:26",
+          "event": {
+            "actor": null,
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "at": "2026-12-06T09:50:00.000Z",
+            "data": {
+              "billing": {
+                "conditions": [],
+                "uses": []
+              },
+              "harness_id": "req-2",
+              "model": "claude-sonnet-4-5",
+              "tokens": {
+                "cache_read": 0,
+                "cache_write": [
+                  {
+                    "lifetime": 3600000,
+                    "tokens": 6000
+                  }
+                ],
+                "input": 900,
+                "output": 400
+              }
+            },
+            "id": "a601965a-c417-8ea9-bbc4-3ea178ceeec3",
+            "kind": "model_request.completed",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": "01a24a9f-db00-7008-8002-000000000000",
+            "source": "transcript_import",
+            "turn": "01a24aa0-c560-7009-8002-000000000000",
+            "version": 1
+          },
+          "state": "read",
+          "stored_version": 1
+        },
+        "event": "event",
+        "id": "$cursor:26"
+      },
+      {
+        "data": {
+          "again": true,
+          "cursor": "$cursor:27",
+          "state": "unread",
+          "unread": {
+            "agent": "01a24ab1-4020-7007-8003-000000000000",
+            "at": "2026-12-06T09:51:00.000Z",
+            "id": "01a24ab5-d400-700f-8002-000000000000",
+            "kind": "later.mark",
+            "node": "01a1b016-1680-7002-8002-000000000000",
+            "reason": "this build does not know the kind",
+            "run": "01a24ab0-55c0-7006-8002-000000000000",
+            "session": "01a24ab2-2a80-7008-8003-000000000000",
+            "source": "hook",
+            "text": "{\"id\":\"01a24ab5-d400-700f-8002-000000000000\",\"at\":\"2026-12-06T09:51:00.000Z\",\"node\":\"01a1b016-1680-7002-8002-000000000000\",\"source\":\"hook\",\"run\":\"01a24ab0-55c0-7006-8002-000000000000\",\"agent\":\"01a24ab1-4020-7007-8003-000000000000\",\"session\":\"01a24ab2-2a80-7008-8003-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":1,\"data\":{\"step\":3}}",
+            "turn": null,
+            "version": 1,
+            "why": "kind"
+          }
+        },
+        "event": "event",
+        "id": "$cursor:27"
+      },
+      {
+        "data": {
+          "again": false,
+          "cursor": "$cursor:28",
+          "state": "unread",
+          "unread": {
+            "agent": null,
+            "at": "2026-12-06T09:52:00.000Z",
+            "id": "01a24ac4-7a00-700e-8019-000000000000",
+            "kind": "later.signal",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "reason": "this build does not know the kind",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": null,
+            "source": "hook",
+            "text": "{\"id\":\"01a24ac4-7a00-700e-8019-000000000000\",\"at\":\"2026-12-06T09:52:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":\"01a24a94-de80-7006-8001-000000000000\",\"agent\":null,\"session\":null,\"turn\":null,\"actor\":null,\"kind\":\"later.signal\",\"version\":1,\"data\":{\"strength\":3}}",
+            "turn": null,
+            "version": 1,
+            "why": "kind"
+          }
+        },
+        "event": "event",
+        "id": "$cursor:28"
+      },
+      {
+        "data": {
+          "again": true,
+          "cursor": "$cursor:29",
+          "state": "unread",
+          "unread": {
+            "agent": null,
+            "at": "2026-12-06T09:53:00.000Z",
+            "id": "01a24ab6-be60-700f-8003-000000000000",
+            "kind": "later.note",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "reason": "this build does not know the kind",
+            "run": null,
+            "session": null,
+            "source": "hook",
+            "text": "{\"id\":\"01a24ab6-be60-700f-8003-000000000000\",\"at\":\"2026-12-06T09:53:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":null,\"agent\":null,\"session\":null,\"turn\":null,\"actor\":null,\"kind\":\"later.note\",\"version\":1,\"data\":{\"step\":3}}",
+            "turn": null,
+            "version": 1,
+            "why": "kind"
+          }
+        },
+        "event": "event",
+        "id": "$cursor:29"
+      },
+      {
+        "data": {
+          "again": false,
+          "cursor": "$cursor:30",
+          "event": {
+            "actor": null,
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "at": "2026-12-06T09:55:00.000Z",
+            "data": {
+              "context_after": 2500,
+              "context_before": 12200
+            },
+            "id": "01a24ac7-3920-700e-801a-000000000000",
+            "kind": "session.compacted",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "region": "south",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": "01a24a96-b340-7008-8001-000000000000",
+            "source": "launch_stream",
+            "turn": null,
+            "version": 1
+          },
+          "state": "read",
+          "stored_version": 1
+        },
+        "event": "event",
+        "id": "$cursor:30"
+      },
+      {
+        "data": {
+          "cursor": "$cursor:newest",
+          "narrowed": null
+        },
+        "event": "caught_up",
+        "id": "$cursor:30"
+      }
+    ]
+  }
+}

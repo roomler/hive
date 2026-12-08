@@ -1,0 +1,18 @@
+{
+  "route": "actor.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/actor",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "actor": {
+        "kind": "person",
+        "person": "01a1b016-1680-7001-8001-000000000000"
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "route": "installation.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/installation",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "api": {
+        "major": 1,
+        "revision": 0
+      },
+      "build": "$build",
+      "node": "01a1b016-1680-7002-8001-000000000000",
+      "person": "01a1b016-1680-7001-8001-000000000000",
+      "reserved": [
+        "inbox",
+        "schedules",
+        "proposals",
+        "secrets",
+        "search"
+      ],
+      "serves": [
+        "installation",
+        "actor",
+        "projects",
+        "runs",
+        "agents",
+        "sessions",
+        "events",
+        "placements",
+        "accounts",
+        "nodes",
+        "cost",
+        "codes",
+        "open"
+      ],
+      "zone": "UTC"
+    }
+  }
+}

@@ -1,0 +1,234 @@
+//! The resources of the API, by their word in the glossary: those that phase 1 serves, and those of
+//! later phases, reserved by name.
+//!
+//! A reserved resource owns the path `/v1/<name>` and everything under it from the first version.
+//! No other resource takes such a path, and the server answers every request there, after the
+//! door, with `501` and the error `not_built`. The document lists the reserved names under
+//! `x-hive-reserved`, with their phase, and holds no route for them. Building a reserved resource
+//! adds its routes and moves its name from the one list to the other.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// A resource of the API. Serialised as its name in the path: `"runs"`, `"inbox"`, ...
+///
+/// The list is open: a resource that a later revision adds is read as `other` by a client of this
+/// one, so that it can read the `installation` of any server of the same major version.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Resource {
+    /// The installation: the home, its node, its version, and the resources it serves.
+    Installation,
+    /// The actor that the credential of a request stands for.
+    Actor,
+    /// The project tree.
+    Projects,
+    /// Runs, and the tree of one run.
+    Runs,
+    /// Agents, and what one agent used.
+    Agents,
+    /// Sessions.
+    Sessions,
+    /// Events, and the live stream of events.
+    Events,
+    /// Placements: what the router decided for a session, beside what it runs with.
+    Placements,
+    /// Accounts, with their limits.
+    Accounts,
+    /// Nodes.
+    Nodes,
+    /// Cost, grouped as a request asks.
+    Cost,
+    /// The one-time codes that a page of the web UI hands in for a credential.
+    Codes,
+    /// Where a page of the web UI hands in its one-time code and gets its credential.
+    Open,
+    /// Reserved: the inbox of needs-you items, with answers (phase 2).
+    Inbox,
+    /// Reserved: schedules (phase 3).
+    Schedules,
+    /// Reserved: proposals of the analyser and the optimizer (phase 2).
+    Proposals,
+    /// Reserved: handles and the secrets view, never a value (phase 2).
+    Secrets,
+    /// Reserved: the navigator over the knowledge base (phase 5).
+    Search,
+    /// A resource that this build does not know, from a later revision. It has no path, and a
+    /// server never names it.
+    #[serde(other)]
+    Other,
+}
+
+impl Resource {
+    /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
+    /// them.
+    pub const ALL: [Self; 18] = [
+        Self::Installation,
+        Self::Actor,
+        Self::Projects,
+        Self::Runs,
+        Self::Agents,
+        Self::Sessions,
+        Self::Events,
+        Self::Placements,
+        Self::Accounts,
+        Self::Nodes,
+        Self::Cost,
+        Self::Codes,
+        Self::Open,
+        Self::Inbox,
+        Self::Schedules,
+        Self::Proposals,
+        Self::Secrets,
+        Self::Search,
+    ];
+
+    /// The name of the resource in the path, which is also its name on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Installation => "installation",
+            Self::Actor => "actor",
+            Self::Projects => "projects",
+            Self::Runs => "runs",
+            Self::Agents => "agents",
+            Self::Sessions => "sessions",
+            Self::Events => "events",
+            Self::Placements => "placements",
+            Self::Accounts => "accounts",
+            Self::Nodes => "nodes",
+            Self::Cost => "cost",
+            Self::Codes => "codes",
+            Self::Open => "open",
+            Self::Inbox => "inbox",
+            Self::Schedules => "schedules",
+            Self::Proposals => "proposals",
+            Self::Secrets => "secrets",
+            Self::Search => "search",
+            Self::Other => "other",
+        }
+    }
+
+    /// The phase that serves the resource first, or `None` for one this build does not know.
+    pub fn phase(self) -> Option<u8> {
+        match self {
+            Self::Inbox | Self::Proposals | Self::Secrets => Some(2),
+            Self::Schedules => Some(3),
+            Self::Search => Some(5),
+            Self::Other => None,
+            _ => Some(1),
+        }
+    }
+
+    /// Whether the resource is reserved: named now and served by a later phase.
+    pub fn reserved(self) -> bool {
+        self.phase().is_some_and(|phase| phase > 1)
+    }
+
+    /// The resource of this build whose name is `name`, as the first segment of a path after
+    /// `/v1` names it. `other` names none.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|resource| resource.name() == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every variant once, through a match that the compiler holds complete, so that a resource
+    /// added to the enum and forgotten in [`Resource::ALL`] fails here.
+    fn known(resource: Resource) -> bool {
+        match resource {
+            Resource::Installation
+            | Resource::Actor
+            | Resource::Projects
+            | Resource::Runs
+            | Resource::Agents
+            | Resource::Sessions
+            | Resource::Events
+            | Resource::Placements
+            | Resource::Accounts
+            | Resource::Nodes
+            | Resource::Cost
+            | Resource::Codes
+            | Resource::Open
+            | Resource::Inbox
+            | Resource::Schedules
+            | Resource::Proposals
+            | Resource::Secrets
+            | Resource::Search => true,
+            Resource::Other => false,
+        }
+    }
+
+    #[test]
+    fn every_resource_is_written_as_its_name_and_read_back() {
+        for resource in Resource::ALL {
+            assert!(
+                known(resource),
+                "{resource:?} is in Resource::ALL but is no resource of this build"
+            );
+            let text =
+                serde_json::to_string(&resource).expect("a value of the test writes as JSON");
+            assert_eq!(
+                text,
+                format!("\"{}\"", resource.name()),
+                "Resource::{resource:?} is written otherwise than its name in the path: make the two agree in resource.rs"
+            );
+            assert_eq!(
+                serde_json::from_str::<Resource>(&text)
+                    .expect("the JSON of the test reads as its type"),
+                resource
+            );
+            assert_eq!(Resource::named(resource.name()), Some(resource));
+        }
+        let names: std::collections::BTreeSet<_> = Resource::ALL.iter().map(|r| r.name()).collect();
+        assert_eq!(
+            names.len(),
+            Resource::ALL.len(),
+            "two resources share a name in resource.rs, or one is twice in Resource::ALL"
+        );
+    }
+
+    #[test]
+    fn a_resource_of_a_later_revision_is_read_as_other() {
+        let read: Resource =
+            serde_json::from_str("\"timelines\"").expect("the JSON of the test reads as its type");
+        assert_eq!(read, Resource::Other);
+        assert_eq!(Resource::named("other"), None);
+        assert_eq!(Resource::Other.phase(), None);
+        assert!(
+            !Resource::Other.reserved(),
+            "the name other is no reserved name"
+        );
+        assert!(
+            !Resource::ALL.contains(&Resource::Other),
+            "the name other is no name of the list"
+        );
+    }
+
+    #[test]
+    fn the_reserved_resources_are_those_of_later_phases() {
+        let reserved: Vec<&str> = Resource::ALL
+            .iter()
+            .filter(|r| r.reserved())
+            .map(|r| r.name())
+            .collect();
+        assert_eq!(
+            reserved,
+            ["inbox", "schedules", "proposals", "secrets", "search"]
+        );
+        for resource in Resource::ALL {
+            assert!(
+                resource
+                    .phase()
+                    .is_some_and(|phase| (1..=5).contains(&phase)),
+                "{resource:?} names a phase from 1 to 5"
+            );
+        }
+    }
+}

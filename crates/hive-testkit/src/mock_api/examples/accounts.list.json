@@ -1,0 +1,108 @@
+{
+  "route": "accounts.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/accounts?project=01a1b016-1680-7003-8001-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "account": {
+            "fingerprint": null,
+            "id": "01a1b016-1680-7004-8001-000000000000",
+            "kind": "subscription",
+            "name": "a",
+            "provider": "anthropic",
+            "tags": []
+          },
+          "limits": [
+            {
+              "burn_per_hour": null,
+              "limit": {
+                "account": {
+                  "account": "01a1b016-1680-7004-8001-000000000000",
+                  "kind": "listed"
+                },
+                "resets_at": "2026-12-06T13:00:00.000Z",
+                "used": 460000,
+                "window": {
+                  "kind": "five_hour"
+                }
+              },
+              "read_at": "2026-12-06T09:21:00.000Z",
+              "used_now": 460000,
+              "used_up_at": null
+            },
+            {
+              "burn_per_hour": null,
+              "limit": {
+                "account": {
+                  "account": "01a1b016-1680-7004-8001-000000000000",
+                  "kind": "listed"
+                },
+                "resets_at": "2026-12-09T09:00:00.000Z",
+                "used": 700000,
+                "window": {
+                  "kind": "weekly"
+                }
+              },
+              "read_at": "2026-12-06T09:22:00.000Z",
+              "used_now": 700000,
+              "used_up_at": null
+            }
+          ],
+          "live_sessions": 2,
+          "narrowed_today": {
+            "money": 510000,
+            "unpriced": 0
+          },
+          "order": 1,
+          "reference": {
+            "account": "01a1b016-1680-7004-8001-000000000000",
+            "kind": "listed"
+          },
+          "today": {
+            "money": 510000,
+            "unpriced": 0
+          }
+        },
+        {
+          "account": {
+            "fingerprint": null,
+            "id": "01a1b016-1680-7004-8002-000000000000",
+            "kind": "subscription",
+            "name": "b",
+            "provider": "anthropic",
+            "tags": []
+          },
+          "limits": [],
+          "live_sessions": 0,
+          "narrowed_today": {
+            "money": 0,
+            "unpriced": 1
+          },
+          "order": 2,
+          "reference": {
+            "account": "01a1b016-1680-7004-8002-000000000000",
+            "kind": "listed"
+          },
+          "today": {
+            "money": 0,
+            "unpriced": 1
+          }
+        }
+      ],
+      "narrowed": [
+        "01a1b016-1680-7003-8001-000000000000",
+        "01a1b016-1680-7003-8002-000000000000"
+      ],
+      "next": null
+    }
+  }
+}
