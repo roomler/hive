@@ -4,13 +4,15 @@
 
 [files]
 # What a tool writes, and what a spelling check cannot read. The golden files of `hive-core` are
-# events that a test wrote once from generated values, so their texts are random and no prose.
+# events that a test wrote once from generated values, and the golden logs of the test kit are runs
+# that a test played once from scenarios with invented names and words. Their texts are no prose.
 extend-exclude = [
   "Cargo.lock",
   "package-lock.json",
   "plan/tickets.json",
   "*.svg",
   "crates/hive-core/golden/",
+  "crates/hive-testkit/logs/",
 ]
 
 [default]
