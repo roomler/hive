@@ -17,6 +17,7 @@ import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./co
 import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine } from "./gate.mjs";
 import { CHECK, WORKFLOW, EVENT, ESCAPES, ENQUEUE, QUEUE, USAGE, newest, judgedIn, verdict, genuine, askers, main as genuineMain } from "./genuine.mjs";
 import { REQUIRED, LABEL, PAGE, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
+import { NEXT as TWIN_NEXT, kindOf, docsOf, compare, problemsOf, check as checkTwins } from "./twins.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..");
@@ -51,6 +52,9 @@ test("a script knows that it was started, also where the command line reaches it
     const text = fs.readFileSync(path.join(here, name), "utf8");
     assert.match(text, /^if \(isMain\(import\.meta\.url\)\) \{$/m, name);
     assert.doesNotMatch(text, /process\.argv\[1\]/, name);
+    // Nor does one take a path of the file system from the `pathname` of a URL, which keeps a space
+    // and a letter outside ASCII encoded. `fileURLToPath` reads them, and a URL can be read as it is.
+    assert.doesNotMatch(text, /\.pathname\b/, name);
   }
 });
 
@@ -1092,6 +1096,91 @@ test("the patterns that the spelling check passes over are literal strings, and 
   assert.ok(commit.test("at eba524e60123456789abcdef0123456789abcdef. Then"), "a commit inside a line of text");
   assert.equal(commit.test("0123456789abcdef0123456789abcdef012345678"), false, "41 digits are no commit");
   assert.equal(commit.test("0123456789abcdef0123456789abcdef0123456"), false, "39 digits are no commit");
+});
+
+// ---- the twins of the examples that do not compile
+
+// A source file of one item, whose doc is these lines, each written after `/// `.
+const documented = (...lines) => `${lines.map((line) => (line ? `/// ${line}` : "///")).join("\n")}\npub struct Share(u8);\n`;
+// An example as the lines of a doc: its fence with its words, its lines, and the end of the fence.
+const fenced = (words, ...lines) => ["```" + words, ...lines, "```"];
+const made = ["use crate_a::Share;", "", "let share = Share::new(101);"];
+const forged = ["use crate_a::Share;", "", "let share = Share(101);"];
+
+test("an example that does not compile has a twin in its doc that differs from it in one line", () => {
+  const text = documented("A share is made by `Share::new`:", "", ...fenced("", ...made), "", "and by nothing else (E0423):", "", ...fenced("compile_fail", ...forged));
+  assert.deepEqual(problemsOf(text, "crates/a/src/lib.rs"), []);
+  // The same with the twin after it, with words that rustdoc compiles, and with line ends of Windows.
+  assert.deepEqual(problemsOf(documented(...fenced("compile_fail,E0423", ...forged), "", ...fenced("rust,no_run", ...made)).replace(/\n/g, "\r\n"), "crates/a/src/lib.rs"), []);
+  const docs = docsOf(text);
+  assert.deepEqual(docs.map((doc) => doc.examples.map((e) => [e.line, e.kind])), [[[3, "compiled"], [11, "refused"]]]);
+  assert.deepEqual(compare(forged, made), { before: 2, after: 0, refused: 1, allowed: 1, shared: 1, places: [2], size: 2, one: true });
+});
+
+test("an example that does not compile has a twin that leaves out a run of lines whole", () => {
+  const kind = ["use crate_a::Kind;", "", "struct Mine {}"];
+  const implemented = [...kind, "", "impl Kind for Mine {", '    const NAME: &str = "mine";', "}"];
+  assert.deepEqual(problemsOf(documented(...fenced("", ...kind), "", ...fenced("compile_fail,E0277", ...implemented)), "crates/a/src/lib.rs"), []);
+  // A run in the middle, and a run at the start, a hidden line among them.
+  assert.deepEqual(problemsOf(documented(...fenced("", "# use crate_a::Kind;", "struct Mine {}"), ...fenced("compile_fail", "# use crate_a::Kind;", "impl Kind for Mine {}", "struct Mine {}")), "f.rs"), []);
+  assert.deepEqual(problemsOf(documented(...fenced("", "struct Mine {}"), ...fenced("compile_fail", "impl Kind for Mine {}", "struct Mine {}")), "f.rs"), []);
+});
+
+test("an example that does not compile and has no example that compiles in its doc has no twin", () => {
+  const text = documented("A share is made by `Share::new`, and by nothing else (E0423):", "", ...fenced("compile_fail", ...forged));
+  assert.deepEqual(problemsOf(text, "crates/a/src/lib.rs"), [`crates/a/src/lib.rs:3: the example that does not compile has no twin. Its doc, from line 1, holds no example that rustdoc compiles. ${TWIN_NEXT}`]);
+  // A twin in the doc of another item, or of the module around it, is no twin of this one.
+  const elsewhere = `//! The shares.\n//!\n${fenced("", ...made).map((l) => `//! ${l}`).join("\n")}\n\n/// The share.\n///\n${fenced("compile_fail", ...forged).map((l) => `/// ${l}`).join("\n")}\npub struct Share(u8);\n`;
+  assert.deepEqual(problemsOf(elsewhere, "f.rs"), [`f.rs:11: the example that does not compile has no twin. Its doc, from line 9, holds no example that rustdoc compiles. ${TWIN_NEXT}`]);
+  // A comment of four slashes is no doc, and a fence in it no twin.
+  assert.deepEqual(problemsOf(documented(...fenced("compile_fail", ...forged)) + fenced("", ...made).map((l) => `//// ${l}`).join("\n"), "f.rs").length, 1);
+});
+
+test("an example that does not compile has no twin in an example that rustdoc does not compile", () => {
+  for (const words of ["ignore", "ignore-windows", "text", "rust,ignore"]) {
+    const text = documented(...fenced(words, ...made), "", ...fenced("compile_fail", ...forged));
+    const ignored = ` Its doc holds an example that rustdoc does not compile, which counts as no twin: line 1 (\`${words}\`).`;
+    assert.deepEqual(problemsOf(text, "f.rs"), [`f.rs:7: the example that does not compile has no twin. Its doc, from line 1, holds no example that rustdoc compiles.${ignored} ${TWIN_NEXT}`], words);
+  }
+  assert.deepEqual(["", "rust", "no_run", "should_panic", "edition2024", "rust,no_run", "rust should_panic"].map((w) => kindOf(w.split(/[\s,]+/).filter(Boolean))), new Array(7).fill("compiled"));
+  assert.deepEqual(["ignore", "text", "toml", "sh", "rust,ignore"].map((w) => kindOf(w.split(/[\s,]+/).filter(Boolean))), new Array(5).fill(null));
+});
+
+test("an example that does not compile has no twin that differs from it in a second place", () => {
+  const twin = ["use crate_a::Share;", "", "let share = Share::new(101);", "let more = 1;", "let half = Share::new(50);"];
+  const refused = ["use crate_a::Share;", "", "let share = Share(101);", "let more = 1;", "let half = Share(50);"];
+  const text = documented(...fenced("", ...twin), "", ...fenced("", "let far = 1;"), "", ...fenced("compile_fail", ...refused));
+  assert.deepEqual(problemsOf(text, "f.rs"), [`f.rs:13: the example that does not compile has no twin that differs from it in one run of lines alone: the nearest, at line 1, differs from it at line 16 and again at line 18. ${TWIN_NEXT}`]);
+  // An example that shares no line with it but empty ones holds no name of it, and is no twin.
+  assert.deepEqual(problemsOf(documented(...fenced("", "", "let far = 1;"), ...fenced("compile_fail", "", "let share = Share(101);")), "f.rs"), [`f.rs:5: the example that does not compile has no twin that differs from it in one run of lines alone: the nearest, at line 1, shares no line with it that is not empty, so it holds no name of the example. ${TWIN_NEXT}`]);
+  // A twin that holds every line of the example refuses nothing that the example refuses.
+  assert.deepEqual(problemsOf(documented(...fenced("", ...forged, "let more = 1;"), ...fenced("compile_fail", ...forged)), "f.rs"), [`f.rs:7: the example that does not compile has no twin that differs from it in one run of lines alone: every line of it stands in the nearest, at line 1, so it refuses nothing that the twin allows: the twin only adds lines, at line 11. ${TWIN_NEXT}`]);
+  assert.deepEqual(problemsOf(documented(...fenced("", ...forged), ...fenced("compile_fail", ...forged)), "f.rs"), [`f.rs:6: the example that does not compile has no twin that differs from it in one run of lines alone: every line of it stands in the nearest, at line 1, so it refuses nothing that the twin allows: the two are the same. ${TWIN_NEXT}`]);
+});
+
+test("every example that does not compile in the crates of this repository has its twin", () => {
+  const { examples, problems } = checkTwins(root);
+  assert.deepEqual(problems, []);
+  assert.ok(examples > 0, "the check finds the examples of the crates");
+  // The recipe runs the script, and the job of the lint runs the recipe.
+  assert.match(fs.readFileSync(path.join(root, "justfile"), "utf8"), /^twins:\r?\n {4}node tools\/ci\/twins\.mjs\r?$/m);
+  assert.match(fs.readFileSync(path.join(root, ".github", "workflows", "ci.yml"), "utf8"), /^ {2}lint:\r?\n(?: {4}.*\r?\n|\r?\n)*? {8}run: just twins\r?$/m);
+});
+
+test("the twins are checked as a program, also from a checkout whose path holds a space", (t) => {
+  const dir = path.join(scratch(t), "a checkout");
+  for (const name of ["twins.mjs", "main.mjs"]) write(dir, `tools/ci/${name}`, fs.readFileSync(path.join(here, name), "utf8"));
+  write(dir, "crates/a/src/lib.rs", documented(...fenced("", ...made), "", ...fenced("compile_fail", ...forged)));
+  const run = () => spawnSync(process.execPath, [path.join(dir, "tools", "ci", "twins.mjs")], { encoding: "utf8" });
+  let ran = run();
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.match(ran.stdout, /^Each of the 1 examples that do not compile has its twin\.$/m);
+  // And it ends with 1 and names the file where an example has none.
+  write(dir, "crates/b/src/lib.rs", documented(...fenced("compile_fail", ...forged)));
+  ran = run();
+  assert.equal(ran.status, 1, ran.stderr);
+  assert.match(ran.stderr, /^crates\/b\/src\/lib\.rs:1: the example that does not compile has no twin\./m);
+  assert.match(ran.stdout, /^1 of 2 examples that do not compile have no twin\.$/m);
 });
 
 // ---- the gate

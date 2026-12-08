@@ -123,10 +123,16 @@ jobs:
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
       - name: The spelling
         run: just spell
       - name: The workflows
         run: just workflows
+      - name: Every example that does not compile has its twin
+        run: just twins
       - name: Install the Rust toolchain that rust-toolchain.toml names
         if: needs.scope.outputs.rust != 'none'
         run: rustup toolchain install
