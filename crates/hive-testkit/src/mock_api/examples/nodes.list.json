@@ -1,0 +1,52 @@
+{
+  "route": "nodes.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/nodes?project=01a1b016-1680-7003-8002-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "harnesses": [
+            {
+              "harness": "claude-code",
+              "version": null
+            }
+          ],
+          "home": true,
+          "live_sessions": 2,
+          "name": "laptop",
+          "narrowed_sessions": 0,
+          "node": "01a1b016-1680-7002-8001-000000000000",
+          "seen_at": "2026-12-06T09:55:00.000Z",
+          "state": "online"
+        },
+        {
+          "harnesses": [
+            {
+              "harness": "claude-code",
+              "version": null
+            }
+          ],
+          "home": false,
+          "live_sessions": 0,
+          "name": "spare",
+          "narrowed_sessions": 0,
+          "node": "01a1b016-1680-7002-8002-000000000000",
+          "seen_at": "2026-12-06T09:41:00.000Z",
+          "state": "online"
+        }
+      ],
+      "narrowed": [
+        "01a1b016-1680-7003-8002-000000000000"
+      ],
+      "next": null
+    }
+  }
+}

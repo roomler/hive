@@ -1,0 +1,47 @@
+{
+  "route": "projects.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/projects",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "path": "books",
+          "project": {
+            "id": "01a1b016-1680-7003-8003-000000000000",
+            "name": "books",
+            "parent": null,
+            "sealed": false
+          }
+        },
+        {
+          "path": "media",
+          "project": {
+            "id": "01a1b016-1680-7003-8001-000000000000",
+            "name": "media",
+            "parent": null,
+            "sealed": false
+          }
+        },
+        {
+          "path": "media/clips",
+          "project": {
+            "id": "01a1b016-1680-7003-8002-000000000000",
+            "name": "clips",
+            "parent": "01a1b016-1680-7003-8001-000000000000",
+            "sealed": false
+          }
+        }
+      ],
+      "narrowed": null,
+      "next": null
+    }
+  }
+}

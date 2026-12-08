@@ -1,0 +1,16 @@
+{
+  "route": "codes.make",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/codes",
+    "body": null
+  },
+  "answer": {
+    "status": 201,
+    "body": {
+      "code": "$drawn",
+      "expires_at": "2026-12-06T10:01:00.000Z"
+    }
+  }
+}

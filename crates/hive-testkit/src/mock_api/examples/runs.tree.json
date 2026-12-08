@@ -1,0 +1,259 @@
+{
+  "route": "runs.tree",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/01a24a94-de80-7006-8001-000000000000/tree",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "item": {
+        "agents": [
+          {
+            "agent": {
+              "end": null,
+              "hosting": "own_session",
+              "id": "01a24a95-c8e0-7007-8001-000000000000",
+              "name": "coordinator",
+              "parent": null,
+              "role": {
+                "kind": "role",
+                "role": "coordinator"
+              },
+              "run": "01a24a94-de80-7006-8001-000000000000",
+              "step": null,
+              "template": null
+            },
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "current": "01a24a96-b340-7008-8001-000000000000",
+            "generations": 1,
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "requests": 1,
+            "started_at": "2026-12-06T09:02:00.000Z",
+            "tasks": null,
+            "time": {
+              "model": 120000,
+              "tools": 60000,
+              "total": 3480000,
+              "waiting": 3300000
+            },
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ],
+              "input": 1200,
+              "output": 800
+            }
+          },
+          {
+            "agent": {
+              "end": null,
+              "hosting": "own_session",
+              "id": "01a24a9e-0640-7007-8002-000000000000",
+              "name": "editor-1",
+              "parent": "01a24a95-c8e0-7007-8001-000000000000",
+              "role": {
+                "kind": "role",
+                "role": "editor"
+              },
+              "run": "01a24a94-de80-7006-8001-000000000000",
+              "step": null,
+              "template": null
+            },
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "current": "01a24a9f-db00-7008-8002-000000000000",
+            "generations": 1,
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "requests": 1,
+            "started_at": "2026-12-06T09:12:00.000Z",
+            "tasks": null,
+            "time": {
+              "model": 120000,
+              "tools": 0,
+              "total": 2880000,
+              "waiting": 2760000
+            },
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ],
+              "input": 900,
+              "output": 400
+            }
+          }
+        ],
+        "run": {
+          "agent_time": 6360000,
+          "agents": 2,
+          "cost": {
+            "money": 510000,
+            "unpriced": 0
+          },
+          "duration": 3600000,
+          "needs_you": 2,
+          "project_path": "media",
+          "requests": 2,
+          "run": {
+            "end": null,
+            "id": "01a24a94-de80-7006-8001-000000000000",
+            "loop": null,
+            "name": "ep-7",
+            "owner": "01a1b016-1680-7001-8001-000000000000",
+            "parent": null,
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "shape": {
+              "kind": "one_agent"
+            },
+            "started_at": "2026-12-06T09:00:00.000Z",
+            "started_by": {
+              "kind": "person",
+              "person": "01a1b016-1680-7001-8001-000000000000"
+            },
+            "step": null,
+            "ticket": null,
+            "trigger": "person"
+          },
+          "tasks": null
+        },
+        "sessions": [
+          {
+            "cache": {
+              "cold_at": "2026-12-06T10:05:00.000Z",
+              "cold_start": {
+                "money": 300000,
+                "unpriced": 0
+              },
+              "lifetime": 3600000,
+              "warm": true
+            },
+            "compactions": 1,
+            "context": {
+              "share": 12500,
+              "tokens": 2500,
+              "window": 200000
+            },
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "idle_for": "person",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "requests": 1,
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": {
+              "agent": "01a24a95-c8e0-7007-8001-000000000000",
+              "end": null,
+              "generation": 1,
+              "harness_id": null,
+              "id": "01a24a96-b340-7008-8001-000000000000",
+              "placement": {
+                "account": {
+                  "account": "01a1b016-1680-7004-8001-000000000000",
+                  "kind": "listed"
+                },
+                "effort": null,
+                "harness": "claude-code",
+                "kind": "observed",
+                "model": "claude-opus-4-5",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8001-000000000000"
+              },
+              "rotation": null,
+              "started_at": "2026-12-06T09:02:00.000Z"
+            },
+            "since": "2026-12-06T09:55:00.000Z",
+            "state": "idle",
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ],
+              "input": 1200,
+              "output": 800
+            }
+          },
+          {
+            "cache": {
+              "cold_at": "2026-12-06T10:15:00.000Z",
+              "cold_start": {
+                "money": 60000,
+                "unpriced": 0
+              },
+              "lifetime": 3600000,
+              "warm": true
+            },
+            "compactions": 0,
+            "context": {
+              "share": 34500,
+              "tokens": 6900,
+              "window": 200000
+            },
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "idle_for": null,
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "requests": 1,
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": {
+              "agent": "01a24a9e-0640-7007-8002-000000000000",
+              "end": null,
+              "generation": 1,
+              "harness_id": null,
+              "id": "01a24a9f-db00-7008-8002-000000000000",
+              "placement": {
+                "account": {
+                  "account": "01a1b016-1680-7004-8001-000000000000",
+                  "kind": "listed"
+                },
+                "effort": null,
+                "harness": "claude-code",
+                "kind": "observed",
+                "model": "claude-sonnet-4-5",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8002-000000000000"
+              },
+              "rotation": null,
+              "started_at": "2026-12-06T09:12:00.000Z"
+            },
+            "since": "2026-12-06T09:20:00.000Z",
+            "state": "waiting",
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ],
+              "input": 900,
+              "output": 400
+            }
+          }
+        ]
+      }
+    }
+  }
+}

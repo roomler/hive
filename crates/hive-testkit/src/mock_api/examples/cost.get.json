@@ -1,0 +1,147 @@
+{
+  "route": "cost.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/cost?by=project,model",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "by": [
+        "project",
+        "model"
+      ],
+      "cursor": "$cursor:newest",
+      "narrowed": null,
+      "rows": [
+        {
+          "amounts": {
+            "cold_start_cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "cold_starts": 1,
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ],
+              "input": 1200,
+              "output": 800
+            }
+          },
+          "key": [
+            {
+              "by": "project",
+              "project": "01a1b016-1680-7003-8001-000000000000"
+            },
+            {
+              "by": "model",
+              "model": "claude-opus-4-5"
+            }
+          ]
+        },
+        {
+          "amounts": {
+            "cold_start_cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "cold_starts": 1,
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ],
+              "input": 900,
+              "output": 400
+            }
+          },
+          "key": [
+            {
+              "by": "project",
+              "project": "01a1b016-1680-7003-8001-000000000000"
+            },
+            {
+              "by": "model",
+              "model": "claude-sonnet-4-5"
+            }
+          ]
+        },
+        {
+          "amounts": {
+            "cold_start_cost": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "cold_starts": 0,
+            "cost": {
+              "money": 0,
+              "unpriced": 1
+            },
+            "requests": 1,
+            "tokens": {
+              "cache_read": 0,
+              "cache_write": [],
+              "input": 3200,
+              "output": 200
+            }
+          },
+          "key": [
+            {
+              "by": "project",
+              "project": "01a1b016-1680-7003-8002-000000000000"
+            },
+            {
+              "by": "model",
+              "model": "local-draft-1"
+            }
+          ]
+        }
+      ],
+      "total": {
+        "cold_start_cost": {
+          "money": 510000,
+          "unpriced": 0
+        },
+        "cold_starts": 2,
+        "cost": {
+          "money": 510000,
+          "unpriced": 1
+        },
+        "requests": 3,
+        "tokens": {
+          "cache_read": 0,
+          "cache_write": [
+            {
+              "lifetime": 3600000,
+              "tokens": 17000
+            }
+          ],
+          "input": 5300,
+          "output": 1400
+        }
+      },
+      "zone": "UTC"
+    }
+  }
+}

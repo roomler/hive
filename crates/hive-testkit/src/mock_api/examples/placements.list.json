@@ -1,0 +1,74 @@
+{
+  "route": "placements.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/placements",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "agent": "01a24a9e-0640-7007-8002-000000000000",
+          "at": "2026-12-06T09:11:00.000Z",
+          "decided": {
+            "level": "shadow",
+            "placement": {
+              "account": {
+                "account": "01a1b016-1680-7004-8001-000000000000",
+                "kind": "listed"
+              },
+              "effort": null,
+              "harness": "claude-code",
+              "model": "claude-sonnet-4-5",
+              "node": "01a1b016-1680-7002-8001-000000000000",
+              "reason": {
+                "account": {
+                  "kind": "priority"
+                },
+                "downgraded_from": null,
+                "harness": {
+                  "kind": "default"
+                },
+                "node": {
+                  "kind": "fit"
+                },
+                "tier": {
+                  "kind": "role",
+                  "role": "editor"
+                },
+                "workspace": {
+                  "kind": "made"
+                }
+              },
+              "tier": "standard",
+              "workspace": "01a1b016-1680-7005-8002-000000000000"
+            }
+          },
+          "event": "01a24a9e-f0a0-700e-8009-000000000000",
+          "project": "01a1b016-1680-7003-8001-000000000000",
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "runs_with": {
+            "account": {
+              "account": "01a1b016-1680-7004-8001-000000000000",
+              "kind": "listed"
+            },
+            "effort": null,
+            "harness": "claude-code",
+            "kind": "observed",
+            "model": "claude-sonnet-4-5",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "workspace": "01a1b016-1680-7005-8002-000000000000"
+          },
+          "session": "01a24a9f-db00-7008-8002-000000000000"
+        }
+      ],
+      "narrowed": null,
+      "next": null
+    }
+  }
+}

@@ -1,0 +1,1006 @@
+//! The table of routes: every route of phase 1, once, with what it takes and what it gives. The
+//! document is generated from it, the mock server dispatches by it, and the daemon builds its
+//! router from it. A path is written as the document and the router write it, `{run}` for a
+//! parameter.
+//!
+//! Each route says in the table what it takes at the door ([`Route::takes`]): any credential, the
+//! token of `api.json` only, or a one-time code in its body. The door reads it there, so that the
+//! table is the one place of each exception.
+//!
+//! After the door, a server answers a request in this order, and the first step that refuses
+//! decides the answer:
+//!
+//! 1. The path and the method, found by the door from the request that it decided on, and handed
+//!    on in what passed ([`Passed::reach`]): `404 not_found` for a path of no route, whatever the
+//!    method, `405 method_not_allowed` for the path of a route under the method that it does not
+//!    take, and `501 not_built` for a path under a reserved resource.
+//! 2. The values of the path, by [`path_value`]: `400 bad_parameter` for one that does not read.
+//! 3. The query, by the reader of the route ([`Route::query`]): `400 bad_parameter`, or
+//!    `cursor_malformed` for a cursor.
+//! 4. The body, by [`read_body`] for a route with a request and by [`no_body`] for one without:
+//!    `413 body_too_large` past [`BODY_MOST`](super::door::BODY_MOST) bytes, `400 bad_body` for one
+//!    that does not read.
+//! 5. The route itself, such as `404 not_found` for an id that names nothing.
+//!
+//! A method other than `GET` and `POST`, `HEAD` and `OPTIONS` among them, never reaches this
+//! order: the door refuses it after the credential, on any path, with `405` and `Allow: GET, POST`
+//! ([`admit`]). Only the two routes of the door take a `POST`. A `405` always names in `Allow` the
+//! methods that its path takes, and only the path of a route is answered `405` by this order.
+//!
+//! [`admit`]: super::door::admit
+//! [`read_body`]: super::door::read_body
+//! [`no_body`]: super::door::no_body
+//! [`Passed::reach`]: super::door::Passed::reach
+
+use core::str::FromStr;
+
+use schemars::{JsonSchema, Schema, SchemaGenerator};
+
+use super::cost::CostTable;
+use super::door::{CodeView, Credential, OpenRequest};
+use super::error::{ErrorCode, Problem};
+use super::live::{EventItem, EventPage, FRAMES, FrameKind};
+use super::query::{
+    AgentsQuery, BadParameter, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery,
+    Pairs, Param, PlacementsQuery, ProjectsQuery, RunsQuery, SessionsQuery,
+};
+use super::resource::Resource;
+use super::views::{
+    AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
+    ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
+};
+
+/// The method of a route.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    /// `GET`.
+    Get,
+    /// `POST`.
+    Post,
+}
+
+impl Method {
+    /// The method as a request writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+        }
+    }
+
+    /// Every method that a route takes, in the order of the header `Allow` that the door sends.
+    pub const ALL: [Self; 2] = [Self::Get, Self::Post];
+
+    /// The method that a request names, or `None` for one that no route takes. A method is
+    /// written in capitals, and its case counts.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "GET" => Some(Self::Get),
+            "POST" => Some(Self::Post),
+            _ => None,
+        }
+    }
+}
+
+/// The schema of a type, as the document takes it.
+pub type SchemaFn = fn(&mut SchemaGenerator) -> Schema;
+
+/// What a route answers with on success.
+#[derive(Clone, Copy)]
+pub enum Answer {
+    /// `200` with a JSON body of this schema.
+    Json(SchemaFn),
+    /// `201` with a JSON body of this schema.
+    Created(SchemaFn),
+    /// `200` with the frames of `text/event-stream`, the data of each of these kinds a JSON body
+    /// of its schema ([`crate::contract::live`]).
+    Stream(&'static [FrameKind]),
+}
+
+impl Answer {
+    /// The status of the answer.
+    pub fn status(self) -> u16 {
+        match self {
+            Self::Json(_) | Self::Stream(_) => 200,
+            Self::Created(_) => 201,
+        }
+    }
+
+    /// The schemas of what a client reads of it: the body, or the data of each kind of frame.
+    pub fn schemas(self) -> Vec<SchemaFn> {
+        match self {
+            Self::Json(schema) | Self::Created(schema) => vec![schema],
+            Self::Stream(frames) => frames.iter().map(|frame| frame.data).collect(),
+        }
+    }
+}
+
+/// A parameter of a path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PathParam {
+    /// Its name, as in `{run}`.
+    pub name: &'static str,
+    /// What it names, for the document.
+    pub what: &'static str,
+    /// A value that reads, for the document and for the checks that run on every route.
+    pub example: &'static str,
+}
+
+/// What the query of a route takes: its parameters, and the reader that both servers call.
+#[derive(Clone, Copy)]
+pub struct Query {
+    /// The parameters it takes, which its reader reads and the document says.
+    pub params: &'static [Param],
+    /// Reads the pairs of a request, or says which parameter does not read.
+    pub read: fn(&Pairs<'_>) -> Result<(), BadParameter>,
+}
+
+impl Query {
+    /// The query that `Q` reads.
+    pub const fn of<Q: FromPairs>() -> Self {
+        Self {
+            params: Q::PARAMS,
+            read: read::<Q>,
+        }
+    }
+}
+
+fn read<Q: FromPairs>(pairs: &Pairs<'_>) -> Result<(), BadParameter> {
+    Q::from_pairs(pairs).map(drop)
+}
+
+/// What a route takes at the door, beside the host and the origin, which every route checks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Takes {
+    /// A credential, `Authorization: Bearer <token>`, which stands for the actor of the request:
+    /// the token of `api.json` or the credential of a page.
+    Credential,
+    /// The token of `api.json` and no credential of a page, as `POST /v1/codes` takes: a page's
+    /// credential is `403 token_needed`, so that a page makes no code that opens another page.
+    Installation,
+    /// A one-time code in its body and no credential, as `POST /v1/open` does. Such a route has no
+    /// actor of its request: the actor is the one that made the code.
+    Code,
+}
+
+/// One route. Two routes are the same route where their ids, methods and paths are, since a test
+/// holds that no two routes of [`ROUTES`] share an id or a method and a path.
+#[derive(Clone, Copy)]
+pub struct Route {
+    /// Its id, by which the examples and the ledger of routes name it: `runs.list`.
+    pub id: &'static str,
+    /// The method.
+    pub method: Method,
+    /// The path, from `/v1`.
+    pub path: &'static str,
+    /// The resource it belongs to.
+    pub resource: Resource,
+    /// What it takes at the door. A route takes a credential unless the table says otherwise.
+    pub takes: Takes,
+    /// The parameters of its path, in their order.
+    pub path_params: &'static [PathParam],
+    /// What its query takes.
+    pub query: Query,
+    /// The schema of its body, or `None` for a route that takes no body.
+    pub request: Option<SchemaFn>,
+    /// What it answers on success.
+    pub answer: Answer,
+    /// The codes it may answer with beyond those of the door and of finding the route, which every
+    /// route may give.
+    pub errors: &'static [ErrorCode],
+    /// One sentence for the document.
+    pub summary: &'static str,
+}
+
+impl PartialEq for Route {
+    fn eq(&self, other: &Self) -> bool {
+        (self.id, self.method, self.path) == (other.id, other.method, other.path)
+    }
+}
+
+impl Eq for Route {}
+
+impl core::fmt::Debug for Route {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ({} {})", self.id, self.method.name(), self.path)
+    }
+}
+
+impl Route {
+    /// The path with the example of each parameter in its place: a request that reaches the route.
+    pub fn example_path(&self) -> String {
+        let mut path = self.path.to_owned();
+        for param in self.path_params {
+            path = path.replace(&format!("{{{}}}", param.name), param.example);
+        }
+        path
+    }
+}
+
+fn schema<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
+    generator.subschema_for::<T>()
+}
+
+const RUN: PathParam = PathParam {
+    name: "run",
+    what: "the id of a run",
+    example: "019af463-8f9b-7001-8203-040506070809",
+};
+const AGENT: PathParam = PathParam {
+    name: "agent",
+    what: "the id of an agent",
+    example: "019af463-8f9b-7003-8203-040506070809",
+};
+const SESSION: PathParam = PathParam {
+    name: "session",
+    what: "the id of a session",
+    example: "019af463-8f9b-7004-8203-040506070809",
+};
+
+const EVENT: PathParam = PathParam {
+    name: "event",
+    what: "the id of an event: a UUID of any version, in its lower-case hyphenated form",
+    example: "019af463-8f9b-7007-8203-040506070809",
+};
+
+const LIST: &[ErrorCode] = &[ErrorCode::BadParameter];
+const ONE: &[ErrorCode] = &[ErrorCode::BadParameter, ErrorCode::NotFound];
+
+/// Every route of phase 1.
+pub const ROUTES: &[Route] = &[
+    Route {
+        id: "installation.get",
+        method: Method::Get,
+        path: "/v1/installation",
+        resource: Resource::Installation,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<Installation>),
+        errors: &[ErrorCode::BadParameter],
+        summary: "The installation: its node, its version, and the resources it serves.",
+    },
+    Route {
+        id: "actor.get",
+        method: Method::Get,
+        path: "/v1/actor",
+        resource: Resource::Actor,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<ActorView>),
+        errors: &[ErrorCode::BadParameter],
+        summary: "The actor that the credential of the request stands for.",
+    },
+    Route {
+        id: "projects.list",
+        method: Method::Get,
+        path: "/v1/projects",
+        resource: Resource::Projects,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<ProjectsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<ProjectPage>),
+        errors: LIST,
+        summary: "The project tree, in its order.",
+    },
+    Route {
+        id: "runs.list",
+        method: Method::Get,
+        path: "/v1/runs",
+        resource: Resource::Runs,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<RunsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<RunPage>),
+        errors: LIST,
+        summary: "Runs, newest first.",
+    },
+    Route {
+        id: "runs.get",
+        method: Method::Get,
+        path: "/v1/runs/{run}",
+        resource: Resource::Runs,
+        takes: Takes::Credential,
+        path_params: &[RUN],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<RunView>>),
+        errors: ONE,
+        summary: "One run, with its totals.",
+    },
+    Route {
+        id: "runs.tree",
+        method: Method::Get,
+        path: "/v1/runs/{run}/tree",
+        resource: Resource::Runs,
+        takes: Takes::Credential,
+        path_params: &[RUN],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<RunTree>>),
+        errors: ONE,
+        summary: "One run with its agents and their sessions, in one answer.",
+    },
+    Route {
+        id: "agents.list",
+        method: Method::Get,
+        path: "/v1/agents",
+        resource: Resource::Agents,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<AgentsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<AgentPage>),
+        errors: LIST,
+        summary: "Agents, by the start of their first session.",
+    },
+    Route {
+        id: "agents.get",
+        method: Method::Get,
+        path: "/v1/agents/{agent}",
+        resource: Resource::Agents,
+        takes: Takes::Credential,
+        path_params: &[AGENT],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<AgentView>>),
+        errors: ONE,
+        summary: "One agent, with its totals.",
+    },
+    Route {
+        id: "agents.uses",
+        method: Method::Get,
+        path: "/v1/agents/{agent}/uses",
+        resource: Resource::Agents,
+        takes: Takes::Credential,
+        path_params: &[AGENT],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<Uses>>),
+        errors: ONE,
+        summary: "What one agent used.",
+    },
+    Route {
+        id: "sessions.list",
+        method: Method::Get,
+        path: "/v1/sessions",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<SessionsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<SessionPage>),
+        errors: LIST,
+        summary: "Sessions, newest first.",
+    },
+    Route {
+        id: "sessions.get",
+        method: Method::Get,
+        path: "/v1/sessions/{session}",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<SessionView>>),
+        errors: ONE,
+        summary: "One session, with its state, its cache and its totals.",
+    },
+    Route {
+        id: "events.list",
+        method: Method::Get,
+        path: "/v1/events",
+        resource: Resource::Events,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<EventsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<EventPage>),
+        errors: &[
+            ErrorCode::BadParameter,
+            ErrorCode::CursorMalformed,
+            ErrorCode::CursorUnknown,
+        ],
+        summary: "A page of the log, in its order, after a cursor.",
+    },
+    Route {
+        id: "events.live",
+        method: Method::Get,
+        path: "/v1/events/live",
+        resource: Resource::Events,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<LiveQuery>(),
+        request: None,
+        answer: Answer::Stream(FRAMES),
+        errors: &[
+            ErrorCode::BadParameter,
+            ErrorCode::CursorMalformed,
+            ErrorCode::Busy,
+        ],
+        summary: "The live stream: the events after a cursor, and then each event as it comes.",
+    },
+    Route {
+        id: "events.get",
+        method: Method::Get,
+        path: "/v1/events/{event}",
+        resource: Resource::Events,
+        takes: Takes::Credential,
+        path_params: &[EVENT],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<EventItem>>),
+        errors: ONE,
+        summary: "One event, by its id.",
+    },
+    Route {
+        id: "placements.list",
+        method: Method::Get,
+        path: "/v1/placements",
+        resource: Resource::Placements,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<PlacementsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<PlacementPage>),
+        errors: LIST,
+        summary: "What the router decided for sessions, beside what they run with.",
+    },
+    Route {
+        id: "accounts.list",
+        method: Method::Get,
+        path: "/v1/accounts",
+        resource: Resource::Accounts,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<MarkedQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<AccountPage>),
+        errors: LIST,
+        summary: "Accounts with their limits, whole, the share of the chosen projects marked.",
+    },
+    Route {
+        id: "nodes.list",
+        method: Method::Get,
+        path: "/v1/nodes",
+        resource: Resource::Nodes,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<MarkedQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<NodePage>),
+        errors: LIST,
+        summary: "Nodes, the sessions of the chosen projects marked.",
+    },
+    Route {
+        id: "cost.get",
+        method: Method::Get,
+        path: "/v1/cost",
+        resource: Resource::Cost,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<CostQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<CostTable>),
+        errors: LIST,
+        summary: "Cost, grouped by the keys asked for.",
+    },
+    Route {
+        id: "codes.make",
+        method: Method::Post,
+        path: "/v1/codes",
+        resource: Resource::Codes,
+        takes: Takes::Installation,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Created(schema::<CodeView>),
+        errors: &[
+            ErrorCode::BadParameter,
+            ErrorCode::BadBody,
+            ErrorCode::BodyTooLarge,
+        ],
+        summary: "A one-time code for a page of the web UI, which lives a minute and is used once.",
+    },
+    Route {
+        id: "open.redeem",
+        method: Method::Post,
+        path: "/v1/open",
+        resource: Resource::Open,
+        takes: Takes::Code,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<OpenRequest>),
+        answer: Answer::Json(schema::<Credential>),
+        errors: &[
+            ErrorCode::BadParameter,
+            ErrorCode::CodeRefused,
+            ErrorCode::BadBody,
+            ErrorCode::BodyTooLarge,
+        ],
+        summary: "Hands in a one-time code, without a credential, for a credential of the actor that made it.",
+    },
+];
+
+/// The route of an id, such as `runs.list`.
+pub fn route(id: &str) -> Option<&'static Route> {
+    ROUTES.iter().find(|route| route.id == id)
+}
+
+/// What a path and a method lead to. The door finds it, and a server takes it from what passed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Found<'a> {
+    /// A route, with the values of its path parameters by name, as the path has them.
+    Route(&'static Route, Vec<(&'static str, &'a str)>),
+    /// The path of a route under a method that it does not take: `405`, with the methods that the
+    /// path takes, for the header `Allow`, never none.
+    Method(Vec<Method>),
+    /// A path under a reserved resource: `501 not_built`.
+    Reserved(Resource),
+    /// No route: `404`.
+    Nothing,
+}
+
+impl Found<'_> {
+    /// The body of the answer where the request reaches no route, or `None` where it does.
+    pub fn problem(&self) -> Option<Problem> {
+        match self {
+            Self::Route(..) => None,
+            Self::Method(_) => Some(Problem::new(
+                ErrorCode::MethodNotAllowed,
+                "This path does not take this method.",
+            )),
+            Self::Reserved(resource) => Some(Problem::new(
+                ErrorCode::NotBuilt,
+                format!(
+                    "The resource {} is reserved for phase {} and is not built yet.",
+                    resource.name(),
+                    resource.phase().unwrap_or(0)
+                ),
+            )),
+            Self::Nothing => Some(Problem::new(ErrorCode::NotFound, "No route has this path.")),
+        }
+    }
+}
+
+/// Finds the route of a request by its method, as it came, and its path, without the query.
+///
+/// A path under a reserved resource is [`Found::Reserved`], whatever the method. Of the routes
+/// whose path fits, the one with a static segment where another has a parameter comes first, at
+/// the first segment where they differ, so `/v1/events/live` is the stream and `/v1/events/<id>`
+/// one event. A parameter takes one segment that is not empty, as it came. A path that a route
+/// has with another method is [`Found::Method`], and a path that no route has is
+/// [`Found::Nothing`], whatever the method.
+///
+/// The door calls it on the request that it decides on, and no server calls it: a server takes the
+/// route from what passed the door, so that what passed and the route are of one request.
+pub(crate) fn find(method: Method, path: &str) -> Found<'_> {
+    find_in(ROUTES, method, path)
+}
+
+fn find_in<'a>(routes: &'static [Route], method: Method, path: &'a str) -> Found<'a> {
+    let Some(rest) = path.strip_prefix("/v1/") else {
+        return Found::Nothing;
+    };
+    let segments: Vec<&'a str> = rest.split('/').collect();
+    if let Some(resource) = Resource::named(segments[0])
+        && resource.reserved()
+    {
+        return Found::Reserved(resource);
+    }
+    let fits = |route: &Route| -> Option<Vec<bool>> {
+        let template: Vec<&str> = route.path.strip_prefix("/v1/")?.split('/').collect();
+        (template.len() == segments.len()).then_some(())?;
+        template
+            .iter()
+            .zip(&segments)
+            .map(|(part, segment)| {
+                let param = part.starts_with('{');
+                (param && !segment.is_empty() || *part == *segment).then_some(param)
+            })
+            .collect()
+    };
+    let best = routes
+        .iter()
+        .filter_map(|route| fits(route).map(|rank| (rank, route.path)))
+        .min_by(|(a, _), (b, _)| a.cmp(b));
+    let Some((_, template)) = best else {
+        return Found::Nothing;
+    };
+    let at_path: Vec<&'static Route> = routes.iter().filter(|r| r.path == template).collect();
+    let Some(route) = at_path.iter().find(|route| route.method == method) else {
+        return Found::Method(at_path.iter().map(|route| route.method).collect());
+    };
+    let params = route
+        .path
+        .trim_start_matches("/v1/")
+        .split('/')
+        .zip(&segments)
+        .filter_map(|(part, segment)| {
+            let name = part.strip_prefix('{')?.strip_suffix('}')?;
+            let param = route.path_params.iter().find(|p| p.name == name)?;
+            Some((param.name, *segment))
+        })
+        .collect();
+    Found::Route(route, params)
+}
+
+/// The value of the path parameter `name`, read as its type, or the refusal of the request:
+/// `400 bad_parameter` with the name of the parameter. A value that reads and names nothing is the
+/// route's to answer, with `404`.
+pub fn path_value<T: FromStr>(
+    params: &[(&'static str, &str)],
+    name: &str,
+) -> Result<T, BadParameter> {
+    let value = params
+        .iter()
+        .find(|(given, _)| *given == name)
+        .map(|(_, value)| *value)
+        .ok_or_else(|| BadParameter::new(name, "the path has no such parameter"))?;
+    value
+        .parse()
+        .map_err(|_| BadParameter::new(name, format!("{value:?} is no id of what the path names")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use hive_core::id::RunId;
+
+    use super::*;
+
+    /// The surface of phase 1, written out by hand: every route by its id, method and path. A
+    /// route that is added to [`ROUTES`] is added here as well, in the same change, so that the
+    /// checks that run over every route are seen to take it in, and the reviewer reads the new
+    /// surface in one place.
+    const SURFACE: &[(&str, &str, &str)] = &[
+        ("installation.get", "GET", "/v1/installation"),
+        ("actor.get", "GET", "/v1/actor"),
+        ("projects.list", "GET", "/v1/projects"),
+        ("runs.list", "GET", "/v1/runs"),
+        ("runs.get", "GET", "/v1/runs/{run}"),
+        ("runs.tree", "GET", "/v1/runs/{run}/tree"),
+        ("agents.list", "GET", "/v1/agents"),
+        ("agents.get", "GET", "/v1/agents/{agent}"),
+        ("agents.uses", "GET", "/v1/agents/{agent}/uses"),
+        ("sessions.list", "GET", "/v1/sessions"),
+        ("sessions.get", "GET", "/v1/sessions/{session}"),
+        ("events.list", "GET", "/v1/events"),
+        ("events.live", "GET", "/v1/events/live"),
+        ("events.get", "GET", "/v1/events/{event}"),
+        ("placements.list", "GET", "/v1/placements"),
+        ("accounts.list", "GET", "/v1/accounts"),
+        ("nodes.list", "GET", "/v1/nodes"),
+        ("cost.get", "GET", "/v1/cost"),
+        ("codes.make", "POST", "/v1/codes"),
+        ("open.redeem", "POST", "/v1/open"),
+    ];
+
+    /// The routes of phase 1 that take a `POST`: the two of the door.
+    const POSTS: &[&str] = &["codes.make", "open.redeem"];
+
+    #[test]
+    fn the_table_is_the_surface_of_phase_one() {
+        for route in ROUTES {
+            let row = (route.id, route.method.name(), route.path);
+            assert!(
+                SURFACE.contains(&row),
+                "the route {} ({} {}) of ROUTES is not in SURFACE in routes.rs: add it there, so that the checks that run over every route take it in, and check that the door, the readers and the evolution tests pass on it",
+                route.id,
+                route.method.name(),
+                route.path
+            );
+        }
+        for (id, method, path) in SURFACE {
+            assert!(
+                ROUTES
+                    .iter()
+                    .any(|r| (r.id, r.method.name(), r.path) == (*id, *method, *path)),
+                "SURFACE in routes.rs names {id} ({method} {path}), which ROUTES does not have: add the route to ROUTES or take the line out of SURFACE"
+            );
+        }
+        let ids: BTreeSet<&str> = ROUTES.iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), ROUTES.len(), "two routes share an id in ROUTES");
+        let places: BTreeSet<(&str, &str)> =
+            ROUTES.iter().map(|r| (r.method.name(), r.path)).collect();
+        assert_eq!(
+            places.len(),
+            ROUTES.len(),
+            "two routes share a method and a path in ROUTES"
+        );
+    }
+
+    #[test]
+    fn every_route_belongs_under_its_resource() {
+        for route in ROUTES {
+            let base = format!("/v1/{}", route.resource.name());
+            assert!(
+                route.path == base || route.path.starts_with(&format!("{base}/")),
+                "the route {} has the path {}, outside {base}: a path starts with the name of its resource",
+                route.id,
+                route.path
+            );
+            assert!(
+                route.id.starts_with(&format!("{}.", route.resource.name())),
+                "the id {} does not start with the name of its resource",
+                route.id
+            );
+            assert!(
+                !route.resource.reserved(),
+                "{} serves a reserved resource",
+                route.id
+            );
+            let named: Vec<&str> = route
+                .path
+                .split('/')
+                .filter_map(|part| part.strip_prefix('{')?.strip_suffix('}'))
+                .collect();
+            let params: Vec<&str> = route.path_params.iter().map(|p| p.name).collect();
+            assert_eq!(
+                named, params,
+                "the parameters in the path of {} are not its path_params, in their order",
+                route.id
+            );
+        }
+    }
+
+    #[test]
+    fn every_route_is_found_by_its_example() {
+        for route in ROUTES {
+            let path = route.example_path();
+            let params: Vec<(&str, &str)> = route
+                .path_params
+                .iter()
+                .map(|p| (p.name, p.example))
+                .collect();
+            assert_eq!(
+                find(route.method, &path),
+                Found::Route(route, params),
+                "find does not lead {} {path} to the route {}: a route of the same path comes first, or find does not read the path as routes.rs says",
+                route.method.name(),
+                route.id
+            );
+        }
+    }
+
+    #[test]
+    fn a_static_segment_comes_before_a_parameter() {
+        const EVENTS: &[Route] = &[
+            Route {
+                id: "events.get",
+                path: "/v1/events/{event}",
+                path_params: &[PathParam {
+                    name: "event",
+                    what: "an event",
+                    example: "x",
+                }],
+                ..ROUTES[0]
+            },
+            Route {
+                id: "events.live",
+                path: "/v1/events/live",
+                ..ROUTES[0]
+            },
+        ];
+        assert_eq!(
+            find_in(EVENTS, Method::Get, "/v1/events/live"),
+            Found::Route(&EVENTS[1], vec![])
+        );
+        assert_eq!(
+            find_in(EVENTS, Method::Get, "/v1/events/0193"),
+            Found::Route(&EVENTS[0], vec![("event", "0193")])
+        );
+        assert_eq!(find_in(EVENTS, Method::Get, "/v1/events/"), Found::Nothing);
+        assert_eq!(
+            find_in(EVENTS, Method::Get, "/v1/events/live/x"),
+            Found::Nothing
+        );
+    }
+
+    #[test]
+    fn a_path_of_no_route_is_nothing_and_a_method_it_does_not_take_is_405() {
+        for path in [
+            "/",
+            "/v1",
+            "/v1/",
+            "/v2/runs",
+            "/v1/runs/",
+            "/v1/Runs",
+            "/v1/run",
+            "/v1/runs//tree",
+            "/v1/installation/x",
+            "/v1/runs?x",
+            "/v1/runs/019af463-8f9b-7001-8203-040506070809/stop",
+            "/v1/nothing",
+            "/elsewhere",
+        ] {
+            for method in Method::ALL {
+                let found = find(method, path);
+                assert_eq!(
+                    found,
+                    Found::Nothing,
+                    "{} {path} is not 404: a path that no route has is Found::Nothing under every method, in find_in of routes.rs",
+                    method.name()
+                );
+                assert_eq!(found.problem().map(|problem| problem.status()), Some(404));
+            }
+        }
+        for route in ROUTES {
+            let path = route.example_path();
+            let allow: Vec<Method> = ROUTES
+                .iter()
+                .filter(|other| other.path == route.path)
+                .map(|other| other.method)
+                .collect();
+            for method in Method::ALL
+                .into_iter()
+                .filter(|method| !allow.contains(method))
+            {
+                let found = find(method, &path);
+                assert_eq!(
+                    found,
+                    Found::Method(allow.clone()),
+                    "{} {path} is not 405 with Allow {allow:?}: the path of a route under another method names the methods of the path, in find_in of routes.rs",
+                    method.name()
+                );
+                assert_eq!(found.problem().map(|problem| problem.status()), Some(405));
+            }
+        }
+    }
+
+    #[test]
+    fn a_post_is_refused_in_phase_one() {
+        let posts: Vec<&str> = ROUTES
+            .iter()
+            .filter(|r| r.method == Method::Post)
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            posts, POSTS,
+            "in phase 1 only the routes of POSTS in routes.rs take a POST"
+        );
+        for route in ROUTES {
+            if let Found::Route(reached, _) = find(Method::Post, &route.example_path()) {
+                assert!(
+                    POSTS.contains(&reached.id),
+                    "POST {} reaches {reached:?}, which is not one of POSTS in routes.rs",
+                    route.example_path()
+                );
+            }
+        }
+        for resource in Resource::ALL.into_iter().filter(|r| r.reserved()) {
+            let path = format!("/v1/{}/x/answer", resource.name());
+            let found = find(Method::Post, &path);
+            assert_eq!(
+                found,
+                Found::Reserved(resource),
+                "POST {path} is not the reserved resource {}: a path under a reserved name is 501 whatever the method",
+                resource.name()
+            );
+            assert_eq!(found.problem().map(|problem| problem.status()), Some(501));
+        }
+    }
+
+    #[test]
+    fn no_built_path_under_a_reserved_name() {
+        for resource in Resource::ALL.into_iter().filter(|r| r.reserved()) {
+            let base = format!("/v1/{}", resource.name());
+            for route in ROUTES {
+                assert!(
+                    route.path != base && !route.path.starts_with(&format!("{base}/")),
+                    "the route {} lies under the reserved resource {}: build the resource by moving it out of the reserved list in resource.rs",
+                    route.id,
+                    resource.name()
+                );
+            }
+            for path in [base.clone(), format!("{base}/"), format!("{base}/a/b/c")] {
+                for method in Method::ALL {
+                    let found = find(method, &path);
+                    assert_eq!(found, Found::Reserved(resource), "{method:?} {path}");
+                    let problem = found.problem().unwrap_or_else(|| {
+                        panic!("{method:?} {path} reaches a route, where it is 501 not_built")
+                    });
+                    assert_eq!(problem.error, ErrorCode::NotBuilt);
+                    assert!(
+                        problem.message.contains(resource.name()),
+                        "the problem of {path} does not name the resource {}: {}",
+                        resource.name(),
+                        problem.message
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_route_refuses_a_name_it_does_not_take_and_reads_each_it_does() {
+        for route in ROUTES {
+            let read = route.query.read;
+            assert_eq!(read(&[]), Ok(()), "{} refuses an empty query", route.id);
+            for unknown in ["token", "access_token", "hive_later"] {
+                let refused = read(&[(unknown, "x")]).expect_err(route.id);
+                assert_eq!(
+                    refused.parameter, unknown,
+                    "{} takes the name {unknown}, which it does not list",
+                    route.id
+                );
+            }
+            for param in route.query.params {
+                let name = param.name;
+                let refused = read(&[(name, "!")]).err().unwrap_or_else(|| {
+                    panic!(
+                        "{} takes {name}=! without reading it: the reader of its query does not read {name}, though its PARAMS list it",
+                        route.id
+                    )
+                });
+                assert_eq!(refused.parameter, name, "{}", route.id);
+                let twice = read(&[(name, "!"), (name, "!")]).expect_err(name);
+                assert_eq!(twice.parameter, name, "{}", route.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_of_the_path_reads_as_its_type() {
+        let Found::Route(found, params) = find(Method::Get, "/v1/runs/7/tree") else {
+            panic!("no route");
+        };
+        assert_eq!(found.id, "runs.tree");
+        let refused =
+            path_value::<RunId>(&params, "run").expect_err("a path that holds no id is refused");
+        assert_eq!(refused.parameter, "run");
+        assert_eq!(refused.problem().status(), 400);
+        let path = route("runs.get")
+            .expect("the route is in the table of routes")
+            .example_path();
+        let Found::Route(_, params) = find(Method::Get, &path) else {
+            panic!("no route");
+        };
+        assert_eq!(
+            path_value::<RunId>(&params, "run")
+                .expect("the path holds the id")
+                .to_string(),
+            RUN.example
+        );
+        assert!(
+            path_value::<RunId>(&params, "agent").is_err(),
+            "a path value that the path does not hold is refused"
+        );
+        assert!(
+            route("runs.nothing").is_none(),
+            "a name of no route finds nothing"
+        );
+    }
+
+    #[test]
+    fn every_answer_is_a_success() {
+        for route in ROUTES {
+            assert!(
+                matches!(route.answer.status(), 200 | 201),
+                "{} answers with {}",
+                route.id,
+                route.answer.status()
+            );
+            assert!(
+                route.method == Method::Post || route.request.is_none(),
+                "{} takes a body with a GET: a GET takes none",
+                route.id
+            );
+            if route.method == Method::Post {
+                for code in [ErrorCode::BadBody, ErrorCode::BodyTooLarge] {
+                    assert!(
+                        route.errors.contains(&code),
+                        "the POST route {} does not list {code} in its errors in routes.rs, though read_body or no_body of door.rs gives it",
+                        route.id
+                    );
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,49 @@
+{
+  "route": "runs.get",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/runs/01a24a94-de80-7006-8001-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "item": {
+        "agent_time": 6360000,
+        "agents": 2,
+        "cost": {
+          "money": 510000,
+          "unpriced": 0
+        },
+        "duration": 3600000,
+        "needs_you": 2,
+        "project_path": "media",
+        "requests": 2,
+        "run": {
+          "end": null,
+          "id": "01a24a94-de80-7006-8001-000000000000",
+          "loop": null,
+          "name": "ep-7",
+          "owner": "01a1b016-1680-7001-8001-000000000000",
+          "parent": null,
+          "project": "01a1b016-1680-7003-8001-000000000000",
+          "shape": {
+            "kind": "one_agent"
+          },
+          "started_at": "2026-12-06T09:00:00.000Z",
+          "started_by": {
+            "kind": "person",
+            "person": "01a1b016-1680-7001-8001-000000000000"
+          },
+          "step": null,
+          "ticket": null,
+          "trigger": "person"
+        },
+        "tasks": null
+      }
+    }
+  }
+}

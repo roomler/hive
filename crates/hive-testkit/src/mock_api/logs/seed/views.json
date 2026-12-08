@@ -1,0 +1,1370 @@
+{
+  "format": 1,
+  "installation": {
+    "node": "01a1b016-1680-7002-8001-000000000000",
+    "person": "01a1b016-1680-7001-8001-000000000000",
+    "zone": "UTC"
+  },
+  "checkpoints": [
+    {
+      "after": 0,
+      "at": "2026-12-06T09:00:00.000Z",
+      "today": "2026-12-06",
+      "views": {
+        "projects": [
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8003-000000000000",
+              "name": "books",
+              "parent": null,
+              "sealed": false
+            },
+            "path": "books"
+          },
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8001-000000000000",
+              "name": "media",
+              "parent": null,
+              "sealed": false
+            },
+            "path": "media"
+          },
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8002-000000000000",
+              "name": "clips",
+              "parent": "01a1b016-1680-7003-8001-000000000000",
+              "sealed": false
+            },
+            "path": "media/clips"
+          }
+        ],
+        "runs": [],
+        "agents": [],
+        "sessions": [],
+        "placements": [],
+        "accounts": [
+          {
+            "reference": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "account": {
+              "id": "01a1b016-1680-7004-8001-000000000000",
+              "name": "a",
+              "provider": "anthropic",
+              "kind": "subscription",
+              "fingerprint": null,
+              "tags": []
+            },
+            "order": 1,
+            "limits": [],
+            "live_sessions": 0,
+            "today": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "narrowed_today": null
+          },
+          {
+            "reference": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8002-000000000000"
+            },
+            "account": {
+              "id": "01a1b016-1680-7004-8002-000000000000",
+              "name": "b",
+              "provider": "anthropic",
+              "kind": "subscription",
+              "fingerprint": null,
+              "tags": []
+            },
+            "order": 2,
+            "limits": [],
+            "live_sessions": 0,
+            "today": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "narrowed_today": null
+          }
+        ],
+        "nodes": [
+          {
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "name": "laptop",
+            "home": true,
+            "state": "offline",
+            "seen_at": null,
+            "live_sessions": 0,
+            "narrowed_sessions": null,
+            "harnesses": []
+          },
+          {
+            "node": "01a1b016-1680-7002-8002-000000000000",
+            "name": "spare",
+            "home": false,
+            "state": "offline",
+            "seen_at": null,
+            "live_sessions": 0,
+            "narrowed_sessions": null,
+            "harnesses": []
+          }
+        ],
+        "cost_lines": [],
+        "uses": []
+      }
+    },
+    {
+      "after": 15,
+      "at": "2026-12-06T09:25:00.000Z",
+      "today": "2026-12-06",
+      "views": {
+        "projects": [
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8003-000000000000",
+              "name": "books",
+              "parent": null,
+              "sealed": false
+            },
+            "path": "books"
+          },
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8001-000000000000",
+              "name": "media",
+              "parent": null,
+              "sealed": false
+            },
+            "path": "media"
+          },
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8002-000000000000",
+              "name": "clips",
+              "parent": "01a1b016-1680-7003-8001-000000000000",
+              "sealed": false
+            },
+            "path": "media/clips"
+          }
+        ],
+        "runs": [
+          {
+            "run": {
+              "id": "01a24a94-de80-7006-8001-000000000000",
+              "project": "01a1b016-1680-7003-8001-000000000000",
+              "name": "ep-7",
+              "trigger": "person",
+              "parent": null,
+              "step": null,
+              "loop": null,
+              "started_by": {
+                "kind": "person",
+                "person": "01a1b016-1680-7001-8001-000000000000"
+              },
+              "owner": "01a1b016-1680-7001-8001-000000000000",
+              "shape": {
+                "kind": "one_agent"
+              },
+              "ticket": null,
+              "started_at": "2026-12-06T09:00:00.000Z",
+              "end": null
+            },
+            "project_path": "media",
+            "duration": 1500000,
+            "agent_time": 2160000,
+            "cost": {
+              "money": 510000,
+              "unpriced": 0
+            },
+            "requests": 2,
+            "agents": 2,
+            "needs_you": 1,
+            "tasks": null
+          }
+        ],
+        "agents": [
+          {
+            "agent": {
+              "id": "01a24a95-c8e0-7007-8001-000000000000",
+              "run": "01a24a94-de80-7006-8001-000000000000",
+              "parent": null,
+              "step": null,
+              "template": null,
+              "name": "coordinator",
+              "role": {
+                "kind": "role",
+                "role": "coordinator"
+              },
+              "hosting": "own_session",
+              "end": null
+            },
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "started_at": "2026-12-06T09:02:00.000Z",
+            "current": "01a24a96-b340-7008-8001-000000000000",
+            "generations": 1,
+            "time": {
+              "total": 1380000,
+              "model": 120000,
+              "tools": 60000,
+              "waiting": 1200000
+            },
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 1200,
+              "output": 800,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ]
+            },
+            "tasks": null
+          },
+          {
+            "agent": {
+              "id": "01a24a9e-0640-7007-8002-000000000000",
+              "run": "01a24a94-de80-7006-8001-000000000000",
+              "parent": "01a24a95-c8e0-7007-8001-000000000000",
+              "step": null,
+              "template": null,
+              "name": "editor-1",
+              "role": {
+                "kind": "role",
+                "role": "editor"
+              },
+              "hosting": "own_session",
+              "end": null
+            },
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "started_at": "2026-12-06T09:12:00.000Z",
+            "current": "01a24a9f-db00-7008-8002-000000000000",
+            "generations": 1,
+            "time": {
+              "total": 780000,
+              "model": 120000,
+              "tools": 0,
+              "waiting": 660000
+            },
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 900,
+              "output": 400,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ]
+            },
+            "tasks": null
+          }
+        ],
+        "sessions": [
+          {
+            "session": {
+              "id": "01a24a9f-db00-7008-8002-000000000000",
+              "agent": "01a24a9e-0640-7007-8002-000000000000",
+              "generation": 1,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8002-000000000000",
+                "model": "claude-sonnet-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:12:00.000Z",
+              "end": null
+            },
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "state": "waiting",
+            "since": "2026-12-06T09:20:00.000Z",
+            "idle_for": null,
+            "cache": {
+              "warm": true,
+              "lifetime": 3600000,
+              "cold_at": "2026-12-06T10:15:00.000Z",
+              "cold_start": {
+                "money": 60000,
+                "unpriced": 0
+              }
+            },
+            "context": {
+              "tokens": 6900,
+              "window": 200000,
+              "share": 34500
+            },
+            "compactions": 0,
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 900,
+              "output": 400,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ]
+            }
+          },
+          {
+            "session": {
+              "id": "01a24a96-b340-7008-8001-000000000000",
+              "agent": "01a24a95-c8e0-7007-8001-000000000000",
+              "generation": 1,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8001-000000000000",
+                "model": "claude-opus-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:02:00.000Z",
+              "end": null
+            },
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "state": "running",
+            "since": "2026-12-06T09:03:00.000Z",
+            "idle_for": null,
+            "cache": {
+              "warm": true,
+              "lifetime": 3600000,
+              "cold_at": "2026-12-06T10:05:00.000Z",
+              "cold_start": {
+                "money": 300000,
+                "unpriced": 0
+              }
+            },
+            "context": {
+              "tokens": 12200,
+              "window": 200000,
+              "share": 61000
+            },
+            "compactions": 0,
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 1200,
+              "output": 800,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ]
+            }
+          }
+        ],
+        "placements": [
+          {
+            "event": "01a24a9e-f0a0-700e-8009-000000000000",
+            "at": "2026-12-06T09:11:00.000Z",
+            "session": "01a24a9f-db00-7008-8002-000000000000",
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "decided": {
+              "placement": {
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8002-000000000000",
+                "tier": "standard",
+                "model": "claude-sonnet-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                },
+                "reason": {
+                  "harness": {
+                    "kind": "default"
+                  },
+                  "tier": {
+                    "kind": "role",
+                    "role": "editor"
+                  },
+                  "downgraded_from": null,
+                  "account": {
+                    "kind": "priority"
+                  },
+                  "node": {
+                    "kind": "fit"
+                  },
+                  "workspace": {
+                    "kind": "made"
+                  }
+                }
+              },
+              "level": "shadow"
+            },
+            "runs_with": {
+              "kind": "observed",
+              "harness": "claude-code",
+              "node": "01a1b016-1680-7002-8001-000000000000",
+              "workspace": "01a1b016-1680-7005-8002-000000000000",
+              "model": "claude-sonnet-4-5",
+              "effort": null,
+              "account": {
+                "kind": "listed",
+                "account": "01a1b016-1680-7004-8001-000000000000"
+              }
+            }
+          }
+        ],
+        "accounts": [
+          {
+            "reference": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "account": {
+              "id": "01a1b016-1680-7004-8001-000000000000",
+              "name": "a",
+              "provider": "anthropic",
+              "kind": "subscription",
+              "fingerprint": null,
+              "tags": []
+            },
+            "order": 1,
+            "limits": [
+              {
+                "limit": {
+                  "account": {
+                    "kind": "listed",
+                    "account": "01a1b016-1680-7004-8001-000000000000"
+                  },
+                  "window": {
+                    "kind": "five_hour"
+                  },
+                  "used": 460000,
+                  "resets_at": "2026-12-06T13:00:00.000Z"
+                },
+                "read_at": "2026-12-06T09:21:00.000Z",
+                "used_now": 460000,
+                "burn_per_hour": null,
+                "used_up_at": null
+              },
+              {
+                "limit": {
+                  "account": {
+                    "kind": "listed",
+                    "account": "01a1b016-1680-7004-8001-000000000000"
+                  },
+                  "window": {
+                    "kind": "weekly"
+                  },
+                  "used": 700000,
+                  "resets_at": "2026-12-09T09:00:00.000Z"
+                },
+                "read_at": "2026-12-06T09:22:00.000Z",
+                "used_now": 700000,
+                "burn_per_hour": null,
+                "used_up_at": null
+              }
+            ],
+            "live_sessions": 2,
+            "today": {
+              "money": 510000,
+              "unpriced": 0
+            },
+            "narrowed_today": null
+          },
+          {
+            "reference": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8002-000000000000"
+            },
+            "account": {
+              "id": "01a1b016-1680-7004-8002-000000000000",
+              "name": "b",
+              "provider": "anthropic",
+              "kind": "subscription",
+              "fingerprint": null,
+              "tags": []
+            },
+            "order": 2,
+            "limits": [],
+            "live_sessions": 0,
+            "today": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "narrowed_today": null
+          }
+        ],
+        "nodes": [
+          {
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "name": "laptop",
+            "home": true,
+            "state": "online",
+            "seen_at": "2026-12-06T09:22:00.000Z",
+            "live_sessions": 2,
+            "narrowed_sessions": null,
+            "harnesses": [
+              {
+                "harness": "claude-code",
+                "version": null
+              }
+            ]
+          },
+          {
+            "node": "01a1b016-1680-7002-8002-000000000000",
+            "name": "spare",
+            "home": false,
+            "state": "offline",
+            "seen_at": null,
+            "live_sessions": 0,
+            "narrowed_sessions": null,
+            "harnesses": []
+          }
+        ],
+        "cost_lines": [
+          {
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "session": "01a24a96-b340-7008-8001-000000000000",
+            "tier": null,
+            "role": "coordinator",
+            "account": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "harness": "claude-code",
+            "model": "claude-opus-4-5",
+            "day": "2026-12-06",
+            "last_at": "2026-12-06T09:05:00.000Z",
+            "amounts": {
+              "cost": {
+                "money": 420000,
+                "unpriced": 0
+              },
+              "requests": 1,
+              "tokens": {
+                "input": 1200,
+                "output": 800,
+                "cache_read": 0,
+                "cache_write": [
+                  {
+                    "lifetime": 3600000,
+                    "tokens": 11000
+                  }
+                ]
+              },
+              "cold_starts": 1,
+              "cold_start_cost": {
+                "money": 420000,
+                "unpriced": 0
+              }
+            }
+          },
+          {
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "session": "01a24a9f-db00-7008-8002-000000000000",
+            "tier": null,
+            "role": "editor",
+            "account": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "harness": "claude-code",
+            "model": "claude-sonnet-4-5",
+            "day": "2026-12-06",
+            "last_at": "2026-12-06T09:15:00.000Z",
+            "amounts": {
+              "cost": {
+                "money": 90000,
+                "unpriced": 0
+              },
+              "requests": 1,
+              "tokens": {
+                "input": 900,
+                "output": 400,
+                "cache_read": 0,
+                "cache_write": [
+                  {
+                    "lifetime": 3600000,
+                    "tokens": 6000
+                  }
+                ]
+              },
+              "cold_starts": 1,
+              "cold_start_cost": {
+                "money": 90000,
+                "unpriced": 0
+              }
+            }
+          }
+        ],
+        "uses": [
+          {
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "uses": {
+              "tools": [
+                {
+                  "tool": "Bash",
+                  "class": "execute",
+                  "calls": 1,
+                  "failures": 0,
+                  "time": 60000
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "after": 36,
+      "at": "2026-12-06T10:00:00.000Z",
+      "today": "2026-12-06",
+      "views": {
+        "projects": [
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8003-000000000000",
+              "name": "books",
+              "parent": null,
+              "sealed": false
+            },
+            "path": "books"
+          },
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8001-000000000000",
+              "name": "media",
+              "parent": null,
+              "sealed": false
+            },
+            "path": "media"
+          },
+          {
+            "project": {
+              "id": "01a1b016-1680-7003-8002-000000000000",
+              "name": "clips",
+              "parent": "01a1b016-1680-7003-8001-000000000000",
+              "sealed": false
+            },
+            "path": "media/clips"
+          }
+        ],
+        "runs": [
+          {
+            "run": {
+              "id": "01a24ab0-55c0-7006-8002-000000000000",
+              "project": "01a1b016-1680-7003-8002-000000000000",
+              "name": "trailer-2",
+              "trigger": "person",
+              "parent": null,
+              "step": null,
+              "loop": null,
+              "started_by": {
+                "kind": "person",
+                "person": "01a1b016-1680-7001-8001-000000000000"
+              },
+              "owner": "01a1b016-1680-7001-8001-000000000000",
+              "shape": {
+                "kind": "one_agent"
+              },
+              "ticket": null,
+              "started_at": "2026-12-06T09:30:00.000Z",
+              "end": {
+                "at": "2026-12-06T09:43:00.000Z",
+                "outcome": "met"
+              }
+            },
+            "project_path": "media/clips",
+            "duration": 780000,
+            "agent_time": 600000,
+            "cost": {
+              "money": 0,
+              "unpriced": 1
+            },
+            "requests": 1,
+            "agents": 1,
+            "needs_you": 0,
+            "tasks": null
+          },
+          {
+            "run": {
+              "id": "01a24a94-de80-7006-8001-000000000000",
+              "project": "01a1b016-1680-7003-8001-000000000000",
+              "name": "ep-7",
+              "trigger": "person",
+              "parent": null,
+              "step": null,
+              "loop": null,
+              "started_by": {
+                "kind": "person",
+                "person": "01a1b016-1680-7001-8001-000000000000"
+              },
+              "owner": "01a1b016-1680-7001-8001-000000000000",
+              "shape": {
+                "kind": "one_agent"
+              },
+              "ticket": null,
+              "started_at": "2026-12-06T09:00:00.000Z",
+              "end": null
+            },
+            "project_path": "media",
+            "duration": 3600000,
+            "agent_time": 6360000,
+            "cost": {
+              "money": 510000,
+              "unpriced": 0
+            },
+            "requests": 2,
+            "agents": 2,
+            "needs_you": 2,
+            "tasks": null
+          }
+        ],
+        "agents": [
+          {
+            "agent": {
+              "id": "01a24a95-c8e0-7007-8001-000000000000",
+              "run": "01a24a94-de80-7006-8001-000000000000",
+              "parent": null,
+              "step": null,
+              "template": null,
+              "name": "coordinator",
+              "role": {
+                "kind": "role",
+                "role": "coordinator"
+              },
+              "hosting": "own_session",
+              "end": null
+            },
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "started_at": "2026-12-06T09:02:00.000Z",
+            "current": "01a24a96-b340-7008-8001-000000000000",
+            "generations": 1,
+            "time": {
+              "total": 3480000,
+              "model": 120000,
+              "tools": 60000,
+              "waiting": 3300000
+            },
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 1200,
+              "output": 800,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ]
+            },
+            "tasks": null
+          },
+          {
+            "agent": {
+              "id": "01a24a9e-0640-7007-8002-000000000000",
+              "run": "01a24a94-de80-7006-8001-000000000000",
+              "parent": "01a24a95-c8e0-7007-8001-000000000000",
+              "step": null,
+              "template": null,
+              "name": "editor-1",
+              "role": {
+                "kind": "role",
+                "role": "editor"
+              },
+              "hosting": "own_session",
+              "end": null
+            },
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "started_at": "2026-12-06T09:12:00.000Z",
+            "current": "01a24a9f-db00-7008-8002-000000000000",
+            "generations": 1,
+            "time": {
+              "total": 2880000,
+              "model": 120000,
+              "tools": 0,
+              "waiting": 2760000
+            },
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 900,
+              "output": 400,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ]
+            },
+            "tasks": null
+          },
+          {
+            "agent": {
+              "id": "01a24ab1-4020-7007-8003-000000000000",
+              "run": "01a24ab0-55c0-7006-8002-000000000000",
+              "parent": null,
+              "step": null,
+              "template": null,
+              "name": "cutter",
+              "role": {
+                "kind": "role",
+                "role": "cutter"
+              },
+              "hosting": "own_session",
+              "end": {
+                "at": "2026-12-06T09:42:00.000Z",
+                "outcome": "done"
+              }
+            },
+            "project": "01a1b016-1680-7003-8002-000000000000",
+            "started_at": "2026-12-06T09:32:00.000Z",
+            "current": "01a24ab2-2a80-7008-8003-000000000000",
+            "generations": 1,
+            "time": {
+              "total": 600000,
+              "model": 120000,
+              "tools": 0,
+              "waiting": 480000
+            },
+            "cost": {
+              "money": 0,
+              "unpriced": 1
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 3200,
+              "output": 200,
+              "cache_read": 0,
+              "cache_write": []
+            },
+            "tasks": null
+          }
+        ],
+        "sessions": [
+          {
+            "session": {
+              "id": "01a24ab2-2a80-7008-8003-000000000000",
+              "agent": "01a24ab1-4020-7007-8003-000000000000",
+              "generation": 1,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8002-000000000000",
+                "workspace": "01a1b016-1680-7005-8003-000000000000",
+                "model": "local-draft-1",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8002-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:32:00.000Z",
+              "end": {
+                "at": "2026-12-06T09:41:00.000Z",
+                "cause": {
+                  "kind": "closed"
+                }
+              }
+            },
+            "run": "01a24ab0-55c0-7006-8002-000000000000",
+            "project": "01a1b016-1680-7003-8002-000000000000",
+            "state": "ended",
+            "since": "2026-12-06T09:41:00.000Z",
+            "idle_for": null,
+            "cache": null,
+            "context": {
+              "tokens": 3200,
+              "window": null,
+              "share": null
+            },
+            "compactions": 0,
+            "cost": {
+              "money": 0,
+              "unpriced": 1
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 3200,
+              "output": 200,
+              "cache_read": 0,
+              "cache_write": []
+            }
+          },
+          {
+            "session": {
+              "id": "01a24a9f-db00-7008-8002-000000000000",
+              "agent": "01a24a9e-0640-7007-8002-000000000000",
+              "generation": 1,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8002-000000000000",
+                "model": "claude-sonnet-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:12:00.000Z",
+              "end": null
+            },
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "state": "waiting",
+            "since": "2026-12-06T09:20:00.000Z",
+            "idle_for": null,
+            "cache": {
+              "warm": true,
+              "lifetime": 3600000,
+              "cold_at": "2026-12-06T10:15:00.000Z",
+              "cold_start": {
+                "money": 60000,
+                "unpriced": 0
+              }
+            },
+            "context": {
+              "tokens": 6900,
+              "window": 200000,
+              "share": 34500
+            },
+            "compactions": 0,
+            "cost": {
+              "money": 90000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 900,
+              "output": 400,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 6000
+                }
+              ]
+            }
+          },
+          {
+            "session": {
+              "id": "01a24a96-b340-7008-8001-000000000000",
+              "agent": "01a24a95-c8e0-7007-8001-000000000000",
+              "generation": 1,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8001-000000000000",
+                "model": "claude-opus-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:02:00.000Z",
+              "end": null
+            },
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "state": "idle",
+            "since": "2026-12-06T09:55:00.000Z",
+            "idle_for": "person",
+            "cache": {
+              "warm": true,
+              "lifetime": 3600000,
+              "cold_at": "2026-12-06T10:05:00.000Z",
+              "cold_start": {
+                "money": 300000,
+                "unpriced": 0
+              }
+            },
+            "context": {
+              "tokens": 2500,
+              "window": 200000,
+              "share": 12500
+            },
+            "compactions": 1,
+            "cost": {
+              "money": 420000,
+              "unpriced": 0
+            },
+            "requests": 1,
+            "tokens": {
+              "input": 1200,
+              "output": 800,
+              "cache_read": 0,
+              "cache_write": [
+                {
+                  "lifetime": 3600000,
+                  "tokens": 11000
+                }
+              ]
+            }
+          }
+        ],
+        "placements": [
+          {
+            "event": "01a24a9e-f0a0-700e-8009-000000000000",
+            "at": "2026-12-06T09:11:00.000Z",
+            "session": "01a24a9f-db00-7008-8002-000000000000",
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "decided": {
+              "placement": {
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8002-000000000000",
+                "tier": "standard",
+                "model": "claude-sonnet-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                },
+                "reason": {
+                  "harness": {
+                    "kind": "default"
+                  },
+                  "tier": {
+                    "kind": "role",
+                    "role": "editor"
+                  },
+                  "downgraded_from": null,
+                  "account": {
+                    "kind": "priority"
+                  },
+                  "node": {
+                    "kind": "fit"
+                  },
+                  "workspace": {
+                    "kind": "made"
+                  }
+                }
+              },
+              "level": "shadow"
+            },
+            "runs_with": {
+              "kind": "observed",
+              "harness": "claude-code",
+              "node": "01a1b016-1680-7002-8001-000000000000",
+              "workspace": "01a1b016-1680-7005-8002-000000000000",
+              "model": "claude-sonnet-4-5",
+              "effort": null,
+              "account": {
+                "kind": "listed",
+                "account": "01a1b016-1680-7004-8001-000000000000"
+              }
+            }
+          }
+        ],
+        "accounts": [
+          {
+            "reference": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "account": {
+              "id": "01a1b016-1680-7004-8001-000000000000",
+              "name": "a",
+              "provider": "anthropic",
+              "kind": "subscription",
+              "fingerprint": null,
+              "tags": []
+            },
+            "order": 1,
+            "limits": [
+              {
+                "limit": {
+                  "account": {
+                    "kind": "listed",
+                    "account": "01a1b016-1680-7004-8001-000000000000"
+                  },
+                  "window": {
+                    "kind": "five_hour"
+                  },
+                  "used": 460000,
+                  "resets_at": "2026-12-06T13:00:00.000Z"
+                },
+                "read_at": "2026-12-06T09:21:00.000Z",
+                "used_now": 460000,
+                "burn_per_hour": null,
+                "used_up_at": null
+              },
+              {
+                "limit": {
+                  "account": {
+                    "kind": "listed",
+                    "account": "01a1b016-1680-7004-8001-000000000000"
+                  },
+                  "window": {
+                    "kind": "weekly"
+                  },
+                  "used": 700000,
+                  "resets_at": "2026-12-09T09:00:00.000Z"
+                },
+                "read_at": "2026-12-06T09:22:00.000Z",
+                "used_now": 700000,
+                "burn_per_hour": null,
+                "used_up_at": null
+              }
+            ],
+            "live_sessions": 2,
+            "today": {
+              "money": 510000,
+              "unpriced": 0
+            },
+            "narrowed_today": null
+          },
+          {
+            "reference": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8002-000000000000"
+            },
+            "account": {
+              "id": "01a1b016-1680-7004-8002-000000000000",
+              "name": "b",
+              "provider": "anthropic",
+              "kind": "subscription",
+              "fingerprint": null,
+              "tags": []
+            },
+            "order": 2,
+            "limits": [],
+            "live_sessions": 0,
+            "today": {
+              "money": 0,
+              "unpriced": 1
+            },
+            "narrowed_today": null
+          }
+        ],
+        "nodes": [
+          {
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "name": "laptop",
+            "home": true,
+            "state": "online",
+            "seen_at": "2026-12-06T09:55:00.000Z",
+            "live_sessions": 2,
+            "narrowed_sessions": null,
+            "harnesses": [
+              {
+                "harness": "claude-code",
+                "version": null
+              }
+            ]
+          },
+          {
+            "node": "01a1b016-1680-7002-8002-000000000000",
+            "name": "spare",
+            "home": false,
+            "state": "online",
+            "seen_at": "2026-12-06T09:41:00.000Z",
+            "live_sessions": 0,
+            "narrowed_sessions": null,
+            "harnesses": [
+              {
+                "harness": "claude-code",
+                "version": null
+              }
+            ]
+          }
+        ],
+        "cost_lines": [
+          {
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "session": "01a24a96-b340-7008-8001-000000000000",
+            "tier": null,
+            "role": "coordinator",
+            "account": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "harness": "claude-code",
+            "model": "claude-opus-4-5",
+            "day": "2026-12-06",
+            "last_at": "2026-12-06T09:05:00.000Z",
+            "amounts": {
+              "cost": {
+                "money": 420000,
+                "unpriced": 0
+              },
+              "requests": 1,
+              "tokens": {
+                "input": 1200,
+                "output": 800,
+                "cache_read": 0,
+                "cache_write": [
+                  {
+                    "lifetime": 3600000,
+                    "tokens": 11000
+                  }
+                ]
+              },
+              "cold_starts": 1,
+              "cold_start_cost": {
+                "money": 420000,
+                "unpriced": 0
+              }
+            }
+          },
+          {
+            "project": "01a1b016-1680-7003-8001-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "session": "01a24a9f-db00-7008-8002-000000000000",
+            "tier": null,
+            "role": "editor",
+            "account": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8001-000000000000"
+            },
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "harness": "claude-code",
+            "model": "claude-sonnet-4-5",
+            "day": "2026-12-06",
+            "last_at": "2026-12-06T09:15:00.000Z",
+            "amounts": {
+              "cost": {
+                "money": 90000,
+                "unpriced": 0
+              },
+              "requests": 1,
+              "tokens": {
+                "input": 900,
+                "output": 400,
+                "cache_read": 0,
+                "cache_write": [
+                  {
+                    "lifetime": 3600000,
+                    "tokens": 6000
+                  }
+                ]
+              },
+              "cold_starts": 1,
+              "cold_start_cost": {
+                "money": 90000,
+                "unpriced": 0
+              }
+            }
+          },
+          {
+            "project": "01a1b016-1680-7003-8002-000000000000",
+            "run": "01a24ab0-55c0-7006-8002-000000000000",
+            "agent": "01a24ab1-4020-7007-8003-000000000000",
+            "session": "01a24ab2-2a80-7008-8003-000000000000",
+            "tier": null,
+            "role": "cutter",
+            "account": {
+              "kind": "listed",
+              "account": "01a1b016-1680-7004-8002-000000000000"
+            },
+            "node": "01a1b016-1680-7002-8002-000000000000",
+            "harness": "claude-code",
+            "model": "local-draft-1",
+            "day": "2026-12-06",
+            "last_at": "2026-12-06T09:35:00.000Z",
+            "amounts": {
+              "cost": {
+                "money": 0,
+                "unpriced": 1
+              },
+              "requests": 1,
+              "tokens": {
+                "input": 3200,
+                "output": 200,
+                "cache_read": 0,
+                "cache_write": []
+              },
+              "cold_starts": 0,
+              "cold_start_cost": {
+                "money": 0,
+                "unpriced": 0
+              }
+            }
+          }
+        ],
+        "uses": [
+          {
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "uses": {
+              "tools": [
+                {
+                  "tool": "Bash",
+                  "class": "execute",
+                  "calls": 1,
+                  "failures": 0,
+                  "time": 60000
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

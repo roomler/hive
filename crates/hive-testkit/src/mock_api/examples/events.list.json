@@ -1,0 +1,46 @@
+{
+  "route": "events.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/events?after=$cursor:26&run=01a24ab0-55c0-7006-8002-000000000000&limit=2",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "again": true,
+          "cursor": "$cursor:27",
+          "state": "unread",
+          "unread": {
+            "agent": "01a24ab1-4020-7007-8003-000000000000",
+            "at": "2026-12-06T09:51:00.000Z",
+            "id": "01a24ab5-d400-700f-8002-000000000000",
+            "kind": "later.mark",
+            "node": "01a1b016-1680-7002-8002-000000000000",
+            "reason": "this build does not know the kind",
+            "run": "01a24ab0-55c0-7006-8002-000000000000",
+            "session": "01a24ab2-2a80-7008-8003-000000000000",
+            "source": "hook",
+            "text": "{\"id\":\"01a24ab5-d400-700f-8002-000000000000\",\"at\":\"2026-12-06T09:51:00.000Z\",\"node\":\"01a1b016-1680-7002-8002-000000000000\",\"source\":\"hook\",\"run\":\"01a24ab0-55c0-7006-8002-000000000000\",\"agent\":\"01a24ab1-4020-7007-8003-000000000000\",\"session\":\"01a24ab2-2a80-7008-8003-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":1,\"data\":{\"step\":3}}",
+            "turn": null,
+            "version": 1,
+            "why": "kind"
+          }
+        },
+        {
+          "again": true,
+          "cursor": "$cursor:29",
+          "id": "01a24ab6-be60-700f-8003-000000000000",
+          "state": "left"
+        }
+      ],
+      "narrowed": null,
+      "next": "$cursor:29"
+    }
+  }
+}

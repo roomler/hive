@@ -12,3 +12,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hive-api = { path = "../hive-api" }
+hive-core = { path = "../hive-core" }
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+
+[[bin]]
+name = "hive-mock-api"
+path = "src/mock_api/program.rs"

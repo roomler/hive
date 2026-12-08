@@ -1,0 +1,138 @@
+{
+  "route": "sessions.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/sessions?needs_you=true",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "cache": {
+            "cold_at": "2026-12-06T10:15:00.000Z",
+            "cold_start": {
+              "money": 60000,
+              "unpriced": 0
+            },
+            "lifetime": 3600000,
+            "warm": true
+          },
+          "compactions": 0,
+          "context": {
+            "share": 34500,
+            "tokens": 6900,
+            "window": 200000
+          },
+          "cost": {
+            "money": 90000,
+            "unpriced": 0
+          },
+          "idle_for": null,
+          "project": "01a1b016-1680-7003-8001-000000000000",
+          "requests": 1,
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "session": {
+            "agent": "01a24a9e-0640-7007-8002-000000000000",
+            "end": null,
+            "generation": 1,
+            "harness_id": null,
+            "id": "01a24a9f-db00-7008-8002-000000000000",
+            "placement": {
+              "account": {
+                "account": "01a1b016-1680-7004-8001-000000000000",
+                "kind": "listed"
+              },
+              "effort": null,
+              "harness": "claude-code",
+              "kind": "observed",
+              "model": "claude-sonnet-4-5",
+              "node": "01a1b016-1680-7002-8001-000000000000",
+              "workspace": "01a1b016-1680-7005-8002-000000000000"
+            },
+            "rotation": null,
+            "started_at": "2026-12-06T09:12:00.000Z"
+          },
+          "since": "2026-12-06T09:20:00.000Z",
+          "state": "waiting",
+          "tokens": {
+            "cache_read": 0,
+            "cache_write": [
+              {
+                "lifetime": 3600000,
+                "tokens": 6000
+              }
+            ],
+            "input": 900,
+            "output": 400
+          }
+        },
+        {
+          "cache": {
+            "cold_at": "2026-12-06T10:05:00.000Z",
+            "cold_start": {
+              "money": 300000,
+              "unpriced": 0
+            },
+            "lifetime": 3600000,
+            "warm": true
+          },
+          "compactions": 1,
+          "context": {
+            "share": 12500,
+            "tokens": 2500,
+            "window": 200000
+          },
+          "cost": {
+            "money": 420000,
+            "unpriced": 0
+          },
+          "idle_for": "person",
+          "project": "01a1b016-1680-7003-8001-000000000000",
+          "requests": 1,
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "session": {
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "end": null,
+            "generation": 1,
+            "harness_id": null,
+            "id": "01a24a96-b340-7008-8001-000000000000",
+            "placement": {
+              "account": {
+                "account": "01a1b016-1680-7004-8001-000000000000",
+                "kind": "listed"
+              },
+              "effort": null,
+              "harness": "claude-code",
+              "kind": "observed",
+              "model": "claude-opus-4-5",
+              "node": "01a1b016-1680-7002-8001-000000000000",
+              "workspace": "01a1b016-1680-7005-8001-000000000000"
+            },
+            "rotation": null,
+            "started_at": "2026-12-06T09:02:00.000Z"
+          },
+          "since": "2026-12-06T09:55:00.000Z",
+          "state": "idle",
+          "tokens": {
+            "cache_read": 0,
+            "cache_write": [
+              {
+                "lifetime": 3600000,
+                "tokens": 11000
+              }
+            ],
+            "input": 1200,
+            "output": 800
+          }
+        }
+      ],
+      "narrowed": null,
+      "next": null
+    }
+  }
+}
