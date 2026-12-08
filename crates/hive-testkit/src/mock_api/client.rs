@@ -167,7 +167,26 @@ pub(crate) fn send(
     send_within(address, method, target, headers, body, CLIENT_WAIT)
 }
 
-/// Sends one request as [`send`] does, each read and write waiting at most `wait`.
+/// Connects to `address` within `wait`, trying each address that it names in turn. A server whose
+/// listener takes no more connections is a wait like any other: Linux drops the request of a
+/// connection that the full queue of a listener has no room for, and tries it again for minutes
+/// where nothing bounds the connect, while Windows refuses it at once.
+fn connect_within(address: &str, wait: Wait) -> io::Result<TcpStream> {
+    let mut failed = io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{address} names no address to connect to"),
+    );
+    for each in std::net::ToSocketAddrs::to_socket_addrs(address)? {
+        match TcpStream::connect_timeout(&each, wait.max(Wait::from_millis(1))) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failed = error,
+        }
+    }
+    Err(failed)
+}
+
+/// Sends one request as [`send`] does, its connect, each write and each read waiting at most
+/// `wait`.
 fn send_within(
     address: &str,
     method: &str,
@@ -176,7 +195,7 @@ fn send_within(
     body: &[u8],
     wait: Wait,
 ) -> io::Result<TcpStream> {
-    let mut stream = TcpStream::connect(address)?;
+    let mut stream = connect_within(address, wait)?;
     stream.set_read_timeout(Some(wait))?;
     stream.set_write_timeout(Some(wait))?;
     let mut head = format!("{method} {target} HTTP/1.1\r\n");
@@ -1084,6 +1103,43 @@ mod tests {
             (Err(io::ErrorKind::TimedOut), 5),
             "a read that signals interrupt without end ends at the mark of the watch, which the reader looks at before each try: Kept::read_from in client.rs"
         );
+    }
+
+    #[test]
+    fn a_listener_that_takes_no_more_connections_holds_a_request_no_longer_than_its_wait() {
+        const WAIT: Wait = Wait::from_millis(300);
+        let listener = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("a socket of the test");
+        listener
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .expect("the socket of the test is bound");
+        listener.listen(1).expect("the socket of the test listens");
+        let address = listener
+            .local_addr()
+            .expect("the address of the socket of the test")
+            .as_socket()
+            .expect("an address of IP");
+        // Connections that fill the queue of the listener, which takes none of them: the first
+        // that finds no room waits on Linux and is refused on Windows.
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            match TcpStream::connect_timeout(&address, WAIT) {
+                Ok(connection) => queued.push(connection),
+                Err(_) => break,
+            }
+        }
+        let (sent, ended) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = send_within(&address.to_string(), "GET", "/", &[], b"", WAIT);
+            let _ = sent.send(result.err().map(|error| error.kind()));
+        });
+        let ended = ended.recv_timeout(WAIT * 20);
+        assert!(
+            ended.is_ok(),
+            "a request to a listener whose queue is full did not end within {:?}, where its wait is {WAIT:?}: send_within in client.rs connects within its wait, where the system tries again for minutes",
+            WAIT * 20
+        );
+        drop(queued);
     }
 
     #[test]
