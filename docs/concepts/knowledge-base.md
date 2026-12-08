@@ -56,14 +56,14 @@ An entry rarely stands alone. A decision replaces an older one. A handoff came o
 | Relation | From | To | Recorded by |
 |---|---|---|---|
 | **owned by** | an entry | a project, a node, a landscape, the person | the entry itself |
-| **produced by** | an entry, an artifact | a run, an agent, a session | the event that created it |
+| **produced by** | an entry, an artifact | a run, an agent, a session | the event that created it: `artifact.produced` for an artifact, `session.launched` for a handoff or a pack, `agent.started` for a brief, and for an entry that an agent or a person files an event of a kind that the block of the knowledge base adds |
 | **about** | an entry | a node, a connector, a file, a ticket, a template | the entry's metadata |
 | **supersedes** | a decision | an older decision | the person or the agent that filed it |
 | **refers to** | an entry | an entry, a file, a ticket, a run, a handle | exact identifiers found in its text, by code |
 | **needs** | a connector | a handle | the connector's definition |
 | **runs on** | a connector, a session | a node | the definition, the placement event |
 | **reaches** | a node | a node, by a route | the landscape's definition |
-| **used by** | a handle, a connector, a skill, a template | a run, an agent | events |
+| **used by** | a handle, a connector, a skill, a template | a run, an agent | events. A loaded skill is [not a kind yet](event.md#what-no-kind-holds-yet) |
 
 **Every relation has a source: a definition file, an event or an entry. None is inferred by a model.** "Refers to" is found by matching exact identifiers, such as a path, a ticket number, a run's name or a handle. It is not found by reading for meaning. This keeps the graph cheap, and it keeps it honest: a line in the graph can always be traced to the place that says so.
 

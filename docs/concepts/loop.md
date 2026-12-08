@@ -24,7 +24,7 @@ A loop has four parts:
 
 Stop rules are not optional. A loop without one is how a night of quota disappears. A loop that a stop rule ended raises a [needs-you item](needs-you.md), a failure that names the iteration that stopped it, and only the person answers it.
 
-Each going of a loop has an id, which every run that its body opens names. Each iteration is an [event](event.md) of that going: whether the condition held, how it was checked (the script with its exit, the time it took and its output, the task of the checklist, the verifier with its review, or the person's item), the diff the iteration produced, and the stop rule that ended the loop.
+Each going of a loop has an id, which every run that its body opens names. Each iteration is an [event](event.md) of that going: whether the condition held or did not hold, how it was checked (the script with its exit, the time it took and its output, the task of the checklist, the verifier with its review, or the person's item), the diff the iteration produced, and the stop rule that ended the loop.
 
 ## Pacing is a cost decision
 

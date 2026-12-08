@@ -31,7 +31,7 @@ stateDiagram-v2
     Ended --> [*]
 ```
 
-A session is **lost** when its node no longer reports it and nothing says how it ended. What the harness reports under the id of a session belongs to that session, whenever it comes. A session that had ended and goes on is live again, and its end is taken back, for every generation of the agent and every kind of end, a presumed loss included. The end of its agent and of its run are taken back with it, except that a session of an agent that Hive started for a [template](template.md) takes back the end of its agent and never the end of the run. A resume under the same id of the harness carries the whole context over and is never a new generation. A conversation that the harness continues under a new id of its own is a new session: the sources that see both ids report the link, and the session is the next generation of the one it continues. A generation starts with a fresh context, from a handoff, from a pack or from nothing, or under a new id of the harness, and its number follows the sessions that each one continues, as Hive launched them or as the harness reported them (see [Rotation](rotation.md#when-it-fires)). An agent has at most one live session, and that one is its current session. Where none is live, the one that ended last is. Two live sessions of one agent are a finding.
+A session is **lost** when its node no longer reports it and nothing says how it ended. What the harness reports under the id of a session belongs to that session, whenever it comes. A session that had ended and goes on is live again, and its end is taken back, for every generation of the agent and every kind of end, a presumed loss included. The end of its agent and of its run are taken back with it, except that a session of an agent that Hive started for a [template](template.md) takes back the end of its agent and never the end of the run. A resume under the same id of the harness carries the whole context over and is never a new generation. A conversation that the harness continues under a new id of its own is a new session: the sources that see both ids report the link, and the link says how the harness derived the session. Where the harness resumed the conversation under the new id, the session is the next generation of the one it continues. Where the harness forked it, it copied the earlier conversation into a new session, and both may go on. A fork is no generation of the session it was forked from: it is a session of the agent that its own start names, its link says where its context came from, and the projection of the tree moves nothing for it. A generation starts with a fresh context, from a handoff, from a pack or from nothing, or under a new id of the harness, and its number follows the sessions that each one continues, as Hive launched them or as the harness reported them (see [Rotation](rotation.md#when-it-fires)). An agent has at most one live session, and that one is its current session. Where none is live, the one that ended last is. Two live sessions of one agent are a finding.
 
 A terminal that the person closes ends the session as `closed` where the harness shut down in order, and as `killed` where its process was killed. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever a watcher of the process saw.
 
@@ -44,7 +44,7 @@ A terminal that the person closes ends the session as `closed` where the harness
 | placement: harness, model, effort, account, node, workspace | the card on the execution graph; cost attribution |
 | tokens per request by class: input, output, cache read, cache write | [cost](cost.md) and [cache state](cache.md) |
 | context size over time, and each compaction | the main driver of cost in long sessions |
-| tools and skills used | what the agent actually did, and what filled its context |
+| tools and skills used | what the agent actually did, and what filled its context. A loaded skill is [not a kind yet](event.md#what-no-kind-holds-yet) |
 | time: wall clock, split into model, tools and waiting | where the hours went |
 | requested model against the model that answered | drift |
 | permission mode and each permission decision | audit |
@@ -55,7 +55,7 @@ The transcript belongs to the harness. For Claude Code it is a JSONL file per se
 
 Hive therefore treats it in a specific way:
 
-- Hive keeps a pointer to the transcript and, if the person wants, a copy as a blob.
+- Hive keeps a pointer to the transcript, in an event of a kind that the block of the importer adds, and, if the person wants, a copy as a blob.
 - Hive never treats the transcript as its only source. Documented surfaces (the event stream of a session Hive started, hooks, telemetry) come first. See [Harness](harness.md).
 - A versioned importer reads transcripts for what the other surfaces do not carry, and for sessions that ran before Hive was installed. The importer is pinned to harness versions and tested against recorded fixtures.
 

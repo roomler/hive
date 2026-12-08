@@ -74,8 +74,8 @@ A held prompt is not lost. The person is told which part matched, by position an
 - **Code only.** Never a model, at any door. A project adds patterns and paths as data. It does not add a script here, because every prompt and every tool call passes these doors and each has to be answered in milliseconds. See the ladder in [Template](template.md#the-ladder-code-before-models).
 - **A limit, not a default.** Down the [project tree](project.md#the-project-tree) the sanitizer can only be tightened. A project adds patterns. It cannot remove one, and it cannot switch the sanitizer off.
 - **Unchecked means unsent**, for everything Hive puts together. If the matcher cannot run, Hive sends nothing.
-- **A hook says what it does when it cannot ask.** The proposal: a prompt nobody typed is held. A prompt the person typed passes, and is recorded as unchecked.
-- **False alarms can be corrected.** A masked text that was no secret, such as a hash or a test fixture, can be allowed by the person, by exact value or by path. The allowance is an event and a line in a file.
+- **A hook says what it does when it cannot ask.** The proposal: a prompt nobody typed is held. A prompt the person typed passes, and is recorded as unchecked, by an event of a kind that the block of the sanitizer adds.
+- **False alarms can be corrected.** A masked text that was no secret, such as a hash or a test fixture, can be allowed by the person, by exact value or by path. The allowance is an event of a kind that the block of the sanitizer adds, and a line in a file.
 - **It is the net, and the vault is the floor.** The sanitizer does not make it acceptable to hand a value to a model. A secret that Hive knows should never be somewhere a pattern has to find it.
 
 ## What it does not do

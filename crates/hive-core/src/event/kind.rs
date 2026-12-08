@@ -242,8 +242,20 @@ pub(crate) mod sealed {
 /// assert_eq!(KindName::of::<run::Started>().as_str(), "run.started");
 /// ```
 ///
-/// A type of another crate is no kind. This does not compile, because the list does not name the
-/// type:
+/// A type of another crate may hold everything that a kind is made of. This compiles, the same
+/// lines as the next example without the implementation of the trait:
+///
+/// ```
+/// use hive_core::event::{Depth, Keying, Kind, Version, Who};
+/// use schemars::JsonSchema;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, JsonSchema)]
+/// struct Mine {}
+/// ```
+///
+/// A type of another crate is no kind. With the implementation of the trait this does not compile,
+/// because the list does not name the type (E0277, a trait bound that does not hold):
 ///
 /// ```compile_fail,E0277
 /// use hive_core::event::{Depth, Keying, Kind, Version, Who};

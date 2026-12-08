@@ -35,7 +35,7 @@ flowchart LR
 - **Registry.** Which skills exist, in which version, and where. Today that knowledge is a directory listing on one machine.
 - **Assignment.** A role or a project names the skills its agents get. A reviewer does not need the video skills in its list.
 - **Distribution.** A worker on another node needs the same skill at the same version. Hive puts the files where that node's harness looks for them.
-- **Use.** Loading a skill is an [event](event.md). The card of an agent in the [execution graph](run.md) lists the skills it loaded.
+- **Use.** Loading a skill is an [event](event.md) of a kind that the block of an adapter adds. The card of an agent in the [execution graph](run.md) lists the skills it loaded.
 - **Report.** Which skills are never loaded and only cost their description line. Which ones are large and loaded often.
 
 ## Portability

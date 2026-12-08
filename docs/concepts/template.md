@@ -105,7 +105,7 @@ The two kinds of setting from the [project tree](project.md#the-project-tree) ap
 - A template used as a **default** can be replaced further down. A project swaps the planner's role for one of its own, or adds a preflight script.
 - A template used as a **limit** can only be tightened. A project adds patterns to the sanitizer. It cannot remove one, and it cannot switch the sanitizer off.
 
-A run records the version of every template that acted on it, as it does for prompts and definitions.
+Every use of a template records the version of the template. The versions of the prompts come with what a session was given, which [no kind holds yet](event.md#what-no-kind-holds-yet), and whether an event that names another definition also names its version is [open](event.md#open-questions).
 
 ## What is not a template
 
