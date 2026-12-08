@@ -523,6 +523,10 @@ struct Shared {
     log: GoldenLog,
     /// What each line of the log states, by its position less one.
     stated: Vec<Stated>,
+    /// The positions of the lines that state each id, ascending, built once from
+    /// [`Shared::stated`], so that a read finds the texts of an id by a lookup ([`Shared::read`]).
+    /// The key is the UUID that a line states: two are equal exactly where they are written alike.
+    positions: BTreeMap<AnyUuid, Vec<u32>>,
     /// The name of the store in a cursor, which tells this log apart from another.
     store: String,
     door: Mutex<Door>,
@@ -658,7 +662,7 @@ fn fnv(text: &[u8]) -> u64 {
 
 impl Shared {
     fn new(log: GoldenLog, options: &Options, port: u16, token: Token) -> Self {
-        let stated = log
+        let stated: Vec<Stated> = log
             .texts
             .iter()
             .map(|text| {
@@ -668,6 +672,13 @@ impl Shared {
                     .expect("a golden log that reads states each of its events")
             })
             .collect();
+        let mut positions: BTreeMap<AnyUuid, Vec<u32>> = BTreeMap::new();
+        for (position, line) in (1..=log.len()).zip(&stated) {
+            positions
+                .entry(AnyUuid(line.id))
+                .or_default()
+                .push(position);
+        }
         let joined: String = log.texts.iter().map(|text| format!("{text}\n")).collect();
         let actor = Actor::Person {
             person: log.views.installation.person,
@@ -675,6 +686,7 @@ impl Shared {
         let released = if options.hold { 0 } else { log.len() };
         Self {
             stated,
+            positions,
             store: format!("m1-{:016x}", fnv(joined.as_bytes())),
             door: Mutex::new(Door::new(port, token, actor, options.origins.clone())),
             log,
@@ -1307,6 +1319,9 @@ impl Shared {
     /// `left` ([`EventItem::left`], the module doc of `live.rs`). The log holds every text that an
     /// id held at its position, so each is judged as it stood. A read from the beginning, `after`
     /// 0, and a read that is not narrowed give no `left`.
+    ///
+    /// The texts of an id come from [`Shared::positions`]: a read looks the id of each position up
+    /// once, and compares no id with that of another position.
     fn read(
         &self,
         after: u32,
@@ -1321,19 +1336,18 @@ impl Shared {
                 break;
             }
             read = position;
-            let id = self.id(position);
-            let last = (position + 1..=upto).all(|later| self.id(later) != id);
-            if !last {
+            let id = AnyUuid(self.stated[position as usize - 1].id);
+            let texts = &self.positions[&id];
+            // The next text of the id takes the place of this one where it is read as well.
+            let next = texts.partition_point(|at| *at <= position);
+            if texts.get(next).is_some_and(|later| *later <= upto) {
                 continue;
             }
-            let held: Vec<u32> = (1..=after)
-                .filter(|earlier| self.id(*earlier) == id)
-                .collect();
+            let held = &texts[..texts.partition_point(|at| *at <= after)];
             if self.admits(narrowing, position) {
                 items.push(self.item(position, !held.is_empty())?.0);
             } else if held.iter().any(|earlier| self.admits(narrowing, *earlier)) {
-                let id = self.stated[position as usize - 1].id;
-                items.push(EventItem::left(self.cursor(position), AnyUuid(id)));
+                items.push(EventItem::left(self.cursor(position), id));
             }
         }
         Ok((items, read))
@@ -1883,7 +1897,7 @@ pub(crate) mod tests {
 
     use hive_api::contract::views::{RunPage, RunView};
 
-    use super::super::golden::GoldenViews;
+    use super::super::golden::{GoldenViews, Views};
     use super::super::{client, seed};
     use super::*;
 
@@ -3005,6 +3019,261 @@ Authorization: Bearer {}
         assert!(
             lefts > 0,
             "no stream of the seed log gives a left: the ids of leaving() in seed.rs leave the reads narrowed by run, agent, session and kind"
+        );
+    }
+
+    /// The read by comparison: [`Shared::read`] without [`Shared::positions`], with the id of each
+    /// position compared with that of every other one, as text. It is quadratic in the length of
+    /// the log, and it is kept for the tests alone, as the measure that [`Shared::read`] is held to.
+    fn read_by_comparison(
+        shared: &Shared,
+        after: u32,
+        upto: u32,
+        narrowing: &Narrowing,
+        limit: usize,
+    ) -> Result<(Vec<EventItem>, u32), Problem> {
+        let mut items = Vec::new();
+        let mut read = after;
+        for position in after + 1..=upto {
+            if items.len() >= limit {
+                break;
+            }
+            read = position;
+            let id = shared.id(position);
+            let last = (position + 1..=upto).all(|later| shared.id(later) != id);
+            if !last {
+                continue;
+            }
+            let held: Vec<u32> = (1..=after)
+                .filter(|earlier| shared.id(*earlier) == id)
+                .collect();
+            if shared.admits(narrowing, position) {
+                items.push(shared.item(position, !held.is_empty())?.0);
+            } else if held
+                .iter()
+                .any(|earlier| shared.admits(narrowing, *earlier))
+            {
+                let id = shared.stated[position as usize - 1].id;
+                items.push(EventItem::left(shared.cursor(position), AnyUuid(id)));
+            }
+        }
+        Ok((items, read))
+    }
+
+    /// What a server on `log` shares, made without a socket: what a read is made from.
+    fn shared_on(log: GoldenLog) -> Shared {
+        let options = Options::new(PathBuf::new(), PathBuf::new(), [0; 32]);
+        Shared::new(log, &options, 0, Token::from_bytes([0; 32]))
+    }
+
+    /// The narrowings that a read of a log with the views `views` is held at: none, each project
+    /// with the installation and without it, each run, agent and session, and kinds and families.
+    fn narrowings(views: &Views) -> Vec<Narrowing> {
+        let none = Narrowing::default;
+        let mut narrowings = vec![none()];
+        for view in &views.projects {
+            for installation in [true, false] {
+                narrowings.push(Narrowing {
+                    projects: Some(ProjectSet(BTreeSet::from([view.project.id]))),
+                    installation,
+                    ..none()
+                });
+            }
+        }
+        for view in &views.runs {
+            narrowings.push(Narrowing {
+                run: Some(view.run.id),
+                ..none()
+            });
+        }
+        for view in &views.agents {
+            narrowings.push(Narrowing {
+                agent: Some(view.agent.id),
+                ..none()
+            });
+        }
+        for view in &views.sessions {
+            narrowings.push(Narrowing {
+                session: Some(view.session.id),
+                ..none()
+            });
+        }
+        for kind in [
+            "run",
+            "session",
+            "agent.started",
+            "account",
+            "later",
+            "later.mark",
+        ] {
+            narrowings.push(Narrowing {
+                kind: Some(BTreeSet::from([kind.parse().expect("a kind or a family")])),
+                ..none()
+            });
+        }
+        narrowings
+    }
+
+    /// What the reads of a log gave beside their answers: the events of an id that held a place at
+    /// or before the start of their read, and the `left`s.
+    #[derive(Default)]
+    struct Gave {
+        again: usize,
+        lefts: usize,
+    }
+
+    /// Holds every read of the log of `shared` to the read by comparison: after each position, the
+    /// beginning among them, up to each position from there, through each narrowing of its last
+    /// views, at most one item, two items and any number. Gives what the reads gave.
+    fn reads_as_by_comparison(shared: &Shared, name: &str) -> Gave {
+        let last = shared.log.checkpoint(shared.log.len());
+        let mut gave = Gave::default();
+        for narrowing in narrowings(&last.views) {
+            for after in 0..=shared.log.len() {
+                for upto in after..=shared.log.len() {
+                    for limit in [1, 2, usize::MAX] {
+                        let read = shared.read(after, upto, &narrowing, limit);
+                        assert_eq!(
+                            read,
+                            read_by_comparison(shared, after, upto, &narrowing, limit),
+                            "the read of {name} after {after} up to {upto}, narrowed by {narrowing:?}, of {most}, answers otherwise than the read by comparison: Shared::read in mock_api/serve.rs gives each id once, at its last text up to upto, with again where a text of it lies at or before after, and finds those texts in Shared::positions",
+                            most = if limit == usize::MAX {
+                                "any number of items".to_owned()
+                            } else {
+                                format!("at most {limit} items")
+                            }
+                        );
+                        for item in read.iter().flat_map(|(items, _)| items) {
+                            match item {
+                                EventItem::Left { .. } => gave.lefts += 1,
+                                _ if item.again() => gave.again += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        gave
+    }
+
+    #[test]
+    fn a_read_of_the_seed_log_answers_as_the_read_by_comparison() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let gave = reads_as_by_comparison(&shared_on(log), "the seed log");
+        assert!(
+            gave.lefts > 0 && gave.again > 0,
+            "the reads of the seed log gave {} lefts and {} events again, where the ids of leaving() in seed.rs leave narrowed reads and come back to them",
+            gave.lefts,
+            gave.again
+        );
+    }
+
+    /// The seed log with copies of texts of the run that its middle checkpoint does not know, put
+    /// in before that checkpoint: the first text of each id of the run that the seed log holds at
+    /// several positions, and of the first id of the run, after its start, that it holds once. Each
+    /// of those ids then holds several positions, the first an event of the run before its start,
+    /// which a checkpoint that does not know the run judges. Gives the log and the run.
+    fn with_events_before_their_run() -> (GoldenLog, RunId) {
+        let texts = seed::events();
+        let stated: Vec<Stated> = texts
+            .iter()
+            .map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a line of the seed log");
+                Stated::of(&raw).expect("a line of the seed log states its event")
+            })
+            .collect();
+        let mut views = seed::views();
+        let middle = views
+            .checkpoints
+            .iter()
+            .position(|checkpoint| checkpoint.after == seed::MIDDLE)
+            .expect("the middle checkpoint of the seed log");
+        let runs = |at: usize| -> BTreeSet<RunId> {
+            let runs = &views.checkpoints[at].views.runs;
+            runs.iter().map(|view| view.run.id).collect()
+        };
+        let known = runs(middle);
+        let run = runs(views.checkpoints.len() - 1)
+            .into_iter()
+            .find(|run| !known.contains(run))
+            .expect("a run of the seed log that starts after its middle checkpoint");
+        let times = |id| stated.iter().filter(|line| line.id == id).count();
+        let mut copies = Vec::new();
+        let mut once = false;
+        for (at, line) in stated.iter().enumerate() {
+            let first = stated[..at].iter().all(|earlier| earlier.id != line.id);
+            let start = line
+                .kind
+                .as_ref()
+                .is_some_and(|kind| kind.as_str() == "run.started");
+            if !first || line.run != Some(run) || start {
+                continue;
+            }
+            if times(line.id) > 1 {
+                copies.push(texts[at].clone());
+            } else if !once {
+                once = true;
+                copies.push(texts[at].clone());
+            }
+        }
+        let at = seed::MIDDLE as usize;
+        let lines: Vec<&String> = texts[..at]
+            .iter()
+            .chain(&copies)
+            .chain(&texts[at..])
+            .collect();
+        let more = u32::try_from(copies.len()).expect("a few copies");
+        for checkpoint in &mut views.checkpoints[middle..] {
+            checkpoint.after += more;
+        }
+        let events: String = lines.iter().map(|text| format!("{text}\n")).collect();
+        let views = serde_json::to_string(&views).expect("the views write as JSON");
+        let log = GoldenLog::of_texts(&events, &views)
+            .expect("the seed log with its copies reads as a golden log");
+        (log, run)
+    }
+
+    #[test]
+    fn a_read_answers_as_the_read_by_comparison_where_an_event_precedes_its_run() {
+        let (log, run) = with_events_before_their_run();
+        let shared = shared_on(log);
+        let project = shared
+            .log
+            .checkpoint(shared.log.len())
+            .views
+            .runs
+            .iter()
+            .find(|view| view.run.id == run)
+            .map(|view| view.run.project)
+            .expect("the run that starts after the middle checkpoint, in the last views");
+        let alone = Narrowing {
+            projects: Some(ProjectSet(BTreeSet::from([project]))),
+            installation: false,
+            ..Narrowing::default()
+        };
+        // An event of the run before its start counts under the installation, which this
+        // narrowing leaves out, and a later text of its id under the project of the run.
+        let parts = shared.positions.values().any(|positions| {
+            positions.len() > 2
+                && positions.iter().any(|before| {
+                    shared.stated[*before as usize - 1].run == Some(run)
+                        && !shared.admits(&alone, *before)
+                        && positions
+                            .iter()
+                            .any(|later| later > before && shared.admits(&alone, *later))
+                })
+        });
+        assert!(
+            parts,
+            "the seed log with copies before its middle checkpoint holds no id at three positions or more with an event of {run} that a read narrowed to its project leaves out before the run starts and takes in after: with_events_before_their_run in mock_api/serve.rs puts the copies before the checkpoint that does not know the run"
+        );
+        let gave = reads_as_by_comparison(&shared, "the seed log with events before their run");
+        assert!(
+            gave.lefts > 0 && gave.again > 0,
+            "the reads of the seed log with events before their run gave {} lefts and {} events again",
+            gave.lefts,
+            gave.again
         );
     }
 
