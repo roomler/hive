@@ -81,10 +81,12 @@
 //! # Every wait is bounded
 //!
 //! A server of the real API runs this check as well, so the check ends whatever the server does.
-//! Each connection is held to the wait of the check, `CLIENT_WAIT` of `client.rs`, by the watch of
-//! the client: a server that never answers, that holds the connection after its answer, whose
-//! stream never reaches `caught_up`, or that sends a byte now and then, fails at the end of that
-//! wait with what did not come. A request to which the server gives no head at all, its connection
+//! Each connection is held to the wait of the check, `CLIENT_WAIT` of `client.rs`, by the timeout
+//! of each read and the watch of the client: a server that never answers, that holds the
+//! connection after its answer, or whose stream never reaches `caught_up` fails at the end of that
+//! wait with what did not come, and one that sends a byte now and then within two ticks of the
+//! watch and the wait of one read after it (the module doc of `client.rs`, Every wait is bounded).
+//! A request to which the server gives no head at all, its connection
 //! closed or reset before a whole head came, counts as such a wait: its failure names the request
 //! and says that the server gave no answer. The first wait that runs out stops the check, since
 //! every later case asks the server again: its failure says what the check waited for and where,
@@ -647,8 +649,8 @@ struct Stream {
     status: u16,
     headers: Vec<(String, String)>,
     reader: Box<dyn BufRead>,
-    /// The connection, whose timeout the listening shortens. Dropped, it ends a stream with a
-    /// reset.
+    /// The connection, whose wait of a read the listening shortens. Dropped, it ends a stream with
+    /// a reset.
     connection: client::Connection,
     /// The wait of the check.
     wait: Wait,
@@ -676,7 +678,17 @@ impl Stream {
     /// The frames up to `caught_up`, with the text of each event frame, or what went wrong. A
     /// comment is passed over. A backlog that does not reach `caught_up` within the wait of the
     /// check, or within [`BACKLOG_COMMENTS`], stops the check.
+    ///
+    /// Only a stream answered 200 has frames. Any other answer is what went wrong, whatever its
+    /// body: no frame of it is read, so that a case that asks for a stream and does not look at the
+    /// status first fails with the status, and the listening after it is never reached.
     fn backlog(&mut self, most: usize) -> Result<Vec<(Frame, String)>, String> {
+        if self.status != 200 {
+            return Err(format!(
+                "the stream is answered {}, where it is 200 and its body is frames",
+                self.status
+            ));
+        }
         let mut frames = Vec::new();
         let mut comments = 0;
         while frames.len() <= most + 3 {
@@ -686,18 +698,15 @@ impl Stream {
                 ));
                 break;
             }
-            // A read that the watch ended, by an end or by an error, is the wait that ran out.
-            let watched = self.connection.watched();
+            // What a read gave stands: the reader of the connection alone looks at the mark of
+            // the watch, before a read, and says a marked connection as a wait that ran out.
             let text = match client::next_frame(&mut self.reader) {
-                Ok(Some(text)) if !watched.spent() => text,
-                Ok(None) if !watched.spent() => {
+                Ok(Some(text)) => text,
+                Ok(None) => {
                     return Err("the server closed the stream before caught_up".to_owned());
                 }
-                read => {
-                    let error = read
-                        .err()
-                        .unwrap_or_else(|| io::Error::from(io::ErrorKind::TimedOut));
-                    let why = client::waited(error, watched, self.wait, "caught_up");
+                Err(error) => {
+                    let why = client::waited(error, self.wait, "caught_up");
                     if why.kind() == io::ErrorKind::TimedOut {
                         self.stall.set(&why.to_string());
                     }
@@ -731,17 +740,14 @@ impl Drop for Stream {
     /// Ends the stream as the module doc of `client.rs` says: a stream with a reset, at once, as
     /// its connection drops right after this, and any other answer by the close of the server,
     /// which the check waits for within its wait. A close that does not come stops the check, and
-    /// that connection ends with a reset as well. After a stop, or where the watch cut the
-    /// connection, it waits for nothing.
+    /// that connection ends with a reset as well. After a stop, or where a read saw the close
+    /// already, it waits for nothing.
     fn drop(&mut self) {
         if self.status == 200 {
             self.holding.0.fetch_sub(1, Ordering::SeqCst);
             return;
         }
-        if self.stall.why().is_some()
-            || self.connection.watched().spent()
-            || self.connection.closed()
-        {
+        if self.stall.why().is_some() || self.connection.closed() {
             return;
         }
         if let Err(why) = self.connection.await_close(self.wait)
@@ -749,6 +755,55 @@ impl Drop for Stream {
         {
             self.stall.set(&why.to_string());
         }
+    }
+}
+
+/// The reader of an answer to a request of the stream that is no stream: its body. A read of it
+/// whose wait ran out sets the stall to what did not come, the body of the answer, so that the
+/// check stops there and says so, whichever path read the body. The connection is read no more
+/// after such a read (the module doc of `client.rs`), and the drop of its stream then waits for no
+/// close.
+struct BodyOf {
+    reader: Box<dyn BufRead>,
+    stall: Stall,
+    wait: Wait,
+}
+
+impl BodyOf {
+    /// Sets the stall where `error` says that the wait of a read ran out.
+    fn note(stall: &Stall, wait: Wait, error: &io::Error) {
+        if client::ran_out(error) {
+            let ran_out = io::Error::from(io::ErrorKind::TimedOut);
+            stall.set(&client::waited(ran_out, wait, "the body of the answer").to_string());
+        }
+    }
+}
+
+impl io::Read for BodyOf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let Self {
+            reader,
+            stall,
+            wait,
+        } = self;
+        io::Read::read(reader, buf).inspect_err(|error| Self::note(stall, *wait, error))
+    }
+}
+
+impl BufRead for BodyOf {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let Self {
+            reader,
+            stall,
+            wait,
+        } = self;
+        reader
+            .fill_buf()
+            .inspect_err(|error| Self::note(stall, *wait, error))
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.reader.consume(amount);
     }
 }
 
@@ -764,12 +819,18 @@ impl Check {
             return;
         }
         let what = what.into();
-        let said = self.stall.why().filter(|why| !what.contains(why.as_str()));
+        // The stall is read once: the bound of the run sets it from a thread of its own at any
+        // moment, and whether the check stops here and what its stop says rest on one reading.
+        let stall = self.stall.why();
+        let said = stall
+            .as_ref()
+            .filter(|why| !what.contains(why.as_str()))
+            .cloned();
         self.failures.push(Failure {
             place: place.into(),
             what,
         });
-        if self.stalled() {
+        if stall.is_some() {
             self.stopped = true;
             if let Some(why) = said {
                 self.failures.push(Failure {
@@ -934,10 +995,19 @@ impl Check {
             if opened.status == 200 {
                 self.holding.0.fetch_add(1, Ordering::SeqCst);
             }
+            let reader: Box<dyn BufRead> = if opened.status == 200 {
+                opened.reader
+            } else {
+                Box::new(BodyOf {
+                    reader: opened.reader,
+                    stall: self.stall.clone(),
+                    wait: self.wait,
+                })
+            };
             let mut stream = Stream {
                 status: opened.status,
                 headers: opened.headers,
-                reader: opened.reader,
+                reader,
                 connection: opened.connection,
                 wait: self.wait,
                 stall: self.stall.clone(),
@@ -1008,16 +1078,12 @@ impl Check {
     }
 
     /// Listens on a stream after its `caught_up` for [`LISTEN_MS`] with no frame, or for
-    /// [`LISTEN_COMMENTS`] comments, and fails for any other frame: the log is still.
+    /// [`LISTEN_COMMENTS`] comments, and fails for any other frame: the log is still. A wait that
+    /// ran out is the silence that it listens for, the listening's own or the end of the wait of
+    /// the stream. A close of the server fails, and so does any other error of the stream: a reset
+    /// of the server, or a frame that is no UTF-8 or is too long.
     fn listen(&mut self, place: &str, stream: &mut Stream) {
-        if stream
-            .connection
-            .socket()
-            .set_read_timeout(Some(Wait::from_millis(LISTEN_MS)))
-            .is_err()
-        {
-            return;
-        }
+        stream.connection.read_within(Wait::from_millis(LISTEN_MS));
         for _ in 0..LISTEN_COMMENTS {
             match client::next_frame(&mut stream.reader) {
                 Ok(Some(text)) => match Frame::read(&text) {
@@ -1036,7 +1102,16 @@ impl Check {
                     self.fail(place, "the server closed the stream after caught_up");
                     return;
                 }
-                Err(_) => return,
+                Err(error) if client::ran_out(&error) => return,
+                Err(error) => {
+                    self.fail(
+                        place,
+                        format!(
+                            "the stream ends in an error after caught_up, {error}, where a still log gives nothing but comments"
+                        ),
+                    );
+                    return;
+                }
             }
         }
     }
@@ -2516,6 +2591,9 @@ mod tests {
             asked.again
         );
         let drained = api.drain();
+        // The count is of the least (`MockApi::closed_streams`): a count above zero is a close
+        // for certain, and zero does not say that there was none. The tests of client.rs hold
+        // the reset on the side of a server that writes nothing after it.
         let closed = api.closed_streams();
         assert!(
             drained && closed == 0,
@@ -2673,10 +2751,15 @@ mod tests {
 
     #[test]
     fn the_listening_after_caught_up_takes_an_event_as_a_failure() {
-        let api = start(true);
         let len = u32::try_from(seed::events().len()).expect("a short seed log");
-        api.release(len - 1);
-        for (release, fails) in [(false, false), (true, true)] {
+        // The listening ends at LISTEN_COMMENTS comments as well as at a frame. So the mock of the
+        // case that releases an event sends no comment: on one that comments every 20 ms, a test
+        // that a busy machine held for 100 ms before its release would hear nothing but comments
+        // and end before the event. The mock of the other case comments, and its listening passes
+        // over that.
+        for (api, release, fails) in [(start(true), false, false), (start_still(true), true, true)]
+        {
+            api.release(len - 1);
             let mut check = Check::new(&api.address().to_string(), api.token().as_str());
             let place = "a stream that listens";
             let mut stream = check
@@ -2687,6 +2770,9 @@ mod tests {
             }
             if release {
                 api.release(len);
+                // The mock has written the event to the stream when this returns, so the
+                // listening does not race the thread of the stream for its LISTEN_MS.
+                api.settle();
             }
             check.listen(place, &mut stream);
             assert_eq!(
@@ -2701,6 +2787,172 @@ mod tests {
                 check.failures
             );
         }
+    }
+
+    #[test]
+    fn the_listening_goes_on_past_a_comment_and_ends_at_the_most_comments() {
+        let api = start_still(true);
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let place = "a stream that listens";
+        let mut stream = check
+            .open(place, "/v1/events/live", &[])
+            .unwrap_or_else(|| panic!("the stream opens: {:?}", check.failures));
+        let frames = stream
+            .backlog(0)
+            .unwrap_or_else(|why| panic!("the stream gives its backlog: {why}"));
+        let (_, frame) = frames.last().expect("a backlog ends with its caught_up");
+        // What the stream gives next is put in its place, so that no time decides what comes
+        // first: some comments, and then a frame that is no comment.
+        for (comments, fails) in [
+            (1, true),
+            (LISTEN_COMMENTS - 1, true),
+            (LISTEN_COMMENTS, false),
+        ] {
+            let next = format!("{}{frame}", Frame::Alive.text().repeat(comments));
+            stream.reader = Box::new(io::Cursor::new(next));
+            let before = check.failures.len();
+            check.listen(place, &mut stream);
+            assert_eq!(
+                check.failures.len() > before,
+                fails,
+                "the listening over {comments} comments and then {frame:?} {}: listen() in check.rs passes over a comment, takes any other frame as a failure, and ends after LISTEN_COMMENTS comments, {LISTEN_COMMENTS}. Failures: {:?}",
+                if fails {
+                    "takes no failure for the frame after the comments"
+                } else {
+                    "reads past the most comments"
+                },
+                check.failures
+            );
+        }
+    }
+
+    #[test]
+    fn the_listening_fails_at_an_error_of_the_stream_and_takes_a_wait_that_ran_out_as_silence() {
+        /// A stream whose every read fails with an error of one kind.
+        struct Fails(io::ErrorKind);
+        impl io::Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(self.0))
+            }
+        }
+        let api = start_still(true);
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let place = "a stream that listens";
+        let mut stream = check
+            .open(place, "/v1/events/live", &[])
+            .unwrap_or_else(|| panic!("the stream opens: {:?}", check.failures));
+        stream
+            .backlog(0)
+            .unwrap_or_else(|why| panic!("the stream gives its backlog: {why}"));
+        // What the stream gives next is put in its place, so that no time decides it.
+        let next: [(&str, Box<dyn BufRead>, bool); 5] = [
+            (
+                "a wait that ran out",
+                Box::new(io::BufReader::new(Fails(io::ErrorKind::TimedOut))),
+                false,
+            ),
+            (
+                "a timeout as Linux says it",
+                Box::new(io::BufReader::new(Fails(io::ErrorKind::WouldBlock))),
+                false,
+            ),
+            (
+                "a close of the server",
+                Box::new(io::Cursor::new(Vec::new())),
+                true,
+            ),
+            (
+                "a reset of the server",
+                Box::new(io::BufReader::new(Fails(io::ErrorKind::ConnectionReset))),
+                true,
+            ),
+            (
+                "a frame that is no UTF-8",
+                Box::new(io::Cursor::new(b"data: \xff\n\n".to_vec())),
+                true,
+            ),
+        ];
+        for (what, reader, fails) in next {
+            stream.reader = reader;
+            let before = check.failures.len();
+            check.listen(place, &mut stream);
+            assert_eq!(
+                check.failures.len() > before,
+                fails,
+                "the listening after caught_up meets {what} and {}: listen() in check.rs takes a wait that ran out as the silence that it listens for, and fails at a close and at any other error of the stream. Failures: {:?}",
+                if fails {
+                    "takes no failure for it"
+                } else {
+                    "takes it as a failure"
+                },
+                check.failures
+            );
+        }
+    }
+
+    #[test]
+    fn a_stream_answered_other_than_200_gives_no_backlog_whatever_its_body() {
+        let api = start_still(true);
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let place = "a stream answered otherwise";
+        let mut stream = check
+            .open(place, "/v1/events/live", &[])
+            .unwrap_or_else(|| panic!("the stream opens: {:?}", check.failures));
+        // The answer of a wrong server is put in the place of the mock's: a status other than 200
+        // with a right backlog for its body, so that no time decides it.
+        stream.status = 201;
+        stream.reader = Box::new(io::Cursor::new(
+            b"id: m1.7\nevent: caught_up\ndata: {\"cursor\":\"m1.7\",\"narrowed\":null}\n\n"
+                .to_vec(),
+        ));
+        let backlog = stream.backlog(0);
+        // The stream of the mock was answered 200, and its drop gives its place back as such.
+        stream.status = 200;
+        match backlog {
+            Err(why) => assert!(
+                why.contains("the stream is answered 201, where it is 200"),
+                "the backlog of a stream answered 201 fails with its status: {why}"
+            ),
+            Ok(frames) => panic!(
+                "a stream answered 201 gives its body as a backlog, {frames:?}: Stream::backlog in check.rs reads frames only of a stream answered 200, so that a case that does not look at the status first, as narrow_live in check/narrowing.rs, fails with it and does not listen"
+            ),
+        }
+    }
+
+    #[test]
+    fn an_answer_of_the_stream_route_whose_body_does_not_come_stops_the_check_at_its_body() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
+        let address = listener
+            .local_addr()
+            .expect("the address of the listener")
+            .to_string();
+        let (ends, ended) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = [0; 4096];
+            let _ = io::Read::read(&mut socket, &mut head);
+            // A refusal whose head says a body of 100 bytes and that gives one, and then nothing
+            // while the test runs.
+            let _ = io::Write::write_all(
+                &mut socket,
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/problem+json\r\nContent-Length: 100\r\n\r\n{",
+            );
+            let _ = ended.recv_timeout(WRONG_ENDS);
+        });
+        let mut check = Check::new(&address, "token");
+        check.wait = WRONG_WAIT;
+        drop(check.open("a stream whose answer is no stream", "/v1/events/live", &[]));
+        let _ = ends.send(());
+        assert_eq!(
+            check.stall.why(),
+            Some(format!(
+                "the body of the answer did not come within {WRONG_WAIT:?}"
+            )),
+            "a refusal of the stream route whose body does not come stops the check, and the stop names the body, whichever path read it: BodyOf in check.rs, and Drop of Stream, which waits for no close after a stop. Failures: {:?}",
+            check.failures
+        );
     }
 
     #[test]
@@ -3058,7 +3310,9 @@ mod tests {
                     break;
                 }
             }
-            // The close of the client ends the thread that waits for it.
+            // Ends the stream for the client. The thread that reads the client ends with it: at
+            // once on Linux, where a shutdown ends the read under way, and on Windows when the
+            // client ends the connection in its turn.
             let _ = client.shutdown(std::net::Shutdown::Both);
             return;
         }
@@ -3187,7 +3441,7 @@ mod tests {
         });
         tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
             panic!(
-                "the check against a server that is wrong as {how:?} still runs after {WRONG_ENDS:?}: each wait of the check is held to its wait by the watch of client.rs, and the first wait that runs out stops it (the module doc of check.rs, Every wait is bounded)"
+                "the check against a server that is wrong as {how:?} still runs after {WRONG_ENDS:?}: each wait of the check is held to its wait by the timeout of each read and the watch of client.rs, and the first wait that runs out stops it (the module doc of check.rs, Every wait is bounded)"
             )
         })
     }
@@ -3206,7 +3460,7 @@ mod tests {
         };
         assert!(
             ends,
-            "the check against a server that is wrong as {how:?} does not end with a failure that says {waited:?} and one line that it stops there: fail() and exchange() in check.rs, and the watch of client.rs. Failures:\n{}",
+            "the check against a server that is wrong as {how:?} does not end with a failure that says {waited:?} and one line that it stops there: fail() and exchange() in check.rs, and the reader and the watch of client.rs. Failures:\n{}",
             last(&failures)
         );
     }
@@ -3262,31 +3516,77 @@ mod tests {
         stopped_at(Wrong::NoCaughtUp, "caught_up");
     }
 
+    /// How many streams the mock of the test of a late notice refuses before it gives a place
+    /// back: as many as the check asks again until its pause is the longest.
+    const REFUSALS: u64 = 8;
+
+    // The pause of the check doubles from AGAIN_FIRST at each refusal, up to AGAIN_MOST.
+    const _: () = assert!(
+        AGAIN_FIRST.as_millis() << (REFUSALS - 2) < AGAIN_MOST.as_millis()
+            && AGAIN_FIRST.as_millis() << (REFUSALS - 1) >= AGAIN_MOST.as_millis(),
+        "the pause of the check is the longest at the last of the refusals, and not before"
+    );
+
     #[test]
     fn a_server_that_notices_a_reset_a_moment_later_gives_the_check_the_same_result() {
-        let api = start_still();
-        // Each place of a stream comes back a second after its client reset it: far longer than
-        // the check takes to open its next stream, so that the case is met on every run.
-        api.notice(Notice::After(Wait::from_secs(1)));
+        let api = start_still(false);
+        // The place of a stream comes back once the mock has refused REFUSALS more streams as busy
+        // after its client reset it, so the case is met on every run. One time is left in it: a
+        // still mock comments after a silence of 80 s (`start_still`), and a comment written to
+        // a stream that its client reset gives the place back by that write. The test takes about
+        // two seconds.
+        api.notice(Notice::AfterBusy(REFUSALS));
         let mut check = Check::new(&api.address().to_string(), api.token().as_str());
         let place = "streams of a server that notices a reset late";
-        let held: Vec<Stream> = (0..STREAMS_MOST)
-            .filter_map(|_| check.open(place, "/v1/events/live", &[]))
-            .filter(|stream| stream.status == 200)
-            .collect();
+        // Each stream is read up to its `caught_up`, after which the mock writes nothing to it
+        // while the test runs. A write that met the reset would give the place back at once, and
+        // the stream after these would find a place with no refusal before it.
+        let mut held = Vec::new();
+        for _ in 0..STREAMS_MOST {
+            let Some(mut stream) = check.open(place, "/v1/events/live", &[]) else {
+                break;
+            };
+            if stream.status != 200 {
+                continue;
+            }
+            match stream.backlog(0) {
+                Ok(_) => held.push(stream),
+                Err(why) => check.fail(place, why),
+            }
+        }
         assert_eq!(
             held.len(),
             STREAMS_MOST,
-            "the mock serves the most streams at once: {:?}",
+            "the mock serves the most streams at once, each up to its caught_up: {:?}",
             check.failures
         );
         drop(held);
         let status = check
             .open(place, "/v1/events/live", &[])
             .map(|stream| stream.status);
+        // The status first, and the party at fault by the count of tries. A check that gave up
+        // before the mock had refused REFUSALS streams is at fault itself, as one that takes the
+        // first `503 busy` for its answer, unless a failure below says that a request of it failed
+        // otherwise. One that asked on that often and got no place has met a mock that did not
+        // give the place back, or a client that did not end its streams.
+        let again = check.again;
         assert!(
-            status == Some(200) && check.again > 0,
-            "a stream opened right after the check reset {STREAMS_MOST} others is {status:?} after {} times asked again, where a 503 busy while the check holds fewer than STREAMS_MOST is asked again until the server gives a place back: open() in check.rs (the module doc, The place of an ended stream). Failures: {:?}",
+            status == Some(200),
+            "a stream opened right after the check reset {STREAMS_MOST} others is {status:?} after {again} times asked again, where {}. Failures: {:?}",
+            if again < REFUSALS {
+                format!(
+                    "a 503 busy while the check holds fewer than STREAMS_MOST is asked again until the server gives a place back, which the mock of this test does after {REFUSALS} refusals. The check gave up before that: open() in check.rs (the module doc, The place of an ended stream), unless a failure below says that a request failed otherwise"
+                )
+            } else {
+                format!(
+                    "the mock of this test gives the place of a stream back once it has refused {REFUSALS} more. The check asked on and no place came back: the watch of a stream of the mock did not see the reset of its client or did not count the refusals (watch() and Notice::AfterBusy in mock_api/serve.rs), or the client did not end its streams (Drop of Connection in mock_api/client.rs)"
+                )
+            },
+            check.failures
+        );
+        assert!(
+            check.again >= REFUSALS,
+            "a stream opened right after the check reset {STREAMS_MOST} others, each read up to its caught_up, is served after {} times asked again, where the mock of this test keeps the place of a stream until it has refused {REFUSALS} more (Notice::AfterBusy in mock_api/serve.rs): a place came back by another way than the watch of its stream, as by a write of the mock to a stream that its client reset. Failures: {:?}",
             check.again,
             check.failures
         );
@@ -3302,7 +3602,7 @@ mod tests {
 
     #[test]
     fn the_check_ends_at_a_server_that_never_gives_the_place_of_a_stream_back() {
-        let api = start_still();
+        let api = start_still(false);
         api.notice(Notice::Never);
         let address = api.address().to_string();
         let token = api.token().as_str().to_owned();
