@@ -20,7 +20,8 @@ use crate::body::BodyRef;
 use crate::decider::Decider;
 use crate::needs::{Answer, AnswerFields, NeedsYouOption};
 use crate::plan::{
-    BriefPart, PlanDecision, PlanDecisionFields, PlanError, ProposedPlan, ShapeSource, Verdict,
+    BriefPart, InputName, PlanDecision, PlanDecisionFields, PlanError, ProposedPlan, ShapeSource,
+    Verdict,
 };
 use crate::spine::Shape;
 
@@ -60,8 +61,11 @@ impl Kind for Matched {
 /// `plan.checked`: preflight checked the plan, and the plan stands as proposed.
 ///
 /// The data is the plan as proposed, a leaf type of the plan module: the brief, the shape, the
-/// inputs, the needs with what preflight found, the estimate, and whether it is over the budget.
-/// An edit before approval is a new `plan.checked`, which replaces the plan. Preflight is code and
+/// inputs with where each came from, the needs with what preflight found, the estimate, and
+/// whether it is over the budget or over a threshold the person set. The shape of the run is that
+/// of its latest `plan.checked`, else of its latest `plan.matched`, else of its start
+/// ([`shape_of`](crate::spine::shape_of)). An edit before approval is a new `plan.checked`, which
+/// replaces the plan. Preflight is code and
 /// names no actor.
 impl Kind for ProposedPlan {
     const NAME: &'static str = "plan.checked";
@@ -74,16 +78,17 @@ impl Kind for ProposedPlan {
 /// `plan.question_asked`: the planner asked the person one question of its interview.
 ///
 /// The whole interview is one needs-you item of the kind plan, and each question is an event of
-/// its own, numbered from 1. The question and its options are bodies. A question can be answered
-/// with one click, so it offers options and recommends one of them. Serialised as
-/// `{"number":1,"part":"scope","question":"sha256:...","options":[...],"recommended":0}`.
+/// its own, numbered from 1. It fills a heading of the brief or an input that the definition
+/// declares and the request left out. The question and its options are bodies. A question can be
+/// answered with one click, so it offers options and recommends one of them. Serialised as
+/// `{"number":1,"about":{"kind":"brief","part":"scope"},"question":"sha256:...","options":[...],"recommended":0}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionAsked {
     /// Which question of the interview it is, from 1 to 4294967295.
     pub number: NonZeroU32,
-    /// The heading of the brief it fills.
-    pub part: BriefPart,
+    /// What it fills: a heading of the brief or an input.
+    pub about: QuestionAbout,
     /// The question, as a body.
     pub question: BodyRef,
     /// The options, among them "as recommended".
@@ -92,6 +97,26 @@ pub struct QuestionAsked {
     /// The place in `options` of the recommended one, from 0 to one less than the number of
     /// options.
     pub recommended: u32,
+}
+
+/// What a question of the interview fills: a heading of the brief, or an input of the run by its
+/// name.
+///
+/// Serialised with its kind: `{"kind":"brief","part":"scope"}` or
+/// `{"kind":"input","name":"episode"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum QuestionAbout {
+    /// A heading of the brief.
+    Brief {
+        /// The heading.
+        part: BriefPart,
+    },
+    /// An input of the run.
+    Input {
+        /// The input's name.
+        name: InputName,
+    },
 }
 
 impl Kind for QuestionAsked {
@@ -113,9 +138,9 @@ impl Kind for QuestionAsked {
 
 /// `plan.question_answered`: a question of the interview was answered.
 ///
-/// Each answer is an event and a decision on record. Who answered and when are the envelope's
-/// actor and time, and the event is checked by making the answer, as for any needs-you item.
-/// Serialised as `{"number":1,"choice":0,"text":null}`.
+/// Each answer is an event and a decision on record. The actor is a person or a rule. Who answered
+/// and when are the envelope's actor and time, and the event is checked by making the answer, as
+/// for any needs-you item. Serialised as `{"number":1,"choice":0,"text":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuestionAnswered {
@@ -155,11 +180,12 @@ impl Kind for QuestionAnswered {
     }
 }
 
-/// `plan.approved`: the plan was approved, as it is or after an edit, and the run may start.
+/// `plan.approved`: the plan was approved, as it is or after an edit, and the first agent of the
+/// work may start.
 ///
-/// The actor is who approved, a person or a rule, and only a person edits. A plan that nothing was
-/// asked, assumed or drafted for needs no approver: it gets no approval event, and the run starts
-/// on the checked plan. Serialised as `{"edited":false}`.
+/// The actor is a person or a rule: who approved, and only a person edits. A plan that nothing was
+/// asked, assumed or drafted for needs no approver: it gets no approval event, and the first agent
+/// of the work starts on the checked plan. Serialised as `{"edited":false}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Approved {
@@ -184,9 +210,12 @@ impl Kind for Approved {
     }
 }
 
-/// `plan.rejected`: the plan was rejected, and the run does not start.
+/// `plan.rejected`: the plan was rejected, so no agent of the work starts, and the run ends as
+/// `not_started`.
 ///
-/// Serialised as `{}`.
+/// The actor is a person or a rule: who rejected it, a person or a standing rule. One command
+/// writes this event and the `run.ended` of the run as `not_started`, with one actor. Serialised as
+/// `{}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Rejected {}
@@ -225,9 +254,10 @@ mod tests {
     use super::*;
     use crate::event::tests::{AGENT, EVENT, PERSON, read, round_trip, text};
     use crate::needs::NeedsError;
+    use crate::strategy::{assert_covers, kinds_without_fields, question_about};
 
     const BODY: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
-    const RULE: &str = r#"{"kind":"rule","rule":"approve-nightly"}"#;
+    const RULE: &str = r#"{"kind":"rule","rule":"approve-nightly","project":null}"#;
 
     #[test]
     fn a_shape_is_matched_with_its_version_and_a_question_recommends_an_option() {
@@ -247,7 +277,7 @@ mod tests {
         let asked = |number: u32, recommended: u32| {
             let option = format!(r#"{{"text":"{BODY}","then":"{BODY}"}}"#);
             let data = format!(
-                r#"{{"number":{number},"part":"scope","question":"{BODY}","options":[{option}],"recommended":{recommended}}}"#
+                r#"{{"number":{number},"about":{{"kind":"brief","part":"scope"}},"question":"{BODY}","options":[{option}],"recommended":{recommended}}}"#
             );
             read(&text(
                 EVENT,
@@ -261,6 +291,40 @@ mod tests {
         assert!(asked(u32::MAX, 0).is_ok());
         assert!(matches!(asked(0, 0).unwrap_err(), EventError::Data { .. }));
         assert_eq!(asked(1, 1).unwrap_err(), EventError::Question);
+    }
+
+    #[test]
+    fn a_question_fills_a_heading_of_the_brief_or_an_input() {
+        let asked = |about: &str| {
+            let option = format!(r#"{{"text":"{BODY}","then":"{BODY}"}}"#);
+            let data = format!(
+                r#"{{"number":2,"about":{about},"question":"{BODY}","options":[{option}],"recommended":0}}"#
+            );
+            read(&text(
+                EVENT,
+                "plan.question_asked",
+                &data,
+                "null",
+                Depth::Run,
+            ))
+        };
+        round_trip(
+            &serde_json::to_string(&asked(r#"{"kind":"input","name":"publish_at"}"#).unwrap())
+                .unwrap(),
+        );
+        for broken in [
+            r#"{"kind":"input","part":"scope"}"#,
+            r#"{"kind":"brief","name":"episode"}"#,
+            r#"{"kind":"input","name":"Publish At"}"#,
+            r#""scope""#,
+        ] {
+            assert!(
+                matches!(asked(broken), Err(EventError::Data { .. })),
+                "{broken}"
+            );
+        }
+        assert!(kinds_without_fields::<QuestionAbout>().is_empty());
+        assert_covers(question_about());
     }
 
     #[test]

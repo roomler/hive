@@ -50,21 +50,25 @@ pub fn prompter(actor: Option<&Actor>) -> Prompter {
         None => Prompter::System {},
         Some(Actor::Person { person }) => Prompter::Person { person: *person },
         Some(Actor::Agent { agent }) => Prompter::Agent { agent: *agent },
-        Some(Actor::Schedule { schedule }) => Prompter::Schedule {
+        Some(Actor::Schedule { schedule, project }) => Prompter::Schedule {
             schedule: schedule.clone(),
+            project: *project,
         },
-        Some(Actor::Rule { rule }) => Prompter::Rule { rule: rule.clone() },
+        Some(Actor::Rule { rule, project }) => Prompter::Rule {
+            rule: rule.clone(),
+            project: *project,
+        },
     }
 }
 
 /// `turn.reported`: what a source saw of a turn that its start does not say, a source's report.
 ///
-/// It names the turn's start by its event's id, and its actor is who the source saw prompt the
-/// turn: a person who typed into the harness, or another agent where the harness reports that one
-/// agent prompted another without Hive, as a parent that starts a worker inside the harness. A
-/// schedule or a rule prompts through Hive, which says so in its own kinds, so neither is the
-/// actor here, and neither is the turn's own agent. It names the kind of the event it is about,
-/// a start, and carries no fact beside its actor. Serialised as
+/// It names the turn's start by its event's id. The actor is a person or another agent: who the
+/// source saw prompt the turn, a person who typed into the harness, or another agent where the
+/// harness reports that one agent prompted another without Hive, as a parent that starts a worker
+/// inside the harness. A schedule or a rule prompts through Hive, which says so in its own kinds,
+/// so neither is the actor here, and neither is the turn's own agent. It names the kind of the
+/// event it is about, a start, and carries no fact beside its actor. Serialised as
 /// `{"about":"<id>","on":{"kind":"started"}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -109,10 +113,11 @@ impl Kind for Reported {
 
 /// `turn.ended`: a turn finished, was interrupted, or its session ended under it.
 ///
-/// A turn that finished or whose session ended under it names no actor. One that was interrupted
-/// names who interrupted it, where the harness says. The kind has no key: one source writes it for
-/// its occurrence, the one that the adapter of the harness names. Serialised as
-/// `{"cause":{"kind":"interrupted"}}`.
+/// The actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `finished` or
+/// `session_ended`, the actor is none. Where its `cause` is `interrupted`, the actor is none, a
+/// person, an agent, a schedule or a rule: who interrupted it, where the harness says. The kind has
+/// no key: one source writes it for its occurrence, the one that the adapter of the harness names.
+/// Serialised as `{"cause":{"kind":"interrupted"}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ended {
@@ -154,7 +159,7 @@ mod tests {
             .map(|_| ())
         };
         assert_eq!(start("null"), Ok(()));
-        let schedule = r#"{"kind":"schedule","schedule":"nightly-import"}"#;
+        let schedule = r#"{"kind":"schedule","schedule":"nightly-import","project":null}"#;
         for actor in [PERSON, schedule] {
             assert_eq!(start(actor), Err(EventError::Actor));
         }
@@ -165,11 +170,14 @@ mod tests {
             "null",
             Depth::Turn,
         ));
+        let project = Some(OTHER.parse().unwrap());
         let until_green = Prompter::Rule {
             rule: "until-green".parse().unwrap(),
+            project,
         };
         let rule = Actor::Rule {
             rule: "until-green".parse().unwrap(),
+            project,
         };
         assert_eq!(prompter(Some(&rule)), until_green);
         assert_eq!(prompter(None), Prompter::System {});
@@ -196,8 +204,8 @@ mod tests {
         assert_eq!(reported(&agent(OTHER)), Ok(()));
         for actor in [
             agent(AGENT),
-            r#"{"kind":"rule","rule":"until-green"}"#.to_owned(),
-            r#"{"kind":"schedule","schedule":"nightly-import"}"#.to_owned(),
+            r#"{"kind":"rule","rule":"until-green","project":null}"#.to_owned(),
+            r#"{"kind":"schedule","schedule":"nightly-import","project":null}"#.to_owned(),
         ] {
             assert_eq!(reported(&actor), Err(EventError::Actor), "{actor}");
         }

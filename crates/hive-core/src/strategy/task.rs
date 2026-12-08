@@ -6,13 +6,13 @@ use proptest::option::of;
 use proptest::prelude::*;
 
 use crate::actor::Actor;
-use crate::id::{AgentId, PersonId, RunId};
+use crate::id::{AgentId, PersonId, RunId, WorkspaceId};
 use crate::task::{
     Check, CheckFields, Checker, ChecklistItem, ChecklistItemId, Evidence, ExitStatus, TaskFields,
     TaskId,
 };
 
-use super::{actor, body_ref, every, external_id, id, name, timestamp};
+use super::{actor, body_ref, duration, every, external_id, id, name, timestamp};
 
 /// Anyone who may check an item.
 pub fn checker() -> impl Strategy<Value = Checker> {
@@ -35,34 +35,56 @@ pub fn exit_status() -> impl Strategy<Value = ExitStatus> {
     ]
 }
 
-/// Any evidence, a script's that passed most of the time.
+/// The agent's evidence: a commit or none, and the workspace of the commit's repository only with
+/// a commit.
+fn agent_evidence() -> impl Strategy<Value = Evidence> {
+    (of(external_id()), of(id(WorkspaceId::new))).prop_map(|(commit, workspace)| Evidence::Agent {
+        workspace: commit.as_ref().and(workspace),
+        commit,
+    })
+}
+
+/// Any evidence, a script's that passed most of the time. The agent's names a workspace only with
+/// its commit.
 pub fn evidence() -> impl Strategy<Value = Evidence> {
     prop_oneof![
-        of(external_id()).prop_map(|commit| Evidence::Agent { commit }),
-        (exit_status(), of(body_ref()))
-            .prop_map(|(exit, output)| Evidence::Script { exit, output }),
+        agent_evidence(),
+        (exit_status(), duration(), of(body_ref()))
+            .prop_map(|(exit, took, output)| Evidence::Script { exit, took, output }),
         body_ref().prop_map(|review| Evidence::Verifier { review }),
         Just(Evidence::Person {}),
     ]
 }
 
-/// The fields of a check, whose actor may not fit its evidence.
+/// The fields of a check, whose actor may not fit its evidence, and whose agent's evidence may name
+/// a workspace without a commit.
 pub fn any_check_fields() -> impl Strategy<Value = CheckFields> {
-    (timestamp(), of(actor()), evidence()).prop_map(|(at, by, evidence)| CheckFields {
-        at,
-        by,
-        evidence,
-    })
+    (
+        timestamp(),
+        of(actor()),
+        evidence(),
+        proptest::option::weighted(0.25, id(WorkspaceId::new)),
+    )
+        .prop_map(|(at, by, evidence, stray)| {
+            let evidence = match (evidence, stray) {
+                (Evidence::Agent { commit: None, .. }, Some(workspace)) => Evidence::Agent {
+                    commit: None,
+                    workspace: Some(workspace),
+                },
+                (evidence, _) => evidence,
+            };
+            CheckFields { at, by, evidence }
+        })
 }
 
 /// Any check that keeps its rules: an agent's, a script's that passed, a verifier's or a person's.
 pub fn check() -> impl Strategy<Value = Check> {
     let agent = || id(AgentId::new).prop_map(|agent| Some(Actor::Agent { agent }));
     let by_and_evidence = prop_oneof![
-        (agent(), of(external_id())).prop_map(|(by, commit)| (by, Evidence::Agent { commit })),
-        of(body_ref()).prop_map(|output| {
+        (agent(), agent_evidence()),
+        (duration(), of(body_ref())).prop_map(|(took, output)| {
             let exit = ExitStatus::Code { code: 0 };
-            (None, Evidence::Script { exit, output })
+            (None, Evidence::Script { exit, took, output })
         }),
         (agent(), body_ref()).prop_map(|(by, review)| (by, Evidence::Verifier { review })),
         id(PersonId::new).prop_map(|person| (Some(Actor::Person { person }), Evidence::Person {})),

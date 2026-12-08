@@ -5,13 +5,16 @@ use core::num::NonZeroU32;
 use proptest::option::of;
 use proptest::prelude::*;
 
+use crate::event::plan;
 use crate::id::{ExternalId, NodeId};
+use crate::needs::NeedsYouOption;
 use crate::plan::{
     BriefLine, DefinitionVersion, Estimate, EstimateRange, Input, Need, NeedKind,
-    PlanDecisionFields, ProposedPlanFields, ShapeSource,
+    PlanDecisionFields, ProposedPlan, ProposedPlanFields, ShapeSource,
 };
 use crate::time::Duration;
 
+use super::event::{Generator, kind};
 use super::{body_ref, decider, every, external_id, handle, id, money, name, shape, timestamp};
 
 /// Any source of a shape.
@@ -34,6 +37,8 @@ pub fn need_kind() -> impl Strategy<Value = NeedKind> {
         handle().prop_map(|handle| NeedKind::Handle { handle }),
         id(NodeId::new).prop_map(|node| NeedKind::Node { node }),
         (id(NodeId::new), name()).prop_map(|(from, connector)| NeedKind::Route { from, connector }),
+        name().prop_map(|role| NeedKind::Role { role }),
+        Just(NeedKind::Account {}),
     ]
 }
 
@@ -59,7 +64,7 @@ pub fn estimate() -> impl Strategy<Value = Estimate> {
 }
 
 /// The fields of a proposed plan, which may break its rules: a version where it does not fit, and
-/// inputs out of order or twice.
+/// inputs out of order or twice. Its lines and inputs come from anywhere.
 pub fn any_proposed_plan_fields() -> impl Strategy<Value = ProposedPlanFields> {
     let line = (every(), every(), body_ref()).prop_map(|(part, origin, text)| BriefLine {
         part,
@@ -68,10 +73,12 @@ pub fn any_proposed_plan_fields() -> impl Strategy<Value = ProposedPlanFields> {
     });
     let input = (
         prop::sample::select(vec!["episode", "publish_at", "season"]),
+        every(),
         body_ref(),
     )
-        .prop_map(|(name, value)| Input {
+        .prop_map(|(name, origin, value)| Input {
             name: name.parse().unwrap(),
+            origin,
             value,
         });
     let inputs =
@@ -93,18 +100,88 @@ pub fn any_proposed_plan_fields() -> impl Strategy<Value = ProposedPlanFields> {
         proptest::collection::vec(need, 0..3),
         estimate(),
         any::<bool>(),
+        any::<bool>(),
     );
     (head, rest).prop_map(
-        |((brief, shape, source), (inputs, needs, estimate, over_budget))| ProposedPlanFields {
-            brief,
-            shape,
-            source,
-            inputs,
-            needs,
-            estimate,
-            over_budget,
+        |((brief, shape, source), (inputs, needs, estimate, over_budget, over_threshold))| {
+            ProposedPlanFields {
+                brief,
+                shape,
+                source,
+                inputs,
+                needs,
+                estimate,
+                over_budget,
+                over_threshold,
+            }
         },
     )
+}
+
+/// Anything a question of the interview may be about: a heading of the brief or an input.
+pub fn question_about() -> impl Strategy<Value = plan::QuestionAbout> {
+    prop_oneof![
+        every().prop_map(|part| plan::QuestionAbout::Brief { part }),
+        prop::sample::select(vec!["episode", "publish_at", "season"]).prop_map(|name| {
+            plan::QuestionAbout::Input {
+                name: name.parse().unwrap(),
+            }
+        }),
+    ]
+}
+
+/// The generators of the data of the plan family. A matched shape names its version where it
+/// has one, and a question recommends one of its options.
+pub(super) fn plan_kinds() -> Vec<Generator> {
+    let matched = (shape(), shape_source())
+        .prop_map(|(shape, source)| plan::Matched { shape, source })
+        .prop_filter("a version that does not fit the shape", |matched| {
+            !matches!(&matched.source, crate::plan::ShapeSource::Matched { version }
+                if version.is_some() == matches!(matched.shape, crate::spine::Shape::OneAgent {}))
+        });
+    let checked = any_proposed_plan_fields().prop_filter_map("a plan breaks a rule", |fields| {
+        ProposedPlan::new(fields).ok()
+    });
+    let option = (body_ref(), body_ref()).prop_map(|(text, then)| NeedsYouOption { text, then });
+    let asked = (
+        (1..8_u32, question_about(), body_ref()),
+        proptest::collection::vec(option, 1..4),
+        0..4_u32,
+    )
+        .prop_filter("a recommendation past the options", |(_, options, at)| {
+            (*at as usize) < options.len()
+        })
+        .prop_map(
+            |((number, about, question), options, recommended)| plan::QuestionAsked {
+                number: number.try_into().unwrap(),
+                about,
+                question,
+                options,
+                recommended,
+            },
+        );
+    let answered = (
+        1..8_u32,
+        proptest::option::of(0..4_u32),
+        proptest::option::of(body_ref()),
+    )
+        .prop_filter("an answer says nothing", |(_, choice, text)| {
+            choice.is_some() || text.is_some()
+        })
+        .prop_map(|(number, choice, text)| plan::QuestionAnswered {
+            number: number.try_into().unwrap(),
+            choice,
+            text,
+        });
+    let approved = any::<bool>().prop_map(|edited| plan::Approved { edited });
+    vec![
+        kind(matched),
+        kind(checked),
+        kind(asked),
+        kind(answered),
+        kind(approved),
+        kind(Just(plan::Rejected {})),
+    ]
 }
 
 /// The fields of a decision on a plan, which may be a rule's edit.

@@ -17,6 +17,14 @@
 //! optional field, which an old file lacks and writes back the same, and a new variant of an enum.
 //! The schema shows both, so the ledger holds the form of each kind beside its golden file.
 //!
+//! Beside the ledger, `crates/hive-core/golden/references.txt` names, for every kind, each place of
+//! its data that holds an id, with the type of the id, and each place that names something by no
+//! id, by a name, an external id, a fingerprint, a handle, a body, a class of tools, the setting of
+//! a dial, a point or a path in a workspace, with its type and what it names: a join to an event,
+//! a definition, or a label, as `NAMED` in `src/event/tests/places.rs` says. It is derived from
+//! the types and that table, so the tests write it anew with `HIVE_GOLDEN=add`, as the exported
+//! schema is, and otherwise hold it equal to them.
+//!
 //! With `HIVE_GOLDEN=add`, under `cargo test`, the tests write a missing golden file of the current
 //! version of a kind and its missing line of the ledger, in its place in the order of the file.
 //! They never change a file or a line that is there. Every test reaches the golden files and the
@@ -28,6 +36,7 @@ use std::ffi::OsString;
 use proptest::strategy::{Strategy, ValueTree};
 use serde_json::Value;
 
+use super::tests::places::{NAMED, What, names_by_no_id, said};
 use super::*;
 use crate::schema::validate::{Validator, general};
 use crate::strategy::{event_of, generators, runner_of};
@@ -357,6 +366,23 @@ pub(super) mod folder {
         pub(in crate::event) fn ledger(&self) -> (Vec<Line>, Vec<String>) {
             ledger_lines()
         }
+
+        /// The text of the file of the references, or `None` where there is none.
+        pub(in crate::event) fn references(&self) -> Option<String> {
+            std::fs::read_to_string(references()).ok()
+        }
+
+        /// Writes the file of the references anew. It is derived from the types, as the exported
+        /// schema is, so only a test that may add writes it, and it writes it whole.
+        pub(in crate::event) fn write_references(&self, text: &str) {
+            assert!(adding(), "the file of the references is written with {ADD}");
+            std::fs::write(references(), text).unwrap();
+        }
+    }
+
+    /// The file of the references of the kinds, beside the ledger.
+    fn references() -> PathBuf {
+        golden().join("references.txt")
     }
 
     /// The folder of the golden files and the ledger.
@@ -516,7 +542,7 @@ pub(super) mod folder {
         let mut strays = Vec::new();
         for (kind, folder) in listing(&golden()) {
             if !folder {
-                if kind != "ledger.txt" {
+                if kind != "ledger.txt" && kind != "references.txt" {
                     strays.push(kind);
                 }
                 continue;
@@ -769,6 +795,85 @@ fn the_generated_events_of_a_kind_reach_every_part_of_its_data() {
                 breaches.push(format!("{name}: {named} is named unreached and is not"));
             }
         }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// The parts of the envelope that the generated events of a kind reach: each kind of actor, a
+/// schedule and a rule each with a project and with none, and each id of the tree present and
+/// absent.
+fn envelope_parts(event: &EventFields) -> Vec<String> {
+    use super::tests::By;
+    use crate::actor::Actor;
+    let by = match &event.actor {
+        None => By::Nobody,
+        Some(Actor::Person { .. }) => By::Person,
+        Some(Actor::Agent { agent }) if event.agent == Some(*agent) => By::OwnAgent,
+        Some(Actor::Agent { .. }) => By::OtherAgent,
+        Some(Actor::Schedule { .. }) => By::Schedule,
+        Some(Actor::Rule { .. }) => By::Rule,
+    };
+    let mut parts = vec![format!("the actor {by:?}")];
+    if matches!(by, By::Schedule | By::Rule) {
+        let project = event.actor.as_ref().and_then(Actor::project);
+        let of = if project.is_some() {
+            "of a project"
+        } else {
+            "of the installation"
+        };
+        parts.push(format!("the actor {by:?} {of}"));
+    }
+    for (id, present) in [
+        ("run", event.run.is_some()),
+        ("agent", event.agent.is_some()),
+        ("session", event.session.is_some()),
+        ("turn", event.turn.is_some()),
+    ] {
+        let state = if present { "present" } else { "absent" };
+        parts.push(format!("the {id} {state}"));
+    }
+    parts
+}
+
+/// The generated events of every kind reach every part of the envelope that its row of the table
+/// of kinds admits: each kind of actor of the row, a schedule and a rule each with a project and
+/// with none where the row admits them, and each id of the tree that the kind's depths leave
+/// optional, present and absent. A generator that never draws one of them leaves the golden
+/// events and every test over the draws blind to it, so the check names every part that no
+/// generated event of the kind reaches, with the generator to change.
+#[test]
+fn the_generated_events_of_a_kind_reach_every_part_of_its_envelope() {
+    use super::tests::{By, TABLE};
+    let mut breaches = Vec::new();
+    for (name, least, most, _, _, admitted) in TABLE {
+        let mut reached = BTreeSet::new();
+        for event in draws(name) {
+            reached.extend(envelope_parts(&event));
+        }
+        let mut wanted = BTreeSet::new();
+        for by in *admitted {
+            wanted.insert(format!("the actor {by:?}"));
+            if matches!(by, By::Schedule | By::Rule) {
+                wanted.insert(format!("the actor {by:?} of a project"));
+                wanted.insert(format!("the actor {by:?} of the installation"));
+            }
+        }
+        for (id, level) in [
+            ("run", Depth::Run),
+            ("agent", Depth::Agent),
+            ("session", Depth::Session),
+            ("turn", Depth::Turn),
+        ] {
+            if *least < level && level <= *most {
+                wanted.insert(format!("the {id} present"));
+                wanted.insert(format!("the {id} absent"));
+            }
+        }
+        breaches.extend(wanted.difference(&reached).map(|part| {
+            format!(
+                "{name}: {part} is reached by no generated event. Draw it: the actor in actor() in src/strategy/mod.rs, and the actor and the depth that an event takes in fields() in src/strategy/event.rs"
+            )
+        }));
     }
     assert!(breaches.is_empty(), "{breaches:#?}");
 }
@@ -1227,4 +1332,402 @@ fn the_kinds_in_the_docs_are_the_kinds_in_the_code() {
         }
     }
     assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// A word in backticks of the column Carries: the kinds that the column names after it, as in
+/// `harness_id` (in called and finished). A mention alone names none.
+#[derive(Default)]
+struct Named {
+    /// The kinds named after a mention, by their names within the family.
+    kinds: BTreeSet<String>,
+}
+
+/// The kinds that a text names right after a word in backticks: ` (in a, b and c)`.
+fn kinds_after(rest: &str) -> BTreeSet<String> {
+    let Some(list) = rest
+        .strip_prefix(" (in ")
+        .and_then(|rest| rest.split_once(')'))
+    else {
+        return BTreeSet::new();
+    };
+    list.0
+        .split(", ")
+        .flat_map(|part| part.split(" and "))
+        .map(|kind| kind.trim().to_owned())
+        .collect()
+}
+
+/// The rows of the section on the kinds in `docs/concepts/event.md`, by family: the kinds that
+/// the row names and the words in backticks of its column Carries, each as [`Named`].
+fn rows_of_kinds() -> BTreeMap<String, (Vec<String>, BTreeMap<String, Named>)> {
+    let words = |cell: &str| -> Vec<String> {
+        cell.split('`')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut rows = BTreeMap::new();
+    for row in section_of_kinds()
+        .lines()
+        .filter(|line| line.starts_with("| `"))
+    {
+        let cells: Vec<&str> = row.split('|').collect();
+        let family = words(cells[1]).concat();
+        let kinds = words(cells.get(2).copied().unwrap_or_default());
+        let mut carries: BTreeMap<String, Named> = BTreeMap::new();
+        let cell = cells.get(3).copied().unwrap_or_default();
+        let parts: Vec<&str> = cell.split('`').collect();
+        for (index, word) in parts.iter().enumerate().skip(1).step_by(2) {
+            let after = kinds_after(parts.get(index + 1).copied().unwrap_or_default());
+            let named = carries.entry((*word).to_owned()).or_default();
+            named.kinds.extend(after);
+        }
+        rows.insert(family, (kinds, carries));
+    }
+    rows
+}
+
+/// The words that a schema can hold: the name of every property, and every value of a text that
+/// is fixed, by `const` or `enum`, in it and in every type that it refers to.
+fn words_of(
+    root: &Value,
+    schema: &Value,
+    seen: &mut BTreeSet<String>,
+    words: &mut BTreeSet<String>,
+) {
+    let Value::Object(fields) = schema else {
+        return;
+    };
+    for (keyword, value) in fields {
+        match (keyword.as_str(), value) {
+            ("$ref", Value::String(reference)) => {
+                let name = reference.trim_start_matches("#/$defs/");
+                if seen.insert(name.to_owned()) {
+                    words_of(root, &root["$defs"][name], seen, words);
+                }
+            }
+            ("const", Value::String(word)) => {
+                words.insert(word.clone());
+            }
+            ("enum", Value::Array(values)) => {
+                words.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
+            ("properties", Value::Object(names)) => {
+                for (name, inner) in names {
+                    words.insert(name.clone());
+                    words_of(root, inner, seen, words);
+                }
+            }
+            ("anyOf" | "oneOf" | "allOf" | "prefixItems", Value::Array(branches)) => {
+                for branch in branches {
+                    words_of(root, branch, seen, words);
+                }
+            }
+            ("items" | "additionalProperties", inner) => words_of(root, inner, seen, words),
+            _ => {}
+        }
+    }
+}
+
+/// The column Carries of `docs/concepts/event.md` says what the kinds of each family hold, both
+/// ways: every field of the data of every kind is named in backticks in the row of its family, per
+/// kind, and every word in backticks in that row is a field or a value of the kinds of the family.
+/// A field that several kinds of a family hold is named with the kinds that hold it after it, as
+/// `harness_id` (in called and finished), so that the row says where the field stands and not
+/// only how often it is named: a mention alone does not count for such a field, and taking a kind
+/// from the list fails although the field is still named elsewhere. So a field added to a kind
+/// shows on the page, and a word on the page names what is stored. The check names every field and
+/// every word that breaks the rule.
+#[test]
+fn the_column_carries_names_every_field_of_its_family_and_nothing_else() {
+    let root = crate::schema::event().to_value();
+    let rows = rows_of_kinds();
+    assert!(!rows.is_empty(), "rows of kinds in docs/concepts/event.md");
+    let mut breaches = Vec::new();
+    for (family, (kinds, carries)) in &rows {
+        let at = format!("docs/concepts/event.md, the row of `{family}`, column Carries");
+        let mut reachable = BTreeSet::new();
+        let mut holders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for kind in kinds {
+            let name = format!("{family}.{kind}");
+            let Some(data) = root["$defs"].get(&name) else {
+                continue;
+            };
+            let fields = data["properties"].as_object().into_iter().flatten();
+            for (field, _) in fields {
+                holders.entry(field.clone()).or_default().push(name.clone());
+                if !carries.contains_key(field) {
+                    breaches.push(format!(
+                        "{at}: the field `{field}` of {name} is not named. Name it in the row in backticks, where the row says what {name} holds"
+                    ));
+                }
+            }
+            words_of(&root, data, &mut BTreeSet::new(), &mut reachable);
+        }
+        for (field, kinds) in &holders {
+            let Some(named) = carries.get(field) else {
+                continue;
+            };
+            let holding: BTreeSet<String> = kinds
+                .iter()
+                .map(|kind| kind.trim_start_matches(&format!("{family}.")).to_owned())
+                .collect();
+            for kind in named.kinds.difference(&holding) {
+                breaches.push(format!(
+                    "{at}: the row names `{field}` in {kind}, which holds no such field. Name after a field only the kinds that hold it"
+                ));
+            }
+            let unnamed: Vec<&String> = holding.difference(&named.kinds).collect();
+            if holding.len() > 1 && !unnamed.is_empty() {
+                breaches.push(format!(
+                    "{at}: the field `{field}` is held by {holding:?}, and the row names it with the kinds {:?} after it, without {unnamed:?}. A field that several kinds hold is named with the kinds that hold it, as `{field}` (in a, b and c), where the row says what they hold, and a mention alone does not count",
+                    named.kinds
+                ));
+            }
+        }
+        for word in carries.keys().filter(|word| !reachable.contains(*word)) {
+            breaches.push(format!(
+                "{at}: `{word}` is no field and no value of the kinds of {family}. Write a field or a value of the family in backticks as it is stored, or the word without them"
+            ));
+        }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// The head of the file of the references, which says what its lines are.
+const REFERENCES_HEAD: &str = "\
+# The references of the kinds (docs/concepts/event.md, the kinds; docs/testing.md). One line for
+# each place of the data of each kind that holds an id: the kind, the path of the place, and the
+# type of the id. A list item is # in the path, and a variant of an enum is named by its kind in
+# parentheses. One line as well for each place that names something by no id, by a name, an
+# external id, a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point or
+# a path in a workspace, which says after its type what the place names:
+# a join to the place of each event that it pairs with, the definition of which it names, or a
+# label that joins nothing. The file is derived from the types and from NAMED in
+# crates/hive-core/src/event/tests/places.rs: the tests write it anew with HIVE_GOLDEN=add, under
+# cargo test, and hold it equal to them otherwise. Its diff shows every reference that a change
+# adds, moves or takes away.
+";
+
+/// The places that hold an id in a schema, by their paths from `path`, each with the type of the
+/// id: a reference to a type of `$defs` whose text is a UUID. Beside them, the places whose type
+/// names something by no id ([`names_by_no_id`]), each with its type. A type that holds itself is
+/// followed once on each path.
+fn references_of(
+    root: &Value,
+    schema: &Value,
+    path: &str,
+    stack: &mut Vec<String>,
+    found: &mut BTreeSet<(String, String)>,
+) {
+    let Value::Object(fields) = schema else {
+        return;
+    };
+    for (keyword, value) in fields {
+        match (keyword.as_str(), value) {
+            ("$ref", Value::String(reference)) => {
+                let name = reference.trim_start_matches("#/$defs/");
+                let target = &root["$defs"][name];
+                if target["format"] == "uuid" || names_by_no_id(name) {
+                    found.insert((path.to_owned(), name.to_owned()));
+                } else if !stack.iter().any(|on| on == name) {
+                    stack.push(name.to_owned());
+                    references_of(root, target, path, stack, found);
+                    stack.pop();
+                }
+            }
+            ("properties", Value::Object(names)) => {
+                for (name, inner) in names {
+                    references_of(root, inner, &format!("{path}/{name}"), stack, found);
+                }
+            }
+            ("anyOf" | "oneOf" | "allOf", Value::Array(branches)) => {
+                for branch in branches {
+                    let at = match branch
+                        .pointer("/properties/kind/const")
+                        .and_then(Value::as_str)
+                    {
+                        Some(tag) => format!("{path}({tag})"),
+                        None => path.to_owned(),
+                    };
+                    references_of(root, branch, &at, stack, found);
+                }
+            }
+            ("prefixItems", Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    references_of(root, item, &format!("{path}/{index}"), stack, found);
+                }
+            }
+            ("items", inner) => references_of(root, inner, &format!("{path}/#"), stack, found),
+            ("additionalProperties", inner) => {
+                references_of(root, inner, &format!("{path}/*"), stack, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The places of every kind in the order of [`Data::KINDS`], each kind's by their paths: the kind,
+/// the path and the type of each place that holds an id or names something by no id.
+fn places_of_kinds(root: &Value) -> Vec<(&'static str, String, String)> {
+    let mut places = Vec::new();
+    for name in Data::KINDS {
+        let mut found = BTreeSet::new();
+        references_of(root, &root["$defs"][*name], "", &mut Vec::new(), &mut found);
+        places.extend(found.into_iter().map(|(path, type_)| (*name, path, type_)));
+    }
+    places
+}
+
+/// The text of the file of the references, from the exported schema of the types: its head, and
+/// the places of every kind ([`places_of_kinds`]), each that names something by no id with what
+/// [`NAMED`] says it names, or `unsaid` where it says nothing.
+fn references_text(root: &Value) -> String {
+    let mut text = REFERENCES_HEAD.to_owned();
+    for (name, path, type_) in places_of_kinds(root) {
+        if names_by_no_id(&type_) {
+            let what = NAMED
+                .iter()
+                .find(|(kind, at, _)| *kind == name && *at == path)
+                .map_or_else(|| "unsaid".to_owned(), |(_, _, what)| said(what));
+            text.push_str(&format!("{name} {path} {type_} {what}\n"));
+        } else {
+            text.push_str(&format!("{name} {path} {type_}\n"));
+        }
+    }
+    text
+}
+
+/// Every place of the data of a kind that names something by no id, by a name, an external id, a
+/// fingerprint, a handle, a body, a class of tools, the setting of a dial, a point or a path in a
+/// workspace ([`names_by_no_id`]), says what it names in [`NAMED`] in
+/// `src/event/tests/places.rs`: a join to an event, with the kind and the place it joins, the
+/// name of a definition, with what is defined, or a label. The check refuses a place of such a
+/// type that the table does not hold, a line of the table whose place is gone or holds no such
+/// type, a line said twice, and a join to a place that no kind has with the type of the place
+/// that joins. It names every breach.
+#[test]
+fn every_place_that_names_by_no_id_says_what_it_names() {
+    let root = crate::schema::event().to_value();
+    let places = places_of_kinds(&root);
+    let type_at = |kind: &str, path: &str| {
+        places
+            .iter()
+            .find(|(name, at, _)| *name == kind && at == path)
+            .map(|(_, _, type_)| type_.clone())
+    };
+    let table = "NAMED in crates/hive-core/src/event/tests/places.rs";
+    let mut breaches = Vec::new();
+    for (kind, path, type_) in &places {
+        let said = NAMED
+            .iter()
+            .filter(|(name, at, _)| name == kind && at == path)
+            .count();
+        if names_by_no_id(type_) && said != 1 {
+            breaches.push(format!(
+                "{kind} {path}: a place of the type {type_} that {table} says {said} times. Say once what it names: a join to an event, with the kind and the place it joins, the definition of which it names, or a label"
+            ));
+        }
+    }
+    for (kind, path, what) in NAMED {
+        let Some(type_) = type_at(kind, path).filter(|type_| names_by_no_id(type_)) else {
+            breaches.push(format!(
+                "{kind} {path}: in {table}, and no place of the kind that names something by no id. Take the line out, or give the path that the file of the references writes"
+            ));
+            continue;
+        };
+        if let What::Join(joined) = what {
+            for (other, at) in *joined {
+                if type_at(other, at).as_deref() != Some(type_.as_str()) {
+                    breaches.push(format!(
+                        "{kind} {path}: joins {other} {at} in {table}, which is no place of the type {type_}. Name the place of the event it pairs with, as the file of the references writes it"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// Every text type of the exported schema that is no UUID and no word of a closed list is counted
+/// by [`names_by_no_id`], so that the file of the references writes what each of its places names,
+/// or stands in [`LEFT_OUT`] in `src/event/tests/places.rs` with the reason why it names nothing.
+/// So a text type added to the schema fails here until it is placed in one of the two. The check
+/// names every type that breaks the rule, and every line of the list that is stale.
+#[test]
+fn every_text_type_of_the_schema_is_counted_or_left_out_with_its_reason() {
+    use super::tests::places::LEFT_OUT;
+    let root = crate::schema::event().to_value();
+    let mut breaches = Vec::new();
+    let mut texts = BTreeSet::new();
+    for (name, def) in root["$defs"]
+        .as_object()
+        .expect("the schema defines its types")
+    {
+        let text = def["type"] == "string"
+            || def["type"]
+                .as_array()
+                .is_some_and(|types| types.iter().any(|type_| type_ == "string"));
+        let closed = def.get("enum").is_some() || def.get("const").is_some();
+        if text && def["format"] != "uuid" && !closed {
+            texts.insert(name.clone());
+        }
+    }
+    for name in &texts {
+        let left_out = LEFT_OUT.iter().any(|(left, _)| left == name);
+        if names_by_no_id(name) == left_out {
+            breaches.push(format!(
+                "{name}: a text type of the exported schema that is {}. Count it in names_by_no_id in src/event/tests/places.rs where it names something, a thing of the record, a definition or a label, and say what each of its places names in NAMED there; else put it in LEFT_OUT there with the reason why it names nothing",
+                if left_out { "both counted and left out" } else { "neither counted nor left out" }
+            ));
+        }
+    }
+    for (name, reason) in LEFT_OUT {
+        if !texts.contains(*name) || reason.is_empty() {
+            breaches.push(format!(
+                "{name}: in LEFT_OUT in src/event/tests/places.rs, and no text type of the exported schema, or without a reason. Take the line out"
+            ));
+        }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// The file of the references, `crates/hive-core/golden/references.txt`, beside the ledger, is the
+/// references of the types: for every kind, each place of its data that holds an id, by its path,
+/// with the type of the id, and each place that names something by no id with its type and what
+/// [`NAMED`] says it names. It is derived, so with `HIVE_GOLDEN=add`, under `cargo test`, the test
+/// writes it anew, as the exported schema is. The check names every line that differs.
+#[test]
+fn the_references_of_the_kinds_are_the_references_of_their_types() {
+    let folder = folder::open();
+    let root = crate::schema::event().to_value();
+    let text = references_text(&root);
+    if adding() {
+        folder.write_references(&text);
+    }
+    let file = folder.references().unwrap_or_default();
+    let lines = |text: &str| -> BTreeSet<String> {
+        text.lines()
+            .filter(|line| !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (there, derived) = (lines(&file), lines(&text));
+    let mut breaches: Vec<String> = derived
+        .difference(&there)
+        .map(|line| format!("{line}: a reference of the types that the file lacks"))
+        .chain(
+            there
+                .difference(&derived)
+                .map(|line| format!("{line}: in the file, and no reference of the types")),
+        )
+        .collect();
+    if breaches.is_empty() && file != text {
+        breaches.push("the head or the order of the lines is not the derived one".to_owned());
+    }
+    assert!(
+        breaches.is_empty(),
+        "crates/hive-core/golden/references.txt is not the references of the types: run {ADD} to write it anew, and read its diff, where every reference that the change adds, moves or takes away shows. {breaches:#?}"
+    );
 }

@@ -5,9 +5,10 @@ use std::collections::BTreeSet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::StepInstance;
 use super::{SpineError, check_forest, checked};
 use crate::actor::Actor;
-use crate::id::{ExternalId, ProjectId, RunId};
+use crate::id::{ExternalId, LoopId, PersonId, ProjectId, RunId};
 use crate::name::{RunName, SwarmName, WorkflowName};
 use crate::time::Timestamp;
 
@@ -16,9 +17,11 @@ checked! {
     /// and is the unit the cockpit draws.
     ///
     /// A run belongs to one project. It outlives its sessions: a coordinator that rotated four
-    /// times is still one run. It names a parent run exactly when another run started it, and its
-    /// actor is one that can pull its trigger. Serialised as its fields,
-    /// `{"id":"<id>","project":"<id>","name":"export-214","trigger":"person","parent":null,"started_by":{...},"shape":{"kind":"one_agent"},"ticket":null,"started_at":"...","end":null}`.
+    /// times is still one run. It names a parent run exactly when another run started it, the step
+    /// that opened it exactly when a rule of the parent's workflow started it, the going of a loop
+    /// exactly when a loop started it, and its actor is one that can pull its trigger. Serialised
+    /// as its fields,
+    /// `{"id":"<id>","project":"<id>","name":"export-214","trigger":"person","parent":null,"step":null,"loop":null,"started_by":{...},"owner":"<id>","shape":{"kind":"one_agent"},"ticket":null,"started_at":"...","end":null}`.
     Run(RunFields) = "RunFields"
 }
 
@@ -41,10 +44,23 @@ pub struct RunFields {
     /// `docs/concepts/run.md`) names no parent here: whether and how such a link is recorded is an
     /// open question of that page.
     pub parent: Option<RunId>,
-    /// Who caused the run to start. For a run the person started by hand, that person.
+    /// The instance of the step of the parent run's workflow that opened this run, exactly when
+    /// the trigger is [`Trigger::Run`] and a rule started it: a rule of the workflow starts the
+    /// child run of a `swarm` step.
+    pub step: Option<StepInstance>,
+    /// The going of the loop that started this run, exactly when the trigger is [`Trigger::Loop`].
+    #[serde(rename = "loop")]
+    pub r#loop: Option<LoopId>,
+    /// Who caused the run to start. For a run the person started by hand, that person. A schedule
+    /// or a rule that started it is declared by the run's project or by an ancestor of it, since a
+    /// definition goes down the project tree, or is one of the installation's own. The run holds
+    /// no project tree, so no rule of the run holds that.
     pub started_by: Actor,
-    /// The formation the run takes.
-    pub shape: Shape,
+    /// The person who owns the run, from its start: its needs-you items go to that person first.
+    pub owner: PersonId,
+    /// The formation that the trigger named, as `run.started` carries it, or `None` where it named
+    /// none. The run's shape is the one that [`shape_of`] gives, from this and the plan.
+    pub shape: Option<Shape>,
     /// The ticket the run is linked to, by its id in the tracker of the run's project. A run that a
     /// ticket event started is linked to that ticket.
     pub ticket: Option<ExternalId>,
@@ -55,7 +71,8 @@ pub struct RunFields {
 }
 
 impl RunFields {
-    /// The run's own rules: the parent run, the actor of the trigger, and the ticket.
+    /// The run's own rules: the parent run, the actor of the trigger, the step that opened it, the
+    /// going of a loop, and the ticket.
     fn check(&self) -> Result<(), SpineError> {
         match (self.trigger, self.parent) {
             (Trigger::Run, Some(parent)) if parent != self.id => {}
@@ -64,6 +81,14 @@ impl RunFields {
         }
         if !self.trigger.admits(&self.started_by) {
             return Err(SpineError::StartedBy);
+        }
+        let by_a_step =
+            self.trigger == Trigger::Run && matches!(self.started_by, Actor::Rule { .. });
+        if self.step.is_some() != by_a_step {
+            return Err(SpineError::RunStep);
+        }
+        if self.r#loop.is_some() != (self.trigger == Trigger::Loop) {
+            return Err(SpineError::RunLoop);
         }
         if self.trigger == Trigger::Ticket && self.ticket.is_none() {
             return Err(SpineError::NoTicket);
@@ -96,6 +121,21 @@ pub fn check_runs(runs: &[Run]) -> Result<(), SpineError> {
         return Err(SpineError::DuplicateName);
     }
     Ok(())
+}
+
+/// The shape of a run, from the three events that name one: the shape of its latest
+/// `plan.checked`, else of its latest `plan.matched`, else what `run.started` named, which is
+/// never corrected. `None` where none names one, as while the planner drafts a definition. Each
+/// argument is the shape of the latest such event of the run, or `None` where it has none.
+///
+/// Each later word of the planner stands over the one before it, and the start is the first. The
+/// projection gives [`check_agents`](super::check_agents) the shape that this returns.
+pub fn shape_of<'a>(
+    started: Option<&'a Shape>,
+    matched: Option<&'a Shape>,
+    checked: Option<&'a Shape>,
+) -> Option<&'a Shape> {
+    checked.or(matched).or(started)
 }
 
 /// What starts a run.
@@ -167,7 +207,7 @@ pub struct RunEnd {
 
 /// What became of a run's goal, or that nobody said.
 ///
-/// Serialised as `"met"`, `"given_up"`, `"failed"`, `"stopped"` or `"closed"`.
+/// Serialised as `"met"`, `"given_up"`, `"failed"`, `"stopped"`, `"closed"` or `"not_started"`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
@@ -178,11 +218,16 @@ pub enum RunOutcome {
     /// The run failed: work it depends on failed and the run could not go on, such as a workflow
     /// step whose retries were spent.
     Failed,
-    /// The run was stopped, by a person, a rule or an exhausted budget.
+    /// The run was stopped by a person or by a rule, such as a rule for a budget that ran out. No
+    /// page lets an agent or a schedule stop a run, and a step of a workflow that a stopped child
+    /// run stops is stopped by the same actor, so who stops a run and who stops a step are one set.
     Stopped,
     /// The run was closed because nothing happened on it for a set time, as an adopted run whose
     /// root agent has ended, and nobody said what became of its goal.
     Closed,
+    /// The run's plan was rejected, or its item expired before the plan was ready, so no agent of
+    /// the work started. A run that was stopped after its plan was approved is `stopped`.
+    NotStarted,
 }
 
 #[cfg(test)]
@@ -199,9 +244,29 @@ mod tests {
     const PARENT: &str = "019af463-8f9b-7004-8203-040506070809";
     const PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7003-8203-040506070809"}"#;
 
+    const STEP: &str = r#"{"step":"split","visit":2,"item":[0,3]}"#;
+    const LOOP: &str = "019af463-8f9b-7005-8203-040506070809";
+
     fn json(trigger: &str, parent: &str, by: &str, ticket: &str, end: &str) -> String {
+        let going = if trigger == "loop" {
+            format!(r#""{LOOP}""#)
+        } else {
+            "null".to_owned()
+        };
+        opened(trigger, parent, "null", &going, by, ticket, end)
+    }
+
+    fn opened(
+        trigger: &str,
+        parent: &str,
+        step: &str,
+        going: &str,
+        by: &str,
+        ticket: &str,
+        end: &str,
+    ) -> String {
         format!(
-            r#"{{"id":"{RUN}","project":"{PROJECT}","name":"export-214","trigger":"{trigger}","parent":{parent},"started_by":{by},"shape":{{"kind":"one_agent"}},"ticket":{ticket},"started_at":"2026-12-06T15:25:00.000Z","end":{end}}}"#
+            r#"{{"id":"{RUN}","project":"{PROJECT}","name":"export-214","trigger":"{trigger}","parent":{parent},"step":{step},"loop":{going},"started_by":{by},"owner":"{WHO}","shape":{{"kind":"one_agent"}},"ticket":{ticket},"started_at":"2026-12-06T15:25:00.000Z","end":{end}}}"#
         )
     }
 
@@ -213,15 +278,23 @@ mod tests {
     fn a_run_is_written_as_its_fields() {
         let end = r#"{"at":"2026-12-06T18:37:12.000Z","outcome":"given_up"}"#;
         let agent = format!(r#"{{"kind":"agent","agent":"{WHO}"}}"#);
-        let by_rule = r#"{"kind":"rule","rule":"ready-for-agent"}"#;
+        let by_rule = r#"{"kind":"rule","rule":"ready-for-agent","project":null}"#;
+        let parent = format!(r#""{PARENT}""#);
+        let of_a_step = opened("run", &parent, STEP, "null", by_rule, "null", "null");
         for text in [
             json("person", "null", PERSON, "null", "null"),
-            json("run", &format!(r#""{PARENT}""#), &agent, r#""214""#, end),
+            json("run", &parent, &agent, r#""214""#, end),
             json("ticket", "null", by_rule, r#""PROJ-123""#, "null"),
+            json("loop", "null", by_rule, "null", "null"),
+            of_a_step.clone(),
+            of_a_step.replace(r#"{"kind":"one_agent"}"#, "null"),
         ] {
             let run = read(&text).unwrap();
             assert_eq!(serde_json::to_string(&run).unwrap(), text);
         }
+        let ownerless = json("person", "null", PERSON, "null", "null")
+            .replace(&format!(r#""owner":"{WHO}","#), "");
+        assert!(read(&ownerless).is_err());
         let shapes = [
             Shape::OneAgent {},
             Shape::Swarm {
@@ -241,11 +314,13 @@ mod tests {
             RunOutcome::Failed,
             RunOutcome::Stopped,
             RunOutcome::Closed,
+            RunOutcome::NotStarted,
         ];
         assert_eq!(
             serde_json::to_string(&outcomes).unwrap(),
-            r#"["met","given_up","failed","stopped","closed"]"#
+            r#"["met","given_up","failed","stopped","closed","not_started"]"#
         );
+        assert_eq!(variants::<RunOutcome>().len(), outcomes.len());
         let triggers = [
             Trigger::Person,
             Trigger::Schedule,
@@ -263,6 +338,111 @@ mod tests {
     }
 
     #[test]
+    fn a_run_names_the_step_that_opened_it_exactly_when_a_rule_of_its_parent_started_it() {
+        let parent = format!(r#""{PARENT}""#);
+        let agent = format!(r#"{{"kind":"agent","agent":"{WHO}"}}"#);
+        let rule = r#"{"kind":"rule","rule":"split-the-batch","project":null}"#;
+        let fields = |trigger: Trigger, by: &str, step: bool| {
+            let mut fields = read(&opened("run", &parent, STEP, "null", rule, "null", "null"))
+                .unwrap()
+                .into_fields();
+            fields.trigger = trigger;
+            fields.started_by = serde_json::from_str(by).unwrap();
+            if trigger != Trigger::Run {
+                fields.parent = None;
+            }
+            if trigger == Trigger::Loop {
+                fields.r#loop = Some(LOOP.parse().unwrap());
+            }
+            if !step {
+                fields.step = None;
+            }
+            Run::new(fields).map(|_| ())
+        };
+        assert_eq!(fields(Trigger::Run, rule, true), Ok(()));
+        assert_eq!(fields(Trigger::Run, &agent, false), Ok(()));
+        for (trigger, by, step) in [
+            (Trigger::Run, rule, false),
+            (Trigger::Run, agent.as_str(), true),
+            (Trigger::Loop, rule, true),
+            (Trigger::Ticket, rule, true),
+            (Trigger::Person, PERSON, true),
+        ] {
+            assert_eq!(
+                fields(trigger, by, step),
+                Err(SpineError::RunStep),
+                "a run with the trigger {trigger:?}, started by {by}, with the step {step} is made. A run names the step that opened it exactly when a rule of its parent's workflow started it: hold that in RunFields::check in src/spine/run.rs and refuse a breach with SpineError::RunStep"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_names_the_going_of_a_loop_exactly_when_a_loop_started_it() {
+        let rule = r#"{"kind":"rule","rule":"until-green","project":null}"#;
+        let going = format!(r#""{LOOP}""#);
+        assert!(read(&json("loop", "null", rule, "null", "null")).is_ok());
+        let without = opened("loop", "null", "null", "null", rule, "null", "null");
+        let fields = |text: &str| {
+            let mut fields = read(&json("person", "null", PERSON, "null", "null"))
+                .unwrap()
+                .into_fields();
+            let other: RunFields = serde_json::from_str(text).unwrap();
+            fields.trigger = other.trigger;
+            fields.started_by = other.started_by;
+            fields.r#loop = other.r#loop;
+            Run::new(fields)
+        };
+        let refused = |what: &str| {
+            format!(
+                "a run {what} is made. A run names the going of a loop exactly when a loop started it: hold that in RunFields::check in src/spine/run.rs and refuse a breach with SpineError::RunLoop"
+            )
+        };
+        assert_eq!(
+            fields(&without),
+            Err(SpineError::RunLoop),
+            "{}",
+            refused("that a loop started without its going")
+        );
+        let stray = opened("person", "null", "null", &going, PERSON, "null", "null");
+        assert_eq!(
+            fields(&stray),
+            Err(SpineError::RunLoop),
+            "{}",
+            refused("that a person started with the going of a loop")
+        );
+        assert!(read(&stray).is_err(), "{}", refused("read from a text"));
+        let schedule = r#"{"kind":"schedule","schedule":"nightly-import","project":null}"#;
+        let scheduled = opened("schedule", "null", "null", &going, schedule, "null", "null");
+        assert_eq!(
+            fields(&scheduled),
+            Err(SpineError::RunLoop),
+            "{}",
+            refused("that a schedule started with the going of a loop")
+        );
+    }
+
+    #[test]
+    fn the_shape_of_a_run_is_its_latest_plan_else_its_start() {
+        let one = Shape::OneAgent {};
+        let swarm = Shape::Swarm {
+            swarm: "feature-delivery".parse().unwrap(),
+        };
+        let workflow = Shape::Workflow {
+            workflow: "episode".parse().unwrap(),
+        };
+        assert_eq!(shape_of(None, None, None), None);
+        assert_eq!(shape_of(Some(&one), None, None), Some(&one));
+        assert_eq!(shape_of(Some(&one), Some(&swarm), None), Some(&swarm));
+        assert_eq!(shape_of(None, Some(&swarm), None), Some(&swarm));
+        assert_eq!(
+            shape_of(Some(&one), Some(&swarm), Some(&workflow)),
+            Some(&workflow)
+        );
+        assert_eq!(shape_of(None, None, Some(&workflow)), Some(&workflow));
+        assert_eq!(shape_of(Some(&one), None, Some(&swarm)), Some(&swarm));
+    }
+
+    #[test]
     fn a_shape_without_fields_refuses_an_unknown_field() {
         assert_eq!(kinds_without_fields::<Shape>(), ["one_agent"].into());
         assert_covers(shape());
@@ -277,7 +457,10 @@ mod tests {
             ("run", &format!(r#""{RUN}""#), &agent),
         ] {
             let text = json(trigger, parent, by, "null", "null");
-            assert!(read(&text).is_err(), "{trigger} {parent}");
+            assert!(
+                read(&text).is_err(),
+                "a run with the trigger {trigger} and the parent {parent} is read. A run names a parent run exactly when another run started it: hold that in RunFields::check in src/spine/run.rs and refuse a breach with SpineError::RunParent"
+            );
         }
     }
 
@@ -292,9 +475,11 @@ mod tests {
             },
             Actor::Schedule {
                 schedule: "nightly-import".parse().unwrap(),
+                project: Some(PROJECT.parse().unwrap()),
             },
             Actor::Rule {
                 rule: "until-green".parse().unwrap(),
+                project: None,
             },
         ];
         // Which of a person, an agent, a schedule and a rule can pull each trigger.
@@ -318,8 +503,8 @@ mod tests {
                 assert_eq!(trigger.admits(actor), admitted, "{trigger:?} {actor:?}");
             }
         }
-        let schedule = r#"{"kind":"schedule","schedule":"nightly-import"}"#;
-        let rule = r#"{"kind":"rule","rule":"until-green"}"#;
+        let schedule = r#"{"kind":"schedule","schedule":"nightly-import","project":null}"#;
+        let rule = r#"{"kind":"rule","rule":"until-green","project":null}"#;
         let fits = |trigger, by| read(&json(trigger, "null", by, r#""214""#, "null")).is_ok();
         assert!(fits("person", PERSON) && !fits("person", schedule));
         let fields = read(&json("ticket", "null", rule, r#""214""#, "null"))
@@ -330,6 +515,51 @@ mod tests {
             ..fields
         };
         assert_eq!(Run::new(unlinked), Err(SpineError::NoTicket));
+    }
+
+    /// A schedule or a rule that starts a run may be declared by the run's project, by another
+    /// project or by none, for every trigger that a schedule or a rule pulls. A rule that a parent
+    /// project declares acts in the runs of its children, and the run holds no project tree, so no
+    /// rule of the run can tell an ancestor from any other project: the projection, which has the
+    /// tree, reports an actor whose project is neither the run's nor an ancestor of it.
+    #[test]
+    fn a_schedule_or_a_rule_of_any_project_or_of_none_starts_a_run() {
+        let parent = format!(r#""{PARENT}""#);
+        let going = format!(r#""{LOOP}""#);
+        let by = |kind: &str, project: &str| {
+            format!(r#"{{"kind":"{kind}","{kind}":"nightly-import","project":{project}}}"#)
+        };
+        for (trigger, kind, parent, step, going, ticket) in [
+            ("schedule", "schedule", "null", "null", "null", "null"),
+            ("loop", "rule", "null", "null", going.as_str(), "null"),
+            ("ticket", "rule", "null", "null", "null", r#""214""#),
+            ("run", "rule", parent.as_str(), STEP, "null", "null"),
+        ] {
+            let opened = |project: &str| {
+                let text = opened(
+                    trigger,
+                    parent,
+                    step,
+                    going,
+                    &by(kind, project),
+                    ticket,
+                    "null",
+                );
+                let fields: RunFields = serde_json::from_str(&text).unwrap();
+                Run::new(fields).map(|_| ())
+            };
+            for (project, whose) in [
+                (format!(r#""{PROJECT}""#), "the run's own project"),
+                (format!(r#""{WHO}""#), "another project"),
+                ("null".to_owned(), "the installation"),
+            ] {
+                assert_eq!(
+                    opened(&project),
+                    Ok(()),
+                    "a run of the project {PROJECT} with the trigger {trigger}, started by a {kind} of {whose} ({project}), is refused. A schedule or a rule that a parent project declares acts in the runs of its children, and the run holds no project tree: keep RunFields::check in src/spine/run.rs free of a rule on the project of its actor, which the projection holds with the tree"
+                );
+            }
+        }
     }
 
     #[test]

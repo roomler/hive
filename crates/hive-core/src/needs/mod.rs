@@ -25,10 +25,10 @@ use crate::body::BodyRef;
 use crate::check::checked_by;
 use crate::decider::Decider;
 use crate::event::EventId;
-use crate::handle::SecretRef;
+use crate::handle::{Handle, SecretRef};
 use crate::id::{AgentId, RunId, define_id};
-use crate::name::{WorkflowName, WorkflowStepName};
 use crate::placement::AccountRef;
+use crate::spine::StepInstance;
 use crate::task::{ChecklistItemId, TaskId};
 use crate::time::Timestamp;
 
@@ -54,13 +54,15 @@ impl NeedsYouId {
 ///
 /// Serialised with its kind, by the words of `needs-you.md`:
 /// `{"kind":"permission","request":"<id>"}`,
-/// `{"kind":"question"}`, `{"kind":"plan"}`, `{"kind":"gate","workflow":"<name>","step":"<name>"}`,
+/// `{"kind":"question"}`, `{"kind":"plan"}`,
+/// `{"kind":"gate","step":{"step":"<name>","visit":1,"item":[]}}`,
 /// `{"kind":"done"}`,
 /// `{"kind":"limit","used_up":{"kind":"listed","account":"<id>"},"move_to":null,"window":{"kind":"five_hour"}}`,
-/// `{"kind":"budget"}`, `{"kind":"failure","cause":"crashed"}`,
-/// `{"kind":"review","task":"<id>","item":"<id>"}` or
-/// `{"kind":"secret","secret":{"kind":"handle","handle":"vault:..."}}`. A kind without fields is an
-/// empty struct variant, so that it refuses an unknown field as the others do.
+/// `{"kind":"budget","reached":"<id>"}`, `{"kind":"failure","cause":{"kind":"crashed"}}`,
+/// `{"kind":"review","task":"<id>","item":"<id>"}`,
+/// `{"kind":"secret","secret":{"kind":"handle","handle":"vault:..."}}`,
+/// `{"kind":"firing","firing":"<id>"}` or `{"kind":"handle","handle":"vault:..."}`. A kind without
+/// fields is an empty struct variant, so that it refuses an unknown field as the others do.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NeedsYouKind {
@@ -71,17 +73,22 @@ pub enum NeedsYouKind {
         /// every source, and the item says that the decision went through Hive.
         request: EventId,
     },
-    /// An agent asks something only the person can answer.
+    /// An agent or a loop asks something only the person can answer. A loop whose condition is a
+    /// person's answer asks a question each time it checks it: what the question is about names
+    /// the condition of the loop, and the iteration names the item whose answer decided.
     Question {},
-    /// The planner has questions before a run can start, or a plan waits for approval. One item
-    /// holds the whole interview.
+    /// The planner has questions before the first agent of the work starts, a plan waits for
+    /// approval, or a plan's preflight failed, with the needs that are not ready in its latest
+    /// `plan.checked`. One item holds the whole interview.
     Plan {},
-    /// A workflow reached a step that needs a decision.
+    /// A workflow reached a step that needs a decision. The item sits in the workflow's run, whose
+    /// shape names the workflow, and names no workflow of its own: no page runs a workflow inside
+    /// a workflow, so the workflow of a step is always its run's.
     Gate {
-        /// The workflow.
-        workflow: WorkflowName,
-        /// Its step.
-        step: WorkflowStepName,
+        /// The instance of its step: the step, its visit and its item. The end of the step names
+        /// the item that decided it, and that end stands; a reader of both events reports a
+        /// difference.
+        step: StepInstance,
     },
     /// An agent finished its turn and nobody else is working: "done, awaiting you".
     Done {},
@@ -98,15 +105,22 @@ pub enum NeedsYouKind {
         /// The window that is used up.
         window: Option<LimitWindow>,
     },
-    /// A budget is reached. Which budget, its cap and its unit come with the type of a budget,
-    /// whose unit `cost.md` leaves open, and this kind gains them then as a new version.
-    Budget {},
-    /// A session crashed, a loop made no progress, or a check failed twice.
+    /// A budget is reached. The item names the event that says so, which the block of budgets
+    /// writes with the budget's place, its cap, its unit and what was spent, as a permission
+    /// names its request.
+    Budget {
+        /// The event that the budget was reached.
+        reached: EventId,
+    },
+    /// Work failed: a session crashed, a loop stopped, a check failed twice, or a template failed.
     Failure {
-        /// Which of the three.
+        /// Which of the four, with its facts.
         cause: FailureCause,
     },
-    /// A checklist item that only the person may tick.
+    /// A checklist item that only the person may tick. The answer is the person's decision, and
+    /// the tick (`task.item_checked`) is its effect, for the same task, item and person. An answer
+    /// that is overturned later leaves the tick, and the projection reports it, until a kind that
+    /// takes a tick back exists.
     Review {
         /// The task.
         task: TaskId,
@@ -119,33 +133,76 @@ pub enum NeedsYouKind {
         /// The handle of the secret, or the pattern that found a value no handle covers.
         secret: SecretRef,
     },
+    /// A firing of a schedule was held because a condition was not met and it matters
+    /// (`scheduler.md`, conditions make it limit-aware). The item names the event
+    /// `schedule.fired` that held it.
+    Firing {
+        /// The firing: the id of the event `schedule.fired`.
+        firing: EventId,
+    },
+    /// The vault asks for a person's yes before it delivers a secret whose use requires one, as
+    /// reading a production credential may (`vault.md`, scope and audit). The answer is the
+    /// decision, and the delivery (`secret.used`) or the denial (`secret.denied`) names the item.
+    Handle {
+        /// The handle asked for. The use (`secret.used`) or the denial (`secret.denied`) that
+        /// names the item names its handle as well; the two are one fact, this item stands for
+        /// what was asked, and a reader of both events reports a difference.
+        handle: Handle,
+    },
 }
 
 impl NeedsYouKind {
-    /// Whether a standing rule may answer an item of this kind. It may not answer a review, which
-    /// only the person may tick; a budget, which is raised when a budget is reached, so that every
-    /// answer that goes on spends beyond it; or a secret, which a person rotates.
+    /// Whether a standing rule may answer an item of this kind.
+    ///
+    /// It may not answer a review, which only the person may tick; a budget, which is raised when
+    /// a budget is reached, so that every answer that goes on spends beyond it; a secret, which a
+    /// person rotates; a handle, because a yes to a credential is the person's; or a loop that
+    /// stopped, because a rule that answered it would undo the loop's stop rules. It may answer a
+    /// held firing and a failed template, whose options are a choice like any other.
     pub const fn rule_may_answer(&self) -> bool {
         !matches!(
             self,
-            Self::Review { .. } | Self::Budget {} | Self::Secret { .. }
+            Self::Review { .. }
+                | Self::Budget { .. }
+                | Self::Secret { .. }
+                | Self::Handle { .. }
+                | Self::Failure {
+                    cause: FailureCause::LoopStopped { .. }
+                }
         )
     }
 }
 
-/// Why work failed, as `needs-you.md` names the three. A leaf type.
+/// Why work failed, as `needs-you.md` names the four, each with the facts that say which. A leaf
+/// type.
 ///
-/// Serialised as `"crashed"` (a session crashed), `"no_progress"` (a loop made no progress) or
-/// `"check_failed_twice"`.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+/// Serialised with its kind: `{"kind":"crashed"}`, `{"kind":"loop_stopped","iteration":"<id>"}`,
+/// `{"kind":"check_failed_twice","task":"<id>","item":"<id>"}` or
+/// `{"kind":"template_failed","ran":"<id>"}`. A kind without fields is an empty struct variant, so
+/// that it refuses an unknown field as the others do.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FailureCause {
-    /// A session crashed.
-    Crashed,
-    /// A loop made no progress.
-    NoProgress,
-    /// A check failed twice.
-    CheckFailedTwice,
+    /// A session crashed. The item sits at that session.
+    Crashed {},
+    /// A loop stopped before its condition held, by one of its stop rules.
+    LoopStopped {
+        /// The last iteration: the id of the event `loop.iteration` that says which stop rule
+        /// ended the loop.
+        iteration: EventId,
+    },
+    /// A check of a checklist item failed twice.
+    CheckFailedTwice {
+        /// The task.
+        task: TaskId,
+        /// The item of its checklist whose check failed.
+        item: ChecklistItemId,
+    },
+    /// A use of a template failed.
+    TemplateFailed {
+        /// The use: the id of the event `template.ran`.
+        ran: EventId,
+    },
 }
 
 checked_by! {
@@ -242,7 +299,8 @@ pub struct NeedsYouItemFields {
     /// The run it came from, or `None` for an item of no run, as a held firing of a schedule or a
     /// limit seen while nothing runs.
     pub run: Option<RunId>,
-    /// The agent that raised it, or `None` where none did, as for a plan before any agent runs.
+    /// The agent that raised it, or `None` where none did, as for a plan, which the planner
+    /// raises before the first agent of the work starts.
     pub agent: Option<AgentId>,
     /// The item as it was raised.
     pub raised: RaisedItem,
@@ -298,7 +356,8 @@ checked_by! {
     /// It chooses an option, says something in the person's own words, or both. A standing rule
     /// chooses an option and says nothing. A later answer may overturn an earlier one, as a person
     /// overturns a rule's. Serialised as
-    /// `{"by":{"kind":"rule","rule":"take-recommendation"},"at":"...","choice":0,"text":null}`.
+    /// `{"by":{"kind":"rule","rule":"take-recommendation","project":null},
+    /// "at":"...","choice":0,"text":null}`.
     Answer(AnswerFields) = "AnswerFields", NeedsError
 }
 
@@ -351,7 +410,9 @@ impl fmt::Display for NeedsError {
             Self::NoSuchOption => "an option is one of the item's options",
             Self::Empty => "an answer chooses an option or says something",
             Self::RuleWords => "a rule answers by choosing an option, without words",
-            Self::PersonOnly => "only the person answers a review, a budget or a secret",
+            Self::PersonOnly => {
+                "only the person answers a review, a budget, a secret, a handle or a stopped loop"
+            }
             Self::NoRun => "an item with an agent has the agent's run",
         })
     }
@@ -363,8 +424,8 @@ impl std::error::Error for NeedsError {}
 mod tests {
     use super::*;
     use crate::strategy::{
-        any_answer_fields, any_raised_item_fields, assert_covers, config, kinds_without_fields,
-        needs_you_kind,
+        any_answer_fields, any_raised_item_fields, assert_covers, config, failure_cause,
+        kinds_without_fields, needs_you_kind,
     };
     use proptest::prelude::*;
 
@@ -397,11 +458,15 @@ mod tests {
     }
 
     const PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7001-8203-040506070809"}"#;
-    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation"}"#;
+    const RULE: &str = r#"{"kind":"rule","rule":"take-recommendation","project":null}"#;
     const QUESTION: &str = r#"{"kind":"question"}"#;
-    const BUDGET: &str = r#"{"kind":"budget"}"#;
+    const BUDGET: &str = r#"{"kind":"budget","reached":"019af463-8f9b-7001-8203-040506070809"}"#;
     const SECRET: &str =
         r#"{"kind":"secret","secret":{"kind":"handle","handle":"vault:client/reports-db"}}"#;
+
+    const GATE: &str = r#"{"kind":"gate","step":{"step":"publish","visit":1,"item":[]}}"#;
+    const HANDLE: &str = r#"{"kind":"handle","handle":"vault:client/reports-db"}"#;
+    const STOPPED: &str = r#"{"kind":"failure","cause":{"kind":"loop_stopped","iteration":"019af463-8f9b-7001-8203-040506070809"}}"#;
 
     fn review() -> String {
         format!(r#"{{"kind":"review","task":"{ID}","item":"{ID}"}}"#)
@@ -409,10 +474,9 @@ mod tests {
 
     #[test]
     fn a_needs_you_item_is_written_as_raised_and_answered() {
-        let gate = r#"{"kind":"gate","workflow":"release","step":"publish"}"#;
         let json = format!(
             r#"{{"run":"{ID}","agent":"{ID}","raised":{},"answer":{}}}"#,
-            raised(gate, "0"),
+            raised(GATE, "0"),
             answer_json(PERSON, "1", "null")
         );
         let read: NeedsYouItem = serde_json::from_str(&json).unwrap();
@@ -430,29 +494,36 @@ mod tests {
         fields.agent = Some(ID.parse().unwrap());
         assert_eq!(NeedsYouItem::new(fields).err(), Some(NeedsError::NoRun));
         // The raised item holds no answer, so an event that raises an item cannot answer it.
-        let mut with_answer = raised(gate, "0");
+        let mut with_answer = raised(GATE, "0");
         with_answer.pop();
         with_answer.push_str(r#","answer":null}"#);
         assert!(serde_json::from_str::<RaisedItem>(&with_answer).is_err());
         // A limit whose facts are all unknown reads from its kind alone.
-        let bare = "budget done limit plan question";
+        let bare = "done limit plan question";
         assert_eq!(
             kinds_without_fields::<NeedsYouKind>(),
             bare.split(' ').collect()
         );
         assert_covers(needs_you_kind());
+        assert_eq!(kinds_without_fields::<FailureCause>(), ["crashed"].into());
+        assert_covers(failure_cause());
     }
 
     #[test]
     fn each_kind_carries_its_facts() {
         for kind in [
-            r#"{"kind":"limit","used_up":{"kind":"listed","account":"019af463-8f9b-7001-8203-040506070809"},"move_to":{"kind":"fingerprint","fingerprint":"3f9a0c12"},"window":{"kind":"five_hour"}}"#,
+            r#"{"kind":"limit","used_up":{"kind":"listed","account":"019af463-8f9b-7001-8203-040506070809"},"move_to":{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"},"window":{"kind":"five_hour"}}"#,
             r#"{"kind":"limit","used_up":null,"move_to":null,"window":{"kind":"reported","name":"seven_day_opus"}}"#,
-            r#"{"kind":"failure","cause":"crashed"}"#,
-            r#"{"kind":"failure","cause":"no_progress"}"#,
-            r#"{"kind":"failure","cause":"check_failed_twice"}"#,
+            r#"{"kind":"failure","cause":{"kind":"crashed"}}"#,
+            r#"{"kind":"failure","cause":{"kind":"loop_stopped","iteration":"019af463-8f9b-7001-8203-040506070809"}}"#,
+            r#"{"kind":"failure","cause":{"kind":"check_failed_twice","task":"019af463-8f9b-7001-8203-040506070809","item":"019af463-8f9b-7001-8203-040506070809"}}"#,
+            r#"{"kind":"failure","cause":{"kind":"template_failed","ran":"019af463-8f9b-7001-8203-040506070809"}}"#,
+            r#"{"kind":"firing","firing":"019af463-8f9b-7001-8203-040506070809"}"#,
+            BUDGET,
+            HANDLE,
+            GATE,
             SECRET,
-            r#"{"kind":"secret","secret":{"kind":"pattern","pattern":"aws-access-key"}}"#,
+            r#"{"kind":"secret","secret":{"kind":"pattern","pattern":"aws-access-key","project":null}}"#,
         ] {
             let read: NeedsYouKind = serde_json::from_str(kind).unwrap();
             assert_eq!(serde_json::to_string(&read).unwrap(), kind);
@@ -461,13 +532,22 @@ mod tests {
             r#"{"kind":"limit","account":null}"#,
             r#"{"kind":"failure"}"#,
             r#"{"kind":"failure","cause":"timeout"}"#,
+            r#"{"kind":"failure","cause":"crashed"}"#,
+            r#"{"kind":"failure","cause":{"kind":"no_progress"}}"#,
+            r#"{"kind":"failure","cause":{"kind":"loop_stopped"}}"#,
+            r#"{"kind":"failure","cause":{"kind":"crashed","iteration":"019af463-8f9b-7001-8203-040506070809"}}"#,
+            r#"{"kind":"gate","step":"publish"}"#,
+            r#"{"kind":"gate","workflow":"release","step":{"step":"publish","visit":1,"item":[]}}"#,
+            r#"{"kind":"budget"}"#,
+            r#"{"kind":"firing"}"#,
+            r#"{"kind":"handle","handle":"AKIAIOSFODNN7EXAMPLE"}"#,
             r#"{"kind":"secret","handle":"vault:client/reports-db"}"#,
             r#"{"kind":"secret","secret":null}"#,
             r#"{"kind":"budget","cap":1}"#,
         ] {
             assert!(
                 serde_json::from_str::<NeedsYouKind>(kind).is_err(),
-                "{kind}"
+                "the kind of a needs-you item {kind} is read. Each kind carries its own facts and no other, a gate no workflow of its own: keep the fields of the variant of NeedsYouKind in src/needs/mod.rs as the page needs-you.md names them, and #[serde(deny_unknown_fields)] on the enum"
             );
         }
     }
@@ -516,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_never_answers_a_review_a_budget_or_a_secret() {
+    fn a_rule_never_answers_what_is_the_person_s_own() {
         let by_rule = answer(RULE, "0", "null").unwrap();
         let by_person = answer(PERSON, "0", "null").unwrap();
         let fits = |kind: &str, answer: &Answer| {
@@ -524,8 +604,12 @@ mod tests {
                 .unwrap()
                 .fits(answer)
         };
-        for kind in [review().as_str(), BUDGET, SECRET] {
-            assert_eq!(fits(kind, &by_rule), Err(NeedsError::PersonOnly), "{kind}");
+        for kind in [review().as_str(), BUDGET, SECRET, HANDLE, STOPPED] {
+            assert_eq!(
+                fits(kind, &by_rule),
+                Err(NeedsError::PersonOnly),
+                "a rule's answer fits the item {kind}. A rule never answers a review, a reached budget, an exposed secret, the yes for a credential or a loop that a stop rule ended: hold that in RaisedItem::fits in src/needs/mod.rs and refuse a breach with NeedsError::PersonOnly"
+            );
             assert_eq!(fits(kind, &by_person), Ok(()), "{kind}");
         }
         let permission = format!(r#"{{"kind":"permission","request":"{ID}"}}"#);
@@ -534,8 +618,13 @@ mod tests {
             permission.as_str(),
             r#"{"kind":"plan"}"#,
             r#"{"kind":"done"}"#,
-            r#"{"kind":"failure","cause":"crashed"}"#,
-            r#"{"kind":"gate","workflow":"release","step":"publish"}"#,
+            r#"{"kind":"failure","cause":{"kind":"crashed"}}"#,
+            &format!(
+                r#"{{"kind":"failure","cause":{{"kind":"check_failed_twice","task":"{ID}","item":"{ID}"}}}}"#
+            ),
+            &format!(r#"{{"kind":"failure","cause":{{"kind":"template_failed","ran":"{ID}"}}}}"#),
+            &format!(r#"{{"kind":"firing","firing":"{ID}"}}"#),
+            GATE,
             r#"{"kind":"limit","used_up":null,"move_to":null,"window":null}"#,
         ] {
             assert_eq!(fits(kind, &by_rule), Ok(()), "{kind}");
@@ -547,7 +636,7 @@ mod tests {
     #[test]
     fn an_answer_that_does_not_fit_is_held_and_listed() {
         let rule = answer_json(RULE, "0", "null");
-        for kind in [review().as_str(), BUDGET, SECRET] {
+        for kind in [review().as_str(), BUDGET, SECRET, HANDLE, STOPPED] {
             let item = item(kind, &rule);
             assert_eq!(item.contradictions(), [NeedsYouContradiction::PersonOnly]);
         }

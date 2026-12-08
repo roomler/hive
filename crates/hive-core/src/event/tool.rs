@@ -3,6 +3,9 @@
 //!
 //! A tool call is an act of the envelope's agent, so the event names no actor: the tree says who.
 //! What the tool was given and what it returned are bodies, stored apart, and never in the event.
+//! The bodies of a prompt, of a model's output and of a tool's input and output are named by a
+//! kind that the adapter's block adds: the kinds of the families turn, model request and tool name
+//! none.
 //! A call and its end are keyed by the harness's id of the call, and carry what every source of
 //! them reports alike. What only some sources know of an end, its size and its duration, is each
 //! source's report, `tool.reported`.
@@ -216,7 +219,8 @@ pub enum ToolOutcome {
     Ok,
     /// The tool ran and reported a failure.
     Failed,
-    /// The call never ran: a permission was denied, or a rule of the sanitizer refused it.
+    /// The call never ran: a permission was denied, or a rule of the interceptor, the sanitizer or
+    /// the gateway refused it.
     Refused,
     /// The call was cut off, as when its turn was interrupted.
     Interrupted,

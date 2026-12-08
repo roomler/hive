@@ -1,10 +1,11 @@
-//! The plan that a run starts from (`docs/concepts/planner.md`).
+//! The plan of a run, which the agents of the work start from (`docs/concepts/planner.md`).
 //!
-//! The planner prepares a plan between the trigger and the first placement: the brief, the shape,
-//! the inputs, what the run will need and an estimate. Who approves it follows from what happened
-//! on the way: nobody when nothing was asked, assumed or drafted, a person or a standing rule when
-//! something was asked or assumed, and always a person when a shape was drafted or the estimate is
-//! over the budget. A run has one plan; an edit before approval replaces it.
+//! The planner prepares a plan between the trigger and the first placement, before the first agent
+//! of the work starts: the brief, the shape, the inputs, what the run will need and an estimate. Who approves
+//! it follows from what happened on the way: nobody when nothing was asked, assumed or drafted, a
+//! person or a standing rule when a line of the brief or an input was asked or assumed, and always
+//! a person when a shape was drafted or the estimate is over the budget or over a threshold the
+//! person set. A run has one plan; an edit before approval replaces it.
 //!
 //! The leaf types, which the events of the family plan carry as facts: the plan as proposed,
 //! without its decision ([`ProposedPlan`]), with its [`BriefLine`]s, [`ShapeSource`] and
@@ -50,7 +51,7 @@ checked_by! {
     /// A matched swarm or workflow names the version of its definition, one agent names none, and
     /// a drafted shape refers to its draft. The inputs are sorted by name, each name once.
     /// Serialised as its fields,
-    /// `{"brief":[...],"shape":{"kind":"workflow","workflow":"episode"},"source":{"kind":"matched","version":"14"},"inputs":[{"name":"episode","value":"sha256:..."}],"needs":[...],"estimate":{"kind":"no_history"},"over_budget":false}`.
+    /// `{"brief":[...],"shape":{"kind":"workflow","workflow":"episode"},"source":{"kind":"matched","version":"14"},"inputs":[{"name":"episode","origin":"request","value":"sha256:..."}],"needs":[...],"estimate":{"kind":"no_history"},"over_budget":false,"over_threshold":false}`.
     ProposedPlan(ProposedPlanFields) = "ProposedPlanFields", PlanError
 }
 
@@ -59,20 +60,27 @@ checked_by! {
 #[serde(deny_unknown_fields)]
 pub struct ProposedPlanFields {
     /// The brief, line by line. The open points of the plan are its lines assumed instead of asked.
+    /// These lines are the source of the brief: the body that `agent.started` names is composed
+    /// from them and never read back.
     pub brief: Vec<BriefLine>,
     /// One agent, a swarm or a workflow.
     pub shape: Shape,
     /// Whether the shape was matched to a definition or drafted.
     pub source: ShapeSource,
-    /// What the run starts with, by name, such as `episode = 8`. The values are bodies until the
-    /// definitions give inputs types of their own.
+    /// What the run starts with, by name, such as `episode = 8`, each with where it came from. The
+    /// values are bodies until the definitions give inputs types of their own.
     pub inputs: Vec<Input>,
     /// What the run will use, each checked by preflight.
     pub needs: Vec<Need>,
     /// Cost and time, from earlier runs of the same definition.
     pub estimate: Estimate,
-    /// Whether preflight found the estimate over the budget, or over a threshold the person set.
+    /// Whether preflight found the estimate over the budget. It is a fact of its own beside a
+    /// needs-you item of the kind `budget`: this is an estimate over the budget before the run,
+    /// and that item a budget reached during the run, so neither stands for the other.
     pub over_budget: bool,
+    /// Whether preflight found the estimate over a threshold the person set, below the budget, at
+    /// which the person approves.
+    pub over_threshold: bool,
 }
 
 impl ProposedPlanFields {
@@ -95,11 +103,19 @@ impl ProposedPlanFields {
 }
 
 impl ProposedPlan {
-    /// Who approves the plan, by what happened on the way (`planner.md`, Approval).
+    /// Who approves the plan, by what happened on the way (`planner.md`, Approval): the person
+    /// where the shape was drafted or the estimate is over the budget or a threshold, the person or
+    /// a standing rule where a line of the brief or an input was asked or assumed, and nobody
+    /// otherwise.
     pub fn approver(&self) -> Approver {
         let drafted = matches!(self.source, ShapeSource::Drafted { .. });
-        let asked = self.brief.iter().any(|line| line.origin.asked_or_assumed());
-        if drafted || self.over_budget {
+        let asked = self
+            .brief
+            .iter()
+            .map(|line| line.origin)
+            .chain(self.inputs.iter().map(|input| input.origin))
+            .any(Origin::asked_or_assumed);
+        if drafted || self.over_budget || self.over_threshold {
             Approver::Person
         } else if asked {
             Approver::PersonOrRule
@@ -170,7 +186,7 @@ pub enum PlanContradiction {
 /// Who approves a plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Approver {
-    /// Nobody: the plan is recorded and the run starts.
+    /// Nobody: the plan is recorded and the first agent of the work starts.
     Nobody,
     /// The person, or a standing rule for this kind of run.
     PersonOrRule,
@@ -181,7 +197,9 @@ pub enum Approver {
 /// One line of a brief: under which heading, where it came from, and its text as a body. A leaf
 /// type.
 ///
-/// Serialised as `{"part":"goal","origin":"request","text":"sha256:..."}`.
+/// The lines of the plan are the source of the brief. The body that `agent.started` names for the
+/// root agent is composed from them, and is never read back to learn the brief. Serialised as
+/// `{"part":"goal","origin":"request","text":"sha256:..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BriefLine {
@@ -210,12 +228,13 @@ pub enum BriefPart {
     Reference,
 }
 
-/// Where a line of a brief came from. Serialised as `"request"`, `"file"`, `"knowledge_base"`,
-/// `"answer"` or `"assumption"`.
+/// Where a line of a brief or an input came from. Serialised as `"request"`, `"file"`,
+/// `"knowledge_base"`, `"answer"` or `"assumption"`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
-    /// The request.
+    /// The request, or the trigger's own inputs, such as those a schedule or a ticket label
+    /// states.
     Request,
     /// A file.
     File,
@@ -228,7 +247,7 @@ pub enum Origin {
 }
 
 impl Origin {
-    /// Whether the line was asked or assumed in this plan.
+    /// Whether the line or the input was asked or assumed in this plan.
     fn asked_or_assumed(self) -> bool {
         matches!(self, Self::Answer | Self::Assumption)
     }
@@ -278,14 +297,18 @@ impl DefinitionVersion {
     }
 }
 
-/// One input a run starts with: its name and its value, as a body. A leaf type.
+/// One input a run starts with: its name, where its value came from, and the value, as a body. A
+/// leaf type.
 ///
-/// Serialised as `{"name":"episode","value":"sha256:..."}`.
+/// An input asked in the interview or assumed instead counts for who approves the plan as a line
+/// of the brief does. Serialised as `{"name":"episode","origin":"request","value":"sha256:..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     /// The name.
     pub name: InputName,
+    /// Where the value came from.
+    pub origin: Origin,
     /// The value, as a body.
     pub value: BodyRef,
 }
@@ -331,7 +354,7 @@ pub enum Verdict {
     Approved,
     /// Edited, and approved as edited.
     Edited,
-    /// Rejected: no run.
+    /// Rejected: no agent of the work starts, and the run ends as `not_started`.
     Rejected,
 }
 
@@ -346,7 +369,8 @@ pub enum PlanError {
     RuleEdits,
     /// A plan approved while a need is not ready.
     NotReady,
-    /// A standing rule's decision on a plan that only the person approves.
+    /// A standing rule's decision on a plan that only the person approves: drafted, or over the
+    /// budget or a threshold.
     PersonOnly,
 }
 
@@ -357,7 +381,9 @@ impl fmt::Display for PlanError {
             Self::Inputs => "inputs are sorted by name, each name once",
             Self::RuleEdits => "a plan is edited by a person, never by a rule",
             Self::NotReady => "a plan is approved when every need is ready",
-            Self::PersonOnly => "a drafted plan, or one over the budget, is approved by the person",
+            Self::PersonOnly => {
+                "a drafted plan, or one over the budget or a threshold, is approved by the person"
+            }
         })
     }
 }
@@ -378,7 +404,7 @@ mod tests {
 
     fn proposed(origin: &str, source: &str, ready: bool) -> String {
         format!(
-            r#"{{"brief":[{{"part":"goal","origin":"request","text":"{BODY}1"}},{{"part":"scope","origin":"{origin}","text":"{BODY}2"}}],"shape":{{"kind":"workflow","workflow":"episode"}},"source":{source},"inputs":[{{"name":"episode","value":"{BODY}4"}},{{"name":"publish_at","value":"{BODY}5"}}],"needs":[{{"need":{{"kind":"connector","connector":"gpu-rental"}},"ready":true}},{{"need":{{"kind":"route","from":"{RUN}","connector":"video-platform"}},"ready":{ready}}}],"estimate":{{"kind":"history","runs":6,"cost":[150000000,230000000],"time":[36000000,46800000]}},"over_budget":false}}"#
+            r#"{{"brief":[{{"part":"goal","origin":"request","text":"{BODY}1"}},{{"part":"scope","origin":"{origin}","text":"{BODY}2"}}],"shape":{{"kind":"workflow","workflow":"episode"}},"source":{source},"inputs":[{{"name":"episode","origin":"request","value":"{BODY}4"}},{{"name":"publish_at","origin":"knowledge_base","value":"{BODY}5"}}],"needs":[{{"need":{{"kind":"connector","connector":"gpu-rental"}},"ready":true}},{{"need":{{"kind":"route","from":"{RUN}","connector":"video-platform"}},"ready":{ready}}}],"estimate":{{"kind":"history","runs":6,"cost":[150000000,230000000],"time":[36000000,46800000]}},"over_budget":false,"over_threshold":false}}"#
         )
     }
 
@@ -391,7 +417,7 @@ mod tests {
 
     const MATCHED: &str = r#"{"kind":"matched","version":"14"}"#;
     const PERSON: &str = r#"{"by":{"kind":"person","person":"019af463-8f9b-7001-8203-040506070809"},"at":"2026-12-06T15:25:00.000Z","verdict":"approved"}"#;
-    const RULE: &str = r#"{"by":{"kind":"rule","rule":"episode-as-planned"},"at":"2026-12-06T15:25:00.000Z","verdict":"approved"}"#;
+    const RULE: &str = r#"{"by":{"kind":"rule","rule":"episode-as-planned","project":null},"at":"2026-12-06T15:25:00.000Z","verdict":"approved"}"#;
 
     fn fields(json: &str) -> ProposedPlanFields {
         serde_json::from_str(json).unwrap()
@@ -442,14 +468,45 @@ mod tests {
         assert_eq!(approver("answer", MATCHED), Approver::PersonOrRule);
         assert_eq!(approver("assumption", MATCHED), Approver::PersonOrRule);
         assert_eq!(approver("request", &drafted()), Approver::Person);
-        let over = ProposedPlanFields {
-            over_budget: true,
-            ..fields(&proposed("request", MATCHED, true))
+        for (over_budget, over_threshold) in [(true, false), (false, true), (true, true)] {
+            let over = ProposedPlanFields {
+                over_budget,
+                over_threshold,
+                ..fields(&proposed("request", MATCHED, true))
+            };
+            assert_eq!(
+                ProposedPlan::new(over).unwrap().approver(),
+                Approver::Person,
+                "a plan over the budget ({over_budget}) or a threshold ({over_threshold}) is approved by nobody or a rule. The person approves both: hold that in ProposedPlan::approver in src/plan/mod.rs"
+            );
+        }
+    }
+
+    #[test]
+    fn an_input_asked_or_assumed_counts_as_a_line_of_the_brief_does() {
+        let with_input = |origin: &str| {
+            let json = proposed("request", MATCHED, true).replace(
+                r#""origin":"knowledge_base""#,
+                &format!(r#""origin":"{origin}""#),
+            );
+            ProposedPlan::new(fields(&json)).unwrap()
         };
-        assert_eq!(
-            ProposedPlan::new(over).unwrap().approver(),
-            Approver::Person
-        );
+        for origin in ["request", "file", "knowledge_base"] {
+            assert_eq!(with_input(origin).approver(), Approver::Nobody, "{origin}");
+        }
+        for origin in ["answer", "assumption"] {
+            assert_eq!(
+                with_input(origin).approver(),
+                Approver::PersonOrRule,
+                "a plan whose input came from an {origin} is approved by nobody. An input asked or assumed counts for who approves as a line of the brief does: hold that in ProposedPlan::approver in src/plan/mod.rs"
+            );
+        }
+        let json = with_input("assumption");
+        let written = serde_json::to_string(&json).unwrap();
+        assert!(written.contains(r#"{"name":"publish_at","origin":"assumption","value":"#));
+        let no_origin = proposed("request", MATCHED, true)
+            .replace(r#""origin":"request","value""#, r#""value""#);
+        assert!(serde_json::from_str::<ProposedPlan>(&no_origin).is_err());
     }
 
     #[test]
@@ -466,6 +523,17 @@ mod tests {
         assert_eq!(check("assumption", &drafted(), false, RULE), person_only);
         assert_eq!(check("request", MATCHED, true, RULE), person_only);
         assert_eq!(check("request", &drafted(), true, PERSON), Ok(()));
+        let over_threshold = ProposedPlanFields {
+            over_threshold: true,
+            ..fields(&proposed("assumption", MATCHED, true))
+        };
+        let over_threshold = ProposedPlan::new(over_threshold).unwrap();
+        assert_eq!(
+            over_threshold.admits(&decision(RULE)),
+            person_only,
+            "a standing rule's approval of a plan over a threshold is admitted. The person approves it: hold that in ProposedPlan::approver in src/plan/mod.rs, which ProposedPlan::admits reads"
+        );
+        assert_eq!(over_threshold.admits(&decision(PERSON)), Ok(()));
         // A decision that a rule took where only the person approves is held and listed.
         let held = read(&plan("assumption", &drafted(), true, RULE));
         assert_eq!(held.contradictions(), [PlanContradiction::PersonOnly]);

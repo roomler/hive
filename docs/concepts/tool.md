@@ -51,7 +51,7 @@ It is offered over a local HTTP endpoint, with a stdio shim for harnesses that w
 
 ## What Hive observes
 
-Every tool call becomes an [event](event.md): which agent, which tool, and how the call ended, whether it failed among them. How long it took and how large the result was are what a source reports of the end, where that source knows them. Result size matters. Tool output is what fills a context window, and the context is re-read on every later request. The cockpit can show, for each session, which tools wrote the most tokens into the context.
+Every tool call becomes an [event](event.md): which agent, which tool, and how the call ended: it returned its result, it reported a failure, it was refused before it ran, or it was cut off. How long it took and how large the result was are what a source reports of the end, where that source knows them. Result size matters. Tool output is what fills a context window, and the context is re-read on every later request. The cockpit can show, for each session, which tools returned the most bytes into the context.
 
 The card of an agent in the execution graph lists its tools by class, with their calls, failures and time, next to the tools it was given and never called. Each can be previewed: the definition as the model saw it, and what that definition costs in every request. See [Run](run.md#inside-a-card).
 

@@ -25,10 +25,12 @@ use crate::task::{
     Check, CheckFields, ChecklistItemId, ChecklistItemSpec, Evidence, ExitStatus, TaskError,
     TaskId, TaskStatus,
 };
+use crate::time::Duration;
 
 /// `task.created`: a task was made, with its checklist.
 ///
-/// Serialised as
+/// The actor is none, a person, an agent, a schedule or a rule: who made it, such as the
+/// coordinator or a person, and none where Hive mirrored the task from a ticket. Serialised as
 /// `{"id":"<id>","title":"sha256:...","description":null,"owner":null,"checklist":[...],"ticket":"214"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -62,8 +64,10 @@ impl Kind for Created {
 /// `task.updated`: a task's status, owner or checklist changed.
 ///
 /// It carries the status and the owner as they are now, and the checklist where it changed. A
-/// changed checklist keeps the ids of the items that stay, and the checks of those items stand.
-/// Serialised as `{"task":"<id>","status":"in_review","owner":"<id>","checklist":null}`.
+/// changed checklist keeps the ids of the items that stay, and the checks of those items stand. The
+/// actor is none, a person, an agent, a schedule or a rule: who changed it, and none where Hive
+/// mirrored the change from a ticket. Serialised as
+/// `{"task":"<id>","status":"in_review","owner":"<id>","checklist":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Updated {
@@ -91,11 +95,15 @@ impl Kind for Updated {
 
 /// `task.item_checked`: an item of a task's checklist was ticked, with its evidence.
 ///
-/// Who checked is the envelope's actor, and when is the envelope's time: the agent that owns the
-/// task, a verifier agent, the person, or no actor for a script, whose tick is an observation of
-/// the node that ran it. The event is checked by making the check it carries, so who checked fits
-/// the evidence and a script's tick shows the exit code 0. Serialised as
-/// `{"task":"<id>","item":"<id>","evidence":{"kind":"script","exit":{"kind":"code","code":0},"output":null}}`.
+/// Who checked is the envelope's actor, and when is the envelope's time. The actor is none, a
+/// person or an agent. Where its `evidence` is `agent` or `verifier`, the actor is an agent: the
+/// agent that owns the task, or a verifier agent. Where its `evidence` is `person`, the actor is a
+/// person. Where its `evidence` is `script`, the actor is none: a script's tick is an observation
+/// of the node that ran it. The event is checked by making the check it carries, so who checked
+/// fits the evidence, a script's tick shows the exit code 0, and the agent's evidence names a
+/// workspace only with its commit. A person's tick is the effect of the answer to a needs-you item
+/// of the kind review, which is the decision: the same task, item and person. Serialised as
+/// `{"task":"<id>","item":"<id>","evidence":{"kind":"script","exit":{"kind":"code","code":0},"took":1200,"output":null}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ItemChecked {
@@ -134,8 +142,9 @@ impl Kind for ItemChecked {
 /// `task.check_failed`: the script that checks an item ran and did not pass. It ticks nothing.
 ///
 /// It is an observation of the node that ran the script and names no actor. How the script ended
-/// is the leaf type of a process's end. Serialised as
-/// `{"task":"<id>","item":"<id>","exit":{"kind":"code","code":1},"output":"sha256:..."}`.
+/// is the leaf type of a process's end, beside how long it took and what it printed, whose tail
+/// is the last lines that a page shows. Serialised as
+/// `{"task":"<id>","item":"<id>","exit":{"kind":"code","code":1},"took":1200,"output":"sha256:..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CheckFailed {
@@ -145,6 +154,8 @@ pub struct CheckFailed {
     pub item: ChecklistItemId,
     /// How the script ended: an exit code other than 0, or a signal.
     pub exit: ExitStatus,
+    /// How long it took.
+    pub took: Duration,
     /// What it printed, as a body, or `None` where nothing was kept.
     pub output: Option<BodyRef>,
 }
@@ -222,7 +233,9 @@ mod tests {
             ))
         };
         let script = |code: u32| {
-            format!(r#"{{"kind":"script","exit":{{"kind":"code","code":{code}}},"output":null}}"#)
+            format!(
+                r#"{{"kind":"script","exit":{{"kind":"code","code":{code}}},"took":1200,"output":null}}"#
+            )
         };
         round_trip(&serde_json::to_string(&checked(&script(0), "null").unwrap()).unwrap());
         let failed = checked(&script(1), "null").unwrap_err();
@@ -231,10 +244,19 @@ mod tests {
         let by_agent = checked(&script(0), &agent).unwrap_err();
         assert_eq!(by_agent, EventError::Task(TaskError::Actor));
         assert!(checked(r#"{"kind":"person"}"#, PERSON).is_ok());
-        assert!(checked(r#"{"kind":"agent","commit":"4f2a9c1"}"#, &agent).is_ok());
+        let in_workspace =
+            format!(r#"{{"kind":"agent","commit":"4f2a9c1","workspace":"{OTHER}"}}"#);
+        round_trip(&serde_json::to_string(&checked(&in_workspace, &agent).unwrap()).unwrap());
+        let alone = format!(r#"{{"kind":"agent","commit":null,"workspace":"{OTHER}"}}"#);
+        assert_eq!(
+            checked(&alone, &agent).err(),
+            Some(EventError::Task(TaskError::Workspace)),
+            "task.item_checked whose agent's evidence names a workspace and no commit is read. Only a commit names the workspace of its repository: hold that in CheckFields::check in src/task/check.rs and refuse a breach with TaskError::Workspace"
+        );
         let check_failed = |exit: &str| {
-            let data =
-                format!(r#"{{"task":"{OTHER}","item":"{ITEM}","exit":{exit},"output":"{BODY}"}}"#);
+            let data = format!(
+                r#"{{"task":"{OTHER}","item":"{ITEM}","exit":{exit},"took":1200,"output":"{BODY}"}}"#
+            );
             read(&text(
                 EVENT,
                 "task.check_failed",

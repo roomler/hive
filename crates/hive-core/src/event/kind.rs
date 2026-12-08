@@ -40,6 +40,18 @@ impl KindName {
         Self(name.to_owned())
     }
 
+    /// The name of a kind of this build, by the type of its data, such as
+    /// `KindName::of::<run::Started>()`.
+    ///
+    /// It is how another crate names a kind that this build knows. A kind is a type of this crate
+    /// and of no other ([`Kind`]), so a name that no kind of this build has does not compile, and
+    /// every name made here keeps the rule of a stored name, which a test holds for every kind of
+    /// the list. A name that came as text, and that this build may not know, is read with
+    /// `KindName::try_from`.
+    pub fn of<K: Kind>() -> Self {
+        Self::known(K::NAME)
+    }
+
     /// Whether a text is one word of a stored name, a family or a kind within it: 1 or more of `a`
     /// to `z`, `0` to `9` and `_`, with a letter first. A stored name is two such words joined by a
     /// dot, at most [`KindName::MAX_LEN`] characters in all, so the family of a kind is a word of
@@ -206,11 +218,50 @@ pub enum Keying {
     Report,
 }
 
+/// What keeps [`Kind`] to this crate.
+pub(crate) mod sealed {
+    /// A type that the list of kinds names (`kinds!` in the module of the events). The list
+    /// implements it for each of its kinds, so a kind that the list does not name does not compile.
+    /// A kind of the tests that stands for an older version of a listed kind implements it by hand,
+    /// beside its `Kind`.
+    pub trait Listed {}
+}
+
 /// A kind of event: the type of its data, and what it declares.
 ///
 /// The data of a kind holds the facts of that kind and none of the fields that the envelope owns:
 /// the time, the node, the run, the agent, the session, the turn and the actor.
-pub trait Kind: Serialize + DeserializeOwned + JsonSchema {
+///
+/// A kind is a type of this crate. Every kind stands in the one list that [`Data`](super::Data) is
+/// made from, and the trait cannot be implemented for a type of another crate, so the kinds of a
+/// build are the kinds of its list and no other. Another crate names a kind by its type:
+///
+/// ```
+/// use hive_core::event::{KindName, run};
+///
+/// assert_eq!(KindName::of::<run::Started>().as_str(), "run.started");
+/// ```
+///
+/// A type of another crate is no kind. This does not compile, because the list does not name the
+/// type:
+///
+/// ```compile_fail,E0277
+/// use hive_core::event::{Depth, Keying, Kind, Version, Who};
+/// use schemars::JsonSchema;
+/// use serde::{Deserialize, Serialize};
+///
+/// #[derive(Serialize, Deserialize, JsonSchema)]
+/// struct Mine {}
+///
+/// impl Kind for Mine {
+///     const NAME: &'static str = "mine.made";
+///     const VERSION: Version = Version::FIRST;
+///     const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Run);
+///     const WHO: Who = Who::Absent;
+///     const KEYING: Keying = Keying::Unkeyed;
+/// }
+/// ```
+pub trait Kind: sealed::Listed + Serialize + DeserializeOwned + JsonSchema {
     /// The stored name.
     const NAME: &'static str;
     /// The version this build writes.
@@ -345,6 +396,30 @@ mod tests {
         let long = |family: usize| format!("{}.b", "a".repeat(family));
         assert!(KindName::try_from(long(62)).is_ok());
         assert!(KindName::try_from(long(63)).is_err());
+    }
+
+    /// The name of a kind by its type is the name that reading its stored name gives, for every
+    /// kind of the list, so `KindName::of` never makes a name that breaks the rule of a stored
+    /// name. The list is the one that `Data::KINDS` is made from, in its order.
+    #[test]
+    fn the_name_of_a_kind_by_its_type_is_its_stored_name() {
+        let by_type = super::super::Data::names_by_type();
+        let stored: Vec<&str> = by_type.iter().map(|(_, name)| *name).collect();
+        assert_eq!(stored, super::super::Data::KINDS);
+        for (made, name) in by_type {
+            assert_eq!(
+                Ok(made),
+                KindName::try_from(name.to_owned()),
+                "KindName::of gives a name for the kind {name} that reading that text does not \
+                 give, so the stored name breaks the rule of KindName (two words of a to z, 0 to \
+                 9 and _, a letter first, joined by a dot, at most 64 characters). Next: correct \
+                 NAME in the impl of Kind for that kind"
+            );
+        }
+        assert_eq!(
+            KindName::of::<super::super::run::Started>().as_str(),
+            "run.started"
+        );
     }
 
     #[test]

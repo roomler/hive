@@ -770,6 +770,9 @@
     },
     {
       "properties": {
+        "actor": {
+          "type": "null"
+        },
         "agent": {
           "$ref": "#/$defs/AgentId"
         },
@@ -1790,11 +1793,11 @@
   ],
   "$defs": {
     "AccountFingerprint": {
-      "description": "The short fingerprint by which Hive tells accounts apart, derived from the account's\norganisation id and never from a token (`docs/concepts/account.md`).\n\nHive derives it from what a harness reports of the account, in one function of this crate that\ncomes with the account and the profile, so that every adapter derives it the same way. It\nidentifies an account that the person has not listed as well. It is 8 to 64 lowercase\nhexadecimal digits. Serialised as that text.",
+      "description": "The short fingerprint by which Hive tells accounts apart, derived from the account's provider\nand organisation id and never from a token (`docs/concepts/account.md`).\n\nHive derives it from what a harness reports of the account, in the one function of this crate\nthat does, [`AccountFingerprint::derive`], so that every adapter derives it the same way. It\nidentifies an account that the person has not listed as well. It is exactly 16 lowercase\nhexadecimal digits, the first 8 bytes of a SHA-256, which is the one form that function gives,\nso a text of any other length is no fingerprint. Serialised as that text.",
       "type": "string",
-      "maxLength": 64,
-      "minLength": 8,
-      "pattern": "^[0-9a-f]{8,64}$"
+      "maxLength": 16,
+      "minLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
     },
     "AccountId": {
       "description": "The id of an account in the person's own list of accounts. The name the person gives the\naccount is a label beside it, so an account keeps its id when it is renamed.",
@@ -1805,7 +1808,7 @@
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "AccountRef": {
-      "description": "The account of a placement: one the person listed, or only its fingerprint.\n\nSerialised with its kind: `{\"kind\":\"listed\",\"account\":\"<id>\"}` or\n`{\"kind\":\"fingerprint\",\"fingerprint\":\"3f9a0c12\"}`.",
+      "description": "The account of a placement: one the person listed, or only its fingerprint.\n\nSerialised with its kind: `{\"kind\":\"listed\",\"account\":\"<id>\"}` or\n`{\"kind\":\"fingerprint\",\"fingerprint\":\"3f9a0c12b7e4d561\"}`.",
       "oneOf": [
         {
           "description": "An account of the person's own list, as when the session ran under one of its profiles.",
@@ -1953,7 +1956,7 @@
       ]
     },
     "Actor": {
-      "description": "Who caused a command or an answer: a person, an agent, a schedule or a rule.\n\nSerialised with its kind beside what names it: `{\"kind\":\"person\",\"person\":\"<id>\"}`,\n`{\"kind\":\"agent\",\"agent\":\"<id>\"}`, `{\"kind\":\"schedule\",\"schedule\":\"<name>\"}` or\n`{\"kind\":\"rule\",\"rule\":\"<name>\"}`.",
+      "description": "Who caused a command or an answer: a person, an agent, a schedule or a rule.\n\nA schedule and a rule are named by their names, which are unique only within the project whose\nfiles declare them and among the installation's own. So each names that project beside its\nname, or none for one of the installation's own, and an event outside any run still says whose\nschedule or rule acted. Where the event sits in a run, that project is the run's project or an\nancestor of it, since a definition goes down the project tree and a rule that a parent declares\nacts in the runs of its children, or none for one of the installation's own. The types hold no\nproject tree, so no check of an event holds that: the projection, which has the tree, reports\nan actor whose project is neither the run's nor an ancestor of it.\n\nSerialised with its kind beside what names it: `{\"kind\":\"person\",\"person\":\"<id>\"}`,\n`{\"kind\":\"agent\",\"agent\":\"<id>\"}`, `{\"kind\":\"schedule\",\"schedule\":\"<name>\",\"project\":\"<id>\"}` or\n`{\"kind\":\"rule\",\"rule\":\"<name>\",\"project\":null}`.",
       "oneOf": [
         {
           "description": "A person, through any surface of the API.",
@@ -2001,8 +2004,19 @@
               "type": "string",
               "const": "schedule"
             },
+            "project": {
+              "description": "The project whose files declare the schedule, or `None` for a schedule of the\ninstallation's own. It scopes the schedule's name.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "schedule": {
-              "description": "The schedule.",
+              "description": "The schedule, by its name in the project that declares it.",
               "$ref": "#/$defs/ScheduleName"
             }
           },
@@ -2020,8 +2034,19 @@
               "type": "string",
               "const": "rule"
             },
+            "project": {
+              "description": "The project whose files declare the rule, or `None` for a rule of the installation's\nown. It scopes the rule's name.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "rule": {
-              "description": "The rule.",
+              "description": "The rule, by its name in the project that declares it.",
               "$ref": "#/$defs/RuleName"
             }
           },
@@ -2115,7 +2140,7 @@
       ]
     },
     "ArtifactKind": {
-      "description": "What kind of artifact it is, with where it is kept. Hive knows three by name, and keeps any\nother by a short checked name that the recorder gave it, such as `video`. Serialised with its\nkind: `{\"kind\":\"commit\",\"at\":\"3f9a0c1\"}`, `{\"kind\":\"pull_request\",\"at\":\"412\"}`,\n`{\"kind\":\"file\",\"workspace\":\"<id>\",\"path\":\"out/report.pdf\"}` or\n`{\"kind\":\"reported\",\"name\":\"video\",\"at\":null}`.",
+      "description": "What kind of artifact it is, with where it is kept. Hive knows three by name, and keeps any\nother by a short checked name that the recorder gave it, such as `video`. Serialised with its\nkind: `{\"kind\":\"commit\",\"at\":\"3f9a0c1\",\"workspace\":\"<id>\"}`,\n`{\"kind\":\"pull_request\",\"at\":\"412\",\"workspace\":null}`,\n`{\"kind\":\"file\",\"workspace\":\"<id>\",\"path\":\"out/report.pdf\"}` or\n`{\"kind\":\"reported\",\"name\":\"video\",\"at\":null}`.",
       "oneOf": [
         {
           "description": "A commit.",
@@ -2128,6 +2153,17 @@
             "kind": {
               "type": "string",
               "const": "commit"
+            },
+            "workspace": {
+              "description": "The workspace in whose repository the commit lies, or `None` where the source does\nnot know it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -2147,6 +2183,17 @@
             "kind": {
               "type": "string",
               "const": "pull_request"
+            },
+            "workspace": {
+              "description": "The workspace in whose repository the pull request is opened, or `None` where the\nsource does not know it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -2275,7 +2322,7 @@
       "pattern": "^[a-z][a-z0-9-]{0,15}:(?:[0-9a-f]{2}){16,64}$"
     },
     "BriefLine": {
-      "description": "One line of a brief: under which heading, where it came from, and its text as a body. A leaf\ntype.\n\nSerialised as `{\"part\":\"goal\",\"origin\":\"request\",\"text\":\"sha256:...\"}`.",
+      "description": "One line of a brief: under which heading, where it came from, and its text as a body. A leaf\ntype.\n\nThe lines of the plan are the source of the brief. The body that `agent.started` names for the\nroot agent is composed from them, and is never read back to learn the brief. Serialised as\n`{\"part\":\"goal\",\"origin\":\"request\",\"text\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "origin": {
@@ -2354,7 +2401,7 @@
       ]
     },
     "Carry": {
-      "description": "How the state of one generation was carried into the next, with that body.\n\nSerialised as `{\"how\":\"handoff\",\"body\":\"sha256:...\"}`.",
+      "description": "How the state of one generation was carried into the next, with that body.\n\nThe events stand. The front matter of a handoff (`docs/concepts/rotation.md`, one handoff\nformat), which names the agent, the run, the generation, where it ran and the cause, is a copy\nthat Hive writes from them, and is never read back. Serialised as\n`{\"how\":\"handoff\",\"body\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "body": {
@@ -2495,7 +2542,7 @@
       "type": "object",
       "properties": {
         "account": {
-          "description": "The account, or `null` while no harness has reported it.",
+          "description": "The account, or `null` where it is not known, because no order of accounts is known or\nbecause no source has reported the account that the session runs on.",
           "anyOf": [
             {
               "$ref": "#/$defs/AccountRef"
@@ -2529,7 +2576,7 @@
           "$ref": "#/$defs/NodeId"
         },
         "reason": {
-          "description": "What decided the tier and the account.",
+          "description": "What decided each part: the harness, the tier, the account, the node and the workspace.",
           "$ref": "#/$defs/Reason"
         },
         "tier": {
@@ -2570,6 +2617,108 @@
         "setting"
       ]
     },
+    "ConditionCheck": {
+      "description": "How the condition of a loop was checked, by its kind (`docs/concepts/loop.md`): a script's exit\ncode, a complete checklist, a verifier agent's verdict, or a person's answer.\n\nSerialised with its kind:\n`{\"kind\":\"script\",\"exit\":{\"kind\":\"code\",\"code\":0},\"took\":1200,\"output\":\"sha256:...\"}`,\n`{\"kind\":\"checklist\",\"task\":\"<id>\"}`, `{\"kind\":\"verifier\",\"agent\":\"<id>\",\"review\":\"sha256:...\"}`\nor `{\"kind\":\"person\",\"item\":\"<id>\"}`.",
+      "oneOf": [
+        {
+          "description": "A script ran, and its exit code decided: the condition held exactly when it returned 0.",
+          "type": "object",
+          "properties": {
+            "exit": {
+              "description": "How it ended.",
+              "$ref": "#/$defs/ExitStatus"
+            },
+            "kind": {
+              "type": "string",
+              "const": "script"
+            },
+            "output": {
+              "description": "What it printed, as a body, or `None` where nothing was kept. Its tail is the last lines\nthat a page shows.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BodyRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "took": {
+              "description": "How long it took.",
+              "$ref": "#/$defs/Duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "exit",
+            "took"
+          ]
+        },
+        {
+          "description": "The checklist of a task decided: the condition held where every item was ticked.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "checklist"
+            },
+            "task": {
+              "description": "The task.",
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "task"
+          ]
+        },
+        {
+          "description": "A verifier agent decided, with a review.",
+          "type": "object",
+          "properties": {
+            "agent": {
+              "description": "The verifier.",
+              "$ref": "#/$defs/AgentId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "verifier"
+            },
+            "review": {
+              "description": "Its review, as a body.",
+              "$ref": "#/$defs/BodyRef"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "agent",
+            "review"
+          ]
+        },
+        {
+          "description": "A person decided, by the answer to a needs-you item, a question about the loop's condition.",
+          "type": "object",
+          "properties": {
+            "item": {
+              "description": "The item whose answer decided. The item is a question, which its own event says, so\nonly a reader of both events sees a difference.",
+              "$ref": "#/$defs/NeedsYouId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "item"
+          ]
+        }
+      ]
+    },
     "ConditionResult": {
       "description": "Whether a loop's condition held. Serialised as `\"held\"` or `\"not_held\"`.",
       "oneOf": [
@@ -2596,11 +2745,13 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
     "Count": {
+      "description": "A count of something, such as tokens, uses of a unit or bytes: a whole number from 0, so that it can count none, to the greatest that a JSON reader holds exactly.",
       "type": "integer",
       "maximum": 9007199254740991,
       "minimum": 0
     },
     "CountFrom1": {
+      "description": "A count of something, such as tokens, uses of a unit or bytes: a whole number from 1, so that a list of such counts never holds an entry of none, to the greatest that a JSON reader holds exactly.",
       "type": "integer",
       "maximum": 9007199254740991,
       "minimum": 1
@@ -2630,27 +2781,82 @@
       ]
     },
     "DenyReason": {
-      "description": "Why the vault refused a handle.\n\nSerialised as `\"project\"`, `\"role\"`, `\"node\"` or `\"unknown\"`.",
+      "description": "Why the vault refused a handle.\n\nSerialised with its kind: `{\"kind\":\"project\"}`, `{\"kind\":\"role\"}`, `{\"kind\":\"node\"}`,\n`{\"kind\":\"unknown\"}` or `{\"kind\":\"person\",\"item\":\"<id>\"}`. A kind without fields is an empty\nstruct variant, so that it refuses an unknown field as the others do.",
       "oneOf": [
         {
           "description": "The handle's scope does not cover the project of the use.",
-          "type": "string",
-          "const": "project"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "project"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
           "description": "The handle's scope does not cover the role of the agent.",
-          "type": "string",
-          "const": "role"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "role"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
           "description": "The handle's scope does not cover the node.",
-          "type": "string",
-          "const": "node"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "node"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
           "description": "The vault holds no handle of that name.",
-          "type": "string",
-          "const": "unknown"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The use required a person's yes, and the answer to the item that asked was no, or the item\nexpired. The item's answer or its expiry is the decision, and the denial names the item.",
+          "type": "object",
+          "properties": {
+            "item": {
+              "description": "The needs-you item of the kind `handle` that asked. Its answer or its expiry is the\ndecision and stands; this names it, and a reader of both events reports a denial whose\nitem was answered yes.",
+              "$ref": "#/$defs/NeedsYouId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "person"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "item"
+          ]
         }
       ]
     },
@@ -2696,37 +2902,139 @@
       "pattern": "^[!-~]{1,128}$"
     },
     "Door": {
-      "description": "The six doors of the sanitizer (`docs/concepts/sanitizer.md`).\n\nSerialised as `\"composed\"`, `\"typed_prompt\"`, `\"tool_call\"`, `\"connector_result\"`,\n`\"harness_result\"` or `\"stored\"`.",
+      "description": "The six doors of the sanitizer (`docs/concepts/sanitizer.md`).\n\nThe three doors of a call name the call, by the harness's id of it where it has one and by the\ntool as the harness names it, as `tool.called` and `tool.finished` do. The other three name\nnothing more. Serialised with its kind: `{\"kind\":\"composed\"}`, `{\"kind\":\"typed_prompt\"}`,\n`{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"}`,\n`{\"kind\":\"connector_result\",\"harness_id\":\"toolu_01\",\"tool\":\"...\"}`,\n`{\"kind\":\"harness_result\",\"harness_id\":\"toolu_01\",\"tool\":\"Read\"}` or `{\"kind\":\"stored\"}`. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
       "oneOf": [
         {
-          "description": "Text Hive puts together: a brief, a handoff, a pack, a message between agents, an answer.",
-          "type": "string",
-          "const": "composed"
+          "description": "Text Hive puts together: a brief, a handoff, a pack, a message between agents, an answer,\nmemory, a hit of the knowledge base, or the text of a ticket.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "composed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
           "description": "A prompt the person types into a harness.",
-          "type": "string",
-          "const": "typed_prompt"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "typed_prompt"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
           "description": "A tool call about to run.",
-          "type": "string",
-          "const": "tool_call"
+          "type": "object",
+          "properties": {
+            "harness_id": {
+              "description": "The harness's own id of the call.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "tool_call"
+            },
+            "tool": {
+              "description": "The tool as the harness names it.",
+              "$ref": "#/$defs/ExternalId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "tool"
+          ]
         },
         {
-          "description": "A result from a connector's tool, in the tool gateway.",
-          "type": "string",
-          "const": "connector_result"
+          "description": "A result from a connector's tool, which the tool gateway fronts, where the sanitizer acts\nin the gateway.",
+          "type": "object",
+          "properties": {
+            "harness_id": {
+              "description": "The harness's own id of the call.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "connector_result"
+            },
+            "tool": {
+              "description": "The tool as the harness names it.",
+              "$ref": "#/$defs/ExternalId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "tool"
+          ]
         },
         {
-          "description": "A result from a harness's own tool, where a hook may rewrite it.",
-          "type": "string",
-          "const": "harness_result"
+          "description": "A result from a tool that the harness runs itself, its own or one of an MCP server that the\ngateway does not front, where the sanitizer acts in a hook that may rewrite it.",
+          "type": "object",
+          "properties": {
+            "harness_id": {
+              "description": "The harness's own id of the call.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "harness_result"
+            },
+            "tool": {
+              "description": "The tool as the harness names it.",
+              "$ref": "#/$defs/ExternalId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "tool"
+          ]
         },
         {
           "description": "What Hive stores and publishes.",
-          "type": "string",
-          "const": "stored"
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "stored"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         }
       ]
     },
@@ -2902,7 +3210,7 @@
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "Evidence": {
-      "description": "What shows that an item holds, by the kind of check. A leaf type: the facts of the event of an\nitem checked, beside the task and the item. Who checked is not part of it, since the envelope\nof the event says that.\n\nSerialised with its kind: `{\"kind\":\"agent\",\"commit\":\"<sha>\"}`,\n`{\"kind\":\"script\",\"exit\":{\"kind\":\"code\",\"code\":0},\"output\":\"sha256:...\"}`,\n`{\"kind\":\"verifier\",\"review\":\"sha256:...\"}` or `{\"kind\":\"person\"}`.",
+      "description": "What shows that an item holds, by the kind of check. A leaf type: the facts of the event of an\nitem checked, beside the task and the item. Who checked is not part of it, since the envelope\nof the event says that.\n\nSerialised with its kind: `{\"kind\":\"agent\",\"commit\":\"<sha>\",\"workspace\":\"<id>\"}`,\n`{\"kind\":\"script\",\"exit\":{\"kind\":\"code\",\"code\":0},\"took\":1200,\"output\":\"sha256:...\"}`,\n`{\"kind\":\"verifier\",\"review\":\"sha256:...\"}` or `{\"kind\":\"person\"}`.",
       "oneOf": [
         {
           "description": "The agent ticked it, with the commit that did the work where there is one.",
@@ -2922,6 +3230,17 @@
             "kind": {
               "type": "string",
               "const": "agent"
+            },
+            "workspace": {
+              "description": "The workspace in whose repository the commit lies, since a project may span several\nrepositories, or `None` where the source does not know it. Only a commit names one.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WorkspaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -2942,7 +3261,7 @@
               "const": "script"
             },
             "output": {
-              "description": "What it printed, as a body, or `None` where nothing was kept.",
+              "description": "What it printed, as a body, or `None` where nothing was kept. Its tail is the last lines\nthat a page shows.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/BodyRef"
@@ -2951,12 +3270,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "took": {
+              "description": "How long it took.",
+              "$ref": "#/$defs/Duration"
             }
           },
           "additionalProperties": false,
           "required": [
             "kind",
-            "exit"
+            "exit",
+            "took"
           ]
         },
         {
@@ -2979,7 +3303,7 @@
           ]
         },
         {
-          "description": "The person ticked it, with an answer in the inbox.",
+          "description": "The person ticked it, by the answer to a needs-you item of the kind review. The answer is\nthe decision, and this tick is its effect, for the same task, item and person. An answer\nthat is overturned later leaves the tick, which a projection reports until a kind takes a\ntick back.",
           "type": "object",
           "properties": {
             "kind": {
@@ -3049,22 +3373,83 @@
       "pattern": "^[!-~]{1,256}$"
     },
     "FailureCause": {
-      "description": "Why work failed, as `needs-you.md` names the three. A leaf type.\n\nSerialised as `\"crashed\"` (a session crashed), `\"no_progress\"` (a loop made no progress) or\n`\"check_failed_twice\"`.",
+      "description": "Why work failed, as `needs-you.md` names the four, each with the facts that say which. A leaf\ntype.\n\nSerialised with its kind: `{\"kind\":\"crashed\"}`, `{\"kind\":\"loop_stopped\",\"iteration\":\"<id>\"}`,\n`{\"kind\":\"check_failed_twice\",\"task\":\"<id>\",\"item\":\"<id>\"}` or\n`{\"kind\":\"template_failed\",\"ran\":\"<id>\"}`. A kind without fields is an empty struct variant, so\nthat it refuses an unknown field as the others do.",
       "oneOf": [
         {
-          "description": "A session crashed.",
-          "type": "string",
-          "const": "crashed"
+          "description": "A session crashed. The item sits at that session.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "crashed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
         },
         {
-          "description": "A loop made no progress.",
-          "type": "string",
-          "const": "no_progress"
+          "description": "A loop stopped before its condition held, by one of its stop rules.",
+          "type": "object",
+          "properties": {
+            "iteration": {
+              "description": "The last iteration: the id of the event `loop.iteration` that says which stop rule\nended the loop.",
+              "$ref": "#/$defs/EventId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "loop_stopped"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "iteration"
+          ]
         },
         {
-          "description": "A check failed twice.",
-          "type": "string",
-          "const": "check_failed_twice"
+          "description": "A check of a checklist item failed twice.",
+          "type": "object",
+          "properties": {
+            "item": {
+              "description": "The item of its checklist whose check failed.",
+              "$ref": "#/$defs/ChecklistItemId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "check_failed_twice"
+            },
+            "task": {
+              "description": "The task.",
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "task",
+            "item"
+          ]
+        },
+        {
+          "description": "A use of a template failed.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "template_failed"
+            },
+            "ran": {
+              "description": "The use: the id of the event `template.ran`.",
+              "$ref": "#/$defs/EventId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "ran"
+          ]
         }
       ]
     },
@@ -3096,11 +3481,31 @@
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
+    "FiringCondition": {
+      "description": "A condition of a schedule, which must hold for a firing to start its work\n(`docs/concepts/scheduler.md`). Ordered as the page lists them.\n\nSerialised as `\"node\"`, `\"account\"` or `\"budget\"`.",
+      "oneOf": [
+        {
+          "description": "The node is online.",
+          "type": "string",
+          "const": "node"
+        },
+        {
+          "description": "The account has headroom.",
+          "type": "string",
+          "const": "account"
+        },
+        {
+          "description": "The budget allows it.",
+          "type": "string",
+          "const": "budget"
+        }
+      ]
+    },
     "FiringOutcome": {
       "description": "What came of a firing (`docs/concepts/scheduler.md`).\n\nSerialised as `\"started\"`, `\"queued\"`, `\"skipped\"`, `\"deferred\"`, `\"held\"` or `\"missed\"`.",
       "oneOf": [
         {
-          "description": "The work started: a run, or a prompt to an existing agent.",
+          "description": "The work started: a run was opened, or an existing agent was prompted. Whether the run's\nplan got ready and an agent of its work started is said by the run's end, and not here.",
           "type": "string",
           "const": "started"
         },
@@ -3120,7 +3525,7 @@
           "const": "deferred"
         },
         {
-          "description": "A condition does not hold and it matters: a needs-you item was raised instead.",
+          "description": "A condition does not hold and it matters: a needs-you item that names the firing was\nraised instead.",
           "type": "string",
           "const": "held"
         },
@@ -3151,6 +3556,159 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "HarnessSource": {
+      "description": "What chose the harness of a chosen placement.\n\nA rule is named with the project whose routes declare it, or none for one of the\ninstallation's own, as an actor that is a rule is ([`Actor`](crate::actor::Actor)): a pin of a\nparent holds in its children beside the child's own rules, and a rule's name is unique only\nwithin the project that declares it.\n\nSerialised with its kind: `{\"kind\":\"rule\",\"rule\":\"<name>\",\"project\":\"<id>\"}`,\n`{\"kind\":\"template\",\"template\":\"<name>\"}`,\n`{\"kind\":\"workflow\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`, `{\"kind\":\"swarm\",\"swarm\":\"<name>\"}`,\n`{\"kind\":\"default\"}`, `{\"kind\":\"fit\"}`, `{\"kind\":\"parent\"}` or `{\"kind\":\"kept\"}`. A person\nnames no harness on any page, so no value says so. A kind without fields is an empty struct\nvariant, so that it refuses an unknown field as the others do.",
+      "oneOf": [
+        {
+          "description": "A rule of the routes file that names a harness (`router.md`, rules).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "rule"
+            },
+            "project": {
+              "description": "The project whose routes declare the rule, or `None` for a rule of the installation's\nown. It scopes the rule's name.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "rule": {
+              "description": "The rule.",
+              "$ref": "#/$defs/RuleName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "rule"
+          ]
+        },
+        {
+          "description": "The agent rung of a template named the harness (`template.md`, the ladder).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "template"
+            },
+            "template": {
+              "description": "The template.",
+              "$ref": "#/$defs/TemplateName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "template"
+          ]
+        },
+        {
+          "description": "A step of a workflow named the harness, as steps on different harnesses do (`workflow.md`,\nwhat is reused).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "workflow"
+            },
+            "step": {
+              "description": "The step of the workflow.",
+              "$ref": "#/$defs/WorkflowStepName"
+            },
+            "workflow": {
+              "description": "The workflow.",
+              "$ref": "#/$defs/WorkflowName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "workflow",
+            "step"
+          ]
+        },
+        {
+          "description": "The member of a swarm named the harness, as a reviewer on another family does (`swarm.md`,\nthe sketch).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "swarm"
+            },
+            "swarm": {
+              "description": "The swarm.",
+              "$ref": "#/$defs/SwarmName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "swarm"
+          ]
+        },
+        {
+          "description": "The default harness of the routes file, where no rule named one (`router.md`, rules), as\nthe default tier is [`TierSource::Default`].",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "default"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Only this harness has what the role needs, such as a blocking hook (`router.md`, the\nconstraint capabilities).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "fit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "An in-session worker shares its parent's harness (`agent.md`, two ways to host a worker).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "parent"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The harness of the generation before was kept at a rotation (`rotation.md`, the decision).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "kept"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
     "Hosting": {
       "description": "How a worker is hosted.\n\nSerialised as `\"in_session\"` or `\"own_session\"`. A role file spells the second `own-session`\n(`docs/concepts/agent.md`), and the record stores `own_session`.",
       "oneOf": [
@@ -3167,12 +3725,16 @@
       ]
     },
     "Input": {
-      "description": "One input a run starts with: its name and its value, as a body. A leaf type.\n\nSerialised as `{\"name\":\"episode\",\"value\":\"sha256:...\"}`.",
+      "description": "One input a run starts with: its name, where its value came from, and the value, as a body. A\nleaf type.\n\nAn input asked in the interview or assumed instead counts for who approves the plan as a line\nof the brief does. Serialised as `{\"name\":\"episode\",\"origin\":\"request\",\"value\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "name": {
           "description": "The name.",
           "$ref": "#/$defs/InputName"
+        },
+        "origin": {
+          "description": "Where the value came from.",
+          "$ref": "#/$defs/Origin"
         },
         "value": {
           "description": "The value, as a body.",
@@ -3182,6 +3744,7 @@
       "additionalProperties": false,
       "required": [
         "name",
+        "origin",
         "value"
       ]
     },
@@ -3284,6 +3847,14 @@
         }
       ]
     },
+    "LoopId": {
+      "description": "The id of one going of a loop: the iterations of its body from the first until its\ncondition holds or a stop rule ends it (`docs/concepts/loop.md`). Hive makes it when the\nloop begins, and each iteration and each body that the loop starts names it, so that two\ngoings of one loop, which share the loop's name, are told apart.",
+      "type": "string",
+      "format": "uuid",
+      "maxLength": 36,
+      "minLength": 36,
+      "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
     "MessageType": {
       "description": "The types of a message between agents. A worker sends `started`, `milestone`, `question`,\n`blocked` and `done` to its coordinator, and a coordinator sends `answer`, `nudge`, `pause`,\n`resume`, `stop` and `rotate` to a worker. Serialised as those words.",
       "oneOf": [
@@ -3352,7 +3923,7 @@
           "type": "object",
           "properties": {
             "asked": {
-              "description": "The model the request asked for.",
+              "description": "The model the request asked for, as this source saw it. Where the request fell back,\n`from` of the fallback stands before it.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/DialSetting"
@@ -3409,6 +3980,17 @@
             "kind": {
               "type": "string",
               "const": "completed"
+            },
+            "thinking": {
+              "description": "How long the model thought before it answered, where the harness reports it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Duration"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -3511,7 +4093,7 @@
       "minimum": 0
     },
     "Need": {
-      "description": "One thing the run will use, and whether preflight found it ready. A leaf type.\n\nSerialised as `{\"need\":{\"kind\":\"connector\",\"connector\":\"gpu-rental\"},\"ready\":true}`.",
+      "description": "One thing the run will use, and whether preflight found it ready. A leaf type.\n\nWhether a need is ready is the planner's verdict at preflight. For a route it is read from the\nlatest `route.checked` from that node to the landscape of that connector, which is the\nmeasurement; a new verdict is a new `plan.checked`. Serialised as\n`{\"need\":{\"kind\":\"connector\",\"connector\":\"gpu-rental\"},\"ready\":true}`.",
       "type": "object",
       "properties": {
         "need": {
@@ -3519,7 +4101,7 @@
           "$ref": "#/$defs/NeedKind"
         },
         "ready": {
-          "description": "Whether preflight found it ready.",
+          "description": "Whether preflight found it ready: the planner's verdict, which for a route rests on the\nlatest check of the route.",
           "type": "boolean"
         }
       },
@@ -3530,7 +4112,7 @@
       ]
     },
     "NeedKind": {
-      "description": "What a run needs: a connector, a handle, a node, or a route from a node to a connector. A leaf\ntype.\n\nSerialised with its kind: `{\"kind\":\"connector\",\"connector\":\"<name>\"}`,\n`{\"kind\":\"handle\",\"handle\":\"vault:...\"}`, `{\"kind\":\"node\",\"node\":\"<id>\"}` or\n`{\"kind\":\"route\",\"from\":\"<id>\",\"connector\":\"<name>\"}`.",
+      "description": "What a run needs: a connector, a role, an account, a handle, a node, or a route from a node to a\nconnector. A leaf type.\n\nSerialised with its kind: `{\"kind\":\"connector\",\"connector\":\"<name>\"}`,\n`{\"kind\":\"role\",\"role\":\"<name>\"}`, `{\"kind\":\"account\"}`,\n`{\"kind\":\"handle\",\"handle\":\"vault:...\"}`, `{\"kind\":\"node\",\"node\":\"<id>\"}` or\n`{\"kind\":\"route\",\"from\":\"<id>\",\"connector\":\"<name>\"}`, in the order of `planner.md`, what a\nplan holds.",
       "oneOf": [
         {
           "description": "A connector.",
@@ -3549,6 +4131,39 @@
           "required": [
             "kind",
             "connector"
+          ]
+        },
+        {
+          "description": "A role that the run's agents take, which resolves to a definition.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "role"
+            },
+            "role": {
+              "description": "The role.",
+              "$ref": "#/$defs/RoleName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "role"
+          ]
+        },
+        {
+          "description": "An account of the order with headroom for the run.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "account"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
           ]
         },
         {
@@ -3624,7 +4239,7 @@
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "NeedsYouKind": {
-      "description": "What kind of point an item is, with the facts of that kind. A leaf type.\n\nSerialised with its kind, by the words of `needs-you.md`:\n`{\"kind\":\"permission\",\"request\":\"<id>\"}`,\n`{\"kind\":\"question\"}`, `{\"kind\":\"plan\"}`, `{\"kind\":\"gate\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`,\n`{\"kind\":\"done\"}`,\n`{\"kind\":\"limit\",\"used_up\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"move_to\":null,\"window\":{\"kind\":\"five_hour\"}}`,\n`{\"kind\":\"budget\"}`, `{\"kind\":\"failure\",\"cause\":\"crashed\"}`,\n`{\"kind\":\"review\",\"task\":\"<id>\",\"item\":\"<id>\"}` or\n`{\"kind\":\"secret\",\"secret\":{\"kind\":\"handle\",\"handle\":\"vault:...\"}}`. A kind without fields is an\nempty struct variant, so that it refuses an unknown field as the others do.",
+      "description": "What kind of point an item is, with the facts of that kind. A leaf type.\n\nSerialised with its kind, by the words of `needs-you.md`:\n`{\"kind\":\"permission\",\"request\":\"<id>\"}`,\n`{\"kind\":\"question\"}`, `{\"kind\":\"plan\"}`,\n`{\"kind\":\"gate\",\"step\":{\"step\":\"<name>\",\"visit\":1,\"item\":[]}}`,\n`{\"kind\":\"done\"}`,\n`{\"kind\":\"limit\",\"used_up\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"move_to\":null,\"window\":{\"kind\":\"five_hour\"}}`,\n`{\"kind\":\"budget\",\"reached\":\"<id>\"}`, `{\"kind\":\"failure\",\"cause\":{\"kind\":\"crashed\"}}`,\n`{\"kind\":\"review\",\"task\":\"<id>\",\"item\":\"<id>\"}`,\n`{\"kind\":\"secret\",\"secret\":{\"kind\":\"handle\",\"handle\":\"vault:...\"}}`,\n`{\"kind\":\"firing\",\"firing\":\"<id>\"}` or `{\"kind\":\"handle\",\"handle\":\"vault:...\"}`. A kind without\nfields is an empty struct variant, so that it refuses an unknown field as the others do.",
       "oneOf": [
         {
           "description": "A tool call needs a yes.",
@@ -3646,7 +4261,7 @@
           ]
         },
         {
-          "description": "An agent asks something only the person can answer.",
+          "description": "An agent or a loop asks something only the person can answer. A loop whose condition is a\nperson's answer asks a question each time it checks it: what the question is about names\nthe condition of the loop, and the iteration names the item whose answer decided.",
           "type": "object",
           "properties": {
             "kind": {
@@ -3660,7 +4275,7 @@
           ]
         },
         {
-          "description": "The planner has questions before a run can start, or a plan waits for approval. One item\nholds the whole interview.",
+          "description": "The planner has questions before the first agent of the work starts, a plan waits for\napproval, or a plan's preflight failed, with the needs that are not ready in its latest\n`plan.checked`. One item holds the whole interview.",
           "type": "object",
           "properties": {
             "kind": {
@@ -3674,7 +4289,7 @@
           ]
         },
         {
-          "description": "A workflow reached a step that needs a decision.",
+          "description": "A workflow reached a step that needs a decision. The item sits in the workflow's run, whose\nshape names the workflow, and names no workflow of its own: no page runs a workflow inside\na workflow, so the workflow of a step is always its run's.",
           "type": "object",
           "properties": {
             "kind": {
@@ -3682,18 +4297,13 @@
               "const": "gate"
             },
             "step": {
-              "description": "Its step.",
-              "$ref": "#/$defs/WorkflowStepName"
-            },
-            "workflow": {
-              "description": "The workflow.",
-              "$ref": "#/$defs/WorkflowName"
+              "description": "The instance of its step: the step, its visit and its item. The end of the step names\nthe item that decided it, and that end stands; a reader of both events reports a\ndifference.",
+              "$ref": "#/$defs/StepInstance"
             }
           },
           "additionalProperties": false,
           "required": [
             "kind",
-            "workflow",
             "step"
           ]
         },
@@ -3759,25 +4369,30 @@
           ]
         },
         {
-          "description": "A budget is reached. Which budget, its cap and its unit come with the type of a budget,\nwhose unit `cost.md` leaves open, and this kind gains them then as a new version.",
+          "description": "A budget is reached. The item names the event that says so, which the block of budgets\nwrites with the budget's place, its cap, its unit and what was spent, as a permission\nnames its request.",
           "type": "object",
           "properties": {
             "kind": {
               "type": "string",
               "const": "budget"
+            },
+            "reached": {
+              "description": "The event that the budget was reached.",
+              "$ref": "#/$defs/EventId"
             }
           },
           "additionalProperties": false,
           "required": [
-            "kind"
+            "kind",
+            "reached"
           ]
         },
         {
-          "description": "A session crashed, a loop made no progress, or a check failed twice.",
+          "description": "Work failed: a session crashed, a loop stopped, a check failed twice, or a template failed.",
           "type": "object",
           "properties": {
             "cause": {
-              "description": "Which of the three.",
+              "description": "Which of the four, with its facts.",
               "$ref": "#/$defs/FailureCause"
             },
             "kind": {
@@ -3792,7 +4407,7 @@
           ]
         },
         {
-          "description": "A checklist item that only the person may tick.",
+          "description": "A checklist item that only the person may tick. The answer is the person's decision, and\nthe tick (`task.item_checked`) is its effect, for the same task, item and person. An answer\nthat is overturned later leaves the tick, and the projection reports it, until a kind that\ntakes a tick back exists.",
           "type": "object",
           "properties": {
             "item": {
@@ -3833,6 +4448,44 @@
             "kind",
             "secret"
           ]
+        },
+        {
+          "description": "A firing of a schedule was held because a condition was not met and it matters\n(`scheduler.md`, conditions make it limit-aware). The item names the event\n`schedule.fired` that held it.",
+          "type": "object",
+          "properties": {
+            "firing": {
+              "description": "The firing: the id of the event `schedule.fired`.",
+              "$ref": "#/$defs/EventId"
+            },
+            "kind": {
+              "type": "string",
+              "const": "firing"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "firing"
+          ]
+        },
+        {
+          "description": "The vault asks for a person's yes before it delivers a secret whose use requires one, as\nreading a production credential may (`vault.md`, scope and audit). The answer is the\ndecision, and the delivery (`secret.used`) or the denial (`secret.denied`) names the item.",
+          "type": "object",
+          "properties": {
+            "handle": {
+              "description": "The handle asked for. The use (`secret.used`) or the denial (`secret.denied`) that\nnames the item names its handle as well; the two are one fact, this item stands for\nwhat was asked, and a reader of both events reports a difference.",
+              "$ref": "#/$defs/Handle"
+            },
+            "kind": {
+              "type": "string",
+              "const": "handle"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "handle"
+          ]
         }
       ]
     },
@@ -3863,11 +4516,101 @@
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
-    "Origin": {
-      "description": "Where a line of a brief came from. Serialised as `\"request\"`, `\"file\"`, `\"knowledge_base\"`,\n`\"answer\"` or `\"assumption\"`.",
+    "NodeSource": {
+      "description": "What chose the node of a chosen placement.\n\nSerialised with its kind: `{\"kind\":\"workflow\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`,\n`{\"kind\":\"fit\"}`, `{\"kind\":\"parent\"}`, `{\"kind\":\"kept\"}` or\n`{\"kind\":\"person\",\"person\":\"<id>\"}`. The routes file names no node, so no rule chooses one. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
       "oneOf": [
         {
-          "description": "The request.",
+          "description": "A step of a workflow named the node, as steps on different nodes do (`workflow.md`, what is\nreused).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "workflow"
+            },
+            "step": {
+              "description": "The step of the workflow.",
+              "$ref": "#/$defs/WorkflowStepName"
+            },
+            "workflow": {
+              "description": "The workflow.",
+              "$ref": "#/$defs/WorkflowName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "workflow",
+            "step"
+          ]
+        },
+        {
+          "description": "The router chose among the nodes that hold the workspace, the harness, the profile and the\nroutes the work needs (`router.md`, the constraint node).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "fit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "An in-session worker shares its parent's node (`agent.md`, two ways to host a worker).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "parent"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The node of the generation before was kept at a rotation (`rotation.md`, the decision).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "kept"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The person named the node, as on a rotation by hand (`rotation.md`, when it fires).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "person"
+            },
+            "person": {
+              "description": "The person.",
+              "$ref": "#/$defs/PersonId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "person"
+          ]
+        }
+      ]
+    },
+    "Origin": {
+      "description": "Where a line of a brief or an input came from. Serialised as `\"request\"`, `\"file\"`,\n`\"knowledge_base\"`, `\"answer\"` or `\"assumption\"`.",
+      "oneOf": [
+        {
+          "description": "The request, or the trigger's own inputs, such as those a schedule or a ticket label\nstates.",
           "type": "string",
           "const": "request"
         },
@@ -3968,7 +4711,7 @@
       ]
     },
     "PatternName": {
-      "description": "The name of a pattern of the sanitizer, such as `aws-access-key`, by which it found a\nsecret's value.",
+      "description": "The name of a pattern of the sanitizer, such as `aws-access-key`, by which it found a\nsecret's value. It is unique within the project whose files add the pattern, and among the\ninstallation's own patterns, the ones that ship with Hive among them, so a reference by a\npattern names that project beside it, or none for one of the installation's own\n([`SecretRef`]).",
       "type": "string",
       "maxLength": 64,
       "minLength": 1,
@@ -4056,14 +4799,14 @@
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "Placement": {
-      "description": "The harness, tier, model, effort, account, node and workspace of a session, and why.\n\nA chosen placement whose account comes from the strategy `priority` or `most-headroom` or\nfrom the person holds an account the person listed. Its tier is not lowered to itself, and\nno tier is lowered to `max`. Serialised with its kind, `{\"kind\":\"chosen\",...}` or\n`{\"kind\":\"observed\",...}`.",
+      "description": "The harness, tier, model, effort, account, node and workspace of a session, and why.\n\nA chosen placement whose account comes from the strategy `priority` or `most-headroom` or\nfrom the person holds an account the person listed, and one whose reason names no source of\nthe account names no account. Its tier is not lowered to itself, and no tier is lowered to\n`max`. Serialised with its kind, `{\"kind\":\"chosen\",...}` or `{\"kind\":\"observed\",...}`.",
       "oneOf": [
         {
           "description": "Hive chose the placement before the session started, by its rules or as the person said.\n\n`{\"kind\":\"chosen\",\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"claude-opus-4-5\",\"effort\":\"high\",\"account\":{...},\"reason\":{...}}`",
           "type": "object",
           "properties": {
             "account": {
-              "description": "The account: one the person listed, or for a worker that shares its parent's account or\na session that keeps the account before it, that account as it is known, or `null`\nwhile no harness has reported it.",
+              "description": "The account: one the person listed, or for a worker that shares its parent's account or\na session that keeps the account before it, that account as it is known; or `null`\nwhere the account is not known, because no order of accounts is known or because no\nsource has reported the account that the session runs on.",
               "anyOf": [
                 {
                   "$ref": "#/$defs/AccountRef"
@@ -4101,7 +4844,7 @@
               "$ref": "#/$defs/NodeId"
             },
             "reason": {
-              "description": "What decided the tier and the account.",
+              "description": "What decided each part: the harness, the tier, the account, the node and the workspace.",
               "$ref": "#/$defs/Reason"
             },
             "tier": {
@@ -4195,6 +4938,49 @@
       "minLength": 3,
       "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$"
     },
+    "Position": {
+      "description": "Where a template acted (`docs/concepts/template.md`, its position): at a point, as the\ndefinition names it, which is a point of a run or an interceptor point, or as a step of a\nrun's workflow, by the step instance of the rung that answered or was tried last.\n\nSerialised with its kind: `{\"kind\":\"point\",\"point\":\"run.before_start\"}` or\n`{\"kind\":\"step\",\"step\":{\"step\":\"rig-check\",\"visit\":1,\"item\":[]}}`.",
+      "oneOf": [
+        {
+          "description": "A point, such as `run.before_start` or `agent.says_done`.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "point"
+            },
+            "point": {
+              "description": "The point.",
+              "$ref": "#/$defs/Point"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "point"
+          ]
+        },
+        {
+          "description": "A step of the run's workflow.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "step"
+            },
+            "step": {
+              "description": "The step instance.",
+              "$ref": "#/$defs/StepInstance"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "step"
+          ]
+        }
+      ]
+    },
     "ProjectId": {
       "description": "The id of a project: a named body of work that Hive manages. It stays when the project is\nrenamed or moved in the project tree.",
       "type": "string",
@@ -4231,13 +5017,63 @@
         }
       ]
     },
+    "QuestionAbout": {
+      "description": "What a question of the interview fills: a heading of the brief, or an input of the run by its\nname.\n\nSerialised with its kind: `{\"kind\":\"brief\",\"part\":\"scope\"}` or\n`{\"kind\":\"input\",\"name\":\"episode\"}`.",
+      "oneOf": [
+        {
+          "description": "A heading of the brief.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "brief"
+            },
+            "part": {
+              "description": "The heading.",
+              "$ref": "#/$defs/BriefPart"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "part"
+          ]
+        },
+        {
+          "description": "An input of the run.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "input"
+            },
+            "name": {
+              "description": "The input's name.",
+              "$ref": "#/$defs/InputName"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "name"
+          ]
+        }
+      ]
+    },
     "Reason": {
-      "description": "What decided a chosen placement: the tier, a downgrade by the budget, and the account.\n\nSerialised as `{\"tier\":{\"kind\":\"rule\",\"rule\":\"reviewers\"},\"downgraded_from\":null,\"account\":{\"kind\":\"priority\"}}`.",
+      "description": "What decided a chosen placement, part by part: the harness, the tier and a downgrade by the\nbudget, the account, the node and the workspace (`docs/concepts/router.md`, what it is).\n\nThe tier always has a source. Each other source is `null` where the router did not choose that\npart and took it as the session was found, and the account's is `null` as well where no order\nof accounts is known, as in shadow mode before the person has listed accounts. A reason that\nnames no source of the account names no account. Serialised as\n`{\"harness\":{\"kind\":\"default\"},\"tier\":{\"kind\":\"rule\",\"rule\":\"reviewers\",\"project\":\"<id>\"},\n\"downgraded_from\":null,\"account\":{\"kind\":\"priority\"},\"node\":{\"kind\":\"fit\"},\n\"workspace\":{\"kind\":\"project\"}}`.",
       "type": "object",
       "properties": {
         "account": {
-          "description": "What chose the account.",
-          "$ref": "#/$defs/AccountSource"
+          "description": "What chose the account, or `null` where nothing did, as where no order of accounts is\nknown. Beside no account, a source says how the account was determined where the account\nis not known, because no source has reported the account that the session runs on.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "downgraded_from": {
           "description": "The tier that the source gave, where the run's budget lowered it to the placement's tier.\nThat the placement's tier costs less is the router's rule, because the tiers have no order\nhere.",
@@ -4250,15 +5086,47 @@
             }
           ]
         },
+        "harness": {
+          "description": "What chose the harness, or `null` where the router took it as the session was found.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HarnessSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "node": {
+          "description": "What chose the node, or `null` where the router took it as the session was found.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "tier": {
           "description": "What gave the tier.",
           "$ref": "#/$defs/TierSource"
+        },
+        "workspace": {
+          "description": "What chose the workspace, or `null` where the router took it as the session was found.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
       "required": [
-        "tier",
-        "account"
+        "tier"
       ]
     },
     "ReportedName": {
@@ -4349,7 +5217,7 @@
       ]
     },
     "RuleName": {
-      "description": "The name of a rule that acts without a person: a rule of the router, a loop, a standing rule\nof the inbox, an interceptor rule, or a project's rule for ticket events.",
+      "description": "The name of a rule that acts without a person: a rule of the router, a loop, a rule of a\nworkflow, a standing rule of the inbox, an interceptor rule, or a project's rule for ticket\nevents. It is unique within the project whose files declare the rule, and among the\ninstallation's own rules, so an actor that is a rule names that project beside it, or none\nfor one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that project is\nthe run's or an ancestor of it, since a rule of a parent acts in the runs of its children.",
       "type": "string",
       "maxLength": 64,
       "minLength": 1,
@@ -4377,7 +5245,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
     "RunOutcome": {
-      "description": "What became of a run's goal, or that nobody said.\n\nSerialised as `\"met\"`, `\"given_up\"`, `\"failed\"`, `\"stopped\"` or `\"closed\"`.",
+      "description": "What became of a run's goal, or that nobody said.\n\nSerialised as `\"met\"`, `\"given_up\"`, `\"failed\"`, `\"stopped\"`, `\"closed\"` or `\"not_started\"`.",
       "oneOf": [
         {
           "description": "The goal was met: its definition of done holds.",
@@ -4395,7 +5263,7 @@
           "const": "failed"
         },
         {
-          "description": "The run was stopped, by a person, a rule or an exhausted budget.",
+          "description": "The run was stopped by a person or by a rule, such as a rule for a budget that ran out. No\npage lets an agent or a schedule stop a run, and a step of a workflow that a stopped child\nrun stops is stopped by the same actor, so who stops a run and who stops a step are one set.",
           "type": "string",
           "const": "stopped"
         },
@@ -4403,6 +5271,11 @@
           "description": "The run was closed because nothing happened on it for a set time, as an adopted run whose\nroot agent has ended, and nobody said what became of its goal.",
           "type": "string",
           "const": "closed"
+        },
+        {
+          "description": "The run's plan was rejected, or its item expired before the plan was ready, so no agent of\nthe work started. A run that was stopped after its plan was approved is `stopped`.",
+          "type": "string",
+          "const": "not_started"
         }
       ]
     },
@@ -4427,7 +5300,7 @@
       ]
     },
     "ScheduleName": {
-      "description": "The name of a schedule: a rule that starts runs at set times.",
+      "description": "The name of a schedule: a rule that starts runs or prompts an existing agent at set times.\nIt is unique within the project whose files declare the schedule, and among the\ninstallation's own schedules, so an actor that is a schedule names that project beside it,\nor none for one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that\nproject is the run's or an ancestor of it: the types hold no tree, so they admit for a\nschedule what holds for a rule.",
       "type": "string",
       "maxLength": 64,
       "minLength": 1,
@@ -4437,7 +5310,7 @@
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
     "SecretRef": {
-      "description": "How a secret is named where its value must never be: by its handle, or by the pattern that\nfound the value where no handle covers it. A leaf type.\n\nSerialised with its kind: `{\"kind\":\"handle\",\"handle\":\"vault:client/reports-db\"}` or\n`{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\"}`.",
+      "description": "How a secret is named where its value must never be: by its handle, or by the pattern that\nfound the value where no handle covers it. A leaf type.\n\nA pattern is named with the project whose files add it, or none for one of the installation's\nown, the ones that ship with Hive among them, as an actor that is a rule is\n([`Actor`](crate::actor::Actor)): a project adds patterns to those of its ancestors, so the\npatterns of several projects of one line of the tree are in force together\n(`docs/concepts/sanitizer.md`).\n\nSerialised with its kind: `{\"kind\":\"handle\",\"handle\":\"vault:client/reports-db\"}` or\n`{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\",\"project\":null}`.",
       "oneOf": [
         {
           "description": "The handle of the secret.",
@@ -4469,6 +5342,17 @@
             "pattern": {
               "description": "The pattern.",
               "$ref": "#/$defs/PatternName"
+            },
+            "project": {
+              "description": "The project whose files add the pattern, or `None` for a pattern of the installation's\nown, such as one that ships with Hive. It scopes the pattern's name.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "additionalProperties": false,
@@ -4674,6 +5558,37 @@
       "maximum": 599,
       "minimum": 100
     },
+    "StepInstance": {
+      "description": "One instance of a step of a run's workflow: the step by its name, which visit of it, and the\nitem of a `foreach` that it works on (`docs/concepts/workflow.md`).\n\nA workflow may come back to a step, as a failed check sends the work back to an earlier one,\nand a `foreach` fans a step out over the items of a list, so the name of a step alone does not\ntell two of its instances apart. The three together name one instance, as the step's own\nevents, `workflow.step_started` and `workflow.step_finished`, carry them, and what a step\nstarted names the instance that started it, so that the state of a workflow is computed from\nits events. Serialised as `{\"step\":\"review\",\"visit\":1,\"item\":[]}`.",
+      "type": "object",
+      "properties": {
+        "item": {
+          "description": "For a step inside a `foreach`, the place of the item it works on at each level, from 0,\nthe outermost first. Empty for a step outside any `foreach`.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "maximum": 4294967295,
+            "minimum": 0
+          }
+        },
+        "step": {
+          "description": "The step, by its name in the workflow.",
+          "$ref": "#/$defs/WorkflowStepName"
+        },
+        "visit": {
+          "description": "Which visit of the step in its run it is, from 1.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "step",
+        "visit",
+        "item"
+      ]
+    },
     "StepOutcome": {
       "description": "How a step of a workflow ended. Serialised as `\"passed\"`, `\"failed\"` or `\"stopped\"`.",
       "oneOf": [
@@ -4688,7 +5603,7 @@
           "const": "failed"
         },
         {
-          "description": "It was stopped before it ended.",
+          "description": "It was stopped before it ended, by a person or by a rule, as a run is stopped.",
           "type": "string",
           "const": "stopped"
         }
@@ -4722,7 +5637,7 @@
           "const": "max_iterations"
         },
         {
-          "description": "The budget of the loop.",
+          "description": "The loop's own budget, which its definition states.",
           "type": "string",
           "const": "budget"
         },
@@ -4927,7 +5842,7 @@
       ]
     },
     "TierSource": {
-      "description": "What gave the tier of a chosen placement.\n\nSerialised with its kind: `{\"kind\":\"rule\",\"rule\":\"<name>\"}`, `{\"kind\":\"role\",\"role\":\"<name>\"}`,\n`{\"kind\":\"template\",\"template\":\"<name>\"}`,\n`{\"kind\":\"workflow\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`, `{\"kind\":\"default\"}`,\n`{\"kind\":\"escalation\",\"rule\":\"<name>\"}` or `{\"kind\":\"person\",\"person\":\"<id>\"}`. A kind without\nfields is an empty struct variant, so that it refuses an unknown field as the others do.",
+      "description": "What gave the tier of a chosen placement.\n\nA rule, and the rule whose ladder escalated, is named with the project whose files declare it,\nor none for one of the installation's own, as an actor that is a rule is\n([`Actor`](crate::actor::Actor)): a pin of a parent and a rule of the same name in the run's own\nproject both apply, and the placement says which of the two placed it.\n\nSerialised with its kind: `{\"kind\":\"rule\",\"rule\":\"<name>\",\"project\":\"<id>\"}`,\n`{\"kind\":\"role\",\"role\":\"<name>\"}`, `{\"kind\":\"template\",\"template\":\"<name>\"}`,\n`{\"kind\":\"workflow\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`, `{\"kind\":\"default\"}`,\n`{\"kind\":\"escalation\",\"rule\":\"<name>\",\"project\":null}` or `{\"kind\":\"person\",\"person\":\"<id>\"}`.\nA kind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
       "oneOf": [
         {
           "description": "The first rule of the router that matched, a pin among them. The rule is named, so that\neach rule shows on every placement it caused.",
@@ -4936,6 +5851,17 @@
             "kind": {
               "type": "string",
               "const": "rule"
+            },
+            "project": {
+              "description": "The project whose files declare the rule, or `None` for a rule of the installation's\nown. It scopes the rule's name.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "rule": {
               "description": "The rule.",
@@ -5032,6 +5958,17 @@
               "type": "string",
               "const": "escalation"
             },
+            "project": {
+              "description": "The project whose files declare the rule, or `None` for a rule of the installation's\nown. It scopes the rule's name.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "rule": {
               "description": "The rule whose ladder it is.",
               "$ref": "#/$defs/RuleName"
@@ -5127,7 +6064,7 @@
           "const": "failed"
         },
         {
-          "description": "The call never ran: a permission was denied, or a rule of the sanitizer refused it.",
+          "description": "The call never ran: a permission was denied, or a rule of the interceptor, the sanitizer or\nthe gateway refused it.",
           "type": "string",
           "const": "refused"
         },
@@ -5342,6 +6279,36 @@
         "count"
       ]
     },
+    "UseOutcome": {
+      "description": "How a use of a template ended (`docs/concepts/template.md`, its limits).\n\nAs a workflow step, the use is written from the step instance that it names, the one of the\nrung that answered or was tried last (`docs/concepts/workflow.md`), and each ending of the\nuse is one ending of that step: `answered` where the step passed; `failed`, `timed_out` or\n`out_of_budget` where it failed, since the rung tried last did not answer; and `stopped`\nwhere it was stopped.\n\nSerialised as `\"answered\"`, `\"failed\"`, `\"timed_out\"`, `\"out_of_budget\"` or `\"stopped\"`.",
+      "oneOf": [
+        {
+          "description": "A rung settled the matter and gave back what the contract names.",
+          "type": "string",
+          "const": "answered"
+        },
+        {
+          "description": "The last rung that was tried failed, and the template's rule for a failure applies.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "The time limit of the template ran out.",
+          "type": "string",
+          "const": "timed_out"
+        },
+        {
+          "description": "The budget of the template refused the next rung.",
+          "type": "string",
+          "const": "out_of_budget"
+        },
+        {
+          "description": "The use was stopped before it ended, as when a person or a rule stopped it, or the run or\nthe step it acted in. A stop is no failure, so the template's rule for a failure does not\napply to it, and it gives no outputs.",
+          "type": "string",
+          "const": "stopped"
+        }
+      ]
+    },
     "Version": {
       "description": "The version of a kind: a whole number from 1. A kind's data never changes in place. A change\nis a new version, read beside the old ones, and the old versions are brought up to the new one\nwhen they are read (an upcast).\n\nSerialised as the number.",
       "type": "integer",
@@ -5421,6 +6388,67 @@
       },
       "pattern": "^[^\\u{0}-\\u{1f}\\u{7f}-\\u{9f}/:\\\\]+(?:/[^\\u{0}-\\u{1f}\\u{7f}-\\u{9f}/:\\\\]+)*$"
     },
+    "WorkspaceSource": {
+      "description": "What chose the workspace of a chosen placement.\n\nSerialised with its kind: `{\"kind\":\"project\"}`, `{\"kind\":\"made\"}`, `{\"kind\":\"parent\"}` or\n`{\"kind\":\"kept\"}`. A person names no workspace on any page, so no value says so. Each kind is an\nempty struct variant, so that it refuses an unknown field, and a kind can gain a field in a\nlater version.",
+      "oneOf": [
+        {
+          "description": "The workspace that the project declares on the node, its checkout there (`project.md`, what\nit is).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "project"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Hive made the workspace for this agent: a worktree where the work asks for one of its own,\nas for workers that edit in parallel, or a checkout where the work moved (`project.md`, how\nit fits).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "made"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "An in-session worker shares its parent's workspace (`agent.md`, two ways to host a worker).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "parent"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The workspace of the generation before was kept at a rotation (`rotation.md`, the\ndecision).",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "kept"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
     "account.limit_observed": {
       "description": "One reading of a limit: how much of a window of an account was used, and when the window\nresets. Observed from the harness, never computed (`docs/concepts/account.md`).\n\nA leaf type, with [`Share`] and [`LimitWindow`]: the facts of a reading that an event of the\nfamily account carries. It names its account because the envelope holds none, and its reset\ntime is one of the facts.\n\nSerialised as\n`{\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"window\":{\"kind\":\"five_hour\"},\"used\":960000,\"resets_at\":\"...\"}`.",
       "type": "object",
@@ -5457,11 +6485,11 @@
       ]
     },
     "account.profile_changed": {
-      "description": "`account.profile_changed`: the account that a harness is signed in to on the envelope's node\nchanged, or the harness was signed out.\n\nThe person signs a profile in with the harness's own login, so the event names the person where\nHive saw the person do it, and no actor where Hive only noticed the change. No agent, rule or\nschedule signs a profile in. The kind has no key: one source writes it for its occurrence, the\none that the adapter of the harness names, or Hive where it made the change. Serialised as\n`{\"harness\":\"claude-code\",\"account\":{\"kind\":\"fingerprint\",\"fingerprint\":\"3f9a0c12\"}}`.",
+      "description": "`account.profile_changed`: the account that a profile of a harness is signed in to on the\nenvelope's node changed, or the profile was signed out.\n\nA node may hold several profiles of one harness, so the event names the account the profile held\nbefore as well as the one it holds now. The account before says which account the profile held,\nand does not tell two profiles of one account apart: Hive knows one profile of an account on a\nnode for a harness. The two differ, signed out being one of them. The person signs a profile\nin with the harness's own login. The actor is none or a person: the person where Hive saw the\nperson do it. Where Hive only noticed the change, the event names no actor. No agent, rule or\nschedule signs a profile in. The kind has no key: one source writes it for its occurrence, the\none that the adapter of the harness names, or Hive where it made the change. Serialised as\n`{\"harness\":\"claude-code\",\"was\":null,\"account\":{\"kind\":\"fingerprint\",\"fingerprint\":\"3f9a0c12b7e4d561\"}}`.",
       "type": "object",
       "properties": {
         "account": {
-          "description": "The account now signed in, or `None` where the harness is signed out.",
+          "description": "The account now signed in, or `None` where the profile is signed out.",
           "anyOf": [
             {
               "$ref": "#/$defs/AccountRef"
@@ -5474,6 +6502,17 @@
         "harness": {
           "description": "The harness whose sign-in changed.",
           "$ref": "#/$defs/HarnessName"
+        },
+        "was": {
+          "description": "The account the profile was signed in to before, or `None` where it was signed out or is\nnew. It says which account the profile held, and does not tell two profiles of one account\napart. The `account` of the profile's change before says the same, and this event stands\nfor what Hive saw now; a reader of both events reports a difference.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -5482,7 +6521,7 @@
       ]
     },
     "agent.finished": {
-      "description": "`agent.finished`: an agent ended, done, stopped or closed (`docs/concepts/agent.md`, the outer\nloop).\n\nAn agent that is done said so and the check behind it held. An agent that was stopped names\nwho stopped it, such as a person, or a rule for a budget that ran out; any of the four kinds of\nactor may stop an agent. An agent that was closed, its run closed while it was idle, ended by\nnobody's act and names no actor.\n\nThe kind has no key: Hive writes it, or for an agent that Hive made up around what a harness\nreported, one source for its occurrence, the one that the adapter of the harness names.\n\nNo event takes an end back on its own. A session of the agent that goes on, by\n`session.resumed` or by a later generation, takes back the agent's end and its run's: the\nprojection takes them back, and this event stays in the log as it was. Serialised as\n`{\"outcome\":\"done\"}`.",
+      "description": "`agent.finished`: an agent ended, done, stopped or closed (`docs/concepts/agent.md`, the outer\nloop).\n\nAn agent that is done said so and the check behind it held. The actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `done`, the actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `stopped`, the actor is a person, an agent,\na schedule or a rule: who stopped it, such as a rule for a budget that ran out. Where its\n`outcome` is `closed`, the actor is none: its run closed while it was idle, and it ended by\nnobody's act.\n\nThe kind has no key: Hive writes it, or for an agent that Hive made up around what a harness\nreported, one source for its occurrence, the one that the adapter of the harness names.\n\nNo event takes an end back on its own. A session of the agent that goes on, by\n`session.resumed` or by a later generation, takes back the agent's end and its run's, and only\nthe agent's where a template started the agent: the projection takes them back, and this event\nstays in the log as it was. Serialised as\n`{\"outcome\":\"done\"}`.",
       "type": "object",
       "properties": {
         "outcome": {
@@ -5526,11 +6565,11 @@
       ]
     },
     "agent.started": {
-      "description": "`agent.started`: an agent began, started by its parent, by a step of the run's workflow, or by\nthe run itself.\n\nThe agent is not its own parent, names at most one of a parent and a step, and an in-session\nworker has a parent. The actor is who started it where someone did. An agent as the actor is\nthe parent, which asked for a worker: an agent names its parent and nobody else.\n\nThe kind has no key. Hive writes the start of an agent that it launched. The start of an agent\nthat Hive made up around a session started by hand, or of a worker that a harness reported, is\nwritten by one source for its occurrence: the one that the adapter of the harness names. Its id\nis derived from the session (`AgentId::derived`, `AgentId::worker`). Serialised as\n`{\"parent\":\"<id>\",\"step\":null,\"name\":\"developer-2\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"hosting\":\"own_session\",\"brief\":\"sha256:...\"}`.",
+      "description": "`agent.started`: an agent began, started by its parent, by a step of the run's workflow, by a\ntemplate, or by the run itself.\n\nThe agent is not its own parent, names at most one of a parent, a step and a template, and an\nin-session worker has a parent. The actor is none, a person, another agent, a schedule or a\nrule: who started it, where someone did. An agent as the actor is the parent, which asked for a\nworker: an agent names its parent and nobody else.\n\nAn agent that a template started, at the agent rung of its ladder (`docs/concepts/template.md`),\nsits in the run that the template acts on. A use that acts on no single run, such as a\ndiagnosis over many runs or a pass of the optimizer, sits in a run of its own that names no\nshape. This event's `template` is the source of that link, and `template.ran.agent` joins a use\nof the template to the agent, so that the use is priced. A session of such an agent that goes\non takes back the agent's end and never its run's.\n\nThe kind has no key. Hive writes the start of an agent that it launched. The start of an agent\nthat Hive made up around a session started by hand, or of a worker that a harness reported, is\nwritten by one source for its occurrence: the one that the adapter of the harness names. Its id\nis derived from the session (`AgentId::derived`, `AgentId::worker`). Serialised as\n`{\"parent\":\"<id>\",\"step\":null,\"template\":null,\"name\":\"developer-2\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"hosting\":\"own_session\",\"brief\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "brief": {
-          "description": "What the agent starts from, as a body: goal, scope, constraints, definition of done and\nreferences. `None` where Hive did not write it, as for an agent of a session started by hand.",
+          "description": "What the agent starts from, as a body: goal, scope, constraints, definition of done and\nreferences. `None` where Hive did not write it, as for an agent of a session started by hand.\n\nFor the root agent of a planned run the lines of the brief of `plan.checked` are the\nsource, and this body is composed from them. It is never read back into them.",
           "anyOf": [
             {
               "$ref": "#/$defs/BodyRef"
@@ -5549,7 +6588,7 @@
           "$ref": "#/$defs/AgentName"
         },
         "parent": {
-          "description": "The agent that started this one, or `None` where a step or the run itself started it.",
+          "description": "The agent that started this one, or `None` where a step, a template or the run itself\nstarted it.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentId"
@@ -5571,10 +6610,21 @@
           ]
         },
         "step": {
-          "description": "The step of the run's workflow that started the agent.",
+          "description": "The instance of the step of the run's workflow that started the agent: the step, its visit\nand its item, or `None` where something else started it.",
           "anyOf": [
             {
-              "$ref": "#/$defs/WorkflowStepName"
+              "$ref": "#/$defs/StepInstance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template": {
+          "description": "The template whose agent rung started the agent, or `None` where something else started\nit. This start stands for which template started the agent, and the use of the template\n(`template.ran`) names the agent to join to it; a reader of both events reports a\ndifference.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TemplateName"
             },
             {
               "type": "null"
@@ -5589,12 +6639,23 @@
       ]
     },
     "analysis.finding_recorded": {
-      "description": "A fact from a run, with its evidence: the facts of the event finding recorded. A leaf type.\n\nFindings are kept per workflow, step and role, so that a proposal can be weighted by how often\nits finding recurs. The role is one of Hive, or one that a harness reported for a worker it\nstarted, since the detectors run on runs started by hand as well. Serialised as\n`{\"id\":\"<id>\",\"about\":\"cost\",\"class\":null,\"step\":null,\"role\":{\"kind\":\"role\",\"role\":\"coordinator\"},\"statement\":\"sha256:...\",\"evidence\":\"sha256:...\"}`.",
+      "description": "A fact from one run or from several, with its evidence: the facts of the event finding\nrecorded. A leaf type.\n\nFindings are kept per workflow, step and role, so that a proposal can be weighted by how often\nits finding recurs. The role is one of Hive, or one that a harness reported for a worker it\nstarted, since the detectors run on runs started by hand as well. A finding about one run sits\nin that run and names it in the envelope alone, as a detector's always does. A diagnosis over\nmany runs sits in a run of its own, so a finding of it about one run names that run here, which\nis then not the envelope's run, and only the diagnosis names one run. A finding over several\nnames them here, two or more, ascending and each once, and a finding in an envelope with no run\nnames two or more, or none ([`Finding::rules`]). The agent it concerns is named here, since the\nenvelope's agent is the one that found it, the diagnosis. Serialised as\n`{\"id\":\"<id>\",\"about\":\"cost\",\"class\":null,\"step\":null,\"role\":{\"kind\":\"role\",\"role\":\"coordinator\"},\"agent\":null,\"runs\":[],\"statement\":\"sha256:...\",\"evidence\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "about": {
           "description": "What the finding is about.",
           "$ref": "#/$defs/Topic"
+        },
+        "agent": {
+          "description": "The agent it concerns, or `None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "class": {
           "description": "The class of a failure, for a finding that reads one, or `None`.",
@@ -5626,6 +6687,14 @@
             }
           ]
         },
+        "runs": {
+          "description": "The runs it spans: two or more for a finding over several, ascending and each once; one,\nwhich is not the envelope's run, for a finding about one run that a diagnosis over many\nfound in a run of its own, and for no other; and none for a finding about the run that the\nenvelope names, or about no run.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RunId"
+          },
+          "uniqueItems": true
+        },
         "statement": {
           "description": "The fact, in words, as a body.",
           "$ref": "#/$defs/BodyRef"
@@ -5646,12 +6715,13 @@
       "required": [
         "id",
         "about",
+        "runs",
         "statement",
         "evidence"
       ]
     },
     "analysis.proposal_decided": {
-      "description": "`analysis.proposal_decided`: a person accepted, edited and accepted, or rejected a proposal.\n\nWho decided and when are the envelope's actor and time, and only a person decides. An accepted\nproposal names the commit to the definition file once there is one, and a rejected one none.\nSerialised as `{\"proposal\":\"<id>\",\"verdict\":\"accepted\",\"commit\":\"3f9a0c1\"}`.",
+      "description": "`analysis.proposal_decided`: a person accepted, edited and accepted, or rejected a proposal.\n\nWho decided and when are the envelope's actor and time. The actor is a person: only a person\ndecides. An accepted proposal names the commit to the definition file once there is one, with\nthe workspace in whose repository it lies where that is known, and a rejected one names neither.\nSerialised as `{\"proposal\":\"<id>\",\"verdict\":\"accepted\",\"commit\":\"3f9a0c1\",\"workspace\":\"<id>\"}`.",
       "type": "object",
       "properties": {
         "commit": {
@@ -5672,6 +6742,17 @@
         "verdict": {
           "description": "What the person decided.",
           "$ref": "#/$defs/ProposalVerdict"
+        },
+        "workspace": {
+          "description": "The workspace in whose repository the commit lies, or `None` where it is not known. Only a\ncommit names one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkspaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -5681,7 +6762,7 @@
       ]
     },
     "analysis.proposal_made": {
-      "description": "A change to a definition as it was proposed, without its decision. A leaf type: the facts\nof the event proposal made.\n\nIt names at least one finding, each once and in order, and it reverts another proposal than\nitself. A proposal for the person's own instruction file belongs to no project, and is seen\nby nobody else. Serialised as its fields,\n`{\"id\":\"<id>\",\"project\":\"<id>\",\"target\":{\"kind\":\"beyond\"},\"findings\":[\"<id>\"],\"diff\":\"sha256:...\",\"effect\":\"sha256:...\",\"saving_per_day\":null,\"reverts\":null}`.",
+      "description": "A change to a definition as it was proposed, without its decision. A leaf type: the facts\nof the event proposal made.\n\nIt names at least one finding, each once and in order, and it reverts another proposal than\nitself. A proposal for the person's own instruction file belongs to no project, and is seen\nby nobody else, so only a detector of the installation's own makes one\n([`ProposedChangeFields::made_by`]). Serialised as its fields,\n`{\"id\":\"<id>\",\"project\":\"<id>\",\"target\":{\"kind\":\"beyond\"},\"findings\":[\"<id>\"],\"diff\":\"sha256:...\",\"effect\":\"sha256:...\",\"saving_per_day\":null,\"reverts\":null}`.",
       "type": "object",
       "properties": {
         "diff": {
@@ -5706,7 +6787,7 @@
           "$ref": "#/$defs/ProposalId"
         },
         "project": {
-          "description": "The project it is listed in, or `None` for a proposal for the person's own instruction\nfile.",
+          "description": "The project it is listed in, or `None` for a proposal for the person's own instruction\nfile. It is a fact of its own beside the project of the detector that made it, which the\nactor names: a detector is inherited down the tree, and a proposal can move a fact to a\nparent, so the two can differ.",
           "anyOf": [
             {
               "$ref": "#/$defs/ProjectId"
@@ -5753,7 +6834,7 @@
       ]
     },
     "artifact.produced": {
-      "description": "`artifact.produced`: the run produced something to keep, such as a commit, a pull request or a\nfile.\n\nWhat it is and where it is are facts: its kind, with where it is kept as the kind names it,\nsuch as a commit's hash, the number of a pull request or a file's path inside its workspace,\nand its content as a body where Hive keeps it. A commit and a pull request always name their\nid, and any other artifact names where it is or holds a body. A file's path names its\nworkspace with it, at every depth, since the event names no session whose workspace it could\nmean. It links any number of tasks, sorted and each once. The agent that recorded it is the\nenvelope's and never the actor; a person who added it is. Hive records an artifact and writes\nthe kind, which has no key. Serialised as\n`{\"kind\":{\"kind\":\"commit\",\"at\":\"3f9a0c1\"},\"body\":null,\"tasks\":[]}`.",
+      "description": "`artifact.produced`: the run produced something to keep, such as a commit, a pull request or a\nfile.\n\nWhat it is and where it is are facts: its kind, with where it is kept as the kind names it, such\nas a commit's hash, the number of a pull request or a file's path inside its workspace, and its\ncontent as a body where Hive keeps it. A commit and a pull request always name their id, with\nthe workspace in whose repository they lie where the source knows it, since a project may span\nseveral repositories; any other artifact names where it is or holds a body. A file's path names\nits workspace with it, at every depth, since the event names no session whose workspace it could\nmean. It links any number of tasks, sorted and each once. The actor is none, a person, a\nschedule or a rule: the agent that recorded it is the envelope's and never the actor, and a\nperson who added it is. Hive records an artifact and writes the kind, which has no key.\nSerialised as\n`{\"kind\":{\"kind\":\"commit\",\"at\":\"3f9a0c1\",\"workspace\":\"<id>\"},\"body\":null,\"tasks\":[]}`.",
       "type": "object",
       "properties": {
         "body": {
@@ -5787,32 +6868,19 @@
       ]
     },
     "loop.iteration": {
-      "description": "`loop.iteration`: a loop went round once, and its condition was checked\n(`docs/concepts/loop.md`).\n\nThe actor is the loop, a rule, by its name. The iteration belongs to the run, or to the agent\nthat the loop prompts. A condition that is a script names how it ended, and held exactly when\nit returned 0. What the condition printed is a body, by which Hive compares iterations for\nprogress. Where the loop stopped after this iteration, the stop rule that fired is named, and a\nloop whose condition held stops by that and by no stop rule. Serialised as\n`{\"number\":3,\"condition\":\"not_held\",\"exit\":{\"kind\":\"code\",\"code\":1},\"output\":null,\"stopped\":null}`.",
+      "description": "`loop.iteration`: a loop went round once, and its condition was checked\n(`docs/concepts/loop.md`).\n\nThe actor is a rule: the loop, by its name. The iteration belongs to the run, or to the agent\nthat the loop prompts, and names the going of the loop it belongs to, which every iteration of\nthat going and every run that its body opened name alike. It says how the condition was checked,\nby its kind: a script names how it ended, how long it took and what it printed, and held exactly\nwhen it returned 0; a checklist names its task, a verifier its agent and the review, and a\nperson the needs-you item whose answer decided. What the condition printed and the diff that the\niteration produced are bodies, by which Hive compares iterations for progress. Where the loop\nstopped after this iteration, the stop rule that fired is named, and a loop whose condition held\nstops by that and by no stop rule; a loop that a stop rule ended raises a needs-you item that\nnames this iteration. Serialised as\n`{\"loop\":\"<id>\",\"number\":3,\"condition\":\"not_held\",\"checked\":{\"kind\":\"script\",\"exit\":{\"kind\":\"code\",\"code\":1},\"took\":1200,\"output\":null},\"diff\":null,\"stopped\":null}`.",
       "type": "object",
       "properties": {
+        "checked": {
+          "description": "How the condition was checked, by its kind.",
+          "$ref": "#/$defs/ConditionCheck"
+        },
         "condition": {
-          "description": "Whether the condition held after it.",
+          "description": "Whether the condition held after it. Where a person decided it, this is the answer as it\nstood when the iteration was written, and it stands for the iteration; a later answer\nthat overturns it is a fact of the item, as a review and its tick are, and a reader of\nboth events reports the difference.",
           "$ref": "#/$defs/ConditionResult"
         },
-        "exit": {
-          "description": "How the script of the condition ended, for a condition that is a script.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ExitStatus"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "number": {
-          "description": "Which iteration it is, from 1 to 4294967295.",
-          "type": "integer",
-          "maximum": 4294967295,
-          "minimum": 1
-        },
-        "output": {
-          "description": "What the condition printed, as a body, or `None`.",
+        "diff": {
+          "description": "The diff that the iteration produced, as a body, or `None` where its body produced none.",
           "anyOf": [
             {
               "$ref": "#/$defs/BodyRef"
@@ -5821,6 +6889,16 @@
               "type": "null"
             }
           ]
+        },
+        "loop": {
+          "description": "The going of the loop that this iteration belongs to.",
+          "$ref": "#/$defs/LoopId"
+        },
+        "number": {
+          "description": "Which iteration it is, from 1 to 4294967295.",
+          "type": "integer",
+          "maximum": 4294967295,
+          "minimum": 1
         },
         "stopped": {
           "description": "The stop rule that ended the loop after this iteration, or `None` where it goes on or the\ncondition held.",
@@ -5836,8 +6914,10 @@
       },
       "additionalProperties": false,
       "required": [
+        "loop",
         "number",
-        "condition"
+        "condition",
+        "checked"
       ]
     },
     "model_request.completed": {
@@ -5905,7 +6985,7 @@
       "type": "object",
       "properties": {
         "from": {
-          "description": "The model asked for.",
+          "description": "The model asked for. Where a request fell back, this is the model asked for that stands,\nbefore `asked` of any report on the request.",
           "$ref": "#/$defs/DialSetting"
         },
         "harness_id": {
@@ -5989,7 +7069,7 @@
       ]
     },
     "needs_you.answered": {
-      "description": "`needs_you.answered`: a person, or a standing rule for the person, answered an item.\n\nWho answered and when are the envelope's actor and time. The answer chooses an option by its\nplace, says something in the person's own words as a body, or both, and a rule says no words of\nits own. A later answer may overturn an earlier one. Serialised as\n`{\"item\":\"<id>\",\"choice\":0,\"text\":null}`.",
+      "description": "`needs_you.answered`: a person, or a standing rule for the person, answered an item.\n\nWho answered and when are the envelope's actor and time. The actor is a person or a rule. The\nanswer chooses an option by its place, says something in the person's own words as a body, or\nboth, and a rule says no words of its own. A later answer may overturn an earlier one.\nSerialised as `{\"item\":\"<id>\",\"choice\":0,\"text\":null}`.",
       "type": "object",
       "properties": {
         "choice": {
@@ -6089,7 +7169,7 @@
       ]
     },
     "permission.decided": {
-      "description": "`permission.decided`: the harness gave or denied the permission.\n\nIt names no actor: where the decision went through Hive, who answered is the actor of\n`needs_you.answered` of the item raised for the request. Otherwise the harness decided by its\nown setting, such as its permission mode or its list of allowed commands, or by its own prompt.\nSerialised as `{\"harness_id\":\"toolu_01\",\"verdict\":\"allow\"}`.",
+      "description": "`permission.decided`: the harness gave or denied the permission.\n\nIt names no actor: where the decision went through Hive, who answered is the actor of\n`needs_you.answered` of the item raised for the request. Otherwise the harness decided by its\nown setting, such as its permission mode or its list of allowed commands, or by its own prompt.\nIt names the tool as its request does, a fact that every source of it reports alike, so that a\ndecision without the harness's id is paired with its request as `tool.finished` is with its\ncall. Serialised as `{\"harness_id\":\"toolu_01\",\"tool\":\"Bash\",\"verdict\":\"allow\"}`.",
       "type": "object",
       "properties": {
         "harness_id": {
@@ -6103,6 +7183,10 @@
             }
           ]
         },
+        "tool": {
+          "description": "The tool as the harness names it, the tool of the request.",
+          "$ref": "#/$defs/ExternalId"
+        },
         "verdict": {
           "description": "What was decided.",
           "$ref": "#/$defs/PermissionVerdict"
@@ -6110,11 +7194,12 @@
       },
       "additionalProperties": false,
       "required": [
+        "tool",
         "verdict"
       ]
     },
     "permission.mode_set": {
-      "description": "`permission.mode_set`: the permission mode of a session was set or changed.\n\nThe mode is the harness's own, such as the mode in which file edits need no ask, and is written\nas the harness names it. A mode set at the start of a session names no actor, one that a person\nchanged names the person. The kind has no key: Hive writes a mode that it set, and one source\nwrites any other for its occurrence, the one that the adapter of the harness names. Serialised\nas `{\"mode\":\"acceptEdits\"}`.",
+      "description": "`permission.mode_set`: the permission mode of a session was set or changed.\n\nThe mode is the harness's own, such as the mode in which file edits need no ask, and is written\nas the harness names it. The actor is none, a person, an agent, a schedule or a rule: a mode set\nat the start of a session names none, and one that a person changed names the person. The kind\nhas no key: Hive writes a mode that it set, and one source writes any other for its occurrence,\nthe one that the adapter of the harness names. Serialised as `{\"mode\":\"acceptEdits\"}`.",
       "type": "object",
       "properties": {
         "mode": {
@@ -6183,7 +7268,7 @@
       ]
     },
     "placement.decided": {
-      "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. Only Hive\nwrites the kind, which has no key and a made id. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`.",
+      "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. So the record\nof the session holds the chosen placement only where the level is `enforce`, and otherwise\nwhat the session's start and its reports observed.\n\nThe router decides and names no actor. A dial that a person set says so in its source, and who\nasked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the\nkind, which has no key and a made id. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`.",
       "type": "object",
       "properties": {
         "level": {
@@ -6202,7 +7287,7 @@
       ]
     },
     "plan.approved": {
-      "description": "`plan.approved`: the plan was approved, as it is or after an edit, and the run may start.\n\nThe actor is who approved, a person or a rule, and only a person edits. A plan that nothing was\nasked, assumed or drafted for needs no approver: it gets no approval event, and the run starts\non the checked plan. Serialised as `{\"edited\":false}`.",
+      "description": "`plan.approved`: the plan was approved, as it is or after an edit, and the first agent of the\nwork may start.\n\nThe actor is a person or a rule: who approved, and only a person edits. A plan that nothing was\nasked, assumed or drafted for needs no approver: it gets no approval event, and the first agent\nof the work starts on the checked plan. Serialised as `{\"edited\":false}`.",
       "type": "object",
       "properties": {
         "edited": {
@@ -6216,11 +7301,11 @@
       ]
     },
     "plan.checked": {
-      "description": "The plan of a run as the planner proposed it, without its decision. A leaf type: the facts\nthat the events of the family plan carry.\n\nA matched swarm or workflow names the version of its definition, one agent names none, and\na drafted shape refers to its draft. The inputs are sorted by name, each name once.\nSerialised as its fields,\n`{\"brief\":[...],\"shape\":{\"kind\":\"workflow\",\"workflow\":\"episode\"},\"source\":{\"kind\":\"matched\",\"version\":\"14\"},\"inputs\":[{\"name\":\"episode\",\"value\":\"sha256:...\"}],\"needs\":[...],\"estimate\":{\"kind\":\"no_history\"},\"over_budget\":false}`.",
+      "description": "The plan of a run as the planner proposed it, without its decision. A leaf type: the facts\nthat the events of the family plan carry.\n\nA matched swarm or workflow names the version of its definition, one agent names none, and\na drafted shape refers to its draft. The inputs are sorted by name, each name once.\nSerialised as its fields,\n`{\"brief\":[...],\"shape\":{\"kind\":\"workflow\",\"workflow\":\"episode\"},\"source\":{\"kind\":\"matched\",\"version\":\"14\"},\"inputs\":[{\"name\":\"episode\",\"origin\":\"request\",\"value\":\"sha256:...\"}],\"needs\":[...],\"estimate\":{\"kind\":\"no_history\"},\"over_budget\":false,\"over_threshold\":false}`.",
       "type": "object",
       "properties": {
         "brief": {
-          "description": "The brief, line by line. The open points of the plan are its lines assumed instead of asked.",
+          "description": "The brief, line by line. The open points of the plan are its lines assumed instead of asked.\nThese lines are the source of the brief: the body that `agent.started` names is composed\nfrom them and never read back.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/BriefLine"
@@ -6231,7 +7316,7 @@
           "$ref": "#/$defs/Estimate"
         },
         "inputs": {
-          "description": "What the run starts with, by name, such as `episode = 8`. The values are bodies until the\ndefinitions give inputs types of their own.",
+          "description": "What the run starts with, by name, such as `episode = 8`, each with where it came from. The\nvalues are bodies until the definitions give inputs types of their own.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Input"
@@ -6245,7 +7330,11 @@
           }
         },
         "over_budget": {
-          "description": "Whether preflight found the estimate over the budget, or over a threshold the person set.",
+          "description": "Whether preflight found the estimate over the budget. It is a fact of its own beside a\nneeds-you item of the kind `budget`: this is an estimate over the budget before the run,\nand that item a budget reached during the run, so neither stands for the other.",
+          "type": "boolean"
+        },
+        "over_threshold": {
+          "description": "Whether preflight found the estimate over a threshold the person set, below the budget, at\nwhich the person approves.",
           "type": "boolean"
         },
         "shape": {
@@ -6265,7 +7354,8 @@
         "inputs",
         "needs",
         "estimate",
-        "over_budget"
+        "over_budget",
+        "over_threshold"
       ]
     },
     "plan.matched": {
@@ -6288,7 +7378,7 @@
       ]
     },
     "plan.question_answered": {
-      "description": "`plan.question_answered`: a question of the interview was answered.\n\nEach answer is an event and a decision on record. Who answered and when are the envelope's\nactor and time, and the event is checked by making the answer, as for any needs-you item.\nSerialised as `{\"number\":1,\"choice\":0,\"text\":null}`.",
+      "description": "`plan.question_answered`: a question of the interview was answered.\n\nEach answer is an event and a decision on record. The actor is a person or a rule. Who answered\nand when are the envelope's actor and time, and the event is checked by making the answer, as\nfor any needs-you item. Serialised as `{\"number\":1,\"choice\":0,\"text\":null}`.",
       "type": "object",
       "properties": {
         "choice": {
@@ -6324,9 +7414,13 @@
       ]
     },
     "plan.question_asked": {
-      "description": "`plan.question_asked`: the planner asked the person one question of its interview.\n\nThe whole interview is one needs-you item of the kind plan, and each question is an event of\nits own, numbered from 1. The question and its options are bodies. A question can be answered\nwith one click, so it offers options and recommends one of them. Serialised as\n`{\"number\":1,\"part\":\"scope\",\"question\":\"sha256:...\",\"options\":[...],\"recommended\":0}`.",
+      "description": "`plan.question_asked`: the planner asked the person one question of its interview.\n\nThe whole interview is one needs-you item of the kind plan, and each question is an event of\nits own, numbered from 1. It fills a heading of the brief or an input that the definition\ndeclares and the request left out. The question and its options are bodies. A question can be\nanswered with one click, so it offers options and recommends one of them. Serialised as\n`{\"number\":1,\"about\":{\"kind\":\"brief\",\"part\":\"scope\"},\"question\":\"sha256:...\",\"options\":[...],\"recommended\":0}`.",
       "type": "object",
       "properties": {
+        "about": {
+          "description": "What it fills: a heading of the brief or an input.",
+          "$ref": "#/$defs/QuestionAbout"
+        },
         "number": {
           "description": "Which question of the interview it is, from 1 to 4294967295.",
           "type": "integer",
@@ -6340,10 +7434,6 @@
             "$ref": "#/$defs/NeedsYouOption"
           },
           "minItems": 1
-        },
-        "part": {
-          "description": "The heading of the brief it fills.",
-          "$ref": "#/$defs/BriefPart"
         },
         "question": {
           "description": "The question, as a body.",
@@ -6359,19 +7449,19 @@
       "additionalProperties": false,
       "required": [
         "number",
-        "part",
+        "about",
         "question",
         "options",
         "recommended"
       ]
     },
     "plan.rejected": {
-      "description": "`plan.rejected`: the plan was rejected, and the run does not start.\n\nSerialised as `{}`.",
+      "description": "`plan.rejected`: the plan was rejected, so no agent of the work starts, and the run ends as\n`not_started`.\n\nThe actor is a person or a rule: who rejected it, a person or a standing rule. One command\nwrites this event and the `run.ended` of the run as `not_started`, with one actor. Serialised as\n`{}`.",
       "type": "object",
       "additionalProperties": false
     },
     "route.checked": {
-      "description": "`route.checked`: the node agent at a route's start checked whether the route is usable.\n\nThe route starts at the envelope's node, which ran the check, and its time is the envelope's\ntime. The check runs when a person asks, who is then the actor, in the planner's preflight of a\nrun, and when a connector fails, with no actor. The verdict follows from the parts: a route is\nreachable when every part answered. Serialised as\n`{\"landscape\":\"office\",\"to\":\"database\",\"parts\":[{\"kind\":\"vpn\",\"name\":\"corp\",\"answer\":\"up\",\"round_trip\":null}],\"took\":400}`.",
+      "description": "`route.checked`: the node agent at a route's start checked whether the route is usable.\n\nThe route starts at the envelope's node, which ran the check, and its time is the envelope's\ntime. The check runs when a person asks, in the planner's preflight of a run, and when a\nconnector fails. The actor is none, a person, an agent, a schedule or a rule: the person where a\nperson asked for it, and none where a failed connector began the check. The verdict follows from\nthe parts: a route is reachable when every part answered. The check is the measurement. Whether\na route that a plan needs is ready is the planner's verdict from the latest check from that node\nto the landscape of that connector, and a new verdict is a new `plan.checked`. Serialised as\n`{\"landscape\":\"office\",\"to\":\"database\",\"parts\":[{\"kind\":\"vpn\",\"name\":\"corp\",\"answer\":\"up\",\"round_trip\":null}],\"took\":400}`.",
       "type": "object",
       "properties": {
         "landscape": {
@@ -6404,7 +7494,7 @@
       ]
     },
     "run.ended": {
-      "description": "`run.ended`: a run reached its outcome.\n\nA run that was closed because nothing happened on it for a set time was closed by nobody, and\nnames no actor. A run that was stopped names who stopped it, such as a person, or a rule for a\nbudget that ran out; any of the four kinds of actor may stop a run. The other outcomes name an\nactor where one decided it.\n\nThe kind has no key. Hive writes the end of a run that it launched. The end of a run that Hive\nmade up around a session started by hand follows what a harness's source reported, and one\nsource writes it for its occurrence: the one that the adapter of the harness names.\n\nThe end is what the record says now. No event takes it back on its own: a run's end is taken\nback when a session of one of its agents goes on, by `session.resumed` or by a later\ngeneration, whatever the outcome was. Serialised as `{\"outcome\":\"met\"}`.",
+      "description": "`run.ended`: a run reached its outcome.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `outcome` is `met`,\n`given_up` or `failed`, the actor is none, a person, an agent, a schedule or a rule: such an\nend names an actor where one decided it. Where its `outcome` is `stopped`, the actor is a\nperson or a rule. A rule stops a run for a budget that ran out, and no page lets an agent or a\nschedule stop a run; a step of a workflow whose child run was stopped is stopped by the same\nactor, so the two sets are one. Where its `outcome` is `closed`, the actor is none: such a run\nwas closed by nobody, because nothing happened on it for a set time. Where its `outcome` is\n`not_started`, the actor is none, a person or a rule. It names who rejected its plan, and no\nactor where the plan's item expired. One command writes `plan.rejected` and this end, with one\nactor.\n\nThe kind has no key. Hive writes the end of a run that it launched. The end of a run that Hive\nmade up around a session started by hand follows what a harness's source reported, and one\nsource writes it for its occurrence: the one that the adapter of the harness names.\n\nThe end is what the record says now. No event takes it back on its own: a run's end is taken\nback when a session of one of its agents that no template started goes on, by\n`session.resumed` or by a later generation, whatever the outcome was. Serialised as `{\"outcome\":\"met\"}`.",
       "type": "object",
       "properties": {
         "outcome": {
@@ -6418,9 +7508,20 @@
       ]
     },
     "run.started": {
-      "description": "`run.started`: a trigger fired and a run began.\n\nThe actor is who pulled the trigger, and it fits the trigger. The run names a parent run\nexactly when another run started it, and a run that a ticket event started names the ticket.\n\nThe kind has no key. Hive writes the start of a run that it launched. The start of a run that\nHive made up around a session started by hand, whose id is derived from that session, is\nwritten by one source for its occurrence: the one that the adapter of the harness names.\nSerialised as\n`{\"project\":\"<id>\",\"name\":\"export-214\",\"trigger\":\"person\",\"parent\":null,\"shape\":{\"kind\":\"one_agent\"},\"ticket\":null,\"owner\":\"<id>\"}`.",
+      "description": "`run.started`: a trigger fired and a run began, before its plan and before the first agent of\nthe work.\n\nThe actor is a person, an agent, a schedule or a rule: who pulled the trigger, and it fits the\ntrigger. Where its `trigger` is `person`, the actor is a person. Where its `trigger` is\n`schedule`, the actor is a schedule. Where its `trigger` is `loop`, the actor is a rule: the\nloop. Where its `trigger` is `ticket`, the actor is a person or a rule. Where its `trigger` is\n`run`, the actor is an agent or a rule: an agent of the parent run, or a rule of its workflow.\nThe run names a parent run exactly when another run started it, the step of the parent's\nworkflow that opened it exactly when a rule of that workflow started it, the going of a loop\nexactly when a loop started it, and a run that a ticket event started names the ticket.\n\nThe kind has no key. Hive writes the start of a run that it launched. The start of a run that\nHive made up around a session started by hand, whose id is derived from that session, is\nwritten by one source for its occurrence: the one that the adapter of the harness names.\nSerialised as\n`{\"project\":\"<id>\",\"name\":\"export-214\",\"trigger\":\"person\",\"parent\":null,\"step\":null,\"loop\":null,\"shape\":{\"kind\":\"one_agent\"},\"ticket\":null,\"owner\":\"<id>\"}`.",
       "type": "object",
       "properties": {
+        "loop": {
+          "description": "The going of the loop that started this run, exactly when the trigger is a loop, so that\nthe runs of one going are told apart from those of the next.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LoopId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "name": {
           "description": "The run's name within its project, never given to another run of that project.",
           "$ref": "#/$defs/RunName"
@@ -6441,12 +7542,30 @@
           ]
         },
         "project": {
-          "description": "The project the run belongs to.",
+          "description": "The project the run belongs to. A run that Hive adopted belongs to the project that\ndeclares the folder of its session, or the nearest folder above it, on that node, and Hive\nkeeps a project of its own for a folder that no project declares.",
           "$ref": "#/$defs/ProjectId"
         },
         "shape": {
-          "description": "The formation the run takes.",
-          "$ref": "#/$defs/Shape"
+          "description": "The formation that the trigger named: `one_agent` for a run that Hive adopted, a swarm or a\nworkflow where the trigger named one, and `null` where it named none, as for a request that\nthe planner matches or drafts. It is never corrected: the shape of the run is that of its\nlatest `plan.checked`, else of its latest `plan.matched`, else this\n([`shape_of`](crate::spine::shape_of)).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Shape"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "step": {
+          "description": "The instance of the step of the parent run's workflow that opened this run, exactly when\nthe trigger is a run and a rule is the actor: a rule of the workflow starts the child run\nof a `swarm` step (`docs/concepts/workflow.md`). The child's end is the step's outcome.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StepInstance"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "ticket": {
           "description": "The ticket the run is linked to, by its id in the project's tracker.",
@@ -6469,12 +7588,11 @@
         "project",
         "name",
         "trigger",
-        "shape",
         "owner"
       ]
     },
     "schedule.fired": {
-      "description": "`schedule.fired`: the time rule of a schedule fired, and what came of it.\n\nThe actor is the schedule. A firing that started its work belongs to the run it started, or to\nthe agent it prompted, and every other firing belongs to no run. Every firing is recorded, also\none that was skipped or deferred. Serialised as `{\"due\":\"2026-12-06T02:00:00.000Z\",\"outcome\":\"started\"}`.",
+      "description": "`schedule.fired`: the time rule of a schedule fired, and what came of it.\n\nThe actor is a schedule: the schedule that fired, by its name and the project whose files\ndeclare it, or none for a schedule of the installation's own, as every actor that is a schedule\nnames it; the firing names no project of its own, so the scope is said once. A firing that\nstarted its work belongs to the run it opened, or to the agent it prompted, and every other\nfiring belongs to no run. Every firing is recorded, also one that was skipped or deferred. A\nfiring that was deferred or held names the conditions of the schedule that did not hold, in the\norder node, account, budget, and every other firing names none. A held firing raises a needs-you\nitem, which names this event, so the firing names no item. Serialised as\n`{\"due\":\"2026-12-06T02:00:00.000Z\",\"outcome\":\"deferred\",\"unmet\":[\"account\"]}`.",
       "type": "object",
       "properties": {
         "due": {
@@ -6484,16 +7602,25 @@
         "outcome": {
           "description": "What came of the firing.",
           "$ref": "#/$defs/FiringOutcome"
+        },
+        "unmet": {
+          "description": "The conditions of the schedule that did not hold, in the order node, account, budget, each\nonce: one or more where the firing was deferred or held, and none otherwise.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FiringCondition"
+          },
+          "uniqueItems": true
         }
       },
       "additionalProperties": false,
       "required": [
         "due",
-        "outcome"
+        "outcome",
+        "unmet"
       ]
     },
     "secret.caught": {
-      "description": "`secret.caught`: the sanitizer found a secret's value at a door, and acted.\n\nWhat it may do differs from door to door (`docs/concepts/sanitizer.md`, the doors): a typed\nprompt is held, a tool call is refused, and the other doors rewrite the text. A rewrite replaces\na known value by its handle and masks a value that a pattern found. The sanitizer is code and\nnames no actor. The agent and the run are the envelope's. Serialised as\n`{\"secret\":{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\"},\"door\":\"tool_call\",\"action\":\"refused\"}`.",
+      "description": "`secret.caught`: the sanitizer found a secret's value at a door, and acted.\n\nIt is for a value that a handle or a pattern found. A call that a rule on paths or commands\nrefused is an event of the kind that the block of that rule list adds, which names the call by\nthe harness's id and the tool. What the sanitizer may do differs from door to door\n(`docs/concepts/sanitizer.md`, the doors): a typed prompt is held, a tool call is refused, and\nthe other doors rewrite the text. A rewrite replaces a known value by its handle and masks a\nvalue that a pattern found. A door of a call names the call, so that a refused call joins its\n`tool.finished`, whose outcome `refused` is the fact while this event says why. The sanitizer\nis code and names no actor. The agent and the run are the envelope's. Serialised as\n`{\"secret\":{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\",\"project\":null},\n\"door\":{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"action\":\"refused\"}`.",
       "type": "object",
       "properties": {
         "action": {
@@ -6517,7 +7644,7 @@
       ]
     },
     "secret.denied": {
-      "description": "`secret.denied`: the vault refused a handle for a use (`docs/concepts/vault.md`, scope and\naudit).\n\nThe handle is outside its scope for the project, the role or the node of the use, or no handle\nof that name exists. Who asked is as for `secret.used`. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"reason\":\"node\"}`.",
+      "description": "`secret.denied`: the vault refused a handle for a use (`docs/concepts/vault.md`, scope and\naudit).\n\nThe handle is outside its scope for the project, the role or the node of the use, no handle of\nthat name exists, or the person said no to the item that asked for a yes. The actor is none, a\nperson, a schedule or a rule: who asked, as for `secret.used`, never the agent of the use, which\nis the envelope's, and none where Hive asked at a session's start. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"reason\":{\"kind\":\"node\"}}`.",
       "type": "object",
       "properties": {
         "handle": {
@@ -6536,23 +7663,50 @@
       ]
     },
     "secret.exposed": {
-      "description": "`secret.exposed`: a secret's value reached a model before any door could act, as the result of\na harness's own tool that no hook may change (`docs/concepts/sanitizer.md`, the fifth door).\n\nThat door is the only one where it happens, so the event names no door. The sanitizer records\nit, keeps the value out of what Hive stores, and raises a needs-you item that names the handle\nto rotate. Serialised as `{\"secret\":{\"kind\":\"handle\",\"handle\":\"vault:client/reports-db\"}}`.",
+      "description": "`secret.exposed`: a secret's value reached a model before any door could act, as the result of\na harness's own tool that no hook may change (`docs/concepts/sanitizer.md`, the fifth door).\n\nThat door is the only one where it happens, so the event names no door. It is a door of a call,\nso the event names the call whose result held the value, as the door of a harness's result\nnames it in `secret.caught`: by the harness's id of the call where it has one, and by the tool\nas the harness names it, so that the exposure joins that call's `tool.called` and\n`tool.finished`. The sanitizer records it, keeps the value out of what Hive stores, and raises\na needs-you item that names the handle to rotate. Serialised as\n`{\"secret\":{\"kind\":\"handle\",\"handle\":\"vault:client/reports-db\"},\n\"harness_id\":\"toolu_01\",\"tool\":\"Read\"}`.",
       "type": "object",
       "properties": {
+        "harness_id": {
+          "description": "The harness's own id of the call whose result held the value, where it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "secret": {
           "description": "The secret, by its handle or by the pattern that found it.",
           "$ref": "#/$defs/SecretRef"
+        },
+        "tool": {
+          "description": "The tool of that call, as the harness names it.",
+          "$ref": "#/$defs/ExternalId"
         }
       },
       "additionalProperties": false,
       "required": [
-        "secret"
+        "secret",
+        "tool"
       ]
     },
     "secret.used": {
-      "description": "`secret.used`: the vault delivered a secret for a use (`docs/concepts/vault.md`, scope).\n\nWho used it is the envelope's agent, so an agent is never the actor. A person, a schedule or a\nrule that asked for it is the actor, and none where Hive delivered it at a session's start. A\nuse outside any run has no agent, so it names who asked. The node it was delivered on is the\nenvelope's node. Serialised as `{\"handle\":\"vault:client/reports-db\",\"delivery\":\"brokered\"}`.",
+      "description": "`secret.used`: the vault delivered a secret for a use (`docs/concepts/vault.md`, scope).\n\nWho used it is the envelope's agent, so an agent is never the actor. The actor is none, a\nperson, a schedule or a rule: who asked for it, and none where Hive delivered it at a session's\nstart. A use outside any run has no agent, so it names who asked. The node it was delivered on\nis the envelope's node. Where the use required a person's yes, the item that asked for it is\nnamed: the item's answer is the decision, and the delivery names the item. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"delivery\":\"brokered\",\"answered\":null}`.",
       "type": "object",
       "properties": {
+        "answered": {
+          "description": "The needs-you item of the kind `handle` whose yes let the vault deliver, or `None` where\nthe use required none. The item's answer is the decision and stands; this names it, and a\nreader of both events reports a use whose item was not answered yes.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NeedsYouId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "delivery": {
           "description": "How the value was delivered.",
           "$ref": "#/$defs/Delivery"
@@ -6569,7 +7723,7 @@
       ]
     },
     "session.compacted": {
-      "description": "`session.compacted`: the harness compacted the session's context.\n\nA compaction that the harness began by itself names no actor. One that a person or an agent\nasked for names who. What the compaction cost is the model request that made it, an event of\nits own. The kind has no key: one source writes it for its occurrence, the one that the adapter\nof the harness names. Serialised as `{\"context_before\":171000,\"context_after\":21000}`.",
+      "description": "`session.compacted`: the harness compacted the session's context.\n\nThe actor is none, a person, an agent, a schedule or a rule: who asked for the compaction, and\nnone where the harness began it by itself. What the compaction cost is the model request that\nmade it, an event of its own. The kind has no key: one source writes it for its occurrence, the\none that the adapter of the harness names. Serialised as\n`{\"context_before\":171000,\"context_after\":21000}`.",
       "type": "object",
       "properties": {
         "context_after": {
@@ -6598,7 +7752,7 @@
       "additionalProperties": false
     },
     "session.ended": {
-      "description": "`session.ended`: a session ended, and why.\n\nAn end that Hive caused names who caused it: a session that was rotated or stopped names a\nperson, an agent, a schedule or a rule, and a budget that stopped it is named as a rule. A\nsession that was closed, crashed, was killed or was lost names none. An end that Hive caused is\nwritten as what Hive meant, `rotated` or `stopped`, whatever a watcher of the process saw. A\nterminal that the person closed ends the session as `closed` where the harness shut down in\norder, and as `killed` where its process was killed. The end is what the record says until a\nsession of the agent goes on.\n\nThe kind has no key: Hive writes an end that it caused, and one source writes any other end\nfor its occurrence, the one that the adapter of the harness names. Serialised as\n`{\"cause\":{\"kind\":\"rotated\"}}`.",
+      "description": "`session.ended`: a session ended, and why.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `rotated` or\n`stopped`, the actor is a person, an agent, a schedule or a rule: an end that Hive caused names\nwho caused it, and a budget that stopped it is named as a rule. A session that was rotated names\nwho asked for the rotation, the actor of the `session.launched` of the next generation, since\none command writes both. Where its `cause` is `closed`, `crashed`, `killed` or `lost`, the actor\nis none. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever\na watcher of the process saw. A terminal that the person closed ends the session as `closed`\nwhere the harness shut down in order, and as `killed` where its process was killed. The end is\nwhat the record says until a session of the agent goes on.\n\nThe kind has no key: Hive writes an end that it caused, and one source writes any other end\nfor its occurrence, the one that the adapter of the harness names. Serialised as\n`{\"cause\":{\"kind\":\"rotated\"}}`.",
       "type": "object",
       "properties": {
         "cause": {
@@ -6612,7 +7766,7 @@
       ]
     },
     "session.launched": {
-      "description": "`session.launched`: Hive launched a session, a kind that only Hive writes.\n\nHive writes it for every session that it launches, the first generation included, beside the\nsession's start. Its actor is who asked for the launch or for the rotation: a person, a rule, an\nagent (a coordinator may send `rotate`) or a schedule, and none where a step of a workflow or\nthe run itself launched the first generation. A later generation names the cause of the\nrotation that started it, how the state was carried into it, a handoff or a pack, with that\nbody, and the session it continues: the three are there exactly when the generation is not the\nfirst, and then the actor is there. A session continues another, never itself.\n\nWhat the router chose is `placement.decided`'s, at the same session, and is not repeated here.\nThat the first generation did not keep the account of a generation before it, and that a\ngeneration after one that crashed, was killed or was lost names the cause `loss`, are rules\nbetween records, which the projection reports and this event does not check. The kind has no\nkey and a made id. Serialised as\n`{\"rotation\":\"context\",\"carry\":{\"how\":\"handoff\",\"body\":\"sha256:...\"},\"continues\":\"<id>\"}`.",
+      "description": "`session.launched`: Hive launched a session, a kind that only Hive writes.\n\nHive writes it for every session that it launches, the first generation included, beside the\nsession's start. The actor is none, a person, an agent, a schedule or a rule: who asked for the\nlaunch or for the rotation, as a coordinator may send `rotate`, and none where a step of a\nworkflow or the run itself launched the first generation. A later generation names the cause of\nthe rotation that started it, how the state was carried into it, a handoff or a pack, with that\nbody, and the session it continues: the three are there exactly when the generation is not the\nfirst, and then the actor is there. A session continues another, never itself. The end `rotated`\nof the session before names the same actor, since one command writes both.\n\nWhat the router chose is `placement.decided`'s, at the same session, and is not repeated here.\nThat the first generation did not keep the account of a generation before it, and that a\ngeneration after one that crashed, was killed or was lost names the cause `loss`, are rules\nbetween records, which the projection reports and this event does not check. The kind has no\nkey and a made id. Serialised as\n`{\"rotation\":\"context\",\"carry\":{\"how\":\"handoff\",\"body\":\"sha256:...\"},\"continues\":\"<id>\"}`.",
       "type": "object",
       "properties": {
         "carry": {
@@ -6671,7 +7825,7 @@
       ]
     },
     "session.resumed": {
-      "description": "`session.resumed`: a session that had ended goes on under the same id of the harness, with its\nwhole context.\n\nWhat the harness reports under the id of a session belongs to that session, whenever it comes.\nSo a resume is never a new generation, for every generation of the agent and every kind of end,\na presumed loss included (`docs/concepts/rotation.md`, on coming back). The projection takes\nthe session's end back to `None` when it sees this event, and the ends of its agent and its run\nwith it. A conversation that the harness continues under a new id of its own is a new session\n(see [`DerivedHow::Resumed`]). A session that is packed and continued instead starts a new\ngeneration with the cause `cache`, which is `session.launched`. That the agent then has two\nlive sessions, as when a node that was presumed lost comes back after a later generation\nstarted, is a finding of the projection and never a reason to refuse this event.\n\nThe actor is who asked for the resume, where someone did. The kind has no key: Hive writes a\nresume that it made, and one source writes any other for its occurrence, the one that the\nadapter of the harness names. Serialised as `{\"rotation\":\"context\",\"placement\":null}`.",
+      "description": "`session.resumed`: a session that had ended goes on under the same id of the harness, with its\nwhole context.\n\nWhat the harness reports under the id of a session belongs to that session, whenever it comes.\nSo a resume is never a new generation, for every generation of the agent and every kind of end,\na presumed loss included (`docs/concepts/rotation.md`, on coming back). The projection takes\nthe session's end back to `None` when it sees this event, and the end of its agent with it, and\nthe end of its run unless a template started the agent. A conversation that the harness continues under a new id of its own is a new session\n(see [`DerivedHow::Resumed`]). A session that is packed and continued instead starts a new\ngeneration with the cause `cache`, which is `session.launched`. That the agent then has two\nlive sessions, as when a node that was presumed lost comes back after a later generation\nstarted, is a finding of the projection and never a reason to refuse this event.\n\nThe actor is none, a person, an agent, a schedule or a rule: who asked for the resume, where\nsomeone did. The kind has no key: Hive writes a resume that it made, and one source writes any\nother for its occurrence, the one that the adapter of the harness names. Serialised as\n`{\"rotation\":\"context\",\"placement\":null}`.",
       "type": "object",
       "properties": {
         "placement": {
@@ -6730,7 +7884,7 @@
       ]
     },
     "task.check_failed": {
-      "description": "`task.check_failed`: the script that checks an item ran and did not pass. It ticks nothing.\n\nIt is an observation of the node that ran the script and names no actor. How the script ended\nis the leaf type of a process's end. Serialised as\n`{\"task\":\"<id>\",\"item\":\"<id>\",\"exit\":{\"kind\":\"code\",\"code\":1},\"output\":\"sha256:...\"}`.",
+      "description": "`task.check_failed`: the script that checks an item ran and did not pass. It ticks nothing.\n\nIt is an observation of the node that ran the script and names no actor. How the script ended\nis the leaf type of a process's end, beside how long it took and what it printed, whose tail\nis the last lines that a page shows. Serialised as\n`{\"task\":\"<id>\",\"item\":\"<id>\",\"exit\":{\"kind\":\"code\",\"code\":1},\"took\":1200,\"output\":\"sha256:...\"}`.",
       "type": "object",
       "properties": {
         "exit": {
@@ -6755,17 +7909,22 @@
         "task": {
           "description": "The task.",
           "$ref": "#/$defs/TaskId"
+        },
+        "took": {
+          "description": "How long it took.",
+          "$ref": "#/$defs/Duration"
         }
       },
       "additionalProperties": false,
       "required": [
         "task",
         "item",
-        "exit"
+        "exit",
+        "took"
       ]
     },
     "task.created": {
-      "description": "`task.created`: a task was made, with its checklist.\n\nSerialised as\n`{\"id\":\"<id>\",\"title\":\"sha256:...\",\"description\":null,\"owner\":null,\"checklist\":[...],\"ticket\":\"214\"}`.",
+      "description": "`task.created`: a task was made, with its checklist.\n\nThe actor is none, a person, an agent, a schedule or a rule: who made it, such as the\ncoordinator or a person, and none where Hive mirrored the task from a ticket. Serialised as\n`{\"id\":\"<id>\",\"title\":\"sha256:...\",\"description\":null,\"owner\":null,\"checklist\":[...],\"ticket\":\"214\"}`.",
       "type": "object",
       "properties": {
         "checklist": {
@@ -6825,7 +7984,7 @@
       ]
     },
     "task.item_checked": {
-      "description": "`task.item_checked`: an item of a task's checklist was ticked, with its evidence.\n\nWho checked is the envelope's actor, and when is the envelope's time: the agent that owns the\ntask, a verifier agent, the person, or no actor for a script, whose tick is an observation of\nthe node that ran it. The event is checked by making the check it carries, so who checked fits\nthe evidence and a script's tick shows the exit code 0. Serialised as\n`{\"task\":\"<id>\",\"item\":\"<id>\",\"evidence\":{\"kind\":\"script\",\"exit\":{\"kind\":\"code\",\"code\":0},\"output\":null}}`.",
+      "description": "`task.item_checked`: an item of a task's checklist was ticked, with its evidence.\n\nWho checked is the envelope's actor, and when is the envelope's time. The actor is none, a\nperson or an agent. Where its `evidence` is `agent` or `verifier`, the actor is an agent: the\nagent that owns the task, or a verifier agent. Where its `evidence` is `person`, the actor is a\nperson. Where its `evidence` is `script`, the actor is none: a script's tick is an observation\nof the node that ran it. The event is checked by making the check it carries, so who checked\nfits the evidence, a script's tick shows the exit code 0, and the agent's evidence names a\nworkspace only with its commit. A person's tick is the effect of the answer to a needs-you item\nof the kind review, which is the decision: the same task, item and person. Serialised as\n`{\"task\":\"<id>\",\"item\":\"<id>\",\"evidence\":{\"kind\":\"script\",\"exit\":{\"kind\":\"code\",\"code\":0},\"took\":1200,\"output\":null}}`.",
       "type": "object",
       "properties": {
         "evidence": {
@@ -6849,7 +8008,7 @@
       ]
     },
     "task.updated": {
-      "description": "`task.updated`: a task's status, owner or checklist changed.\n\nIt carries the status and the owner as they are now, and the checklist where it changed. A\nchanged checklist keeps the ids of the items that stay, and the checks of those items stand.\nSerialised as `{\"task\":\"<id>\",\"status\":\"in_review\",\"owner\":\"<id>\",\"checklist\":null}`.",
+      "description": "`task.updated`: a task's status, owner or checklist changed.\n\nIt carries the status and the owner as they are now, and the checklist where it changed. A\nchanged checklist keeps the ids of the items that stay, and the checks of those items stand. The\nactor is none, a person, an agent, a schedule or a rule: who changed it, and none where Hive\nmirrored the change from a ticket. Serialised as\n`{\"task\":\"<id>\",\"status\":\"in_review\",\"owner\":\"<id>\",\"checklist\":null}`.",
       "type": "object",
       "properties": {
         "checklist": {
@@ -6889,11 +8048,11 @@
       ]
     },
     "template.ran": {
-      "description": "`template.ran`: a template acted, at a point of a run, as a workflow step, or on an interceptor\npoint.\n\nEvery use of a template is an event. It records which template in which version, where, which\nrung of the ladder answered and how long it took, so that the share of its uses that needed a\nmodel is one count. What it cost is the cost of the model requests of its agent rung, which\ncarry their own events under the agent it names, so no cost is stored here. A template is code,\na script or an agent of its own, and names no actor. Serialised as\n`{\"template\":\"second-opinion\",\"version\":\"14\",\"point\":\"agent.says_done\",\"rung\":\"agent\",\"agent\":\"<id>\",\"took\":1200}`.",
+      "description": "`template.ran`: a template was used once, at a point of a run, as a workflow step, or on an\ninterceptor point, and the use ended.\n\nEvery use of a template is one event, written when the use ends. It records which template in\nwhich version, where it acted, how the use ended, which rung of the ladder answered, what it\ngave back and how long it took, so that the share of its uses that needed a model is one count.\nWhere no rung answered, the rung is the one at which the use ended, also one that the budget\nrefused before it was tried. What it gave back is the outputs of its contract, by name, and\nonly an answered use gives any.\n\nAs a workflow step, the template's ladder is written out as the script and agent steps it\nconsists of, and their events carry the control flow, the exits and the outputs. This event is\nthen the summary written from them: it names the step instance of the rung that answered or\nwas tried last, in the run that its envelope names, and gives no outputs, which that step's end\ncarries.\n\nWhat it cost is the cost of the model requests of its agent rung, which carry their own events\nunder the agent it names, so no cost is stored here. That agent names the template in its own\nstart, which is the source of the join, and this event names the agent to join the use to it\nfor pricing. A template is code, a script or an agent of its own, and the event names no actor.\nSerialised as\n`{\"template\":\"second-opinion\",\"version\":\"14\",\"at\":{\"kind\":\"point\",\"point\":\"agent.says_done\"},\"outcome\":\"answered\",\"rung\":\"agent\",\"agent\":\"<id>\",\"outputs\":[{\"name\":\"verdict\",\"body\":\"sha256:...\"}],\"took\":1200}`.",
       "type": "object",
       "properties": {
         "agent": {
-          "description": "The agent that carried out the agent rung, where it had one, so that its model requests\ncan be found and priced. Only the agent rung names one.",
+          "description": "The agent that carried out the agent rung, where it had one, so that its model requests\ncan be found and priced. Only the agent rung names one. The agent's start names the\ntemplate, and that start stands; a reader of both events reports a difference.",
           "anyOf": [
             {
               "$ref": "#/$defs/AgentId"
@@ -6903,12 +8062,23 @@
             }
           ]
         },
-        "point": {
-          "description": "The point it acted on, as the definition names it, such as `run.before_start`.",
-          "$ref": "#/$defs/Point"
+        "at": {
+          "description": "Where it acted: a point, or a step instance of the run's workflow.",
+          "$ref": "#/$defs/Position"
+        },
+        "outcome": {
+          "description": "How the use ended. At a workflow step the end of the step it names stands, and this\noutcome is written from it as [`UseOutcome`] maps the two; a reader of both events reports a\ndifference.",
+          "$ref": "#/$defs/UseOutcome"
+        },
+        "outputs": {
+          "description": "What the use gave back, by the names of the template's contract, each as a body, sorted by\nname and each name once. Empty unless the use was answered, and empty at a workflow step,\nwhose end carries them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Output"
+          }
         },
         "rung": {
-          "description": "The rung of the ladder that answered.",
+          "description": "The rung of the ladder that answered, or, where none did, the rung at which the use ended.",
           "$ref": "#/$defs/Rung"
         },
         "template": {
@@ -6928,8 +8098,10 @@
       "required": [
         "template",
         "version",
-        "point",
+        "at",
+        "outcome",
         "rung",
+        "outputs",
         "took"
       ]
     },
@@ -7019,7 +8191,7 @@
       ]
     },
     "turn.ended": {
-      "description": "`turn.ended`: a turn finished, was interrupted, or its session ended under it.\n\nA turn that finished or whose session ended under it names no actor. One that was interrupted\nnames who interrupted it, where the harness says. The kind has no key: one source writes it for\nits occurrence, the one that the adapter of the harness names. Serialised as\n`{\"cause\":{\"kind\":\"interrupted\"}}`.",
+      "description": "`turn.ended`: a turn finished, was interrupted, or its session ended under it.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `finished` or\n`session_ended`, the actor is none. Where its `cause` is `interrupted`, the actor is none, a\nperson, an agent, a schedule or a rule: who interrupted it, where the harness says. The kind has\nno key: one source writes it for its occurrence, the one that the adapter of the harness names.\nSerialised as `{\"cause\":{\"kind\":\"interrupted\"}}`.",
       "type": "object",
       "properties": {
         "cause": {
@@ -7033,7 +8205,7 @@
       ]
     },
     "turn.reported": {
-      "description": "`turn.reported`: what a source saw of a turn that its start does not say, a source's report.\n\nIt names the turn's start by its event's id, and its actor is who the source saw prompt the\nturn: a person who typed into the harness, or another agent where the harness reports that one\nagent prompted another without Hive, as a parent that starts a worker inside the harness. A\nschedule or a rule prompts through Hive, which says so in its own kinds, so neither is the\nactor here, and neither is the turn's own agent. It names the kind of the event it is about,\na start, and carries no fact beside its actor. Serialised as\n`{\"about\":\"<id>\",\"on\":{\"kind\":\"started\"}}`.",
+      "description": "`turn.reported`: what a source saw of a turn that its start does not say, a source's report.\n\nIt names the turn's start by its event's id. The actor is a person or another agent: who the\nsource saw prompt the turn, a person who typed into the harness, or another agent where the\nharness reports that one agent prompted another without Hive, as a parent that starts a worker\ninside the harness. A schedule or a rule prompts through Hive, which says so in its own kinds,\nso neither is the actor here, and neither is the turn's own agent. It names the kind of the\nevent it is about, a start, and carries no fact beside its actor. Serialised as\n`{\"about\":\"<id>\",\"on\":{\"kind\":\"started\"}}`.",
       "type": "object",
       "properties": {
         "about": {
@@ -7070,11 +8242,11 @@
       "additionalProperties": false
     },
     "workflow.step_finished": {
-      "description": "`workflow.step_finished`: a step of the run's workflow ended, with its outcome and its outputs.\n\nIt names the step, its kind, its visit and its item again, so that the rules of the end lie in\nthis one event and a workflow can go on from its events after a crash. A script step names how\nits process ended where it ran, and passed exactly when it returned 0. A swarm step names the\nchild run it opened, which a rule of the workflow started and whose outcome is the step's; the\nworkflow has no coordinator. A gate that a person answered names the needs-you item, whose\nanswer names who; a gate that a check decided names none. A step that was stopped names who\nstopped it, a person or a rule, and every other end names no actor, so no decision is said in\ntwo places. Serialised as\n`{\"step\":\"review\",\"kind\":\"swarm\",\"visit\":1,\"item\":[],\"outcome\":\"passed\",\"exit\":null,\"run\":\"<id>\",\"answered\":null,\"outputs\":[{\"name\":\"summary\",\"body\":\"sha256:...\"}]}`.",
+      "description": "`workflow.step_finished`: a step of the run's workflow ended, with its outcome and its outputs.\n\nIt names the step, its kind, its visit and its item again, so that the rules of the end lie in\nthis one event and a workflow can go on from its events after a crash. A script step names how\nits process ended where it ran, and passed exactly when it returned 0, and names what the\nprocess printed as a body, whose tail is the last lines that a page shows; the time it took is\nthe time between the step's two events. A swarm step opens a child run, which a rule of the\nworkflow started and which names this step instance in its own start; the workflow has no\ncoordinator. The child's end is the fact, and this end is derived from it once: a child that met\nits goal passed the step, a child that was stopped stopped it, with the same actor, and every\nother end of the child failed it. So this event names no child run, and a child whose end is\ntaken back does not open the step again. A gate that a person answered names the needs-you item,\nwhose answer names who, and passed or failed by it, since a gate has those two endings; a gate\nthat a check decided names none, and so does a step that was stopped, since a stop is no answer.\nThe actor is none, a person or a rule. Where its `outcome` is `stopped`, the actor is a person\nor a rule: who stopped it, as who stops a run. Where its `outcome` is `passed` or `failed`, the\nactor is none: so no decision is said in two places. Serialised as\n`{\"step\":\"review\",\"kind\":\"script\",\"visit\":1,\"item\":[],\"outcome\":\"passed\",\"exit\":{\"kind\":\"code\",\"code\":0},\"output\":\"sha256:...\",\"answered\":null,\"outputs\":[{\"name\":\"summary\",\"body\":\"sha256:...\"}]}`.",
       "type": "object",
       "properties": {
         "answered": {
-          "description": "The needs-you item whose answer decided a gate step, where a person was asked.",
+          "description": "The needs-you item whose answer decided a gate step, where a person was asked, so that the\nstep passed or failed by it; a step that was stopped names none. The item names this step\ninstance as well: this end stands for how the step ended and which item\ndecided it, and a reader of both events reports a difference.",
           "anyOf": [
             {
               "$ref": "#/$defs/NeedsYouId"
@@ -7112,23 +8284,23 @@
           "description": "How the step ended.",
           "$ref": "#/$defs/StepOutcome"
         },
+        "output": {
+          "description": "What the process of a script step printed, as a body, where it ran and its output was kept.\nOnly a script step names one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BodyRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "outputs": {
           "description": "What the step produced, by name, each as a body, sorted by name and each name once, as the\nplan carries the inputs of a run. A later step reads them by name.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/Output"
           }
-        },
-        "run": {
-          "description": "The child run that a swarm step opened, once it was opened.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/RunId"
-            },
-            {
-              "type": "null"
-            }
-          ]
         },
         "step": {
           "description": "The step, by its name in the workflow.",

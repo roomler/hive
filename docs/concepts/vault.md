@@ -47,7 +47,7 @@ Brokered connections are the goal for databases and remote shells. Environment d
 
 ## Scope and audit
 
-A handle has a scope: which [projects](project.md), [roles](agent.md) and [nodes](node-and-landscape.md) may use it. A scope that names a project covers the projects below it. A [sealed project](project.md#sealed-projects) inherits no handles and is granted its own by name. Every use is an [event](event.md). Reading a production credential can also require a person's yes, as a [needs-you item](needs-you.md).
+A handle has a scope: which [projects](project.md), [roles](agent.md) and [nodes](node-and-landscape.md) may use it. A scope that names a project covers the projects below it. A [sealed project](project.md#sealed-projects) inherits no handles and is granted its own by name. Every use is an [event](event.md). Reading a production credential can also require a person's yes, as a [needs-you item](needs-you.md) of the kind `handle`, which only the person answers. The item's answer is the decision: the use or the denial that follows names the item.
 
 ## The net under it
 

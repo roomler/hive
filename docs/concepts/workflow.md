@@ -1,6 +1,6 @@
 # Workflow
 
-> A declared graph of steps with fixed control flow. Each step runs an agent, a script or a gate.
+> A declared graph of steps with fixed control flow. Each step is of one of six kinds: agent, swarm, script, gate, wait or foreach.
 
 Cluster: how work is shaped · Related: [Swarm](swarm.md), [Loop](loop.md), [Scheduler](scheduler.md), [Needs you](needs-you.md), [Task and checklist](task-and-checklist.md), [Planner](planner.md), [Template](template.md), [Analyser](analyser.md)
 
@@ -19,9 +19,11 @@ Step kinds:
 | `wait` | waits for a time or an event: a soak period, a CI result, a limit reset |
 | `foreach` | fans a step out over a list, with a concurrency cap |
 
-A `swarm` step opens a child [run](run.md) of the shape `swarm`. A rule of the workflow starts it, its root agent is that swarm's coordinator, and the step ends with the outcome of that run.
+A `swarm` step opens a child [run](run.md) of the shape `swarm`. A rule of the workflow starts it, its root agent is that swarm's coordinator, and the step ends with the outcome of that run. The child run names the step that opened it, and its end is the fact: a child that met its goal passes the step, a child that was stopped stops it with the same actor, and any other end fails it. A person or a rule stops a run and a step, and no agent or schedule does. A child whose end is taken back does not reopen the step.
 
-A step can also name a [template](template.md): `template: { use: rig-check }`. That is not a seventh kind. When the workflow is loaded, the template's ladder is written out as the `script` and `agent` steps it consists of, and the engine sees only those.
+A gate ends with the decision, or it is stopped with its step before anyone decided, and then its step's end names no answer.
+
+A step can also name a [template](template.md): `template: { use: rig-check }`. That is not a seventh kind. When the workflow is loaded, the template's ladder is written out as the `script` and `agent` steps it consists of, and the engine sees only those. The written-out steps carry the control flow, the exits and the outputs. The use of the template is one event written from them, once per use, which names the step instance of the rung that answered or was tried last, and no outputs.
 
 A workflow is **durable**. Each finished step is recorded as an [event](event.md) with its outputs. After a crash, a reboot or a week of soak time, the workflow continues from the last finished step. It does not start over, and no session has to stay open in the meantime.
 
@@ -33,7 +35,7 @@ In the example below, five of the ten steps call no model: three scripts, a gate
 
 ## Before it starts
 
-A run of a workflow starts from a [plan](planner.md). For a workflow the planner's work is mostly lookup: are the declared inputs there, do the roles, connectors and routes that the steps name resolve, and does the estimate from earlier runs fit the budget. When all of it is in order, the run starts without a question and without a model call.
+The agents of the work of a run of a workflow start from a [plan](planner.md). For a workflow the planner's work is mostly lookup: are the declared inputs there, do the roles, connectors and routes that the steps name resolve, and does the estimate from earlier runs fit the budget. When all of it is in order, the first agent of the work starts without a question and without a model call.
 
 ## Example shape
 
@@ -72,7 +74,7 @@ A Hive workflow step can itself be "run this harness-native workflow".
 
 ## The engine
 
-A workflow in progress is a small state machine, and its whole state is computed from [events](event.md):
+A workflow in progress is a small state machine, and its whole state is computed from [events](event.md). A step instance is a step, its visit and the place of its item at each level of `foreach`, and every agent, gate item and child run that a step started names its step instance, so that they pair under `foreach` and on a second visit while the step runs:
 
 - one function reads the definition and the events so far, and returns the commands that are due: start this agent, run this script, open this gate, set this timer;
 - every command has an id, so that sending it twice starts nothing twice;

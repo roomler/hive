@@ -14,6 +14,9 @@ use crate::strategy::{
     examples, generators, runner_of,
 };
 
+mod errors;
+mod pages;
+pub(in crate::event) mod places;
 mod stated;
 
 pub const RUN: &str = "019af463-8f9b-7001-8203-040506070809";
@@ -99,12 +102,13 @@ fn with_fields(event: &str, fields: &str) -> String {
 }
 
 /// The rule that ends a loop, as the actor of its iterations.
-const LOOP: &str = r#"{"kind":"rule","rule":"until-green"}"#;
+const LOOP: &str = r#"{"kind":"rule","rule":"until-green","project":null}"#;
 
-/// The data of an iteration of a loop with this exit, as this build writes it.
+/// The data of an iteration of a loop whose condition is a script with this exit, as this build
+/// writes it.
 fn iteration_data(exit: &str) -> String {
     format!(
-        r#"{{"number":3,"condition":"not_held","exit":{exit},"output":null,"stopped":"no_progress"}}"#
+        r#"{{"loop":"{OTHER}","number":3,"condition":"not_held","checked":{{"kind":"script","exit":{exit},"took":1200,"output":null}},"diff":null,"stopped":"no_progress"}}"#
     )
 }
 
@@ -124,7 +128,9 @@ fn a_text_in_another_order_or_with_a_null_left_out_reads_as_the_event() {
     let reordered = text(
         EVENT,
         "loop.iteration",
-        r#"{"stopped":"no_progress","exit":{"code":1,"kind":"code"},"output":null,"condition":"not_held","number":3}"#,
+        &format!(
+            r#"{{"stopped":"no_progress","diff":null,"checked":{{"output":null,"took":1200,"exit":{{"code":1,"kind":"code"}},"kind":"script"}},"condition":"not_held","number":3,"loop":"{OTHER}"}}"#
+        ),
         r#"{"rule":"until-green","kind":"rule"}"#,
         Depth::Run,
     );
@@ -171,7 +177,7 @@ fn written_elsewhere() -> Vec<(String, Option<Why>)> {
     // The exit of a script under the evidence of a tick: an enum with a tag inside another.
     let checked = |exit: &str| {
         let data = format!(
-            r#"{{"task":"{OTHER}","item":"{SECOND_ID}","evidence":{{"kind":"script","exit":{exit},"output":null}}}}"#
+            r#"{{"task":"{OTHER}","item":"{SECOND_ID}","evidence":{{"kind":"script","exit":{exit},"took":1200,"output":null}}}}"#
         );
         text(EVENT, "task.item_checked", &data, "null", Depth::Agent)
     };
@@ -424,6 +430,9 @@ struct ProbeV1 {
     size: u64,
 }
 
+// The list names the second version alone, so the older one says by hand that it is of the list.
+impl super::kind::sealed::Listed for ProbeV1 {}
+
 impl Kind for ProbeV1 {
     const NAME: &'static str = "probe.made";
     const VERSION: Version = Version::FIRST;
@@ -505,13 +514,13 @@ fn every_kind_has_one_example_that_is_written_back_as_it_was_read() {
 }
 
 /// A row of the table of kinds.
-type Row = (&'static str, Depth, Depth, Who, Keying, &'static [By]);
+pub(crate) type Row = (&'static str, Depth, Depth, Who, Keying, &'static [By]);
 
 /// Every kind in one table, in the order of the list of kinds: the least and the most depth at
 /// which it sits, whether its envelope names who caused it, how the id of its event is given, and
 /// the kinds of actor it admits. Each is part of the stored form, so a change to one shows here as
 /// a changed row.
-const TABLE: &[Row] = &[
+pub(crate) const TABLE: &[Row] = &[
     (
         "run.started",
         Depth::Run,
@@ -737,16 +746,9 @@ const TABLE: &[Row] = &[
         "placement.decided",
         Depth::Session,
         Depth::Session,
-        Who::Either,
+        Who::Absent,
         Keying::Unkeyed,
-        &[
-            By::Nobody,
-            By::Person,
-            By::OwnAgent,
-            By::OtherAgent,
-            By::Schedule,
-            By::Rule,
-        ],
+        &[By::Nobody],
     ),
     (
         "schedule.fired",
@@ -1058,9 +1060,150 @@ const TABLE: &[Row] = &[
     ),
 ];
 
+/// A case where a field of a kind's data narrows its actor: the kind, the field, the values it
+/// holds in the case, and the kinds of actor that the kind admits there. A field that holds a
+/// tagged object is named by its tag, its `kind`.
+pub(crate) type Case = (
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+    &'static [By],
+);
+
+/// Every case in which the value of a field of the data narrows the actor of a kind, in the order
+/// of the table of kinds. The cases of a kind name every value that its field holds, so each draw
+/// of the kind falls in exactly one case, and the row of the kind in [`TABLE`] is what its cases
+/// admit together. A field of the data that narrows the actor without its cases here fails
+/// [`every_case_of_an_actor_is_held_and_no_field_narrows_it_beside_them`].
+pub(crate) const CASES: &[Case] = &[
+    ("run.started", "trigger", &["person"], &[By::Person]),
+    ("run.started", "trigger", &["schedule"], &[By::Schedule]),
+    ("run.started", "trigger", &["loop"], &[By::Rule]),
+    (
+        "run.started",
+        "trigger",
+        &["ticket"],
+        &[By::Person, By::Rule],
+    ),
+    (
+        "run.started",
+        "trigger",
+        &["run"],
+        &[By::OtherAgent, By::Rule],
+    ),
+    (
+        "run.ended",
+        "outcome",
+        &["met", "given_up", "failed"],
+        &[
+            By::Nobody,
+            By::Person,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "run.ended",
+        "outcome",
+        &["stopped"],
+        &[By::Person, By::Rule],
+    ),
+    ("run.ended", "outcome", &["closed"], &[By::Nobody]),
+    (
+        "run.ended",
+        "outcome",
+        &["not_started"],
+        &[By::Nobody, By::Person, By::Rule],
+    ),
+    (
+        "agent.finished",
+        "outcome",
+        &["done"],
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "agent.finished",
+        "outcome",
+        &["stopped"],
+        &[
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    ("agent.finished", "outcome", &["closed"], &[By::Nobody]),
+    (
+        "session.ended",
+        "cause",
+        &["rotated", "stopped"],
+        &[
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.ended",
+        "cause",
+        &["closed", "crashed", "killed", "lost"],
+        &[By::Nobody],
+    ),
+    (
+        "turn.ended",
+        "cause",
+        &["finished", "session_ended"],
+        &[By::Nobody],
+    ),
+    (
+        "turn.ended",
+        "cause",
+        &["interrupted"],
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "workflow.step_finished",
+        "outcome",
+        &["passed", "failed"],
+        &[By::Nobody],
+    ),
+    (
+        "workflow.step_finished",
+        "outcome",
+        &["stopped"],
+        &[By::Person, By::Rule],
+    ),
+    (
+        "task.item_checked",
+        "evidence",
+        &["agent", "verifier"],
+        &[By::OwnAgent, By::OtherAgent],
+    ),
+    ("task.item_checked", "evidence", &["person"], &[By::Person]),
+    ("task.item_checked", "evidence", &["script"], &[By::Nobody]),
+];
+
 /// Who caused an event, by the kinds of actor that the table of kinds names.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum By {
+pub(crate) enum By {
     /// No actor.
     Nobody,
     /// A person.
@@ -1092,8 +1235,8 @@ fn actor_by(by: By, event: &EventFields) -> Option<Option<Actor>> {
     match by {
         By::Nobody => Some(None),
         By::Person => named(PERSON),
-        By::Schedule => named(r#"{"kind":"schedule","schedule":"nightly-import"}"#),
-        By::Rule => named(r#"{"kind":"rule","rule":"until-green"}"#),
+        By::Schedule => named(r#"{"kind":"schedule","schedule":"nightly-import","project":null}"#),
+        By::Rule => named(r#"{"kind":"rule","rule":"until-green","project":null}"#),
         By::OwnAgent => event.agent.map(|agent| Some(Actor::Agent { agent })),
         By::OtherAgent => {
             let parent = match &event.data {
@@ -1108,9 +1251,15 @@ fn actor_by(by: By, event: &EventFields) -> Option<Option<Actor>> {
 
 /// 64 events of a kind's generator that keep every rule, drawn by a runner seeded by its name.
 fn draws(generator: &Generator) -> Vec<EventFields> {
+    draws_of(generator, 64)
+}
+
+/// So many events of a kind's generator that keep every rule, drawn by a runner seeded by its
+/// name.
+fn draws_of(generator: &Generator, count: usize) -> Vec<EventFields> {
     let mut runner = runner_of(generator.name);
     let events = event_of(generator.data.clone());
-    (0..64)
+    (0..count)
         .map(|_| {
             events
                 .new_tree(&mut runner)
@@ -1139,6 +1288,129 @@ fn admitted(draws: &[EventFields]) -> BTreeSet<By> {
         }
     }
     admitted
+}
+
+/// The value of a field of an event's data as a word: the text of a field that holds a word, or
+/// the tag of a field that holds a tagged object. `None` for a field that holds anything else.
+fn word_of(fields: &EventFields, field: &str) -> Option<String> {
+    let event = Event::new(fields.clone()).expect("a draw keeps every rule");
+    let value = serde_json::to_value(&event).expect("an event is written");
+    let value = &value["data"][field];
+    let word = value.as_str().or_else(|| value["kind"].as_str())?;
+    let is_word = !word.is_empty()
+        && word
+            .chars()
+            .all(|letter| letter.is_ascii_lowercase() || letter == '_');
+    is_word.then(|| word.to_owned())
+}
+
+/// 256 draws of each kind, by its name: enough that a group of them by the word of a field holds
+/// every envelope that the kind admits.
+fn draws_by_kind() -> BTreeMap<&'static str, Vec<EventFields>> {
+    generators()
+        .into_iter()
+        .map(|generator| (generator.name, draws_of(&generator, 256)))
+        .collect()
+}
+
+/// Each case of [`CASES`] is held to the kind's check: the draws of the kind whose field holds a
+/// value of the case are there, and with each kind of actor in their place they admit exactly the
+/// actors of the case. The cases of a kind take every draw of it. And no other field of the data
+/// narrows the actor: the draws of a kind, grouped by the word that a field holds, admit the same
+/// actors in every group, unless the field has its cases. The doc sentences on the actor are held
+/// to the same rows in `src/seams.rs`.
+#[test]
+fn every_case_of_an_actor_is_held_and_no_field_narrows_it_beside_them() {
+    let draws = draws_by_kind();
+    let mut breaches = Vec::new();
+    for &(name, field, values, by) in CASES {
+        let of_case: Vec<EventFields> = draws[name]
+            .iter()
+            .filter(|fields| word_of(fields, field).is_some_and(|word| values.contains(&&*word)))
+            .cloned()
+            .collect();
+        let admits = admitted(&of_case);
+        if of_case.is_empty() || admits != by.iter().copied().collect() {
+            breaches.push(format!(
+                "{name} where its `{field}` is {values:?}: {} draws admit {admits:?}, and CASES says {by:?}. Make the kind's check admit what the case says, or correct the case in CASES in src/event/tests.rs and the sentence on the actor in the kind's doc comment; where no draw holds the values, make the kind's generator in crate::strategy draw them",
+                of_case.len()
+            ));
+        }
+    }
+    for (name, draws) in &draws {
+        let cases: Vec<&Case> = CASES.iter().filter(|case| case.0 == *name).collect();
+        let outside = draws
+            .iter()
+            .filter(|fields| {
+                !cases.iter().any(|case| {
+                    word_of(fields, case.1).is_some_and(|word| case.2.contains(&&*word))
+                })
+            })
+            .count();
+        if !cases.is_empty() && outside > 0 {
+            breaches.push(format!(
+                "{name}: {outside} draws fall in no case of CASES. Name every value of the field in the kind's cases in src/event/tests.rs"
+            ));
+        }
+        let Some(event) = draws.first() else { continue };
+        let value =
+            serde_json::to_value(Event::new(event.clone()).expect("a draw keeps every rule"))
+                .expect("an event is written");
+        let fields: Vec<String> = value["data"]
+            .as_object()
+            .map(|data| data.keys().cloned().collect())
+            .unwrap_or_default();
+        // The draws of one case, or all of them where the kind has none, so that a field that
+        // follows the cased one is not taken for one that narrows the actor by itself.
+        let strata: Vec<Vec<&EventFields>> = if cases.is_empty() {
+            vec![draws.iter().collect()]
+        } else {
+            cases
+                .iter()
+                .map(|case| {
+                    draws
+                        .iter()
+                        .filter(|fields| {
+                            word_of(fields, case.1).is_some_and(|word| case.2.contains(&&*word))
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        for field in fields {
+            if cases.iter().any(|case| case.1 == field) {
+                continue;
+            }
+            let mut admits: BTreeMap<String, BTreeSet<By>> = BTreeMap::new();
+            let mut differs = false;
+            for stratum in &strata {
+                let mut groups: BTreeMap<String, Vec<EventFields>> = BTreeMap::new();
+                for fields in stratum {
+                    if let Some(word) = word_of(fields, &field) {
+                        groups.entry(word).or_default().push((*fields).clone());
+                    }
+                }
+                // A group of a few draws admits fewer actors by chance, as where each of them
+                // names an agent in its envelope, so only groups of 32 draws or more compare.
+                let sets: BTreeMap<String, BTreeSet<By>> = groups
+                    .into_iter()
+                    .filter(|(_, group)| group.len() >= 32)
+                    .map(|(word, group)| (word, admitted(&group)))
+                    .collect();
+                let mut distinct: Vec<&BTreeSet<By>> = sets.values().collect();
+                distinct.sort();
+                distinct.dedup();
+                differs |= distinct.len() > 1;
+                admits.extend(sets);
+            }
+            if differs {
+                breaches.push(format!(
+                    "{name}: its `{field}` narrows the actor, {admits:?}, and CASES names no case of it. Add its cases to CASES in src/event/tests.rs and say them in the kind's doc comment, \"Where its `{field}` is `<value>`, the actor is ...\", or make the kind's check admit the same actors whatever the field holds"
+                ));
+            }
+        }
+    }
+    assert!(breaches.is_empty(), "{breaches:#?}");
 }
 
 /// Every kind declares what its row of the table says, its draws agree with how its id is given,
@@ -1236,7 +1508,7 @@ const KEYED_FIELDS: &[(&str, &[&str])] = &[
     ("tool.called", &["harness_id", "tool", "class"]),
     ("tool.finished", &["harness_id", "tool", "outcome"]),
     ("permission.requested", &["harness_id", "tool", "class"]),
-    ("permission.decided", &["harness_id", "verdict"]),
+    ("permission.decided", &["harness_id", "tool", "verdict"]),
     (
         "model_request.completed",
         &["harness_id", "model", "tokens", "billing"],

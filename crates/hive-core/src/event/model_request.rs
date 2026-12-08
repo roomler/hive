@@ -13,8 +13,14 @@
 //! one request seen through telemetry and a transcript is one event. Such a kind carries only what
 //! every source of it reports alike: the request, the model as billed, the tokens by class and what
 //! it was billed under. What only some sources know, the model asked for, the effort, the time to
-//! the first token, the duration, the harness's own cost figure, the status of a failure, the wait
-//! before a retry and the cause of a fallback, is each source's report, `model_request.reported`.
+//! the first token, the duration, the time the model thought, the harness's own cost figure, the
+//! status of a failure, the wait before a retry and the cause of a fallback, is each source's
+//! report, `model_request.reported`.
+//!
+//! The model asked for has one place that stands: `from` of a `model_request.fell_back` of the
+//! same request where one exists, since every source of a fallback reports it alike, else `asked`
+//! of a report, else it is unknown. A report's `asked` that differs from the fallback's `from` is
+//! a difference that a projection counts.
 //! A request carries no cost that Hive computed: a projection prices it from the price table,
 //! request by request, so that the same request can be priced again with another table. The
 //! harness's own cost figure is a fact of a report, read from the harness's decimal text.
@@ -243,7 +249,8 @@ impl Kind for Refused {
 pub struct FellBack {
     /// The harness's own id of the request.
     pub harness_id: Option<ExternalId>,
-    /// The model asked for.
+    /// The model asked for. Where a request fell back, this is the model asked for that stands,
+    /// before `asked` of any report on the request.
     pub from: DialSetting,
     /// The model the request moved to.
     pub to: DialSetting,
@@ -298,7 +305,8 @@ pub struct Reported {
 pub enum ReportOn {
     /// A `model_request.completed`.
     Completed {
-        /// The model the request asked for.
+        /// The model the request asked for, as this source saw it. Where the request fell back,
+        /// `from` of the fallback stands before it.
         asked: Option<DialSetting>,
         /// The effort the request was made with.
         effort: Option<DialSetting>,
@@ -306,6 +314,8 @@ pub enum ReportOn {
         first_token: Option<Duration>,
         /// How long the request took.
         duration: Option<Duration>,
+        /// How long the model thought before it answered, where the harness reports it.
+        thinking: Option<Duration>,
         /// The harness's own cost figure for the request.
         harness_cost: Option<Money>,
     },
@@ -393,6 +403,7 @@ mod tests {
             r#""asked":"claude-opus-4-5""#,
             r#""effort":"high""#,
             r#""duration":5200"#,
+            r#""thinking":2100"#,
         ] {
             let more = completed.replace(
                 r#""harness_id":null"#,
@@ -483,7 +494,7 @@ mod tests {
     #[test]
     fn a_source_reports_what_only_it_knows_of_a_request() {
         for on in [
-            r#"{"kind":"completed","asked":"claude-opus-4-5","effort":"high","first_token":800,"duration":5200,"harness_cost":1250}"#,
+            r#"{"kind":"completed","asked":"claude-opus-4-5","effort":"high","first_token":800,"duration":5200,"thinking":2100,"harness_cost":1250}"#,
             r#"{"kind":"failed","asked":"claude-opus-4-5","status":529}"#,
             r#"{"kind":"retried","waited":4000}"#,
             r#"{"kind":"fell_back","cause":"overloaded_error"}"#,
@@ -539,7 +550,7 @@ mod tests {
             );
         }
         let silent = format!(
-            r#"{{"about":"{EVENT}","on":{{"kind":"completed","asked":null,"effort":null,"first_token":null,"duration":null,"harness_cost":null}}}}"#
+            r#"{{"about":"{EVENT}","on":{{"kind":"completed","asked":null,"effort":null,"first_token":null,"duration":null,"thinking":null,"harness_cost":null}}}}"#
         );
         round_trip(&text(
             EVENT,

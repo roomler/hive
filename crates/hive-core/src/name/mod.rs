@@ -165,13 +165,22 @@ define_name! {
 }
 
 define_name! {
-    /// The name of a schedule: a rule that starts runs at set times.
+    /// The name of a schedule: a rule that starts runs or prompts an existing agent at set times.
+    /// It is unique within the project whose files declare the schedule, and among the
+    /// installation's own schedules, so an actor that is a schedule names that project beside it,
+    /// or none for one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that
+    /// project is the run's or an ancestor of it: the types hold no tree, so they admit for a
+    /// schedule what holds for a rule.
     ScheduleName
 }
 
 define_name! {
-    /// The name of a rule that acts without a person: a rule of the router, a loop, a standing rule
-    /// of the inbox, an interceptor rule, or a project's rule for ticket events.
+    /// The name of a rule that acts without a person: a rule of the router, a loop, a rule of a
+    /// workflow, a standing rule of the inbox, an interceptor rule, or a project's rule for ticket
+    /// events. It is unique within the project whose files declare the rule, and among the
+    /// installation's own rules, so an actor that is a rule names that project beside it, or none
+    /// for one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that project is
+    /// the run's or an ancestor of it, since a rule of a parent acts in the runs of its children.
     RuleName
 }
 
@@ -253,6 +262,32 @@ mod tests {
         }
     }
 
+    /// The name of a rule names every kind of rule that acts without a person, a rule of a
+    /// workflow among them, which starts the run of a step as the actor of `run.started`.
+    #[test]
+    fn the_name_of_a_rule_names_every_rule_that_acts() {
+        let schema = crate::schema::event().to_value();
+        let described = schema["$defs"]["RuleName"]["description"]
+            .as_str()
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for rule in [
+            "a rule of the router",
+            "a loop",
+            "a rule of a workflow",
+            "a standing rule of the inbox",
+            "an interceptor rule",
+            "a project's rule for ticket events",
+        ] {
+            assert!(
+                described.contains(rule),
+                "the doc of RuleName does not name {rule:?}. Name every rule that can be an actor in the doc of RuleName in src/name/mod.rs"
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(config())]
 
@@ -264,3 +299,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod scope;

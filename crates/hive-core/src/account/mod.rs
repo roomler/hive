@@ -13,8 +13,8 @@
 //! can: a profile is signed in by the person with the vendor's own login, and the login stays
 //! where the vendor put it. An API key is named by a handle in the person's accounts file and
 //! stays there (principle 10 of `docs/architecture.md`). Hive tells accounts apart by a
-//! fingerprint derived from the organisation id, never from a token. The one function that derives
-//! it from what a harness reports needs a hash, and comes with the crate that brings one.
+//! fingerprint of 16 hexadecimal digits derived from the provider and the organisation id, never
+//! from a token, by the one function [`AccountFingerprint::derive`].
 
 use core::fmt;
 use std::collections::BTreeSet;
@@ -58,7 +58,7 @@ checked_by! {
     /// holds it beside the person's settings for it. It is not a projection of events: what the
     /// events leave about an account is its latest limit reading per window, kept beside it.
     /// Serialised as its fields,
-    /// `{"id":"<id>","name":"personal-max","provider":"anthropic","kind":"subscription","fingerprint":"3f9a0c12","tags":["personal"]}`.
+    /// `{"id":"<id>","name":"personal-max","provider":"anthropic","kind":"subscription","fingerprint":"3f9a0c12b7e4d561","tags":["personal"]}`.
     Account(AccountFields) = "AccountFields", AccountError
 }
 
@@ -177,7 +177,7 @@ pub fn check_kept(sessions: &[Session], accounts: &[Account]) -> Result<(), Acco
         else {
             continue;
         };
-        if reason.account != (AccountSource::Kept {}) {
+        if reason.account != Some(AccountSource::Kept {}) {
             continue;
         }
         let before = session
@@ -268,7 +268,7 @@ mod tests {
     const ID: &str = "019af463-8f9b-7001-8203-040506070809";
     const OTHER: &str = "019af463-8f9b-7002-8203-040506070809";
     const NODE: &str = "019af463-8f9b-7003-8203-040506070809";
-    const PRINT: &str = "3f9a0c12";
+    const PRINT: &str = "3f9a0c12b7e4d561";
 
     fn account(id: &str, name: &str, print: Option<&str>) -> Account {
         Account::new(AccountFields {
@@ -374,9 +374,12 @@ mod tests {
             effort: None,
             account,
             reason: Reason {
+                harness: None,
                 tier: TierSource::Default {},
                 downgraded_from: None,
-                account: source,
+                account: Some(source),
+                node: None,
+                workspace: None,
             },
         });
         let at = "2026-12-06T15:25:00.000Z".parse().unwrap();
@@ -439,7 +442,7 @@ mod tests {
         let seen = [account(ID, "personal-max", Some(PRINT))];
         assert_eq!(kept(&seen, print(PRINT)), Ok(()));
         assert_eq!(
-            kept(&seen, print("0123abcd")),
+            kept(&seen, print("0123abcd0123abcd")),
             Err(AccountError::KeptChanged)
         );
     }

@@ -9,9 +9,9 @@ use super::TaskError;
 use crate::actor::Actor;
 use crate::body::BodyRef;
 use crate::check::checked_by;
-use crate::id::{AgentId, ExternalId};
+use crate::id::{AgentId, ExternalId, WorkspaceId};
 use crate::name::RoleName;
-use crate::time::Timestamp;
+use crate::time::{Duration, Timestamp};
 
 /// Who may check an item. A leaf type, part of an item's definition.
 ///
@@ -116,8 +116,16 @@ pub struct CheckFields {
 }
 
 impl CheckFields {
-    /// The rules of a check: who checked fits the evidence, and a script passed.
+    /// The rules of a check: who checked fits the evidence, a script passed, and the agent's
+    /// evidence names a workspace only with its commit.
     fn check(&self) -> Result<(), TaskError> {
+        if let Evidence::Agent {
+            commit: None,
+            workspace: Some(_),
+        } = self.evidence
+        {
+            return Err(TaskError::Workspace);
+        }
         match (&self.evidence, &self.by) {
             (Evidence::Script { exit, .. }, None) if !exit.passed() => Err(TaskError::ScriptFailed),
             (Evidence::Script { .. }, None)
@@ -132,8 +140,8 @@ impl CheckFields {
 /// item checked, beside the task and the item. Who checked is not part of it, since the envelope
 /// of the event says that.
 ///
-/// Serialised with its kind: `{"kind":"agent","commit":"<sha>"}`,
-/// `{"kind":"script","exit":{"kind":"code","code":0},"output":"sha256:..."}`,
+/// Serialised with its kind: `{"kind":"agent","commit":"<sha>","workspace":"<id>"}`,
+/// `{"kind":"script","exit":{"kind":"code","code":0},"took":1200,"output":"sha256:..."}`,
 /// `{"kind":"verifier","review":"sha256:..."}` or `{"kind":"person"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -142,12 +150,18 @@ pub enum Evidence {
     Agent {
         /// The commit, by its hash in the repository, or `None`.
         commit: Option<ExternalId>,
+        /// The workspace in whose repository the commit lies, since a project may span several
+        /// repositories, or `None` where the source does not know it. Only a commit names one.
+        workspace: Option<WorkspaceId>,
     },
     /// The script ran.
     Script {
         /// How it ended. A tick needs the exit code 0.
         exit: ExitStatus,
-        /// What it printed, as a body, or `None` where nothing was kept.
+        /// How long it took.
+        took: Duration,
+        /// What it printed, as a body, or `None` where nothing was kept. Its tail is the last lines
+        /// that a page shows.
         output: Option<BodyRef>,
     },
     /// A verifier found that it holds.
@@ -155,7 +169,10 @@ pub enum Evidence {
         /// Its review, as a body.
         review: BodyRef,
     },
-    /// The person ticked it, with an answer in the inbox.
+    /// The person ticked it, by the answer to a needs-you item of the kind review. The answer is
+    /// the decision, and this tick is its effect, for the same task, item and person. An answer
+    /// that is overturned later leaves the tick, which a projection reports until a kind takes a
+    /// tick back.
     Person {},
 }
 
@@ -214,10 +231,11 @@ mod tests {
     }
 
     const BY_PERSON: &str = r#"{"kind":"person","person":"019af463-8f9b-7005-8203-040506070809"}"#;
-    const BY_RULE: &str = r#"{"kind":"rule","rule":"take-recommendation"}"#;
-    const BY_SCHEDULE: &str = r#"{"kind":"schedule","schedule":"nightly"}"#;
-    const PASSED: &str = r#"{"kind":"script","exit":{"kind":"code","code":0},"output":null}"#;
-    const COMMIT: &str = r#"{"kind":"agent","commit":"3f9a0c1"}"#;
+    const BY_RULE: &str = r#"{"kind":"rule","rule":"take-recommendation","project":null}"#;
+    const BY_SCHEDULE: &str = r#"{"kind":"schedule","schedule":"nightly","project":null}"#;
+    const PASSED: &str =
+        r#"{"kind":"script","exit":{"kind":"code","code":0},"took":1200,"output":null}"#;
+    const COMMIT: &str = r#"{"kind":"agent","commit":"3f9a0c1","workspace":null}"#;
     const PERSON_TICK: &str = r#"{"kind":"person"}"#;
 
     fn review() -> String {
@@ -301,6 +319,40 @@ mod tests {
             };
             assert_eq!(Check::new(broken), Err(TaskError::ScriptFailed), "{exit}");
         }
+    }
+
+    #[test]
+    fn the_agent_s_evidence_names_a_workspace_only_with_its_commit() {
+        let in_workspace =
+            format!(r#"{{"kind":"agent","commit":"3f9a0c1","workspace":"{OTHER}"}}"#);
+        let read = check(&agent(OWNER), &in_workspace).unwrap();
+        assert_eq!(
+            serde_json::to_string(&read).unwrap(),
+            format!(
+                r#"{{"at":"2026-12-06T15:25:00.000Z","by":{},"evidence":{in_workspace}}}"#,
+                agent(OWNER)
+            )
+        );
+        assert!(
+            check(
+                &agent(OWNER),
+                r#"{"kind":"agent","commit":null,"workspace":null}"#
+            )
+            .is_ok()
+        );
+        let alone = format!(r#"{{"kind":"agent","commit":null,"workspace":"{OTHER}"}}"#);
+        let fields = CheckFields {
+            evidence: serde_json::from_str(&alone).unwrap(),
+            ..check(&agent(OWNER), COMMIT).unwrap().into_fields()
+        };
+        assert_eq!(
+            Check::new(fields),
+            Err(TaskError::Workspace),
+            "a check whose agent's evidence names a workspace and no commit is made. A workspace says in which repository the commit lies, so only a commit names one: hold that in CheckFields::check in src/task/check.rs and refuse a breach with TaskError::Workspace"
+        );
+        assert!(check(&agent(OWNER), &alone).is_err());
+        let untimed = r#"{"kind":"script","exit":{"kind":"code","code":0},"output":null}"#;
+        assert!(check("null", untimed).is_err());
     }
 
     #[test]

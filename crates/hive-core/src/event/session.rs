@@ -91,12 +91,13 @@ impl Kind for Started {
 /// `session.launched`: Hive launched a session, a kind that only Hive writes.
 ///
 /// Hive writes it for every session that it launches, the first generation included, beside the
-/// session's start. Its actor is who asked for the launch or for the rotation: a person, a rule, an
-/// agent (a coordinator may send `rotate`) or a schedule, and none where a step of a workflow or
-/// the run itself launched the first generation. A later generation names the cause of the
-/// rotation that started it, how the state was carried into it, a handoff or a pack, with that
+/// session's start. The actor is none, a person, an agent, a schedule or a rule: who asked for the
+/// launch or for the rotation, as a coordinator may send `rotate`, and none where a step of a
+/// workflow or the run itself launched the first generation. A later generation names the cause of
+/// the rotation that started it, how the state was carried into it, a handoff or a pack, with that
 /// body, and the session it continues: the three are there exactly when the generation is not the
-/// first, and then the actor is there. A session continues another, never itself.
+/// first, and then the actor is there. A session continues another, never itself. The end `rotated`
+/// of the session before names the same actor, since one command writes both.
 ///
 /// What the router chose is `placement.decided`'s, at the same session, and is not repeated here.
 /// That the first generation did not keep the account of a generation before it, and that a
@@ -147,7 +148,10 @@ impl Kind for Launched {
 
 /// How the state of one generation was carried into the next, with that body.
 ///
-/// Serialised as `{"how":"handoff","body":"sha256:..."}`.
+/// The events stand. The front matter of a handoff (`docs/concepts/rotation.md`, one handoff
+/// format), which names the agent, the run, the generation, where it ran and the cause, is a copy
+/// that Hive writes from them, and is never read back. Serialised as
+/// `{"how":"handoff","body":"sha256:..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Carry {
@@ -268,13 +272,15 @@ pub enum DerivedHow {
 
 /// `session.ended`: a session ended, and why.
 ///
-/// An end that Hive caused names who caused it: a session that was rotated or stopped names a
-/// person, an agent, a schedule or a rule, and a budget that stopped it is named as a rule. A
-/// session that was closed, crashed, was killed or was lost names none. An end that Hive caused is
-/// written as what Hive meant, `rotated` or `stopped`, whatever a watcher of the process saw. A
-/// terminal that the person closed ends the session as `closed` where the harness shut down in
-/// order, and as `killed` where its process was killed. The end is what the record says until a
-/// session of the agent goes on.
+/// The actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `rotated` or
+/// `stopped`, the actor is a person, an agent, a schedule or a rule: an end that Hive caused names
+/// who caused it, and a budget that stopped it is named as a rule. A session that was rotated names
+/// who asked for the rotation, the actor of the `session.launched` of the next generation, since
+/// one command writes both. Where its `cause` is `closed`, `crashed`, `killed` or `lost`, the actor
+/// is none. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever
+/// a watcher of the process saw. A terminal that the person closed ends the session as `closed`
+/// where the harness shut down in order, and as `killed` where its process was killed. The end is
+/// what the record says until a session of the agent goes on.
 ///
 /// The kind has no key: Hive writes an end that it caused, and one source writes any other end
 /// for its occurrence, the one that the adapter of the harness names. Serialised as
@@ -305,10 +311,11 @@ impl Kind for Ended {
 
 /// `session.compacted`: the harness compacted the session's context.
 ///
-/// A compaction that the harness began by itself names no actor. One that a person or an agent
-/// asked for names who. What the compaction cost is the model request that made it, an event of
-/// its own. The kind has no key: one source writes it for its occurrence, the one that the adapter
-/// of the harness names. Serialised as `{"context_before":171000,"context_after":21000}`.
+/// The actor is none, a person, an agent, a schedule or a rule: who asked for the compaction, and
+/// none where the harness began it by itself. What the compaction cost is the model request that
+/// made it, an event of its own. The kind has no key: one source writes it for its occurrence, the
+/// one that the adapter of the harness names. Serialised as
+/// `{"context_before":171000,"context_after":21000}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Compacted {
@@ -334,16 +341,17 @@ impl Kind for Compacted {
 /// What the harness reports under the id of a session belongs to that session, whenever it comes.
 /// So a resume is never a new generation, for every generation of the agent and every kind of end,
 /// a presumed loss included (`docs/concepts/rotation.md`, on coming back). The projection takes
-/// the session's end back to `None` when it sees this event, and the ends of its agent and its run
-/// with it. A conversation that the harness continues under a new id of its own is a new session
+/// the session's end back to `None` when it sees this event, and the end of its agent with it, and
+/// the end of its run unless a template started the agent. A conversation that the harness continues under a new id of its own is a new session
 /// (see [`DerivedHow::Resumed`]). A session that is packed and continued instead starts a new
 /// generation with the cause `cache`, which is `session.launched`. That the agent then has two
 /// live sessions, as when a node that was presumed lost comes back after a later generation
 /// started, is a finding of the projection and never a reason to refuse this event.
 ///
-/// The actor is who asked for the resume, where someone did. The kind has no key: Hive writes a
-/// resume that it made, and one source writes any other for its occurrence, the one that the
-/// adapter of the harness names. Serialised as `{"rotation":"context","placement":null}`.
+/// The actor is none, a person, an agent, a schedule or a rule: who asked for the resume, where
+/// someone did. The kind has no key: Hive writes a resume that it made, and one source writes any
+/// other for its occurrence, the one that the adapter of the harness names. Serialised as
+/// `{"rotation":"context","placement":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Resumed {
@@ -652,7 +660,7 @@ mod tests {
             let data = format!(r#"{{"cause":{{"kind":"{cause}"}}}}"#);
             read(&text(EVENT, "session.ended", &data, actor, Depth::Session)).map(|_| ())
         };
-        let budget = r#"{"kind":"rule","rule":"daily-budget"}"#;
+        let budget = r#"{"kind":"rule","rule":"daily-budget","project":null}"#;
         for cause in ["rotated", "stopped"] {
             assert_eq!(ended(cause, PERSON), Ok(()), "{cause}");
             assert_eq!(ended(cause, budget), Ok(()), "{cause}");

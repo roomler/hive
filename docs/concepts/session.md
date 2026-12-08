@@ -10,7 +10,7 @@ A session is the harness's own unit. It has an id the harness gave it, a transcr
 
 Inside a session:
 
-- A **turn** is one prompt and everything the agent does until it stops. The prompt comes from the person, from another agent, from a schedule or from the system (a finished background worker, for example). Hive records which.
+- A **turn** is one prompt and everything the agent does until it stops. The prompt comes from the person, from another agent, from a schedule, from a rule or from the system (a finished background worker, for example). Hive records which.
 - A **step** is one thing inside a turn: a model request, a tool call, a permission decision, a message, a compaction.
 
 ## States
@@ -31,7 +31,7 @@ stateDiagram-v2
     Ended --> [*]
 ```
 
-A session is **lost** when its node no longer reports it and nothing says how it ended. What the harness reports under the id of a session belongs to that session, whenever it comes. A session that had ended and goes on is live again, and its end is taken back, for every generation of the agent and every kind of end, a presumed loss included. A resume under the same id of the harness carries the whole context over and is never a new generation. A conversation that the harness continues under a new id of its own is a new session: the sources that see both ids report the link, and the session is the next generation of the one it continues. A generation starts with a fresh context, from a handoff, from a pack or from nothing, or under a new id of the harness, and its number follows the sessions that each one continues, as Hive launched them or as the harness reported them (see [Rotation](rotation.md#when-it-fires)). An agent has at most one live session, and that one is its current session. Where none is live, the one that ended last is. Two live sessions of one agent are a finding.
+A session is **lost** when its node no longer reports it and nothing says how it ended. What the harness reports under the id of a session belongs to that session, whenever it comes. A session that had ended and goes on is live again, and its end is taken back, for every generation of the agent and every kind of end, a presumed loss included. The end of its agent and of its run are taken back with it, except that a session of an agent that Hive started for a [template](template.md) takes back the end of its agent and never the end of the run. A resume under the same id of the harness carries the whole context over and is never a new generation. A conversation that the harness continues under a new id of its own is a new session: the sources that see both ids report the link, and the session is the next generation of the one it continues. A generation starts with a fresh context, from a handoff, from a pack or from nothing, or under a new id of the harness, and its number follows the sessions that each one continues, as Hive launched them or as the harness reported them (see [Rotation](rotation.md#when-it-fires)). An agent has at most one live session, and that one is its current session. Where none is live, the one that ended last is. Two live sessions of one agent are a finding.
 
 A terminal that the person closes ends the session as `closed` where the harness shut down in order, and as `killed` where its process was killed. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever a watcher of the process saw.
 

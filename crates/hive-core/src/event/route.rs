@@ -10,9 +10,12 @@ use crate::time::Duration;
 /// `route.checked`: the node agent at a route's start checked whether the route is usable.
 ///
 /// The route starts at the envelope's node, which ran the check, and its time is the envelope's
-/// time. The check runs when a person asks, who is then the actor, in the planner's preflight of a
-/// run, and when a connector fails, with no actor. The verdict follows from the parts: a route is
-/// reachable when every part answered. Serialised as
+/// time. The check runs when a person asks, in the planner's preflight of a run, and when a
+/// connector fails. The actor is none, a person, an agent, a schedule or a rule: the person where a
+/// person asked for it, and none where a failed connector began the check. The verdict follows from
+/// the parts: a route is reachable when every part answered. The check is the measurement. Whether
+/// a route that a plan needs is ready is the planner's verdict from the latest check from that node
+/// to the landscape of that connector, and a new verdict is a new `plan.checked`. Serialised as
 /// `{"landscape":"office","to":"database","parts":[{"kind":"vpn","name":"corp","answer":"up","round_trip":null}],"took":400}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

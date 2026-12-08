@@ -8,8 +8,8 @@ Cluster: where the work lives · Related: [Node and landscape](node-and-landscap
 
 A project is the unit everything else is filed under. Runs, cost, knowledge and policies all belong to one project. It is deliberately not the same thing as a repository or a folder:
 
-- One project can span several repositories, for example an application, its deploy repository and its docs.
-- One repository can be checked out many times. Each checkout is a **workspace**: `(node, path, branch)`. A git worktree made for one worker is a workspace too.
+- One project can span several repositories, for example an application, its deploy repository and its docs. A commit or a pull request names the workspace in whose repository it lies, where its source knows it.
+- One repository can be checked out many times. Each checkout is a **workspace**: a node and a path, with the repository it came from. The branch is what is checked out there. A git worktree made for one worker is a workspace too. A project declares its own checkout on each node in its file, and a session that the router places there says so in the reason of its placement.
 - A project can have no repository at all, for example a media production that lives in a folder of assets.
 
 A project has at most one **tracker** (GitHub Issues, Jira, or none). A **ticket** from that tracker can be linked to a run, and a ticket event can trigger one. **Tags** are free labels (`critical`, `lang:rust`) that routing rules, cost reports and cockpit filters match on.
@@ -32,7 +32,7 @@ flowchart LR
 ```
 
 - The [router](router.md) reads the project's routes and budgets when it places a session.
-- An [agent](agent.md) runs in exactly one workspace. Workers that edit in parallel each get their own worktree, so they cannot collide.
+- An [agent](agent.md) runs in exactly one workspace. Workers that edit in parallel each get their own worktree, so they cannot collide. A workspace that Hive made for an agent, a worktree of its own or a checkout on a node that the work moved to, says so in the reason of its placement.
 - A run that is linked to a ticket can publish its progress there, as a single comment that is edited in place.
 
 ## The project tree
@@ -157,3 +157,4 @@ budget_per_day_usd = 80
 - May a project have two parents? The proposal is no. The tree carries inheritance, and tags carry everything that cuts across it.
 - Moving a project to another parent changes what it inherits and what it may search. Should a move need a confirmation that lists both?
 - Should a grouping be able to say "every child of mine is sealed"? It would make the safe case the default for client work.
+- Where does the project live that Hive keeps for a folder that no project declares? Every run has a project, so an adopted run in such a folder gets one of Hive's own (see [Run](run.md#adopted-runs)). The proposal: its file lies under `~/.hive/projects/`, sealed, in a grouping for unfiled work, so that nothing of one such folder is found from another, and the person files it later by moving the file.

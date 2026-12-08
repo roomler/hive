@@ -48,13 +48,15 @@ flowchart TD
     N2 --> X
 ```
 
+The router places the new session as it places any other. Each part that it keeps from the generation before, the harness, the account, the node or the workspace, says so in the reason of the placement, and a part that a person named on a rotation by hand says that person.
+
 The chart is about a session that a cause ends, and coming back to a session that was closed or stopped is the third case under [When it fires](#when-it-fires).
 
 The thresholds ("large", "close to the limit") are policy, with defaults taken from measurement. Hive shows the numbers behind each decision: what a cold resume would cost, what the rotation costs.
 
 ## When it fires
 
-- **By hand**: `hive rotate <agent>`, optionally with a target account, tier or node.
+- **By hand**: `hive rotate <agent>`, optionally with a target account, tier or node. Who asked for a rotation is the actor of the launch of the next session, and the end of the session that was rotated names the same actor, since one command writes both.
 - **By policy**: the context passes a share of the window. The session has been idle and its cache is about to expire. An account limit passes a threshold. A reboot is planned.
 - **On coming back**: a person continues a session that was closed or stopped. The measure is the tokens that the next request would cost. Where the cache is cold and the context is large, the session is packed and continued as generation n+1, with the cause `cache`. Where the context is small or the cache still warm, it is resumed in place, and that is the same session going on, not a new generation. The same holds where the person picks an older generation of the agent. Both hold as long as the harness keeps its id of the conversation: a harness that gives the resumed conversation a new id of its own starts a new session, the next generation (see [Session](session.md)). No rotation started that generation, so it names no cause, and that holds after a crash, a kill or a loss as well. A generation that a rotation started names the cause, and after a crash, a kill or a loss that cause is `loss`.
 - **By interception**: a prompt that nobody typed (a schedule, a message from another agent, a finished worker) is about to hit a cold, large context. Hive holds the prompt, rotates, and replays it in the new session.
@@ -63,7 +65,7 @@ Idle handoffs have to be written unattended and while the cache is still warm. T
 
 ## One handoff format
 
-A handoff has front matter that Hive reads and a body the next generation reads.
+A handoff has front matter that Hive writes and a body the next generation reads. The events stand: the front matter is a copy written from them, and Hive never reads it back.
 
 ```markdown
 ---

@@ -22,7 +22,7 @@ use crate::event::tool::ToolClass;
 use crate::finding::{FindingId, ProposalId};
 use crate::handle::{Handle, PatternName};
 use crate::id::{
-    AccountFingerprint, AccountId, ExternalId, PersonId, ProjectId, ReportedName, StepId,
+    AccountFingerprint, AccountId, ExternalId, LoopId, PersonId, ProjectId, ReportedName, StepId,
     WorkspaceId,
 };
 use crate::name::{
@@ -74,6 +74,29 @@ fn every_defined_schema(root: &Value) -> Vec<(String, &Value)> {
         .into_iter()
         .filter(|(path, _)| path.starts_with("/$defs/"))
         .collect()
+}
+
+/// Every type under `$defs` says what it is: its schema has a description, from the doc comment of
+/// the type or from its schema written by hand. A reader of the exported schema alone learns from
+/// it what a value means. The check names every type without one, not only the first.
+#[test]
+fn every_defined_type_has_a_description() {
+    let root = event().to_value();
+    let breaches: Vec<&String> = root["$defs"]
+        .as_object()
+        .expect("the schema defines its types")
+        .iter()
+        .filter(|(_, schema)| {
+            schema["description"]
+                .as_str()
+                .is_none_or(|text| text.trim().is_empty())
+        })
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        breaches.is_empty(),
+        "types of crates/hive-core/schema/event.schema.json without a description: {breaches:?}. Give each type a doc comment, or, where its schema is written by hand, a description in its JsonSchema impl, as Count has in src/cost/mod.rs"
+    );
 }
 
 /// Every object of the data of every kind refuses a field it does not know: each schema of an
@@ -479,6 +502,7 @@ fn leaves() -> Vec<Leaf> {
         id_leaf(AgentId::new),
         id_leaf(ChecklistItemId::new),
         id_leaf(FindingId::new),
+        id_leaf(LoopId::new),
         id_leaf(NeedsYouId::new),
         id_leaf(NodeId::new),
         id_leaf(PersonId::new),
@@ -531,14 +555,20 @@ fn leaves() -> Vec<Leaf> {
                 AccountRef::Listed { .. } => None,
             }),
             &[
-                "00000000",
+                "0000000000000000",
                 "0123456789abcdef",
-                "0000000",
-                "0000000g",
-                "A0000000",
+                "00000000",
+                "000000000000000",
+                "000000000000000g",
+                "A000000000000000",
             ],
         )
-        .and([times('f', 64), times('f', 65)]),
+        .and([
+            times('f', 15),
+            times('f', 16),
+            times('f', 17),
+            times('f', 64),
+        ]),
         leaf::<Timestamp>(
             timestamp().prop_map(String::from),
             &[

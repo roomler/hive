@@ -7,14 +7,23 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::id::{AgentId, PersonId};
+use crate::id::{AgentId, PersonId, ProjectId};
 use crate::name::{RuleName, ScheduleName};
 
 /// Who caused a command or an answer: a person, an agent, a schedule or a rule.
 ///
+/// A schedule and a rule are named by their names, which are unique only within the project whose
+/// files declare them and among the installation's own. So each names that project beside its
+/// name, or none for one of the installation's own, and an event outside any run still says whose
+/// schedule or rule acted. Where the event sits in a run, that project is the run's project or an
+/// ancestor of it, since a definition goes down the project tree and a rule that a parent declares
+/// acts in the runs of its children, or none for one of the installation's own. The types hold no
+/// project tree, so no check of an event holds that: the projection, which has the tree, reports
+/// an actor whose project is neither the run's nor an ancestor of it.
+///
 /// Serialised with its kind beside what names it: `{"kind":"person","person":"<id>"}`,
-/// `{"kind":"agent","agent":"<id>"}`, `{"kind":"schedule","schedule":"<name>"}` or
-/// `{"kind":"rule","rule":"<name>"}`.
+/// `{"kind":"agent","agent":"<id>"}`, `{"kind":"schedule","schedule":"<name>","project":"<id>"}` or
+/// `{"kind":"rule","rule":"<name>","project":null}`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Actor {
@@ -30,14 +39,31 @@ pub enum Actor {
     },
     /// A schedule that fired.
     Schedule {
-        /// The schedule.
+        /// The schedule, by its name in the project that declares it.
         schedule: ScheduleName,
+        /// The project whose files declare the schedule, or `None` for a schedule of the
+        /// installation's own. It scopes the schedule's name.
+        project: Option<ProjectId>,
     },
     /// A rule that decided without a person, such as a standing rule of the inbox.
     Rule {
-        /// The rule.
+        /// The rule, by its name in the project that declares it.
         rule: RuleName,
+        /// The project whose files declare the rule, or `None` for a rule of the installation's
+        /// own. It scopes the rule's name.
+        project: Option<ProjectId>,
     },
+}
+
+impl Actor {
+    /// The project that declares a schedule or a rule that is the actor, or `None` for a person,
+    /// an agent, and a schedule or a rule of the installation's own.
+    pub const fn project(&self) -> Option<ProjectId> {
+        match self {
+            Self::Schedule { project, .. } | Self::Rule { project, .. } => *project,
+            Self::Person { .. } | Self::Agent { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -66,14 +92,18 @@ mod tests {
             (
                 Actor::Schedule {
                     schedule: "nightly-import".parse().unwrap(),
+                    project: Some(PERSON.parse().unwrap()),
                 },
-                r#"{"kind":"schedule","schedule":"nightly-import"}"#.to_owned(),
+                format!(
+                    r#"{{"kind":"schedule","schedule":"nightly-import","project":"{PERSON}"}}"#
+                ),
             ),
             (
                 Actor::Rule {
                     rule: "read-only-yes".parse().unwrap(),
+                    project: None,
                 },
-                r#"{"kind":"rule","rule":"read-only-yes"}"#.to_owned(),
+                r#"{"kind":"rule","rule":"read-only-yes","project":null}"#.to_owned(),
             ),
         ];
         for (actor, json) in cases {
@@ -82,12 +112,58 @@ mod tests {
         }
     }
 
+    /// A schedule and a rule name the project that declares them, and a person and an agent none.
+    #[test]
+    fn a_schedule_and_a_rule_name_their_project() {
+        let project: ProjectId = PERSON.parse().unwrap();
+        let rule: RuleName = "read-only-yes".parse().unwrap();
+        let schedule: ScheduleName = "nightly-import".parse().unwrap();
+        for (actor, expected) in [
+            (
+                Actor::Rule {
+                    rule: rule.clone(),
+                    project: Some(project),
+                },
+                Some(project),
+            ),
+            (
+                Actor::Rule {
+                    rule,
+                    project: None,
+                },
+                None,
+            ),
+            (
+                Actor::Schedule {
+                    schedule,
+                    project: Some(project),
+                },
+                Some(project),
+            ),
+            (
+                Actor::Person {
+                    person: PERSON.parse().unwrap(),
+                },
+                None,
+            ),
+            (
+                Actor::Agent {
+                    agent: PERSON.parse().unwrap(),
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(actor.project(), expected, "{actor:?}");
+        }
+    }
+
     #[test]
     fn an_actor_names_who_it_is() {
         for json in [
             r#"{"kind":"person"}"#,
             r#"{"kind":"system"}"#,
-            r#"{"kind":"rule","rule":"read-only-yes","note":"x"}"#,
+            r#"{"kind":"rule","rule":"read-only-yes","project":null,"note":"x"}"#,
+            r#"{"kind":"agent","agent":"019af463-8f9b-7001-8203-040506070809","project":null}"#,
         ] {
             assert!(serde_json::from_str::<Actor>(json).is_err(), "{json}");
         }

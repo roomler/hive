@@ -8,16 +8,16 @@ Cluster: how work is shaped · Related: [Planner](planner.md), [Sanitizer](sanit
 
 ## What it is
 
-Some things happen around every run and are not the work itself. A request is turned into a plan. What enters a prompt is checked for secrets. A finished run is examined. The files every session carries are measured. The design had these as separate parts, each described in its own words. They share one shape, and a project will want more of the same kind: a check that the test machines are switched on before a run starts, or a second opinion before an agent may call its work done.
+Some things happen around every run and are not the work itself. A request is turned into a plan. What enters a prompt is checked for secrets. A finished run is examined. The files every session carries are measured. The design had these as separate parts, each described in its own words. They share one shape, and a project will want more of the same kind: a check that the test machines are switched on before the first agent of the work starts, or a second opinion before an agent may call its work done.
 
 A template is that shape, written down once.
 
 | Part | Says |
 |---|---|
-| **contract** | what it takes in and what it gives back, by name |
+| **contract** | what it takes in and what it gives back, by name. A use at a point records what it gave back, each output by its name as a body. As a workflow step, the step records its outputs |
 | **position** | where it is used: at a point of a run, as a workflow step, or on an interceptor point |
 | **ladder** | what carries it out: code, a script, an agent, tried in that order |
-| **limits** | a budget, a time limit, and what happens when it cannot run |
+| **limits** | a budget, a time limit, and what happens when it cannot run. A use ends answered, failed, timed out, out of budget or stopped, and a use that fails can raise a [needs-you item](needs-you.md) that names it. A stopped use is no failure, and the rule for a failure does not apply to it |
 
 ## Three ways to carry it out
 
@@ -37,7 +37,7 @@ Hive's own code is also a command: `hive preflight`, `hive detect <run>`, `hive 
 
 Hive does as much as it can with code and scripts, and calls a model for what is left. That is [principle 13](../architecture.md#2-principles) of the architecture, and the ladder is where it is applied.
 
-A template lists what carries it out, cheapest first. Each rung either settles the matter or hands what it found to the next one.
+A template lists what carries it out, cheapest first. Each rung either settles the matter or hands what it found to the next one. An agent rung may name the role, the tier and the harness of its agent, as the second opinion in the [sketch](#sketch) names a harness of another family, and the [router](router.md) places the agent by them.
 
 ```mermaid
 flowchart LR
@@ -60,14 +60,14 @@ How the templates that ship with Hive use it:
 | [optimizer](optimizer.md) | measures each layer; finds stale references, duplicates and unused entries | | contradictions, and sorting a line into rule, procedure or history |
 | verifier | runs a [checklist](task-and-checklist.md)'s scripts and collects the evidence | the checks themselves | a review by another model family, where the checklist names one |
 
-Which rung answered is recorded on every use. That gives one number per template: the share of its uses that needed a model. The [analyser](analyser.md) also watches the other direction. An agent step that ran the same commands in the same order in each of its last runs is a script nobody has written yet, and the analyser proposes writing it.
+Which rung answered, or at which rung a use ended without an answer, is recorded on every use. That gives one number per template: the share of its uses that needed a model. The [analyser](analyser.md) also watches the other direction. An agent step that ran the same commands in the same order in each of its last runs is a script nobody has written yet, and the analyser proposes writing it.
 
 ## Where a template is used
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 420}}}%%
 flowchart LR
-    T(["trigger"]) --> P["PLANNER<br/>before the run starts"]
+    T(["trigger"]) --> P["PLANNER<br/>before the first agent of the work starts"]
     P --> W
     subgraph W["THE WORK · agents in their harnesses"]
         direction TB
@@ -83,7 +83,7 @@ flowchart LR
 
 | Position | Examples | Can wait | Carried out by |
 |---|---|---|---|
-| **a point of a run**: before it starts, when it ends or fails, on a schedule | planner, analyser, optimizer | minutes. Nothing is running yet, or nothing runs any more | code, a script, an agent |
+| **a point of a run**: before the first agent of the work starts, when it ends or fails, on a schedule | planner, analyser, optimizer | minutes. No agent of the work is running yet, or nothing runs any more | code, a script, an agent |
 | **a workflow step**, used by name | a review, a field check | as long as the step is given | code, a script, an agent |
 | **an interceptor point on a hot path**: a prompt going in, a tool call, a tool result | sanitizer, the cache guard | milliseconds | code only |
 | **an interceptor point that can wait**: a worker about to start, an agent that says it is done, a rotation | verifier, a check of a brief | seconds to minutes | code, a script. An agent only where the point says it may wait for one |
@@ -93,6 +93,8 @@ An agent is never put on a hot path. Every request of every session would wait f
 Several templates at one point run in the order the definition lists them. This is the rule the [interceptor](interceptor.md) already follows: one ordered list.
 
 In the [execution graph](run.md#the-execution-graph), a template used at a point of a run or as a workflow step gets a card of its own, with its duration, its cost and the rung that answered. A template on an interceptor point has no card. It shows on the cards of the agents it acted on, as a count.
+
+An agent that Hive starts for a template sits in the run that the template acts on, and its start names the template. The use names that agent, which joins the use to its cost: the cost of the agent's model requests. Such an agent has a session of its own. When that session goes on after it ended, it takes back the end of its agent and never the end of the run. A use that acts on no single run, such as a diagnosis over many runs or a pass of the [optimizer](optimizer.md), sits in a run of its own that names no shape.
 
 ## In the project tree
 
@@ -122,14 +124,14 @@ The router, the workflow engine, the event log and the ranking of the inbox are 
 
 ```yaml
 # .hive/templates/rig-check.yaml   (syntax not final)
-# A script, before a run starts: are the test machines on and reachable?
+# A script, before the first agent of the work starts: are the test machines on and reachable?
 name: rig-check
 at: run.before_start
 takes: [plan]
 gives: [verdict]
 ladder:
   - script: "just rig-status --json"
-limits: { timeout: 30s, on_fail: needs-you }
+limits: { timeout: 30s, on_fail: needs-you }   # a failure item that names this use
 ```
 
 ```yaml

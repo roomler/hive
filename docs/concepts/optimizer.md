@@ -73,7 +73,7 @@ Shortening an instruction file is the riskiest edit in a project. A line that lo
 - **Moves before deletions.** Text that moves to a skill or a path-scoped rule is still there when it is needed.
 - **Small batches.** One file, a few changes, so that an effect can be traced to its cause.
 - **Watched afterwards.** Sessions record the version of each layer. After a change the [analyser](analyser.md) watches failure and escalation rates for the roles that read the file, and proposes the revert when they rise.
-- **The personal file belongs to the person.** Proposals for it never come from a project's agents and are never visible to anyone else.
+- **The personal file belongs to the person.** Proposals for it never come from a project's agents or from a detector that a project added, and are never visible to anyone else.
 
 ## The largest lever is not the file
 

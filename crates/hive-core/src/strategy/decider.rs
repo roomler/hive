@@ -4,9 +4,9 @@ use proptest::prelude::*;
 
 use crate::decider::Decider;
 use crate::handle::{Handle, SecretRef};
-use crate::id::PersonId;
+use crate::id::{PersonId, ProjectId};
 
-use super::{id, name, name_text};
+use super::{declared_by, id, name, name_text};
 
 /// Any handle of a secret.
 pub fn handle() -> impl Strategy<Value = Handle> {
@@ -18,7 +18,8 @@ pub fn handle() -> impl Strategy<Value = Handle> {
 pub fn secret_ref() -> impl Strategy<Value = SecretRef> {
     prop_oneof![
         handle().prop_map(|handle| SecretRef::Handle { handle }),
-        name().prop_map(|pattern| SecretRef::Pattern { pattern }),
+        (name(), declared_by())
+            .prop_map(|(pattern, project)| SecretRef::Pattern { pattern, project }),
     ]
 }
 
@@ -26,6 +27,7 @@ pub fn secret_ref() -> impl Strategy<Value = SecretRef> {
 pub fn decider() -> impl Strategy<Value = Decider> {
     prop_oneof![
         id(PersonId::new).prop_map(|person| Decider::Person { person }),
-        name().prop_map(|rule| Decider::Rule { rule }),
+        (name(), proptest::option::of(id(ProjectId::new)))
+            .prop_map(|(rule, project)| Decider::Rule { rule, project }),
     ]
 }

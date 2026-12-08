@@ -337,6 +337,14 @@ define_id! {
     PersonId
 }
 
+define_id! {
+    /// The id of one going of a loop: the iterations of its body from the first until its
+    /// condition holds or a stop rule ends it (`docs/concepts/loop.md`). Hive makes it when the
+    /// loop begins, and each iteration and each body that the loop starts names it, so that two
+    /// goings of one loop, which share the loop's name, are told apart.
+    LoopId
+}
+
 /// An id or a name that a harness or another outside system gave, such as a harness's own id of a
 /// session or a ticket's id in a tracker.
 ///
@@ -629,13 +637,14 @@ impl fmt::Display for ReportedNameError {
 
 impl std::error::Error for ReportedNameError {}
 
-/// The short fingerprint by which Hive tells accounts apart, derived from the account's
-/// organisation id and never from a token (`docs/concepts/account.md`).
+/// The short fingerprint by which Hive tells accounts apart, derived from the account's provider
+/// and organisation id and never from a token (`docs/concepts/account.md`).
 ///
-/// Hive derives it from what a harness reports of the account, in one function of this crate that
-/// comes with the account and the profile, so that every adapter derives it the same way. It
-/// identifies an account that the person has not listed as well. It is 8 to 64 lowercase
-/// hexadecimal digits. Serialised as that text.
+/// Hive derives it from what a harness reports of the account, in the one function of this crate
+/// that does, [`AccountFingerprint::derive`], so that every adapter derives it the same way. It
+/// identifies an account that the person has not listed as well. It is exactly 16 lowercase
+/// hexadecimal digits, the first 8 bytes of a SHA-256, which is the one form that function gives,
+/// so a text of any other length is no fingerprint. Serialised as that text.
 #[derive(
     Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
 )]
@@ -644,6 +653,9 @@ impl std::error::Error for ReportedNameError {}
 pub struct AccountFingerprint(String);
 
 impl AccountFingerprint {
+    /// The number of hexadecimal digits of every fingerprint.
+    pub const DIGITS: usize = 16;
+
     /// The fingerprint as text.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -654,7 +666,7 @@ impl TryFrom<String> for AccountFingerprint {
     type Error = IdError;
 
     fn try_from(text: String) -> Result<Self, IdError> {
-        let fits = (8..=64).contains(&text.len())
+        let fits = text.len() == Self::DIGITS
             && text
                 .chars()
                 .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
@@ -672,9 +684,9 @@ impl From<AccountFingerprint> for String {
     }
 }
 
-/// The schema of an account fingerprint: 8 to 64 lowercase hexadecimal digits.
+/// The schema of an account fingerprint: exactly 16 lowercase hexadecimal digits.
 fn fingerprint_schema(_: &mut SchemaGenerator) -> Schema {
-    crate::schema::text("^[0-9a-f]{8,64}$", 8, 64)
+    crate::schema::text("^[0-9a-f]{16}$", 16, 16)
 }
 
 /// Why a text is not an id.
@@ -689,7 +701,7 @@ pub enum IdError {
     NotCanonical,
     /// The text is empty, too long, or holds a character that is not printable ASCII.
     NotExternal,
-    /// The text is not 8 to 64 lowercase hexadecimal digits.
+    /// The text is not exactly 16 lowercase hexadecimal digits.
     NotFingerprint,
 }
 
@@ -702,7 +714,7 @@ impl fmt::Display for IdError {
             }
             Self::NotCanonical => "an id is written lowercase, with hyphens",
             Self::NotExternal => "an external id is 1 to 256 printable ASCII characters, ! to ~",
-            Self::NotFingerprint => "a fingerprint is 8 to 64 lowercase hexadecimal digits",
+            Self::NotFingerprint => "a fingerprint is exactly 16 lowercase hexadecimal digits",
         })
     }
 }
@@ -1063,22 +1075,36 @@ mod tests {
     }
 
     #[test]
-    fn a_fingerprint_is_short_lowercase_hex() {
-        let fingerprint = AccountFingerprint::try_from("3f9a0c12".to_owned()).unwrap();
+    fn a_fingerprint_is_exactly_sixteen_lowercase_hex_digits() {
+        let fingerprint = AccountFingerprint::try_from("3f9a0c12b7e4d561".to_owned()).unwrap();
         assert_eq!(
             serde_json::to_string(&fingerprint).unwrap(),
-            r#""3f9a0c12""#
+            r#""3f9a0c12b7e4d561""#
         );
-        for text in ["0123abcd", &"f".repeat(64)] {
+        for text in ["0123456789abcdef", &"f".repeat(16)] {
             let fingerprint = AccountFingerprint::try_from(text.to_owned()).unwrap();
             assert_eq!(fingerprint.as_str(), text);
         }
-        for text in ["3f9a0c1", "3F9A0C12", "3f9a0c1g", &"a".repeat(65)] {
+        for text in ["3F9A0C12B7E4D561", "3f9a0c12b7e4d56g", "3f9a0c12 7e4d561"] {
             assert_eq!(
                 AccountFingerprint::try_from(text.to_owned()),
                 Err(IdError::NotFingerprint),
                 "{text}"
             );
+        }
+        // Every length but the one that the derivation gives is refused, by the type and by the
+        // exported schema alike.
+        let schema = crate::schema::event().to_value();
+        let def = &schema["$defs"]["AccountFingerprint"];
+        let pattern = regex::Regex::new(def["pattern"].as_str().unwrap()).unwrap();
+        for length in 0..=80 {
+            let text = "a".repeat(length);
+            let read = AccountFingerprint::try_from(text.clone()).is_ok();
+            let schema_reads = pattern.is_match(&text)
+                && def["minLength"].as_u64() <= Some(length as u64)
+                && Some(length as u64) <= def["maxLength"].as_u64();
+            assert_eq!(read, length == AccountFingerprint::DIGITS, "{length}");
+            assert_eq!(schema_reads, read, "the schema at {length}");
         }
     }
 

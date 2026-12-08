@@ -1,8 +1,10 @@
 //! Findings and proposals (`docs/concepts/analyser.md`, `docs/concepts/optimizer.md`).
 //!
-//! A finding is a fact from a run, with its evidence. It is recorded once and never changes, so
-//! [`Finding`] is a leaf type: the facts of the event finding recorded. The run it comes from, who
-//! recorded it (a detector as a rule, the diagnosis as an agent) and when are the envelope's.
+//! A finding is a fact from one run or from several, with its evidence. It is recorded once and
+//! never changes, so [`Finding`] is a leaf type: the facts of the event finding recorded. Who
+//! recorded it (a detector as a rule, the diagnosis as an agent) and when are the envelope's, and
+//! so is the one run it comes from; the runs of a finding over several, and the agent it concerns,
+//! are its own.
 //!
 //! A proposal is a change to a definition, written as a diff, with the findings behind it, the
 //! effect expected and the number that will show whether it worked. It is made, and later decided.
@@ -22,7 +24,7 @@ use crate::body::BodyRef;
 use crate::check::checked_by;
 use crate::cost::Money;
 use crate::decider::PersonDecider;
-use crate::id::{ExternalId, ProjectId, define_id};
+use crate::id::{AgentId, ExternalId, ProjectId, RunId, WorkspaceId, define_id};
 use crate::name::{SwarmName, WorkflowName, WorkflowStepName};
 use crate::spine::AgentRole;
 use crate::time::Timestamp;
@@ -37,12 +39,19 @@ define_id! {
     ProposalId
 }
 
-/// A fact from a run, with its evidence: the facts of the event finding recorded. A leaf type.
+/// A fact from one run or from several, with its evidence: the facts of the event finding
+/// recorded. A leaf type.
 ///
 /// Findings are kept per workflow, step and role, so that a proposal can be weighted by how often
 /// its finding recurs. The role is one of Hive, or one that a harness reported for a worker it
-/// started, since the detectors run on runs started by hand as well. Serialised as
-/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":{"kind":"role","role":"coordinator"},"statement":"sha256:...","evidence":"sha256:..."}`.
+/// started, since the detectors run on runs started by hand as well. A finding about one run sits
+/// in that run and names it in the envelope alone, as a detector's always does. A diagnosis over
+/// many runs sits in a run of its own, so a finding of it about one run names that run here, which
+/// is then not the envelope's run, and only the diagnosis names one run. A finding over several
+/// names them here, two or more, ascending and each once, and a finding in an envelope with no run
+/// names two or more, or none ([`Finding::rules`]). The agent it concerns is named here, since the
+/// envelope's agent is the one that found it, the diagnosis. Serialised as
+/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":{"kind":"role","role":"coordinator"},"agent":null,"runs":[],"statement":"sha256:...","evidence":"sha256:..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
@@ -56,10 +65,53 @@ pub struct Finding {
     pub step: Option<StepRef>,
     /// The role it is about, or `None`.
     pub role: Option<AgentRole>,
+    /// The agent it concerns, or `None`.
+    pub agent: Option<AgentId>,
+    /// The runs it spans: two or more for a finding over several, ascending and each once; one,
+    /// which is not the envelope's run, for a finding about one run that a diagnosis over many
+    /// found in a run of its own, and for no other; and none for a finding about the run that the
+    /// envelope names, or about no run.
+    #[schemars(extend("uniqueItems" = true))]
+    pub runs: Vec<RunId>,
     /// The fact, in words, as a body.
     pub statement: BodyRef,
     /// The numbers it rests on, as a body.
     pub evidence: BodyRef,
+}
+
+impl Finding {
+    /// The rule of a finding's runs, given the run that its event sits in and who found it: none;
+    /// two and more, ascending and each once; or one, only where the diagnosis found it in a run
+    /// that is not that one (`docs/concepts/analyser.md`, guard rails). A finding about the run
+    /// it sits in names none, since the envelope names it, so a detector's finding about one run
+    /// names none, and a finding in an envelope with no run names two or more, or none.
+    pub fn rules(&self, sits_in: Option<RunId>, by: Finder) -> Result<(), FindingError> {
+        let ascending = self.runs.windows(2).all(|pair| pair[0] < pair[1]);
+        let one = match self.runs.as_slice() {
+            [run] => by != Finder::Diagnosis || sits_in.is_none_or(|own| own == *run),
+            _ => false,
+        };
+        if one || !ascending {
+            return Err(FindingError::Runs);
+        }
+        Ok(())
+    }
+}
+
+/// Who found a finding or made a proposal, as the envelope of its event says: a detector, which is
+/// a rule and the actor, or the diagnosis, which is the envelope's agent and names no actor
+/// (`docs/concepts/analyser.md`, two passes).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Finder {
+    /// A detector: a rule over events, which Hive runs on every run.
+    Detector {
+        /// The project that declares the detector, or `None` for one of the installation's own,
+        /// the ones that ship with Hive among them.
+        project: Option<ProjectId>,
+    },
+    /// The diagnosis: an agent that Hive starts in the run it examines, or in a run of its own
+    /// for a diagnosis over many runs.
+    Diagnosis,
 }
 
 /// What a finding is about: the rows of `analyser.md`, What detectors look for. Serialised as
@@ -148,7 +200,8 @@ checked_by! {
     ///
     /// It names at least one finding, each once and in order, and it reverts another proposal than
     /// itself. A proposal for the person's own instruction file belongs to no project, and is seen
-    /// by nobody else. Serialised as its fields,
+    /// by nobody else, so only a detector of the installation's own makes one
+    /// ([`ProposedChangeFields::made_by`]). Serialised as its fields,
     /// `{"id":"<id>","project":"<id>","target":{"kind":"beyond"},"findings":["<id>"],"diff":"sha256:...","effect":"sha256:...","saving_per_day":null,"reverts":null}`.
     ProposedChange(ProposedChangeFields) = "ProposedChangeFields", FindingError
 }
@@ -160,7 +213,9 @@ pub struct ProposedChangeFields {
     /// The proposal's id.
     pub id: ProposalId,
     /// The project it is listed in, or `None` for a proposal for the person's own instruction
-    /// file.
+    /// file. It is a fact of its own beside the project of the detector that made it, which the
+    /// actor names: a detector is inherited down the tree, and a proposal can move a fact to a
+    /// parent, so the two can differ.
     pub project: Option<ProjectId>,
     /// What it changes.
     pub target: Target,
@@ -179,6 +234,19 @@ pub struct ProposedChangeFields {
 }
 
 impl ProposedChangeFields {
+    /// The rule of who made the proposal: one for the person's own file, which names no project,
+    /// comes from a detector of the installation's own. Such a proposal never comes from a
+    /// project's agents nor from a detector that a project added (`docs/concepts/optimizer.md`,
+    /// guard rails), and every agent sits in a run, and every run is of a project. That the
+    /// project of the detector and the project of the proposal lie on one line of the tree is
+    /// held by the projection, which has the tree.
+    pub fn made_by(&self, by: Finder) -> Result<(), FindingError> {
+        if self.project.is_none() && by != (Finder::Detector { project: None }) {
+            return Err(FindingError::OwnFile);
+        }
+        Ok(())
+    }
+
     /// The rules of a proposed change: its findings, and what it reverts.
     fn check(&self) -> Result<(), FindingError> {
         let ordered = self.findings.windows(2).all(|pair| pair[0] < pair[1]);
@@ -209,8 +277,9 @@ checked_by! {
     /// fills in.
     ///
     /// It names who decided in the shape of every other decision, and only a person can be named.
-    /// A decision that rejects the proposal has no commit. Serialised as
-    /// `{"by":{"kind":"person","person":"<id>"},"at":"...","verdict":"accepted","commit":"3f9a0c1"}`.
+    /// A decision that rejects the proposal has no commit, and names the workspace in whose
+    /// repository the commit lies only with its commit. Serialised as
+    /// `{"by":{"kind":"person","person":"<id>"},"at":"...","verdict":"accepted","commit":"3f9a0c1","workspace":"<id>"}`.
     ProposalDecision(ProposalDecisionFields) = "ProposalDecisionFields", FindingError
 }
 
@@ -229,12 +298,18 @@ pub struct ProposalDecisionFields {
     /// one event that decides the proposal, and never in a later event: so the rule that a
     /// rejection has no commit lies within one event. `None` where the decision made no commit.
     pub commit: Option<ExternalId>,
+    /// The workspace in whose repository the commit lies, or `None` where the source does not know
+    /// it. Only a commit names one.
+    pub workspace: Option<WorkspaceId>,
 }
 
 impl ProposalDecisionFields {
-    /// The rule of a decision: a rejection changes nothing, so it has no commit.
+    /// The rules of a decision: a rejection changes nothing, so it has no commit, and a workspace
+    /// comes only with the commit whose repository it names.
     fn check(&self) -> Result<(), FindingError> {
-        if self.verdict == ProposalVerdict::Rejected && self.commit.is_some() {
+        let rejected_with_commit =
+            self.verdict == ProposalVerdict::Rejected && self.commit.is_some();
+        if rejected_with_commit || (self.workspace.is_some() && self.commit.is_none()) {
             Err(FindingError::Commit)
         } else {
             Ok(())
@@ -262,8 +337,14 @@ pub enum FindingError {
     Findings,
     /// A proposal that reverts itself.
     Reverts,
-    /// A rejected proposal with a commit.
+    /// A rejected proposal with a commit, or a decision that names a workspace and no commit.
     Commit,
+    /// A finding that names one run, where a detector found it, where its envelope names no run
+    /// or the same run, or its runs twice or out of order.
+    Runs,
+    /// A proposal for the person's own file, which names no project, that a rule of a project or
+    /// an agent made.
+    OwnFile,
 }
 
 impl fmt::Display for FindingError {
@@ -271,7 +352,15 @@ impl fmt::Display for FindingError {
         f.write_str(match self {
             Self::Findings => "a proposal names its findings, at least one, each once, in order",
             Self::Reverts => "a proposal reverts another proposal",
-            Self::Commit => "a rejected proposal has no commit",
+            Self::Commit => {
+                "a rejected proposal has no commit, and a decision names a workspace only with its commit"
+            }
+            Self::Runs => {
+                "a finding names the runs it spans: none, or two and more, ascending and each once, or one that is not the run it sits in for a finding of the diagnosis alone"
+            }
+            Self::OwnFile => {
+                "a proposal for the person's own file names no project and comes from a detector of the installation's own, never from a rule of a project or from an agent"
+            }
         })
     }
 }
@@ -299,7 +388,7 @@ mod tests {
 
     fn decision(verdict: &str, commit: &str) -> String {
         format!(
-            r#"{{"by":{{"kind":"person","person":"{ID}"}},"at":"2026-12-06T15:25:00.000Z","verdict":"{verdict}","commit":{commit}}}"#
+            r#"{{"by":{{"kind":"person","person":"{ID}"}},"at":"2026-12-06T15:25:00.000Z","verdict":"{verdict}","commit":{commit},"workspace":null}}"#
         )
     }
 
@@ -310,7 +399,7 @@ mod tests {
     #[test]
     fn a_finding_is_written_with_what_it_is_about() {
         let json = format!(
-            r#"{{"id":"{ID}","about":"reliability","class":"environment","step":{{"workflow":"episode","step":"render"}},"role":{{"kind":"role","role":"coordinator"}},"statement":"{BODY}1","evidence":"{BODY}2"}}"#
+            r#"{{"id":"{ID}","about":"reliability","class":"environment","step":{{"workflow":"episode","step":"render"}},"role":{{"kind":"role","role":"coordinator"}},"agent":"{LATER}","runs":["{ID}","{LATER}"],"statement":"{BODY}1","evidence":"{BODY}2"}}"#
         );
         let read: Finding = serde_json::from_str(&json).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), json);
@@ -338,6 +427,63 @@ mod tests {
             serde_json::from_str::<Finding>(&json.replace(r#""role""#, r#""run":null,"role""#))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_finding_spans_no_run_of_its_own_or_two_and_more_in_order() {
+        let found = |runs: &str| {
+            let json = format!(
+                r#"{{"id":"{ID}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[{runs}],"statement":"{BODY}1","evidence":"{BODY}2"}}"#
+            );
+            serde_json::from_str::<Finding>(&json).unwrap()
+        };
+        let with_runs =
+            |runs: &str| found(runs).rules(Some(ID.parse().unwrap()), Finder::Diagnosis);
+        // Only the diagnosis, in a run of its own, names one run, and a detector's finding about
+        // one run sits in it and names none.
+        let one = format!(r#""{LATER}""#);
+        let project = Some(LATER.parse().unwrap());
+        for by in [
+            Finder::Detector { project: None },
+            Finder::Detector { project },
+        ] {
+            for sits_in in [Some(ID.parse().unwrap()), None] {
+                assert_eq!(
+                    found(&one).rules(sits_in, by),
+                    Err(FindingError::Runs),
+                    "a finding of {by:?} in the run {sits_in:?} that names the one run {LATER} passes Finding::rules. A detector's finding about one run sits in that run and names none, and only the diagnosis over many runs names one: hold that in Finding::rules in src/finding/mod.rs and refuse a breach with FindingError::Runs"
+                );
+                assert_eq!(found("").rules(sits_in, by), Ok(()));
+                assert_eq!(
+                    found(&format!(r#""{ID}","{LATER}""#)).rules(sits_in, by),
+                    Ok(())
+                );
+            }
+        }
+        assert_eq!(
+            found(&one).rules(None, Finder::Diagnosis),
+            Err(FindingError::Runs),
+            "a finding of the diagnosis in an envelope with no run names one run. The diagnosis sits in a run, and a finding in an envelope with no run names two or more, or none: hold that in Finding::rules in src/finding/mod.rs"
+        );
+        assert_eq!(with_runs(""), Ok(()));
+        assert_eq!(with_runs(&format!(r#""{ID}","{LATER}""#)), Ok(()));
+        assert_eq!(
+            with_runs(&format!(r#""{LATER}""#)),
+            Ok(()),
+            "a finding about one run other than the run it sits in is refused. A diagnosis over many runs sits in a run of its own and names the one run of its finding here: admit it in Finding::rules in src/finding/mod.rs"
+        );
+        for runs in [
+            format!(r#""{ID}""#),
+            format!(r#""{LATER}","{ID}""#),
+            format!(r#""{ID}","{ID}""#),
+            format!(r#""{ID}","{LATER}","{LATER}""#),
+        ] {
+            assert_eq!(
+                with_runs(&runs),
+                Err(FindingError::Runs),
+                "a finding in the run {ID} with the runs [{runs}] passes Finding::rules. A finding about the run it sits in names it in the envelope alone, and one over several names two or more, ascending and each once: hold that in Finding::rules in src/finding/mod.rs and refuse a breach with FindingError::Runs"
+            );
+        }
     }
 
     #[test]
@@ -375,6 +521,29 @@ mod tests {
         let read: ProposedChange = serde_json::from_str(&json).unwrap();
         assert_eq!(read.project, None);
         assert_eq!(serde_json::to_string(&read).unwrap(), json);
+    }
+
+    #[test]
+    fn only_a_detector_of_the_installation_proposes_for_the_own_file() {
+        let listed = change(&format!(r#""{ID}""#), "null");
+        let own = ProposedChangeFields {
+            project: None,
+            ..listed.clone()
+        };
+        let project = Some(LATER.parse().unwrap());
+        let installation = Finder::Detector { project: None };
+        let of_project = Finder::Detector { project };
+        for by in [installation, of_project, Finder::Diagnosis] {
+            assert_eq!(listed.made_by(by), Ok(()), "{by:?}");
+        }
+        assert_eq!(own.made_by(installation), Ok(()));
+        for by in [of_project, Finder::Diagnosis] {
+            assert_eq!(
+                own.made_by(by),
+                Err(FindingError::OwnFile),
+                "a proposal for the person's own file made by {by:?} passes. It comes from a detector of the installation's own only: hold that in ProposedChangeFields::made_by in src/finding/mod.rs"
+            );
+        }
     }
 
     #[test]
@@ -420,11 +589,25 @@ mod tests {
         let fields: ProposalDecisionFields =
             serde_json::from_str(&decision("rejected", r#""3f9a0c1""#)).unwrap();
         assert_eq!(ProposalDecision::new(fields), Err(FindingError::Commit));
+        let in_workspace = decision("accepted", r#""3f9a0c1""#)
+            .replace(r#""workspace":null"#, &format!(r#""workspace":"{LATER}""#));
+        let read_back = read(&in_workspace).unwrap();
+        assert_eq!(serde_json::to_string(&read_back).unwrap(), in_workspace);
+        for verdict in ["accepted", "edited", "rejected"] {
+            let alone = decision(verdict, "null")
+                .replace(r#""workspace":null"#, &format!(r#""workspace":"{LATER}""#));
+            let fields: ProposalDecisionFields = serde_json::from_str(&alone).unwrap();
+            assert_eq!(
+                ProposalDecision::new(fields),
+                Err(FindingError::Commit),
+                "a decision {verdict} that names a workspace and no commit is made. A workspace says in which repository the commit lies, so only a commit names one: hold that in ProposalDecisionFields::check in src/finding/mod.rs and refuse a breach with FindingError::Commit"
+            );
+        }
         let person = format!(r#"{{"kind":"person","person":"{ID}"}}"#);
         for by in [
-            r#"{"kind":"rule","rule":"accept-all"}"#.to_owned(),
+            r#"{"kind":"rule","rule":"accept-all","project":null}"#.to_owned(),
             format!(r#"{{"kind":"agent","agent":"{ID}"}}"#),
-            r#"{"kind":"schedule","schedule":"nightly"}"#.to_owned(),
+            r#"{"kind":"schedule","schedule":"nightly","project":null}"#.to_owned(),
             format!(r#""{ID}""#),
         ] {
             let json = decision("accepted", "null").replace(&person, &by);
