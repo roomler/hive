@@ -6,6 +6,13 @@
 # something waits on the test clock, and not on this one.
 slow-timeout = { period = "60s", terminate-after = 3 }
 
+# The scenario of the twelve-hour run of the test kit plays in under a minute. No test reads the
+# clock of the system, so the runner holds the minute and stops the test after it. An override of
+# the default profile holds in every profile.
+[[profile.default.overrides]]
+filter = 'package(hive-testkit) and test(twelve_hours_play_within_a_minute)'
+slow-timeout = { period = "60s", terminate-after = 1 }
+
 [profile.ci]
 # Every test runs to its end, so that one failure does not hide the next.
 fail-fast = false
