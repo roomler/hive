@@ -8,10 +8,19 @@
 # The one place that reads the system's clock is the module of the binary that holds the system's
 # sources. It allows the lint there by name, with its reason:
 # `#[allow(clippy::disallowed_methods, reason = "...")]`.
+#
+# No socket is cloned. On Windows the handle that `try_clone` makes is inherited by every child
+# process started while it is open, and holds its connection or its port for as long as that child
+# runs, while the handle that it was made from is not inherited. A socket that two owners need is
+# shared through an `Arc`: `&TcpStream` reads and writes, and the calls of a listener and of a UDP
+# socket take `&self`.
 disallowed-methods = [
     { path = "std::time::SystemTime::now", reason = "read the time through a `hive_core::clock::Clock`, which a test can move" },
     { path = "std::time::SystemTime::elapsed", reason = "it reads the real clock: take two readings of a `hive_core::clock::Clock`" },
     { path = "std::time::Instant::now", reason = "read the time through a `hive_core::clock::Clock`, which a test can move" },
     { path = "std::time::Instant::elapsed", reason = "it reads the real clock: take two readings of a `hive_core::clock::Clock`" },
     { path = "std::thread::sleep", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "std::net::TcpStream::try_clone", reason = "on Windows a child process inherits the clone, which holds the connection open: share the stream through an `Arc`, since `&TcpStream` reads and writes" },
+    { path = "std::net::TcpListener::try_clone", reason = "on Windows a child process inherits the clone, which holds the port: share the listener through an `Arc`" },
+    { path = "std::net::UdpSocket::try_clone", reason = "on Windows a child process inherits the clone, which holds the port: share the socket through an `Arc`, since its calls take `&self`" },
 ]
