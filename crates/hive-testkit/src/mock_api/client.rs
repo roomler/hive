@@ -128,7 +128,8 @@ pub(crate) fn is_media(headers: &[(String, String)], want: &str) -> bool {
 pub(crate) const CLIENT_WAIT: Wait = Wait::from_secs(60);
 
 /// The most bytes of a body, and of a frame of a stream, that the client reads, so that a server
-/// that sends without end fails a check and does not fill the memory of the client.
+/// that sends without end fails a check and does not fill the memory of the client. A longer body or
+/// frame is an error of the kind `InvalidData` that says it is longer than this bound.
 pub(crate) const ANSWER_MOST: u64 = 16 * 1024 * 1024;
 
 /// The most bytes of the head of an answer that the client reads.
@@ -259,8 +260,16 @@ fn answer_from(reader: impl Read, method: &str, wait: Wait) -> io::Result<Answer
     if !is_media(&headers, CONTENT_TYPE) {
         if method != "HEAD" {
             body_of(&mut reader, &headers)
-                .and_then(|framed| framed.take(ANSWER_MOST).read_to_end(&mut body))
+                .and_then(|framed| framed.take(ANSWER_MOST + 1).read_to_end(&mut body))
                 .map_err(|error| waited(error, wait, "the body of the answer"))?;
+            // A body past the bound is the client's own refusal and is said as such. Cut at the
+            // bound, its next byte would read as more after the answer that its framing gives.
+            if body.len() as u64 > ANSWER_MOST {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the body of the answer is longer than ANSWER_MOST bytes",
+                ));
+            }
         }
         closes(&mut reader).map_err(|error| {
             waited(
@@ -936,7 +945,7 @@ mod tests {
     /// connection in the usual way while the server still held it, the error of a reset where it
     /// reset it (the kind `ConnectionReset` where a read met it, and on macOS, by its sources,
     /// another kind where a write did), and `TimedOut` where it left it open.
-    fn one_answer(answer: &'static [u8], held: Wait) -> Served {
+    fn one_answer(answer: impl AsRef<[u8]> + Send + 'static, held: Wait) -> Served {
         let listener = TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
         let address = listener
             .local_addr()
@@ -958,7 +967,7 @@ mod tests {
                     }
                     head.push(byte[0]);
                 }
-                connection.write_all(answer).map_err(kind)?;
+                connection.write_all(answer.as_ref()).map_err(kind)?;
                 let _ = wrote.send(());
                 let _ = connection.set_read_timeout(Some(held));
                 // The client sends nothing more: a read that ends before `held` is its end.
@@ -1158,6 +1167,36 @@ mod tests {
         assert!(
             left_open(after),
             "the client ended the connection after the answer while the server still held it, its server read {after:?}: ask_within in mock_api/client.rs waits for the server to close after its answer, so that the TIME_WAIT of each request lies on the port of the server and not on an ephemeral port of the client (the module doc of client.rs, No port of the client's machine is left waiting)"
+        );
+    }
+
+    #[test]
+    fn a_body_longer_than_answer_most_is_refused_as_the_bound_of_the_client() {
+        let most = usize::try_from(ANSWER_MOST).expect("ANSWER_MOST is a count of bytes in memory");
+        let answer_of = |length: usize| {
+            let mut answer =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n").into_bytes();
+            answer.resize(answer.len() + length, b'a');
+            answer
+        };
+        let served = one_answer(answer_of(most), Wait::from_millis(200));
+        let answer = ask_within(&served.address, "GET", "/", &[], b"", Wait::from_secs(20))
+            .unwrap_or_else(|why| {
+                panic!("an answer whose body is ANSWER_MOST bytes long does not read: {why}. answer_from in mock_api/client.rs reads a body of up to ANSWER_MOST bytes whole")
+            });
+        assert_eq!(
+            answer.body.len(),
+            most,
+            "the body of an answer of ANSWER_MOST bytes"
+        );
+        let served = one_answer(answer_of(most + 1), Wait::from_millis(200));
+        let error = ask_within(&served.address, "GET", "/", &[], b"", Wait::from_secs(20))
+            .expect_err("an answer whose body is longer than ANSWER_MOST is refused");
+        assert!(
+            error.kind() == io::ErrorKind::InvalidData
+                && error.to_string().contains("longer than ANSWER_MOST"),
+            "an answer whose body is one byte longer than ANSWER_MOST gave {:?}: {error}. answer_from in mock_api/client.rs refuses a body past ANSWER_MOST as the bound of the client, an error of the kind InvalidData that says so, and not as more after the answer that its framing gives",
+            error.kind()
         );
     }
 
