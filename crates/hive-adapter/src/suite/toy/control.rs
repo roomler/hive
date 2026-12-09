@@ -160,8 +160,15 @@ impl ToyControl {
     }
 
     /// Starts a session, and leaves no process where the harness reports another version than the
-    /// token's as it starts.
-    fn start(&self, launch: &Launch, tested: &Tested) -> Result<Launched, ControlError> {
+    /// token's as it starts. A session that it resumes runs under the harness's id of the session
+    /// that it takes up again, and any other under an id of the harness's own, which names its
+    /// process.
+    fn start(
+        &self,
+        launch: &Launch,
+        tested: &Tested,
+        resumed: Option<&ExternalId>,
+    ) -> Result<Launched, ControlError> {
         let (id, version) = self.harness.start(launch.session.to_string());
         let refused = match &version {
             Some(version) if version == tested.version() => None,
@@ -172,8 +179,11 @@ impl ToyControl {
             self.harness.kill(id);
             return Err(refused);
         }
-        let harness_id = ExternalId::from_reported(&format!("toy-session-{id}"))
-            .map_err(|_| ControlError::Harness(Box::new(NotVersion)))?;
+        let harness_id = match resumed {
+            Some(resumed) => resumed.clone(),
+            None => ExternalId::from_reported(&format!("toy-session-{id}"))
+                .map_err(|_| ControlError::Harness(Box::new(NotVersion)))?,
+        };
         let reach = Reach::new(format!("{id}:{}", tested.version()));
         Ok(Launched::new(harness_id, reach))
     }
@@ -197,7 +207,7 @@ impl Control for ToyControl {
         _sink: Arc<dyn Sink>,
     ) -> Result<Launched, ControlError> {
         self.given(tested)?;
-        self.start(&launch, tested)
+        self.start(&launch, tested, None)
     }
 
     fn steer(&self, reach: &Reach, steer: Steer, tested: &Tested) -> Result<(), ControlError> {
@@ -225,10 +235,16 @@ impl Control for ToyControl {
         {
             return Err(ControlError::Cannot);
         }
-        let launch = match &carry {
-            CarryOver::Resume { launch, .. } | CarryOver::Fresh { launch, .. } => launch,
-        };
-        self.start(launch, tested)
+        match &carry {
+            CarryOver::Resume {
+                launch,
+                from,
+                fork: false,
+            } => self.start(launch, tested, Some(from)),
+            CarryOver::Resume { launch, .. } | CarryOver::Fresh { launch, .. } => {
+                self.start(launch, tested, None)
+            }
+        }
     }
 
     fn stop(&self, reach: &Reach, tested: &Tested) -> Result<(), ControlError> {

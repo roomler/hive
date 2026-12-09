@@ -20,7 +20,7 @@ use hive_core::event::{Data, Event, EventId, EventKey, KindName, Source};
 use hive_core::id::{ExternalId, TurnId};
 use hive_core::strategy as generate;
 use hive_core::time::Timestamp;
-use hive_rules::contract::{Answer, Ask, Can, Go, Point, Subject, Through};
+use hive_rules::contract::{Answer, Ask, Can, Go, Point, Subject, Through, Typed};
 use proptest::strategy::{Strategy, ValueTree};
 use serde_json::{Value, json};
 
@@ -159,6 +159,7 @@ pub(crate) fn recording(take: &Take) -> Recording {
         (Source::Hook, format!("{value}\n").into_bytes())
     };
     let inputs = vec![
+        line(json!({ "what": "prompt", "text": "Deliver the ticket." })),
         line(json!({ "what": "turn", "id": "prompt-1", "at": 1_000_000 })),
         line(json!({ "what": "turn" })),
         line(json!({ "what": "permission", "tool": "Bash", "input": { "command": "ls" } })),
@@ -271,6 +272,32 @@ impl Toy {
         }
     }
 
+    /// What a line lets an answer do at a point, where it asks there: a hook of a tested version,
+    /// at a point that the declaration names.
+    fn asks(&self, point: Point, tested: Option<&Tested>, source: &Source) -> Option<Can> {
+        let can = self.declaration.points.get(&point)?;
+        (tested.is_some() && *source == Source::Hook).then_some(*can)
+    }
+
+    /// The ask of a hook at a point, of a session whose tree is known, which can take this.
+    fn ask(
+        &self,
+        point: Point,
+        can: Can,
+        subject: Subject,
+        at: Timestamp,
+        tree: Tree,
+        cx: &Cx<'_>,
+    ) -> Ask {
+        let mut ask = Ask::new(point, Through::Hook, at, cx.node, subject);
+        ask.harness = Some(self.declaration.harness.clone());
+        ask.run = Some(tree.run);
+        ask.agent = Some(tree.agent);
+        ask.session = Some(tree.session);
+        ask.can = can;
+        ask
+    }
+
     /// One line of the harness, of a session whose tree is known.
     fn line(
         &self,
@@ -351,10 +378,26 @@ impl Toy {
                     }),
                 }
             }
+            Some("prompt") => {
+                let point = Point::PromptSubmitted;
+                let Some(can) = self.asks(point, tested, source) else {
+                    return;
+                };
+                let Some(text) = line["text"].as_str() else {
+                    observed.skipped.push(Skipped::Unreadable {
+                        what: "a prompt without its text",
+                    });
+                    return;
+                };
+                let subject = Subject::Prompt {
+                    text: text.to_owned(),
+                    typed: Typed::Person,
+                };
+                observed.ask = Some(self.ask(point, can, subject, at, tree, cx));
+            }
             Some("permission") => {
                 let point = Point::PermissionRequested;
-                let can = self.declaration.points.get(&point);
-                let (Some(_), Some(can), Source::Hook) = (tested, can, source) else {
+                let Some(can) = self.asks(point, tested, source) else {
                     return;
                 };
                 let tool = line["tool"]
@@ -372,13 +415,7 @@ impl Toy {
                     class: None,
                     input,
                 };
-                let mut ask = Ask::new(point, Through::Hook, at, cx.node, subject);
-                ask.harness = Some(self.declaration.harness.clone());
-                ask.run = Some(tree.run);
-                ask.agent = Some(tree.agent);
-                ask.session = Some(tree.session);
-                ask.can = *can;
-                observed.ask = Some(ask);
+                observed.ask = Some(self.ask(point, can, subject, at, tree, cx));
             }
             Some("end") => {
                 if !writes(&self.declaration.writers.unkeyed, KindName::of::<Ended>())
