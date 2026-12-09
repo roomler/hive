@@ -11,6 +11,12 @@
 // The light checks are not asked about here, because they run on every change: the plan, the docs,
 // the tests of the scripts, the spelling.
 //
+// A page outside crates/ that a test of a crate reads when it runs needs that crate, as a path of
+// the crate does, so a change to the page alone runs that test. The script finds such pages in the
+// sources of the crates of the checkout, where a test names the page that it reads, and reads
+// those sources only for a change that touches a page outside crates/. `pagesRead` says what it
+// finds.
+//
 // A pull request is judged by the merge of it that git holds. In the merge queue the whole
 // workspace is checked, unless the change is light. A push to the main branch checks all, and so
 // would a run on any other event. Where the change cannot be read, all is checked as well.
@@ -29,11 +35,16 @@
 // there passes. That includes a commit that reached the main branch past the merge queue, which
 // its push then checks on macOS. A run on any other event has macOS.
 import fs from "node:fs";
+import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { isMain } from "./main.mjs";
 
+// A page: a file of Markdown, by its path from the root of the repository.
+const PAGE = /(^|\/)[^/]+\.md$/;
+
 // What a path needs. The table is read from the top and the first line that fits decides. A path
 // that no line fits needs everything, so a new kind of file is checked in full until a line names it.
+// A page that a test of a crate reads needs that crate as well, whatever its line says.
 //   crate   the crate of that folder, and the crates that depend on it
 //   all     the whole workspace and the web UI
 //   ui      the web UI
@@ -48,12 +59,134 @@ const TABLE = [
   [/^plan\//, "light"],
   [/^tools\/docs-check\//, "light"],
   [/^\.github\/ISSUE_TEMPLATE\//, "light"],
-  [/(^|\/)[^/]+\.md$/, "light"],
+  [PAGE, "light"],
   [/^(LICENSE|\.gitignore)$/, "light"],
 ];
 
-// The scope of a list of paths: { rust: "all" or the sorted names of crates, ui, deps }.
-export function scopeOf(paths) {
+// A source file of Rust in a crate, with the name of the crate.
+const SOURCE = /^crates\/([^/]+)\/.+\.rs$/;
+// A string that can name a path: no space, quote, wildcard, bracket, bar, colon or backslash in it.
+const PATHLIKE = /^[^\s"'`*?{}()[\]<>|:\\]+$/;
+
+// The path of the repository that a path names, from its root, without a slash at its end: "" for
+// the root itself, and null for a path that leaves the repository or lies under crates/, where a
+// path needs its crate by the table.
+function inRepository(named) {
+  const at = path.posix.normalize(named).replace(/\/+$/, "");
+  if (at === "." || at === "") return "";
+  return at === ".." || at.startsWith("../") || at.startsWith("/") || at === "crates" || at.startsWith("crates/") ? null : at;
+}
+
+// The strings of a source file of Rust, by their values. Comments are passed over, and so are
+// characters and lifetimes, so that a quote in a character opens no string.
+function stringsOf(text) {
+  const strings = [];
+  const word = /[A-Za-z_]\w*/y;
+  const hashes = /(#*)"/y;
+  let at = 0;
+  // A string in double quotes from the quote at `at`. An escaped character stands for itself, and
+  // a backslash at the end of a line leaves out the break and the space after it.
+  const quoted = () => {
+    let value = "";
+    for (at++; at < text.length && text[at] !== '"'; at++) {
+      if (text[at] !== "\\") value += text[at];
+      else if (text[at + 1] === "\n" || text[at + 1] === "\r") while (/\s/.test(text[at + 1] ?? "")) at++;
+      else value += text[++at];
+    }
+    at++;
+    strings.push(value);
+  };
+  while (at < text.length) {
+    if (text.startsWith("//", at)) {
+      const end = text.indexOf("\n", at);
+      at = end < 0 ? text.length : end;
+    } else if (text.startsWith("/*", at)) {
+      let depth = 1;
+      for (at += 2; at < text.length && depth > 0; ) {
+        if (text.startsWith("/*", at)) (depth++, (at += 2));
+        else if (text.startsWith("*/", at)) (depth--, (at += 2));
+        else at++;
+      }
+    } else if (text[at] === "'") {
+      // A character, `'"'` or `'\''`, or else a lifetime or a label, which has no closing quote.
+      if (text[at + 1] === "\\") {
+        const end = text.indexOf("'", at + 3);
+        at = end < 0 ? text.length : end + 1;
+      } else {
+        const width = (text.codePointAt(at + 1) ?? 0) > 0xffff ? 2 : 1;
+        at += text[at + 1 + width] === "'" ? 2 + width : 1;
+      }
+    } else if (text[at] === '"') quoted();
+    else if (/[A-Za-z_]/.test(text[at])) {
+      // A word, which may open a raw string, as r"..." or br#"..."#, or a string of bytes, b"...".
+      word.lastIndex = at;
+      const name = word.exec(text)[0];
+      at += name.length;
+      hashes.lastIndex = at;
+      const raw = /^[bc]?r$/.test(name) && hashes.exec(text);
+      if (raw) {
+        const close = `"${raw[1]}`;
+        const start = at + raw[0].length;
+        const end = text.indexOf(close, start);
+        strings.push(text.slice(start, end < 0 ? text.length : end));
+        at = end < 0 ? text.length : end + close.length;
+      } else if (/^[bc]$/.test(name) && text[at] === '"') quoted();
+    } else at++;
+  }
+  return strings;
+}
+
+// The pages outside crates/ that the tests of the crates read when they run, found in the sources
+// of the crates: each as [path, crate, file], where the path is a page or a folder of pages that
+// the crate reads, and the file is the source that names it. `sources` holds each source file of
+// Rust under crates/ with its text, by its path from the root of the repository, and `files` the
+// paths of the repository, of which the pages tell which folders hold a page.
+//
+// A test reads such a page by its path from the folder of its crate, as
+// `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/concepts/event.md")`, so a string of
+// a crate's sources that leads from the folder of the crate out of crates/ names a path that the
+// crate reads. A crate whose sources lead from its folder to the root of the repository, as
+// `.join("../..")`, names what it reads from there, so each string of its sources names a path from
+// the root as well. Such a path counts where it is a page, also one that the change takes away, or
+// a folder that holds a page, whose pages a test may read one by one. A string in a comment names
+// nothing.
+//
+// A page is found where one string names it, or a folder above it. A page that a test reaches in
+// another way is not found: by a path made of pieces, as `.join("docs").join("event.md")`, from a
+// root reached in another way, as `.parent()`, or by a path made when the test runs. The test of
+// the scripts holds the pages that tests read today to the crates that read them.
+export function pagesRead(sources, files) {
+  const folders = new Set();
+  for (const file of files) if (PAGE.test(file)) for (let end = file.lastIndexOf("/"); end > 0; end = file.lastIndexOf("/", end - 1)) folders.add(file.slice(0, end));
+  const reads = new Map();
+  const add = (at, crate, file) => {
+    if (at && (PAGE.test(at) || folders.has(at))) reads.set(`${at}\0${crate}\0${file}`, [at, crate, file]);
+  };
+  const crates = new Map();
+  for (const [file, text] of sources) {
+    const crate = file.match(SOURCE)?.[1];
+    if (!crate) continue;
+    if (!crates.has(crate)) crates.set(crate, { root: false, named: [] });
+    const of = crates.get(crate);
+    for (const string of stringsOf(text)) {
+      if (!PATHLIKE.test(string)) continue;
+      const at = inRepository(`crates/${crate}/${string}`);
+      if (at === "") of.root = true;
+      else add(at, crate, file);
+      of.named.push([string, file]);
+    }
+  }
+  for (const [crate, of] of crates) if (of.root) for (const [string, file] of of.named) add(inRepository(string), crate, file);
+  return [...reads.values()].sort((a, b) => (a.join("\0") < b.join("\0") ? -1 : 1));
+}
+
+// The reads of `reads` that a path of a change meets: the page that a crate names, or a page under
+// a folder that it names. A path that is no page meets none.
+const readsOf = (file, reads) => (PAGE.test(file) ? reads.filter(([at]) => file === at || file.startsWith(`${at}/`)) : []);
+
+// The scope of a list of paths: { rust: "all" or the sorted names of crates, ui, deps }. `reads`
+// are the pages that the tests of the crates read, as `pagesRead` gives them.
+export function scopeOf(paths, reads = []) {
   const crates = new Set();
   let all = false;
   let ui = false;
@@ -65,6 +198,7 @@ export function scopeOf(paths) {
     if (kind === "crate") crates.add(path.match(pattern)[1]);
     else if (kind === "ui") ui = true;
     else if (kind === "all") all = true;
+    for (const [, crate] of readsOf(path, reads)) crates.add(crate);
   }
   return { rust: all ? "all" : [...crates].sort(), ui: ui || all, deps };
 }
@@ -129,13 +263,15 @@ export function macosOf(event, queued = null) {
   return { macos: true, said: "No run of the merge queue is known to have checked this commit on macOS, so macOS runs." };
 }
 
-// The scope of a run. `paths` is null where the change could not be read, and `queued` is what the
-// merge queue found on macOS for the commit of a push.
-export function decide(event, paths, queued = null) {
+// The scope of a run. `paths` is null where the change could not be read, `queued` is what the
+// merge queue found on macOS for the commit of a push, and `reads` are the pages that the tests of
+// the crates read, as `pagesRead` gives them, or null where they could not be found.
+export function decide(event, paths, queued = null, reads = []) {
   const { macos, said } = macosOf(event, queued);
   if (event !== "pull_request" && event !== "merge_group") return { ...ALL, macos, said, why: `a run on ${event} checks everything` };
   if (paths === null) return { ...ALL, macos, said, why: "the change could not be read, so everything is checked" };
-  const scope = scopeOf(paths);
+  if (reads === null) return { ...ALL, macos, said, why: "the change touches a page, and the sources of the crates could not be read to find the pages that their tests read, so everything is checked" };
+  const scope = scopeOf(paths, reads);
   const light = scope.rust !== "all" && !scope.rust.length && !scope.ui;
   if (event === "merge_group" && !light) return { ...ALL, deps: scope.deps, macos, said, why: "the merge queue checks the whole workspace" };
   return { ...scope, macos, said, why: light ? "the change is light: no path of it needs a heavy check" : "the checks follow the paths of the change" };
@@ -171,17 +307,53 @@ function changed(event, payload) {
   }
 }
 
+// The source files of Rust under crates/ in the checkout at `dir`, its root, each with its text,
+// and the paths of the checkout as git lists them, or null where they cannot be read. A checkout
+// without a source file of Rust under crates/ holds a part of the repository at most, and counts
+// as one that cannot be read.
+export function sourcesIn(dir) {
+  try {
+    const files = execFileSync("git", ["ls-files", "-z"], { cwd: dir, encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "pipe"] }).split("\0").filter(Boolean);
+    const sources = files.filter((file) => SOURCE.test(file)).map((file) => [file, fs.readFileSync(path.join(dir, file), "utf8")]);
+    return sources.length ? { sources, files } : null;
+  } catch {
+    return null;
+  }
+}
+
+// The pages that the tests of the crates read, found in the checkout for a change with these
+// paths, or null where its sources cannot be read. The checkout is the commit that is checked, as
+// `changed` says. The paths of the change count among its own, so that a folder whose last page
+// the change takes away still holds a page.
+function found(paths) {
+  const checkout = sourcesIn(".");
+  return checkout && pagesRead(checkout.sources, [...checkout.files, ...paths]);
+}
+
 // The script without a process. `env` is the environment of the run and `payload` the event that
-// started it. `read(event, payload)` gives the paths of the change, as `changed` does, and
-// `ask(route)` asks the forge, as `gh` does. The answer is what is written for the later jobs and
-// what is said in the log. The change is read for a pull request and for the merge queue, and the
-// forge is asked for a push alone.
-export function main(env, payload, read, ask) {
+// started it. `read(event, payload)` gives the paths of the change, as `changed` does,
+// `ask(route)` asks the forge, as `gh` does, and `find(paths)` gives the pages that the tests of
+// the crates read, as `found` does. The answer is what is written for the later jobs and what is
+// said in the log. The change is read for a pull request and for the merge queue, the pages that
+// tests read are found where that change touches a page outside crates/, and the forge is asked
+// for a push alone.
+export function main(env, payload, read, ask, find) {
   const event = env.GITHUB_EVENT_NAME || "";
   const paths = event === "pull_request" || event === "merge_group" ? read(event, payload) : null;
+  const reads = paths && paths.some((file) => PAGE.test(file) && !file.startsWith("crates/")) ? find(paths) : [];
   const notes = [];
   const queued = event === "push" ? askQueue(env.GITHUB_REPOSITORY, env.GITHUB_SHA, ask, (line) => notes.push(line)) : null;
-  const scope = decide(event, paths, queued);
+  const scope = decide(event, paths, queued, reads);
+  // Each page of the change that a test reads, with each crate that reads it and a source of that
+  // crate that names it. A path is said with its escapes, as in a JSON string, so that no text of
+  // the change starts a line of the log or breaks one, where the runner would read it as a command.
+  const plain = (text) => JSON.stringify(text).slice(1, -1);
+  for (const file of paths && reads ? paths : []) {
+    const by = new Map();
+    for (const [, crate, source] of readsOf(file, reads)) if (!by.has(crate) || source < by.get(crate)) by.set(crate, source);
+    const named = [...by].sort(([a], [b]) => (a < b ? -1 : 1)).map(([crate, source]) => `${plain(crate)} (${plain(source)})`);
+    if (named.length) notes.push(`The page ${plain(file)} is read by a test of ${named.length > 1 ? `${named.slice(0, -1).join(", of ")} and of ${named.at(-1)}` : named[0]}.`);
+  }
   const written = Object.entries(outputOf(scope)).map(([k, v]) => `${k}=${v}`);
   const counted = paths ? `${paths.length} ${paths.length === 1 ? "path" : "paths"} changed. ` : "";
   return { written, said: [`${counted}${scope.why[0].toUpperCase()}${scope.why.slice(1)}.`, ...notes, scope.said, ...written.map((line) => `  ${line}`)] };
@@ -189,7 +361,7 @@ export function main(env, payload, read, ask) {
 
 if (isMain(import.meta.url)) {
   const payload = process.env.GITHUB_EVENT_PATH ? JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")) : {};
-  const { written, said } = main(process.env, payload, changed, gh);
+  const { written, said } = main(process.env, payload, changed, gh, found);
   if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, written.join("\n") + "\n");
   for (const line of said) console.log(line);
 }
