@@ -44,10 +44,13 @@ owners *args:
     node plan/owners.mjs check {{ args }}
 
 # The Rust workspace: formatting, clippy with warnings as errors, the build and the tests.
+# The build compiles every library without the features of its tests. It leaves out the test kit,
+# which may turn such features on for the crates that it uses (`testing` of `hive-core`, through
+# `suite` of `hive-adapter`), since cargo turns a feature on for every crate of one build.
 rust:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets -- -D warnings
-    cargo build --workspace
+    cargo build --workspace --exclude hive-testkit
     cargo test --workspace
 
 # The build plan: its pages, the tests of its scripts, and the ownership map against the plan and the tree.
