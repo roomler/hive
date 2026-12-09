@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
+import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
@@ -90,7 +90,7 @@ test("a change to a crate needs that crate, and a change to its manifest has the
 });
 
 test("a light change needs no heavy check, and the web UI is built for its own paths", () => {
-  const light = ["docs/plan.md", "docs/concepts/event.md", "README.md", "CONTRIBUTING.md", "plan/owners.toml", "plan/blocks/0-foundations.mjs", "tools/docs-check/check.mjs", ".github/ISSUE_TEMPLATE/contract-change.yml", ".github/pull_request_template.md", "LICENSE", ".gitignore"];
+  const light = ["docs/plan.md", "docs/later.md", "README.md", "CONTRIBUTING.md", "plan/owners.toml", "plan/blocks/0-foundations.mjs", "tools/docs-check/check.mjs", ".github/ISSUE_TEMPLATE/contract-change.yml", ".github/pull_request_template.md", "LICENSE", ".gitignore"];
   for (const path of light) assert.deepEqual(scopeOf([path]), { rust: [], ui: false, deps: false }, path);
   assert.deepEqual(outputOf(scopeOf(light)), { rust: "none", ui: "false", deps: "false", heavy: "false" });
   assert.deepEqual(outputOf(scopeOf(["ui/src/App.vue", "docs/plan.md"])), { rust: "none", ui: "true", deps: "false", heavy: "true" });
@@ -117,6 +117,214 @@ test("a pull request is checked by its paths, the merge queue in full, and anyth
     assert.deepEqual(outputOf(decide(event, null)), { rust: "all", ui: "true", deps: "true", heavy: "true", macos }, `${event}, with a change that could not be read`);
   }
   for (const event of ["push", "schedule", "workflow_dispatch", ""]) assert.equal(outputOf(decide(event, ["docs/plan.md"])).rust, "all", event);
+});
+
+// ---- the pages that tests read
+
+// The pages that the tests of this repository's crates read, as the script finds them in this
+// checkout. They are found once, for every test that asks.
+let foundHere = null;
+const readsHere = () => {
+  if (!foundHere) {
+    const checkout = sourcesIn(root);
+    assert.ok(checkout, "tools/ci/scope.mjs, `sourcesIn` reads no source file of a crate in this checkout");
+    foundHere = pagesRead(checkout.sources, checkout.files);
+  }
+  return foundHere;
+};
+
+// The pages that the tests of this repository read today, each with a crate whose test reads it
+// and the source where that test names it. A test of hive-core also reads every page under
+// docs/concepts/, one by one.
+const READ_TODAY = [
+  ["docs/concepts/event.md", "hive-core", "crates/hive-core/src/event/golden.rs"],
+  ["docs/concepts/harness.md", "hive-adapter", "crates/hive-adapter/src/page.rs"],
+  ["docs/concepts/interceptor.md", "hive-rules", "crates/hive-rules/src/contract/mod.rs"],
+  ["GLOSSARY.md", "hive-core", "crates/hive-core/src/event/tests/pages.rs"],
+  ["docs/architecture.md", "hive-core", "crates/hive-core/src/event/tests/pages.rs"],
+];
+
+test("a change to a page that a test of a crate reads needs that crate, for each page that the tests of this repository read today", () => {
+  const reads = readsHere();
+  const concepts = fs.readdirSync(path.join(root, "docs", "concepts"), { recursive: true }).map((name) => `docs/concepts/${name.split(path.sep).join("/")}`).filter((name) => name.endsWith(".md"));
+  assert.ok(concepts.length > 0, "docs/concepts/ holds pages");
+  // A page that a change adds to the folder is read as well.
+  const walked = [...concepts, "docs/concepts/a-page-to-come.md"].map((page) => [page, "hive-core", "crates/hive-core/src/event/tests/pages.rs, which reads every page under docs/concepts/"]);
+  for (const [page, crate, source] of [...READ_TODAY, ...walked]) {
+    const rust = scopeOf([page], reads).rust;
+    assert.ok(rust.includes(crate), `a change to ${page} alone needs ${JSON.stringify(rust)} and not ${crate}, whose test reads the page (${source}): tools/ci/scope.mjs does not find that read in the sources of the crates`);
+    // Such a change is no light one: a pull request runs that crate's tests, and the merge queue
+    // checks the whole workspace.
+    assert.equal(outputOf(decide("pull_request", [page], null, reads)).heavy, "true", `a pull request that changes ${page} alone runs no heavy job, and a test of ${crate} reads the page`);
+    assert.equal(decide("merge_group", [page], null, reads).rust, "all", `the merge queue takes a change to ${page} alone for a light one, and a test of ${crate} reads the page`);
+  }
+});
+
+test("a page that no test reads stays light, and so does every other path that is light today", () => {
+  const reads = readsHere();
+  const light = [
+    ...["docs/plan.md", "docs/later.md", "README.md", "CONTRIBUTING.md", ".github/pull_request_template.md"],
+    ...["plan/owners.toml", "plan/blocks/0-foundations.mjs", "tools/docs-check/check.mjs", ".github/ISSUE_TEMPLATE/contract-change.yml", "LICENSE", ".gitignore"],
+    // A page beside a folder whose pages a test reads, a page in a folder whose name begins alike,
+    // and a file in that folder that is no page.
+    ...["docs/concepts.md", "docs/concepts-old/event.md", "docs/concepts/diagram.svg", "docs/concepts/event.md.orig"],
+  ];
+  for (const path of light) {
+    const scope = scopeOf([path], reads);
+    assert.deepEqual(scope, { rust: [], ui: false, deps: false }, `a change to ${path} alone needs ${JSON.stringify(scope.rust)}, and no test reads it: tools/ci/scope.mjs takes it for a page that a test reads, or for one under a folder that a test reads`);
+  }
+  assert.deepEqual(outputOf(decide("pull_request", light, null, reads)), { rust: "none", ui: "false", deps: "false", heavy: "false", macos: "false" }, "a pull request that changes these paths alone runs a heavy job");
+  assert.deepEqual(outputOf(decide("merge_group", light, null, reads)), { rust: "none", ui: "false", deps: "false", heavy: "false", macos: "true" }, "the merge queue checks a change to these paths alone in full");
+});
+
+test("a test of a crate that names its page from the folder of the crate is found, in each form that the tests of this repository use", () => {
+  const files = ["docs/concepts/event.md", "docs/concepts/harness.md", "docs/testing.md", "docs/plan.md", "GLOSSARY.md", "README.md", "plan/owners.toml"];
+  // The pages that these sources read, each as "<path> <crate>".
+  const found = (sources, paths = files) => pagesRead(Object.entries(sources), paths).map(([at, crate]) => `${at} ${crate}`);
+  const lib = (crate, text) => found({ [`crates/${crate}/src/lib.rs`]: text });
+  const form = (text) => `tools/ci/scope.mjs does not find the page that this source names from the folder of its crate:\n${text}`;
+  // The forms of hive-core and hive-adapter, of hive-rules over two lines, and of B06's test kit.
+  for (const [text, want] of [
+    ['    let page =\n        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/concepts/event.md");\n', "docs/concepts/event.md"],
+    ['        let page = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))\n            .join("../../docs/concepts/harness.md");\n', "docs/concepts/harness.md"],
+    ['let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/testing.md");\n', "docs/testing.md"],
+    ['let page = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r"../../docs/plan.md");\n', "docs/plan.md"],
+    ['let page = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(r#"../../GLOSSARY.md"#);\n', "GLOSSARY.md"],
+    ['let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/plan.md"));\n', "docs/plan.md"],
+    // A test runs in the folder of its crate, so a path from there names the same page.
+    ['let text = std::fs::read_to_string("../../README.md").unwrap();\n', "README.md"],
+    // A page that the change takes away, which the checkout no longer holds.
+    ['let page = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/concepts/gone.md");\n', "docs/concepts/gone.md"],
+  ]) {
+    assert.deepEqual(lib("hive-x", text), [`${want} hive-x`], form(text));
+    assert.deepEqual(scopeOf([want], pagesRead([["crates/hive-x/src/lib.rs", text]], files)).rust, ["hive-x"], `a change to ${want} alone does not need the crate that reads it. ${form(text)}`);
+  }
+  // A folder named so is read page by page, also a page that the change adds there.
+  const folder = 'for page in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/concepts")).unwrap() {}\n';
+  assert.deepEqual(lib("hive-x", folder), ["docs/concepts hive-x"], form(folder));
+  for (const page of ["docs/concepts/event.md", "docs/concepts/new.md"]) assert.deepEqual(scopeOf([page], pagesRead([["crates/hive-x/src/lib.rs", folder]], files)).rust, ["hive-x"], `a change to ${page} alone does not need the crate that reads its folder`);
+
+  // The form of hive-core's pages: the root of the repository from the folder of the crate, and
+  // the pages from there in strings of their own, a folder of pages among them. The root may be
+  // named in another file of the crate than the pages.
+  const root = 'let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");\n';
+  const named = 'const EVENT_PAGE: &str = "docs/concepts/event.md";\nconst LISTS: &[List] = &[List { page: "GLOSSARY.md" }];\nfn read(root: &Path) { pages_under(root, "docs/concepts"); }\n';
+  const pages = ["GLOSSARY.md hive-core", "docs/concepts hive-core", "docs/concepts/event.md hive-core"];
+  assert.deepEqual(lib("hive-core", root + named), pages, form(root + named));
+  assert.deepEqual(found({ "crates/hive-core/src/event/tests/pages.rs": named, "crates/hive-core/src/event/tests.rs": root }), pages, "tools/ci/scope.mjs does not find the pages that a crate names from the root of the repository where it names that root in another file");
+  // A crate that does not lead to the root names no page from there, whatever another crate does.
+  assert.deepEqual(found({ "crates/hive-core/src/lib.rs": root, "crates/hive-store/src/lib.rs": named }), [], "tools/ci/scope.mjs takes a string of a crate that does not lead to the root of the repository for a path from there");
+  // A folder counts where it holds a page, and a page by its name, whether it is there or not.
+  assert.deepEqual(lib("hive-core", `${root}const A: &str = "plan";\nconst B: &str = "docs";\n`), ["docs hive-core"], "tools/ci/scope.mjs takes the name of a folder that holds no page, plan/, for a folder of pages, or does not take docs/ for one");
+  assert.deepEqual(found({ "crates/hive-core/src/lib.rs": root + named }, []), ["GLOSSARY.md hive-core", "docs/concepts/event.md hive-core"], "tools/ci/scope.mjs takes a folder that holds no page for a folder of pages, or does not find a page that the checkout does not hold");
+  // The paths of the change stand among the paths given, so a folder whose last page the change
+  // takes away still counts.
+  assert.deepEqual(found({ "crates/hive-core/src/lib.rs": root + named }, ["docs/concepts/last.md"]), pages, "tools/ci/scope.mjs does not take a folder for a folder of pages where a page of the paths given lies in it");
+
+  // What names no page that a test reads: a comment, a quote in a character or a lifetime, a path
+  // inside the crate or in another crate, a path above the root, and a string that is no path.
+  for (const text of [
+    '// let page = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/plan.md");\n',
+    '/// The page is `PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/plan.md")`.\n',
+    '//! "../../GLOSSARY.md"\n',
+    '/* "../../docs/plan.md" /* nested "../../README.md" */ still a comment "../../GLOSSARY.md" */\n',
+    "let quote = '\"'; let other = '\\''; let byte = b'\"'; // \"../../docs/plan.md\"\nfn page<'a>(text: &'a str) -> &'a str { text }\n",
+    'let own = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md").join("src/page.md");\n',
+    'let other = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hive-store/README.md");\n',
+    'let outside = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/plan.md");\n',
+    'let named = format!("../../docs/{}.md", "plan"); let spaced = "../../docs/a page.md";\n',
+    'let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plan/owners.toml");\n',
+  ]) assert.deepEqual(lib("hive-x", text), [], `tools/ci/scope.mjs finds a page that a test reads in a source that reads none:\n${text}`);
+  // A quote in a character opens no string, and the string after it is found.
+  const quotes = "let quote = '\"'; let byte = b'\"';\nlet page = Path::new(env!(\"CARGO_MANIFEST_DIR\")).join(\"../../docs/plan.md\"); // \"../../README.md\"\n";
+  assert.deepEqual(lib("hive-x", quotes), ["docs/plan.md hive-x"], form(quotes));
+  // A file that lies in no crate names nothing.
+  assert.deepEqual(found({ "crates/page.rs": 'const P: &str = "../docs/plan.md";', "tools/page.rs": 'const P: &str = "../docs/plan.md";' }), []);
+});
+
+test("the script finds the pages that tests read where the change touches a page outside crates/, and checks everything where it cannot", () => {
+  const reads = [["docs/concepts", "hive-core", "crates/hive-core/src/event/tests/pages.rs"], ["docs/concepts/harness.md", "hive-adapter", "crates/hive-adapter/src/page.rs"]];
+  // The script on an event, with the paths of its change and what the sources of the crates give.
+  const script = (event, paths, answer = reads) => {
+    const asked = [];
+    const find = (...args) => (asked.push(args), answer);
+    return { ...scopeMain({ GITHUB_EVENT_NAME: event }, {}, () => paths, () => assert.fail("the forge is asked"), find), asked };
+  };
+  const indented = (written) => written.map((line) => `  ${line}`);
+
+  const pr = script("pull_request", ["docs/concepts/harness.md", "docs/plan.md"]);
+  assert.deepEqual(pr.asked, [[["docs/concepts/harness.md", "docs/plan.md"]]], "the pages that tests read are found once, for the paths of the change");
+  assert.deepEqual(pr.written, ["rust=hive-adapter,hive-core", "ui=false", "deps=false", "heavy=true", "macos=false"], "a pull request that changes a page that tests read does not run their crates");
+  assert.deepEqual(pr.said, ["2 paths changed. The checks follow the paths of the change.", "The page docs/concepts/harness.md is read by a test of hive-adapter (crates/hive-adapter/src/page.rs) and of hive-core (crates/hive-core/src/event/tests/pages.rs).", "A pull request is checked without macOS, which the merge queue checks.", ...indented(pr.written)]);
+  const queue = script("merge_group", ["docs/concepts/event.md"]);
+  assert.deepEqual(queue.written, ["rust=all", "ui=true", "deps=false", "heavy=true", "macos=true"], "the merge queue takes a change to a page that a test reads for a light one");
+  assert.equal(queue.said[1], "The page docs/concepts/event.md is read by a test of hive-core (crates/hive-core/src/event/tests/pages.rs).");
+  // A path of the change is said with its escapes, so that none starts a line of the log, where the
+  // runner would read it as a command.
+  const loud = script("merge_group", ["docs/concepts/a\n::error::b.md", "::warning::docs/concepts/c.md"], [["docs/concepts", "hive-core", "crates/hive-core/src/a\r\n::notice::.rs"], ["::warning::docs/concepts", "hive\n::error::x", "crates/x.rs"]]);
+  assert.deepEqual(loud.said.slice(1, 3), ["The page docs/concepts/a\\n::error::b.md is read by a test of hive-core (crates/hive-core/src/a\\r\\n::notice::.rs).", "The page ::warning::docs/concepts/c.md is read by a test of hive\\n::error::x (crates/x.rs)."], "tools/ci/scope.mjs says a path of the change as it is written. Say it with its escapes, after the words of the line");
+  // A page that no test reads is light, and the log says nothing of it.
+  const light = script("pull_request", ["docs/plan.md"]);
+  assert.deepEqual(light.written, ["rust=none", "ui=false", "deps=false", "heavy=false", "macos=false"]);
+  assert.deepEqual(light.said, ["1 path changed. The change is light: no path of it needs a heavy check.", "A pull request is checked without macOS, which the merge queue checks.", ...indented(light.written)]);
+  // A change without a page outside crates/ touches no page that a test reads, and no source is
+  // read for it.
+  for (const paths of [["crates/hive-core/src/lib.rs"], ["crates/hive-core/README.md", "plan/owners.toml"], ["ui/src/App.vue"], []]) assert.deepEqual(script("pull_request", paths, null).asked, [], JSON.stringify(paths));
+  assert.equal(script("pull_request", ["crates/hive-core/src/lib.rs"], null).written[0], "rust=hive-core");
+  // A push and a change that could not be read find nothing.
+  assert.deepEqual(script("push", ["docs/concepts/event.md"]).asked, []);
+  assert.deepEqual(script("merge_group", null).asked, []);
+  // Where the sources of the crates cannot be read, a change to a page is checked in full.
+  for (const [event, macos] of [["pull_request", "false"], ["merge_group", "true"]]) {
+    const unread = script(event, ["docs/plan.md"], null);
+    assert.deepEqual(unread.written, ["rust=all", "ui=true", "deps=true", "heavy=true", `macos=${macos}`], `${event}: a change to a page is checked lightly where the sources of the crates could not be read`);
+    assert.equal(unread.said[0], "1 path changed. The change touches a page, and the sources of the crates could not be read to find the pages that their tests read, so everything is checked.");
+  }
+});
+
+test("the script finds the pages that tests read in the sources of the checkout, also a page that the change takes away", (t) => {
+  const dir = scratch(t);
+  const git = gitIn(dir);
+  git("init", "--quiet", "--initial-branch=main");
+  write(dir, "crates/hive-rules/src/contract/mod.rs", 'fn rows() -> String {\n    let page = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))\n        .join("../../docs/concepts/interceptor.md");\n    std::fs::read_to_string(page).unwrap()\n}\n');
+  write(dir, "crates/hive-store/src/lib.rs", "// a crate that reads no page\n");
+  write(dir, "docs/concepts/interceptor.md", "# The interceptor\n");
+  write(dir, "docs/plan.md", "# The plan\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  const elsewhere = scratch(t);
+  // A pull request that changes these files, as the merge that the checkout of its run holds.
+  const pr = (name, changes) => {
+    git("checkout", "--quiet", "-b", name, base);
+    for (const [file, text] of Object.entries(changes)) (text === null ? fs.rmSync(path.join(dir, file)) : write(dir, file, text));
+    git("add", "-A");
+    git("commit", "--quiet", "-m", name);
+    const head = git("rev-parse", "HEAD");
+    git("checkout", "--quiet", "--detach", base);
+    git("merge", "--quiet", "--no-ff", "-m", `merge ${name}`, name);
+    const out = path.join(elsewhere, `${name}.out`);
+    const eventPath = path.join(elsewhere, `${name}.json`);
+    fs.writeFileSync(out, "");
+    fs.writeFileSync(eventPath, JSON.stringify({ pull_request: { head: { sha: head } } }));
+    const env = { ...process.env, GITHUB_EVENT_NAME: "pull_request", GITHUB_EVENT_PATH: eventPath, GITHUB_OUTPUT: out };
+    for (const key of Object.keys(env)) if (/^(GITHUB_REPOSITORY|GITHUB_SHA|GH_TOKEN|GITHUB_TOKEN)$/i.test(key)) delete env[key];
+    const r = spawnSync(process.execPath, [path.join(here, "scope.mjs")], { cwd: dir, encoding: "utf8", env });
+    assert.equal(r.status, 0, r.stderr);
+    return { said: r.stdout, out: fs.readFileSync(out, "utf8") };
+  };
+  const read = "The page docs/concepts/interceptor.md is read by a test of hive-rules (crates/hive-rules/src/contract/mod.rs).\n";
+  const edited = pr("edited", { "docs/concepts/interceptor.md": "# The interceptor, changed\n" });
+  assert.equal(edited.out, "rust=hive-rules\nui=false\ndeps=false\nheavy=true\nmacos=false\n", "a pull request that changes a page that a test of hive-rules reads does not run hive-rules");
+  assert.ok(edited.said.startsWith(`1 path changed. The checks follow the paths of the change.\n${read}`), edited.said);
+  const gone = pr("gone", { "docs/concepts/interceptor.md": null });
+  assert.equal(gone.out, "rust=hive-rules\nui=false\ndeps=false\nheavy=true\nmacos=false\n", "a pull request that takes away a page that a test of hive-rules reads does not run hive-rules");
+  const plan = pr("plan", { "docs/plan.md": "# The plan, changed\n" });
+  assert.equal(plan.out, "rust=none\nui=false\ndeps=false\nheavy=false\nmacos=false\n", "a pull request that changes a page that no test reads runs a heavy job");
+  // A checkout without a source file of a crate is checked in full where the change touches a page.
+  const bare = pr("bare", { "crates/hive-rules/src/contract/mod.rs": null, "crates/hive-store/src/lib.rs": null, "docs/plan.md": "# The plan, again\n" });
+  assert.equal(bare.out, "rust=all\nui=true\ndeps=true\nheavy=true\nmacos=false\n", "a checkout without the sources of the crates finds no page that a test reads, and its change to a page is checked lightly");
+  assert.match(bare.said, /^3 paths changed\. The change touches a page, and the sources of the crates could not be read to find the pages that their tests read, so everything is checked\.\n/);
 });
 
 // ---- macOS
