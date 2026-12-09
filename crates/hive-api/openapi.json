@@ -3951,7 +3951,7 @@
                 "type": "null"
               }
             ],
-            "description": "Its prompt cache, or `null` before its first request."
+            "description": "Its prompt cache, or `null` until a request writes to it."
           },
           "compactions": {
             "$ref": "#/components/schemas/Count",
