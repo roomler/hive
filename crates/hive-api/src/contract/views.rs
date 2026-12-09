@@ -385,7 +385,7 @@ pub struct SessionView {
     pub since: Timestamp,
     /// What it waits for, where its state is `idle`.
     pub idle_for: Option<IdleFor>,
-    /// Its prompt cache, or `null` before its first request.
+    /// Its prompt cache, or `null` until a request writes to it.
     pub cache: Option<CacheView>,
     /// Its context, or `null` before its first request.
     pub context: Option<ContextView>,
