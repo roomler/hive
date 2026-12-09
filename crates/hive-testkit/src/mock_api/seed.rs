@@ -1122,10 +1122,17 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         tokens: q1(),
     };
     let s1 = if stage == Stage::End {
+        // The compaction leaves 2,500 tokens of context, and the cold start is that context
+        // written again, at the price per token of the prompt before it: 300,000 micro-dollars
+        // for 12,200 tokens is 61,475 for 2,500, rounded once to a micro-dollar.
         SessionView {
             state: SessionState::Idle,
             since: at(55),
             idle_for: Some(IdleFor::Person),
+            cache: s1.cache.map(|cache| CacheView {
+                cold_start: priced(61_475),
+                ..cache
+            }),
             context: Some(context(2_500, true)),
             compactions: count(1),
             ..s1
@@ -1418,6 +1425,20 @@ mod tests {
     use super::super::golden::{EVENTS, GoldenLog, VIEWS};
     use super::*;
 
+    /// The two files of the seed log on disk. Cargo test runs the tests of one process on threads,
+    /// so under `HIVE_SEED=write` one test writes the files while another reads them, and the
+    /// reader can meet a file cut short. Each test that writes or reads the files holds this lock
+    /// for as long as it touches them. Writing runs under cargo test only, so a lock of the
+    /// process is enough.
+    static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The lock of the two files, also after a test that held it failed.
+    fn files() -> std::sync::MutexGuard<'static, ()> {
+        FILES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Whether the test writes the two files, by the value of `HIVE_SEED` and of `NEXTEST`, or why
     /// it must not run: under nextest every test is a process of its own.
     fn may_write(seed: Option<OsString>, nextest: Option<OsString>) -> Result<bool, String> {
@@ -1447,6 +1468,7 @@ mod tests {
         let writing = may_write(std::env::var_os("HIVE_SEED"), std::env::var_os("NEXTEST"))
             .unwrap_or_else(|refusal| panic!("{refusal}"));
         let files = [(EVENTS, events_text()), (VIEWS, views_text())];
+        let _files = self::files();
         if writing {
             std::fs::create_dir_all(folder()).expect("the folder of the seed log");
             for (file, text) in &files {
@@ -1471,7 +1493,10 @@ mod tests {
 
     #[test]
     fn the_seed_log_reads_as_a_golden_log() {
-        let log = GoldenLog::read(&folder()).unwrap_or_else(|why| panic!("{why}"));
+        let log = {
+            let _files = files();
+            GoldenLog::read(&folder()).unwrap_or_else(|why| panic!("{why}"))
+        };
         let made = events();
         let differs = log
             .texts
