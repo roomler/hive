@@ -6,9 +6,12 @@
 //! server stops it. The program `hive-mock-api` runs it from the command line.
 //!
 //! A golden log is a folder of two files, the log and the views that its builder intends at named
-//! positions of it. Its format is written down in [`golden`], since the test kit (B06) takes it
-//! over. Until B06 provides its golden logs, [`seed`] builds the one log that stands in for them,
-//! `logs/seed/`, from events made through the constructors of `hive-core`.
+//! positions of it. Its format is written down in [`golden`], and the rest of the test kit (B06)
+//! names it from there. Until B06 provides its golden logs, [`seed`] builds the one log that stands
+//! in for them, `logs/seed/`, from events made through the constructors of `hive-core`.
+//!
+//! The client of the mock's checks (`client.rs`) and its framing of HTTP (`http.rs`) are open to
+//! the rest of the test kit, so that the kit holds one client and one framing of HTTP.
 //!
 //! # Making the derived files again
 //!
@@ -34,9 +37,9 @@
 #![deny(clippy::unwrap_used)]
 
 pub mod check;
-mod client;
+pub(crate) mod client;
 pub mod golden;
-mod http;
+pub(crate) mod http;
 mod screen;
 pub mod seed;
 mod serve;
