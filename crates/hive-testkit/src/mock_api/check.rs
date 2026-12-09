@@ -2537,7 +2537,7 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     use super::super::serve::Notice;
-    use super::super::serve::tests::{start, start_still};
+    use super::super::serve::tests::{closed, start, start_still};
     use super::super::{MockApi, Options, draw};
     use super::*;
 
@@ -3228,13 +3228,28 @@ mod tests {
         address
     }
 
+    /// A share of a socket that its reader owns, so that a thread of its own reads the socket that
+    /// the relay writes. It reads through `&TcpStream`.
+    struct Share(Arc<TcpStream>);
+
+    impl Read for Share {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            (&*self.0).read(buf)
+        }
+    }
+
     /// Takes one request of a client and answers it from the mock at `upstream`, as `how` says. A
     /// `Host` that names the wrong server, `own`, names the mock on its way there.
-    fn relay(mut client: TcpStream, own: &str, upstream: std::net::SocketAddr, how: Wrong) {
-        let Ok(reading) = client.try_clone() else {
-            return;
-        };
-        let mut reader = io::BufReader::new(reading);
+    ///
+    /// The relay shares the socket of its client with the reader of that socket, and the socket
+    /// of the mock with the thread that passes on what the client of a stream sends, each through
+    /// an `Arc`, and clones neither, as the mock clones none (the doc of `Held` in `serve.rs`). A
+    /// process that inherited a clone would hold back each close that the relay makes by its drop
+    /// alone: of a connection that it closes unanswered, and of one that it held after its answer.
+    fn relay(socket: TcpStream, own: &str, upstream: std::net::SocketAddr, how: Wrong) {
+        let socket = Arc::new(socket);
+        let mut client: &TcpStream = &socket;
+        let mut reader = io::BufReader::new(Share(Arc::clone(&socket)));
         let mut request = Vec::new();
         let mut length = 0;
         loop {
@@ -3261,7 +3276,7 @@ mod tests {
         }
         request.extend_from_slice(&body);
         // A client that waits is held until it closes: the wrong server reads on to the close.
-        let hold = |reader: &mut io::BufReader<TcpStream>| {
+        let hold = |reader: &mut io::BufReader<Share>| {
             let _ = io::copy(reader, &mut io::sink());
         };
         if matches!(how, Wrong::Silent) {
@@ -3278,22 +3293,22 @@ mod tests {
             .next()
             .unwrap_or_default()
             .to_owned();
-        let Ok(mut up) = TcpStream::connect(upstream) else {
+        let Ok(up) = TcpStream::connect(upstream).map(Arc::new) else {
             return;
         };
-        if up.write_all(&request).is_err() {
+        if (&*up).write_all(&request).is_err() {
             return;
         }
         if first.starts_with("GET /v1/events/live") {
             // What the client sends on the stream goes to the mock, and its close as well, so that
-            // the stream of the mock ends as it would without the wrong server between them.
-            if let Ok(mut ending) = up.try_clone() {
-                std::thread::spawn(move || {
-                    let _ = io::copy(&mut reader, &mut ending);
-                    let _ = ending.shutdown(std::net::Shutdown::Both);
-                });
-            }
-            let mut up = io::BufReader::new(up);
+            // the stream of the mock ends as it would without the wrong server between them. The
+            // thread takes the reader of the client and a share of the socket of the mock.
+            let ending = Arc::clone(&up);
+            std::thread::spawn(move || {
+                let _ = io::copy(&mut reader, &mut &*ending);
+                let _ = ending.shutdown(std::net::Shutdown::Both);
+            });
+            let mut up = io::BufReader::new(Share(up));
             let mut stream = false;
             loop {
                 let mut line = String::new();
@@ -3341,7 +3356,7 @@ mod tests {
             return;
         }
         let mut answer = Vec::new();
-        if up.read_to_end(&mut answer).is_err() {
+        if (&*up).read_to_end(&mut answer).is_err() {
             return;
         }
         if matches!(how, Wrong::Back) && first.starts_with("GET /v1/events?") {
@@ -3639,6 +3654,113 @@ mod tests {
     #[test]
     fn the_check_ends_at_a_stream_that_never_reaches_caught_up() {
         stopped_at(Wrong::NoCaughtUp, "caught_up");
+    }
+
+    /// How long the test of a process started meanwhile waits for the close of a connection: far
+    /// past what a close takes on a busy machine, and short beside the life of that process, which
+    /// ends only with the test.
+    const CLOSED_WITHIN: Wait = Wait::from_secs(10);
+
+    /// A process that runs while a test holds it: `sort`, which every system has, reading from a
+    /// pipe that this holds open, so that it ends only when this is dropped, which kills it and
+    /// waits for its end. As every process that the test kit starts, it inherits each socket of
+    /// the test process that can be inherited.
+    struct Meanwhile(std::process::Child);
+
+    impl Meanwhile {
+        fn start() -> Self {
+            let process = std::process::Command::new("sort")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("the process of the test starts: sort, which every system has");
+            Self(process)
+        }
+    }
+
+    impl Drop for Meanwhile {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A process that starts while the mock holds a stream and the wrong server holds a
+    /// connection keeps neither open once its server closed it: each client reads the close at
+    /// once, and not when that process ends. A process inherits each socket of its parent that
+    /// can be inherited, and on Windows a socket that `try_clone` made can be, so the mock and the
+    /// wrong server share each socket and clone none. The mock ends the stream with a shutdown,
+    /// which a client reads whatever a process holds. The wrong server ends its connection by its
+    /// close alone, which a client reads only once no process holds the socket: on Windows a
+    /// clone of that socket in the relay fails this test.
+    #[test]
+    fn a_process_started_meanwhile_keeps_no_connection_open_after_its_server_closed_it() {
+        let api = start_still(false);
+        let token = api.token().as_str().to_owned();
+        let address = wrong(&api, Wrong::Holds);
+        // A stream of the mock, read up to its caught_up: the mock holds the connection, and
+        // writes nothing more to it while its log is still and its silence lasts.
+        let mut stream = TcpStream::connect(api.address()).expect("a connection to the mock");
+        stream
+            .set_read_timeout(Some(CLOSED_WITHIN))
+            .expect("a timeout of the read");
+        let asked = format!(
+            "GET /v1/events/live HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\n\r\n",
+            api.address()
+        );
+        stream
+            .write_all(asked.as_bytes())
+            .expect("the client asks the mock for a stream");
+        let mut frames = io::BufReader::new(&stream);
+        let (status, _) = client::read_head(&mut frames).expect("the head of the stream");
+        assert_eq!(status, 200, "the mock serves the stream");
+        loop {
+            let frame = client::next_frame(&mut frames)
+                .expect("the stream reads")
+                .expect("the stream goes on up to its caught_up");
+            if matches!(Frame::read(&frame), Ok(Some(Frame::CaughtUp(_)))) {
+                break;
+            }
+        }
+        // An answer of the wrong server, read whole: the wrong server holds the connection after
+        // it, and reads on to the close of its client.
+        let mut held = TcpStream::connect(&address).expect("a connection to the wrong server");
+        held.set_read_timeout(Some(CLOSED_WITHIN))
+            .expect("a timeout of the read");
+        let asked = format!(
+            "GET /v1/installation HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\r\n"
+        );
+        held.write_all(asked.as_bytes())
+            .expect("the client asks the wrong server");
+        let mut answer = io::BufReader::new(&held);
+        let (status, headers) =
+            client::read_head(&mut answer).expect("the head of the answer of the wrong server");
+        assert_eq!(status, 200, "the wrong server answers as the mock does");
+        let mut body = Vec::new();
+        client::body_of(&mut answer, &headers)
+            .and_then(|mut framed| framed.read_to_end(&mut body))
+            .expect("the body of the answer of the wrong server");
+        let meanwhile = Meanwhile::start();
+        // The client of the wrong server is done, and the wrong server closes the connection in
+        // its turn, by its close alone.
+        held.shutdown(std::net::Shutdown::Write)
+            .expect("the client of the wrong server shuts its sending side down");
+        let read = answer.read(&mut [0; 1]);
+        let shown = format!("{:?}", read.as_ref().map_err(io::Error::kind));
+        assert!(
+            closed(read),
+            "the close of the wrong server did not come within {CLOSED_WITHIN:?} of the close of its client, whose read gave {shown}: a process that started while the wrong server held the connection holds it open. relay() in mock_api/check.rs shares the socket of its client through an Arc and clones none, since Windows lets a process inherit a clone"
+        );
+        // The mock stops, and shuts the connection of the stream down.
+        drop(api);
+        let read = frames.read(&mut [0; 1]);
+        let shown = format!("{:?}", read.as_ref().map_err(io::Error::kind));
+        assert!(
+            closed(read),
+            "the close of a stream of the mock did not come within {CLOSED_WITHIN:?} of the stop of the mock, and the read of its client gave {shown}: the stop shuts every connection down (Drop of MockApi in mock_api/serve.rs), and a process that started while the mock held the connection holds none of its sockets (Held in mock_api/serve.rs)"
+        );
+        drop(meanwhile);
     }
 
     /// How many streams the mock of the test of a late notice refuses before it gives a place
