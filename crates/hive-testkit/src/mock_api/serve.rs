@@ -599,7 +599,16 @@ pub(crate) enum Notice {
 struct Held {
     /// Its number, from 1, in the order the server took it.
     number: u64,
-    stream: TcpStream,
+    /// Its socket, which the stop of the server and the reaper shut down. It is the one socket of
+    /// the connection: the thread of the connection and the watch of its stream share it through
+    /// an `Arc`, and the mock clones no socket. On Windows a socket that `try_clone` makes can be
+    /// inherited, where the one that the accept gave cannot: every process that starts while such
+    /// a clone is open holds the socket until that process ends. A shutdown still reaches the
+    /// client, but a close alone does not: measured on Windows 11, a client read such a close only
+    /// when that process ended. The test kit starts processes beside the mock: the fake harness of
+    /// B06, its hooks and the processes of the runner. Linux and macOS make a clone that is closed
+    /// on exec.
+    stream: Arc<TcpStream>,
     /// The ticks of the reaper that it was read or answered for, or `None` once it is a stream.
     ticks: Option<u32>,
 }
@@ -757,14 +766,12 @@ impl Shared {
                 let _ = connection.shutdown(Shutdown::Both);
                 continue;
             }
-            let Ok(kept) = connection.try_clone() else {
-                continue;
-            };
+            let connection = Arc::new(connection);
             state.connected += 1;
             let number = state.connected;
             state.connections.push(Held {
                 number,
-                stream: kept,
+                stream: Arc::clone(&connection),
                 ticks: Some(0),
             });
             drop(state);
@@ -814,7 +821,8 @@ impl Shared {
     /// Reads one request from a connection and answers it: its head, the door on the head, and the
     /// body only of a request that passed (the module doc of `http.rs`). An answer given before
     /// the end of the request is followed by a close in stages ([`Shared::close_in_stages`]).
-    fn serve(self: &Arc<Self>, connection: &TcpStream, number: u64) {
+    fn serve(self: &Arc<Self>, socket: &Arc<TcpStream>, number: u64) {
+        let connection: &TcpStream = socket;
         let _ = connection.set_write_timeout(Some(self.cut_off));
         let _ = connection.set_read_timeout(Some(self.cut_off));
         let mut buffered = BufReader::new(connection);
@@ -882,7 +890,7 @@ impl Shared {
             Err(_) => return,
         };
         match self.answer(passed, query, &pairs, &body) {
-            Reply::Stream(live) => self.stream(connection, number, live),
+            Reply::Stream(live) => self.stream(socket, number, live),
             reply => {
                 let _ = self.write_reply(&mut out, reply, answers_head);
                 if matches!(body, Body::TooLong) {
@@ -1422,8 +1430,8 @@ impl Shared {
     /// `caught_up`, and then each event as the log is released, with a comment after each silence
     /// of [`Options::alive`]: the time since the last frame that it wrote, whatever else the mock
     /// serves meanwhile and whatever is released that gives this stream no frame.
-    fn stream(self: &Arc<Self>, connection: &TcpStream, number: u64, live: Live) {
-        let mut out = connection;
+    fn stream(self: &Arc<Self>, socket: &Arc<TcpStream>, number: u64, live: Live) {
+        let mut out: &TcpStream = socket;
         let mut state = self.lock();
         if state.streams >= STREAMS_MOST {
             #[cfg(test)]
@@ -1452,7 +1460,7 @@ impl Shared {
         drop(state);
         let _guard = StreamGuard(self.as_ref(), number);
         let closed = Arc::new(Mutex::new(false));
-        self.watch(connection, number, Arc::clone(&closed));
+        self.watch(socket, number, Arc::clone(&closed));
         let mut head = headers(200, &[]);
         head.push(("Content-Type", self.media(CONTENT_TYPE)));
         if self.chunks.is_some() {
@@ -1561,20 +1569,23 @@ impl Shared {
     /// ([`closed_by_its_client`]) while the stream still runs and the server does not stop is
     /// counted. The thread reads no more than that byte.
     ///
+    /// The thread holds a share of the one socket of the connection, which the thread of the
+    /// connection and the list of the server share as well ([`Held`]), and reads it through
+    /// `&TcpStream`. Its read waits with no timeout: the watch takes the timeout of reads off that
+    /// socket, which the thread of the connection reads no more once it serves a stream.
+    ///
     /// Where the server ends the stream itself and shuts the connection down, the read ends at
     /// once on Linux. On Windows no shutdown ends a read under way, and the thread ends when the
     /// client ends the connection in its turn, as a client does that read the close.
-    fn watch(self: &Arc<Self>, connection: &TcpStream, number: u64, closed: Arc<Mutex<bool>>) {
-        let Ok(mut watched) = connection.try_clone() else {
-            return;
-        };
+    fn watch(self: &Arc<Self>, socket: &Arc<TcpStream>, number: u64, closed: Arc<Mutex<bool>>) {
+        let watched = Arc::clone(socket);
         let _ = watched.set_read_timeout(None);
         let shared = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("mock-api-watch".to_owned())
             .spawn(move || {
                 let mut byte = [0; 1];
-                let read = watched.read(&mut byte);
+                let read = (&*watched).read(&mut byte);
                 // Judged at once: a write of the server to a client that closed is answered with
                 // a reset, after which a close looks like one.
                 let closed_by_client = closed_by_its_client(&read, &watched);
@@ -1955,7 +1966,7 @@ pub(crate) mod tests {
 
     /// Whether the server closed a connection, as a read of it says: an end or a reset, and not
     /// the timeout of the read, which says that the connection is still held.
-    fn closed(read: io::Result<usize>) -> bool {
+    pub(crate) fn closed(read: io::Result<usize>) -> bool {
         match read {
             Ok(0) => true,
             Ok(_) => false,
@@ -2110,10 +2121,10 @@ Authorization: Bearer {}
         connection
             .write_all(request.as_bytes())
             .expect("the client writes");
-        let mut reader = BufReader::new(connection.try_clone().expect("a second handle"));
+        let mut reader = BufReader::new(&connection);
         let (status, _) = client::read_head(&mut reader).expect("the head of the stream");
         assert_eq!(status, 200);
-        connection
+        (&connection)
             .write_all(b"more and more")
             .expect("the client writes on its stream");
         let mut rest = Vec::new();
