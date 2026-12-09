@@ -9,6 +9,15 @@
 //! no code of the suite and no generator. Each test of the suite becomes a test of that crate by
 //! its name, and a test added here later runs there without a change.
 //!
+//! A crate that names tests of the suite, as a table of what holds each capability does, reads
+//! their names from the same macro: `hive_adapter::adapter_suite!(@names)` is an array of the name
+//! of each test that the line above makes, in its order, such as `"an_id_is_never_cut"`. The macro
+//! holds one list of the tests, which makes the tests and gives the names, so the two cannot
+//! differ. The array holds the names alone, since a test is generic over the adapter and is a value
+//! only for an adapter type. The compiler still holds each name to the function of its test, a
+//! function of this module that takes a `make`, a `recording` and a `controls` of any adapter type,
+//! so a name that is no test does not compile.
+//!
 //! The suite asks the recording function for a session of its own choosing ([`Take`]): a version
 //! the harness reports, or none, and the harness's own id of the session, which is now and then too
 //! long to keep. Where the adapter controls, its fixture gives an
@@ -142,11 +151,20 @@ pub enum Controls<A> {
 }
 
 /// Makes every test of the suite a test of the calling crate, given a function that makes the
-/// adapter, one that records its harness, and one that says whether the adapter controls.
+/// adapter, one that records its harness, and one that says whether the adapter controls. Given
+/// `@names` alone, it is the name of each of those tests, in their order, as the module doc says.
 #[macro_export]
 macro_rules! adapter_suite {
     ($make:path, $recording:path, $controls:path) => {
-        $crate::adapter_suite!(@tests $make, $recording, $controls;
+        $crate::adapter_suite! { @list @tests $make, $recording, $controls; }
+    };
+    // The name of each test that the arm above makes, in its order: an array of texts.
+    (@names) => {
+        $crate::adapter_suite! { @list @names; }
+    };
+    // The one list of the tests of the suite, handed to the arm that its caller names.
+    (@list $($then:tt)*) => {
+        $crate::adapter_suite! { $($then)*
             an_untested_version_is_observed_and_never_steered,
             an_untested_version_gives_no_ask_and_a_reply_that_goes_on,
             an_input_gives_only_the_token_of_the_tested_version_it_reported,
@@ -172,7 +190,7 @@ macro_rules! adapter_suite {
             every_capability_is_reached_on_a_level_the_adapter_has,
             a_point_lets_an_answer_do_only_what_its_harness_can,
             the_adapter_reads_no_clock_but_its_own,
-        );
+        }
     };
     (@tests $make:path, $recording:path, $controls:path; $($test:ident),* $(,)?) => {
         $(
@@ -182,6 +200,20 @@ macro_rules! adapter_suite {
             }
         )*
     };
+    // Each name, held to the function that its test calls: a function of the suite that takes the
+    // three functions of a fixture of any adapter. A name that is no test does not compile.
+    (@names; $($test:ident),* $(,)?) => {{
+        fn _tests<A: $crate::Adapter>() {
+            $(
+                let _: fn(
+                    fn() -> A,
+                    fn(&$crate::suite::Take) -> $crate::suite::Recording,
+                    fn() -> $crate::suite::Controls<A>,
+                ) = $crate::suite::$test;
+            )*
+        }
+        [$(stringify!($test)),*]
+    }};
 }
 
 /// Where the rules of observing are written.
@@ -2496,3 +2528,99 @@ fn answer() -> BoxedStrategy<Answer> {
 
 #[cfg(test)]
 pub(crate) mod toy;
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::process::Command;
+
+    /// The start of the name of each test of the toy's module, as the test executable names it: the
+    /// path of the module without the crate.
+    const TOY: &str = "suite::toy::";
+
+    /// The tests that the toy's run made, as the test executable lists them: the tests of the toy's
+    /// module, and none of a module within it.
+    fn made_by_the_run() -> BTreeSet<String> {
+        let executable = std::env::current_exe()
+            .unwrap_or_else(|error| panic!("the path of the test executable: {error}"));
+        let listed = Command::new(&executable)
+            .args(["--list", "--format", "terse"])
+            .output()
+            .unwrap_or_else(|error| {
+                panic!("{} did not list its tests: {error}", executable.display())
+            });
+        assert!(
+            listed.status.success(),
+            "{} listed its tests with {}: {}",
+            executable.display(),
+            listed.status,
+            String::from_utf8_lossy(&listed.stderr)
+        );
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .filter_map(|line| line.strip_suffix(": test")?.strip_prefix(TOY))
+            .filter(|name| !name.contains("::"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The tests of the suite as its source declares them: each public function over an adapter
+    /// type `A`, written `pub fn name<A: Adapter>(` at the start of a line of this file.
+    fn declared_by_the_suite() -> BTreeSet<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("suite.rs");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        text.lines()
+            .filter_map(|line| line.strip_prefix("pub fn ")?.split_once("<A: Adapter>("))
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    }
+
+    /// The names that `adapter_suite!(@names)` gives are the tests of the suite that the toy runs:
+    /// as many names as the toy's run makes tests, no name twice, and each name that of a test that
+    /// the run makes and that the suite declares. Each side is read apart from the list of the
+    /// macro: the tests of the run from the test executable, and the tests of the suite from its
+    /// source. A test of the suite that the list leaves out runs in no crate, and fails here.
+    #[test]
+    fn the_names_are_the_tests_of_the_suite_that_the_toy_runs() {
+        let names = crate::adapter_suite!(@names);
+        let mut seen = BTreeSet::new();
+        let twice: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| !seen.insert(*name))
+            .collect();
+        let named: BTreeSet<String> = names.iter().map(|name| (*name).to_owned()).collect();
+        let (made, declared) = (made_by_the_run(), declared_by_the_suite());
+        let mut differs = Vec::new();
+        if !twice.is_empty() {
+            differs.push(format!("the names {twice:?} come twice"));
+        }
+        for (tests, whose) in [
+            (&made, "the toy's run makes"),
+            (&declared, "src/suite.rs declares"),
+        ] {
+            let unnamed: Vec<&String> = tests.difference(&named).collect();
+            let unknown: Vec<&String> = named.difference(tests).collect();
+            if !unnamed.is_empty() {
+                differs.push(format!(
+                    "{whose} the tests {unnamed:?}, which no name gives"
+                ));
+            }
+            if !unknown.is_empty() {
+                differs.push(format!("the names {unknown:?} are of no test that {whose}"));
+            }
+        }
+        assert!(
+            differs.is_empty() && names.len() == made.len() && names.len() == declared.len(),
+            "adapter_suite!(@names) gives {} names, the toy's run makes {} tests, and src/suite.rs declares {}: {}. Next: name each test of the suite once in the one list of adapter_suite!, which makes the tests and gives the names",
+            names.len(),
+            made.len(),
+            declared.len(),
+            differs.join("; ")
+        );
+    }
+}
