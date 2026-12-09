@@ -1,5 +1,5 @@
 //! The format of a golden log of the API: what the mock server reads, and what the test kit (B06)
-//! takes over and writes its golden logs in.
+//! writes its golden logs in and names as `golden::format`.
 //!
 //! A golden log is a folder with two files.
 //!
