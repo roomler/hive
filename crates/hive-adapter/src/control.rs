@@ -270,8 +270,11 @@ pub trait Sink: Send + Sync {
     fn take(&self, observed: Observed);
 }
 
-/// Why a call of control failed. Nothing was sent where it failed. Its cause, where it has one, is
-/// its [`source`](std::error::Error::source) as well as a part of its text.
+/// Why a call of control failed. Nothing was sent where it failed, but in one case, which the doc
+/// of [`Control`] states: a launch or a carry-over that started the harness and found that it
+/// reports another version than the token's, or none, ended the harness and left no process of the
+/// session. Its cause, where it has one, is its [`source`](std::error::Error::source) as well as a
+/// part of its text.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ControlError {

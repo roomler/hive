@@ -70,8 +70,9 @@ impl Take {
 ///
 /// The session is one that the person started by hand. The harness reports the take's version in
 /// every input that tells a version, and names the session by the take's id in every input that
-/// names it. The session has at least one turn, and the harness ends it by itself, so that every
-/// rule of the suite has an event to hold.
+/// names it. The session has at least one turn, passes each point that the declaration names on a
+/// hook that waits, and the harness ends it by itself, so that every rule of the suite has an
+/// event to hold, and under a tested version an ask at each of those points.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct Recording {
@@ -155,6 +156,7 @@ macro_rules! adapter_suite {
             a_call_with_a_token_of_another_version_than_the_harness_sends_nothing,
             a_steer_the_harness_cannot_do_sends_nothing,
             a_stop_leaves_no_process_of_the_session,
+            a_carry_over_runs_its_session_under_the_id_hive_gave,
             taking_a_session_up_again_changes_nothing_of_it,
             the_reply_never_grants_a_permission,
             an_ask_is_what_the_declaration_lets_its_point_take,
@@ -253,7 +255,9 @@ pub fn an_untested_version_is_observed_and_never_steered<A: Adapter>(
 /// Without a token that the adapter's declaration gives, the reply to every answer at every point
 /// is the reply that lets everything go on: the reply of no rule matching, with or without a token.
 /// A token of another harness, or of a version that another declaration of the same harness was
-/// tested against, is no such token. And a hook under an untested version gives no ask.
+/// tested against, is no such token. And a hook under an untested version gives no ask, where the
+/// recording of the same session gives one under a tested version wherever the declaration names a
+/// point: so the absence of an ask is the version's doing, and not the adapter's silence.
 pub fn an_untested_version_gives_no_ask_and_a_reply_that_goes_on<A: Adapter>(
     make: impl Fn() -> A,
     recording: impl Fn(&Take) -> Recording,
@@ -262,17 +266,18 @@ pub fn an_untested_version_gives_no_ask_and_a_reply_that_goes_on<A: Adapter>(
     let adapter = make();
     hold::<A, _>(
         "an_untested_version_gives_no_ask_and_a_reply_that_goes_on",
-        "without a token of a tested version, the reply lets everything go on",
-        REPLY,
+        "without a token of a tested version, the reply lets everything go on, and a hook gives no ask",
+        "the doc of Adapter::reply and of Observed::ask in crates/hive-adapter/src/observe.rs",
         (
             select(Point::ALL.to_vec()),
             answer(),
             forged(adapter.declaration()),
             untested(adapter.declaration()),
+            tested_version(adapter.declaration()),
             fitting_session(),
             scene(),
         ),
-        |(point, answer, forged, version, session, scene)| {
+        |(point, answer, forged, version, against, session, scene)| {
             let adapter = make();
             let declaration = adapter.declaration();
             let goes_on = adapter.reply(*point, &Answer::go_on(), None);
@@ -312,6 +317,18 @@ pub fn an_untested_version_gives_no_ask_and_a_reply_that_goes_on<A: Adapter>(
                         "Under the version {version:?} the input {input} gave the ask {ask:?}. Next: give no ask where the version is not tested"
                     ));
                 }
+            }
+            if declaration.points.is_empty() || declaration.tested(against).is_err() {
+                return Ok(());
+            }
+            let take = Take::new(Some(against.clone()), session.clone());
+            let asked = observe_all(&adapter, &recording(&take), scene)?
+                .into_iter()
+                .any(|(_, observed)| observed.ask.is_some());
+            if !asked {
+                return fail(format!(
+                    "Under the version {version:?} its recording gave no ask, and under the tested version {against} the recording of the same session gave none either, so the absence of an ask is the adapter's silence and not the version's doing. Next: make an ask at each point of Declaration::points that a hook of a tested version passes, and give a recording whose session passes them"
+                ));
             }
             Ok(())
         },
@@ -414,7 +431,8 @@ pub fn the_reply_never_grants_a_permission<A: Adapter>(
 
 /// Every ask, under a tested version, is of a point that the declaration names, takes what the
 /// declaration says that point lets an answer do, and names the harness, the node of the input and
-/// the tree of its session.
+/// the tree of its session. Under a tested version the recording gives an ask at each point that
+/// the declaration names, so that an adapter that never asks does not pass.
 pub fn an_ask_is_what_the_declaration_lets_its_point_take<A: Adapter>(
     make: impl Fn() -> A,
     recording: impl Fn(&Take) -> Recording,
@@ -423,23 +441,24 @@ pub fn an_ask_is_what_the_declaration_lets_its_point_take<A: Adapter>(
     let adapter = make();
     hold::<A, _>(
         "an_ask_is_what_the_declaration_lets_its_point_take",
-        "an ask can take what the declaration says its point lets an answer do",
-        OBSERVE,
+        "an ask can take what the declaration says its point lets an answer do, and each point that the declaration names gets one under a tested version",
+        "the doc of Adapter::observe and of Observed::ask in crates/hive-adapter/src/observe.rs",
         (version(adapter.declaration()), fitting_session(), scene()),
         |(version, session, scene)| {
             let adapter = make();
             let declaration = adapter.declaration();
             let take = Take::new(version.clone(), session.clone());
             let tree = by_hand_tree(declaration, scene, session);
+            let tested = version
+                .as_ref()
+                .filter(|version| declaration.tested(version).is_ok());
+            let mut asked = BTreeSet::new();
             for (input, observed) in observe_all(&adapter, &recording(&take), scene)? {
                 let Some(ask) = observed.ask else {
                     continue;
                 };
-                let tested = version
-                    .as_ref()
-                    .is_some_and(|version| declaration.tested(version).is_ok());
                 let can = declaration.points.get(&ask.point);
-                let wrong = if !tested {
+                let wrong = if tested.is_none() {
                     Some(String::from("the version is not tested"))
                 } else if can != Some(&ask.can) {
                     Some(format!(
@@ -458,6 +477,20 @@ pub fn an_ask_is_what_the_declaration_lets_its_point_take<A: Adapter>(
                 if let Some(wrong) = wrong {
                     return fail(format!(
                         "The input {input} gave the ask {ask:?}, and {wrong}. Next: make an ask only under a tested version, at a point that the declaration names, with the Can that it names for the point, the harness, the node and the tree of the session"
+                    ));
+                }
+                asked.insert(ask.point);
+            }
+            if let Some(tested) = tested {
+                let named: Vec<Point> = declaration.points.keys().copied().collect();
+                let missing: Vec<Point> = named
+                    .iter()
+                    .copied()
+                    .filter(|point| !asked.contains(point))
+                    .collect();
+                if !missing.is_empty() {
+                    return fail(format!(
+                        "Under the tested version {tested} its recording gave no ask at {missing:?}, of the points {named:?} that the declaration names. Next: make an ask at each point of Declaration::points that a hook of a tested version passes, and give a recording whose session passes each of them"
                     ));
                 }
             }
@@ -1417,6 +1450,117 @@ pub fn a_stop_leaves_no_process_of_the_session<A: Adapter>(
     );
 }
 
+/// A carry-over of each kind that the declaration grants goes through with the token of the
+/// installed tested version: a resume where it names `Resume`, a fork where it names `Fork`, and a
+/// fresh session from a handoff and from a pack always. Each carries over a session that Hive
+/// launched and stopped, and runs its session under the id that Hive gave: a resume under the
+/// harness's id of the session that it takes up again, and a fork or a fresh session under the id
+/// that its launch gives the harness, where the harness takes one, and under an id of its own
+/// otherwise. Each reaches the harness, and a stop of its session leaves no process of it.
+pub fn a_carry_over_runs_its_session_under_the_id_hive_gave<A: Adapter>(
+    make: impl Fn() -> A,
+    _recording: impl Fn(&Take) -> Recording,
+    controls: impl Fn() -> Controls<A>,
+) {
+    let declared = make().declaration().clone();
+    hold::<A, _>(
+        "a_carry_over_runs_its_session_under_the_id_hive_gave",
+        "a carry-over that the declaration grants runs its session under the id that Hive gave, and a stop leaves no process of it",
+        "the doc of Control, of CarryOver and of Launch in crates/hive-adapter/src/control.rs",
+        (tested_version(&declared), carried_over()),
+        |(installed, (calls, [fork, handoff, pack]))| {
+            let Some((adapter, harness)) = controlled(&controls) else {
+                return Ok(());
+            };
+            let control = control_of(&adapter)?;
+            let declaration = adapter.declaration();
+            harness.install(Some(installed.clone()));
+            let token = installed_token(control)?;
+            let launched = control
+                .launch(
+                    calls.launch_given(calls.session, declaration),
+                    &token,
+                    Arc::new(Collected::default()),
+                )
+                .map_err(|error| {
+                    TestCaseError::fail(format!(
+                        "A launch with the token of the installed harness, of the tested version {installed}, gave {error:?}. Next: launch a session where the token is the installed harness's"
+                    ))
+                })?;
+            let stopped = control.stop(&launched.reach, &token);
+            if stopped.is_err() || !harness.running().is_empty() {
+                return fail(format!(
+                    "The stop of the session that Hive launched, before it was carried over, gave {stopped:?} and left the processes {:?}. Next: end every process of the session in Control::stop",
+                    harness.running()
+                ));
+            }
+            let from = launched.harness_id;
+            let mut carries = Vec::new();
+            if declaration.can(Capability::Resume) {
+                carries.push(CarryOver::Resume {
+                    launch: calls.launch(calls.session),
+                    from: from.clone(),
+                    fork: false,
+                });
+            }
+            if declaration.can(Capability::Fork) {
+                carries.push(CarryOver::Resume {
+                    launch: calls.launch_given(*fork, declaration),
+                    from: from.clone(),
+                    fork: true,
+                });
+            }
+            for (how, session) in [(CarryHow::Handoff, handoff), (CarryHow::Pack, pack)] {
+                carries.push(CarryOver::Fresh {
+                    launch: calls.launch_given(*session, declaration),
+                    how,
+                });
+            }
+            let mut ids = BTreeSet::from([from]);
+            for carry in carries {
+                let what = told(&carry);
+                let given = under(&carry).cloned();
+                let new = !matches!(carry, CarryOver::Resume { fork: false, .. });
+                let (running, reached) = (harness.running(), harness.reached());
+                let carried = control
+                    .carry(carry, &token, Arc::new(Collected::default()))
+                    .map_err(|error| {
+                        TestCaseError::fail(format!(
+                            "{what}, which the declaration grants, with the token of the installed harness, of the tested version {installed}, gave {error:?}. Next: carry a session over by every kind that the declaration grants, where the token is the installed harness's"
+                        ))
+                    })?;
+                let id = &carried.harness_id;
+                let wrong = match &given {
+                    Some(given) if id != given => Some(format!("Hive gave it {given:?}")),
+                    None if new && ids.contains(id) => {
+                        Some(String::from("an earlier session of the case had that id"))
+                    }
+                    _ => None,
+                };
+                if let Some(wrong) = wrong {
+                    return fail(format!(
+                        "{what} runs its session under the harness's id {id:?}, and {wrong}. Next: take a resumed session up again under the harness's id of the session that it resumes (CarryOver::Resume::from), and start a fork or a fresh session as a session of its own, under the id that its launch gives the harness where the harness takes one (Launch::harness_id)"
+                    ));
+                }
+                if harness.reached().len() <= reached.len() {
+                    return fail(format!(
+                        "{what} runs its session under the harness's id {id:?} and reached the harness with nothing. Next: start the session in Control::carry, as a launch starts one"
+                    ));
+                }
+                let stopped = control.stop(&carried.reach, &token);
+                if stopped.is_err() || harness.running() != running {
+                    return fail(format!(
+                        "{what} gave a session whose stop, with its reach and its token, gave {stopped:?} and left the processes {:?}, where {running:?} ran before the carry-over. Next: give from Control::carry the reach of the session that it started, and end every process of the session in Control::stop",
+                        harness.running()
+                    ));
+                }
+                ids.insert(carried.harness_id);
+            }
+            Ok(())
+        },
+    );
+}
+
 /// Taking a session up again changes nothing of it: its processes stay as they were, and it is
 /// stopped with its token as before.
 pub fn taking_a_session_up_again_changes_nothing_of_it<A: Adapter>(
@@ -1795,6 +1939,20 @@ impl Calls {
         )
     }
 
+    /// The launch of a session, with the id that Hive gives the harness for it where the
+    /// declaration says that the harness takes one ([`Capability::TakesSessionId`]): the text of
+    /// Hive's own id of the session.
+    fn launch_given(&self, session: SessionId, declaration: &Declaration) -> Launch {
+        let mut launch = self.launch(session);
+        if declaration.can(Capability::TakesSessionId) {
+            let text = session.to_string();
+            launch.harness_id = Some(ExternalId::from_reported(&text).unwrap_or_else(|error| {
+                panic!("the text of an id of Hive, {text}, is an external id: {error:?}")
+            }));
+        }
+        launch
+    }
+
     /// The carry-over of [`Calls::carries`] at a place.
     fn carry(&self, at: usize) -> Option<CarryOver> {
         let (session, carry) = self.carries.get(at)?;
@@ -1856,6 +2014,37 @@ impl Calls {
                 None => Ok(()),
             },
             Call::Stop => control.stop(reach, token),
+        }
+    }
+}
+
+/// A carry-over, in words, for a message.
+fn told(carry: &CarryOver) -> String {
+    match carry {
+        CarryOver::Resume {
+            from, fork: false, ..
+        } => format!("The resume of the session {}", from.as_str()),
+        CarryOver::Resume { from, .. } => format!("The fork of the session {}", from.as_str()),
+        CarryOver::Fresh { how, .. } => format!(
+            "The carry-over into a fresh session from {}",
+            match how {
+                CarryHow::Handoff => "a handoff",
+                CarryHow::Pack => "a pack",
+            }
+        ),
+    }
+}
+
+/// The harness's id that the session of a carry-over runs under, where Hive gave one: the id of the
+/// session that a resume takes up again, and the id that the launch of a fork or of a fresh session
+/// gives the harness, where it gives one.
+fn under(carry: &CarryOver) -> Option<&ExternalId> {
+    match carry {
+        CarryOver::Resume {
+            from, fork: false, ..
+        } => Some(from),
+        CarryOver::Resume { launch, .. } | CarryOver::Fresh { launch, .. } => {
+            launch.harness_id.as_ref()
         }
     }
 }
@@ -2162,6 +2351,31 @@ fn calls() -> impl Strategy<Value = Calls> {
             brief,
             carries,
             steers,
+        })
+}
+
+/// What the test of carry-overs sends: a launch of any placement and brief, with no carry-over or
+/// steer of its own, and the sessions of Hive's own that the launched session is carried over
+/// into: a fork, and a fresh session from a handoff and from a pack. No two of the four sessions
+/// have one id.
+fn carried_over() -> impl Strategy<Value = (Calls, [SessionId; 3])> {
+    (
+        proptest::array::uniform4(generate::id(SessionId::new)),
+        generate::placement(),
+        generate::reported_text(),
+    )
+        .prop_filter("two sessions of one id", |(sessions, _, _)| {
+            sessions.iter().collect::<BTreeSet<_>>().len() == sessions.len()
+        })
+        .prop_map(|([session, fork, handoff, pack], placement, brief)| {
+            let calls = Calls {
+                session,
+                placement,
+                brief,
+                carries: Vec::new(),
+                steers: Vec::new(),
+            };
+            (calls, [fork, handoff, pack])
         })
 }
 
