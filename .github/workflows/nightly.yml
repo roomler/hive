@@ -52,9 +52,16 @@ jobs:
       - name: Install the Rust toolchain that rust-toolchain.toml names
         run: rustup toolchain install
       - name: Install just
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just@1.59.0
+      # The action unpacks the zip of just with an unzip that the Windows images lack since
+      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
       - name: Everything that is checked before a merge
         run: just ci
 
