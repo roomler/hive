@@ -1,0 +1,285 @@
+# The sample run `ep-7`: twelve hours and 25 minutes of content production, the measured day of
+# docs/examples/content-production.md. A coordinator and 34 worker sessions of 15 agents: 3,049
+# requests and 3,742 tool calls, and the worker that finishes the film goes through ten
+# generations. Every session has an HTTP hook and nothing else.
+#
+# The counts, the spans and the times of day are the page's. The tokens are invented, and set so
+# that the kit's prices (runner::bench::MODELS) give the money of each row of the page: each row
+# 0.22 cents below the amount that the page prints, as an amount that rounds to it, and the
+# coordinator to the micro-dollar. The page sums the exact amounts and rounds the sum once, so
+# the workers come to $158.57 where their rounded rows add up to $158.59.
+#
+# The tasks are the cockpit's 7 of 8 (docs/concepts/cockpit.md), which the content production page
+# does not list: one for each of the first four stages of its work, laid out at the start; one for
+# each fix round that the person asks for, the second finishing pass, the lines voiced again and
+# the shot redone; and the coordinator's check of the fixes against the script. Each task of a
+# worker is done when the last worker of its stage finishes, and the check is still being done
+# when the numbers are taken.
+#
+# What no event of this log carries: the peak context of each stage, since a `work` gives each of
+# its requests the same size; and the cache of any session. No request of the log writes to the
+# cache, though the requests read their context from it, so that no session shows a cache, a time
+# when it goes cold or a cold start: not the coordinator's lifetime of an hour, which the native
+# dialect cannot say, since it names no lifetime and its adapter takes five minutes, and not the
+# worker whose cache went cold in a pause of five minutes and 11 seconds, and which wrote 256,000
+# tokens again. The sample `cache` holds a cache through its life.
+scenario: 1
+name: twelve hours of content production with one coordinator and thirty-four worker sessions
+clock: simulated
+seed: 7
+start: 2030-01-07T10:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: media
+runs:
+  - id: ep-7
+    project: media
+    goal: Produce episode 7 from its approved script.
+    trigger: prompt
+parts:
+  # One generation of a worker that is not its last: it works until its context is full, Hive
+  # rotates it, and the next generation is briefed from a handoff. A slot stands alone in a text,
+  # and takes the value of `with` with its type.
+  generation:
+    - work: { requests: "${requests}", tools: "${tools}", usage: { input: "${input}", cache_read: "${cache_read}", output: "${output}" }, over: "${over}" }
+    - rotate: { why: context, from: handoff }
+    - prompt: "Go on from the handoff."
+sessions:
+  # The person's seven prompts, six of them follow-ups after a pause, and six compactions. The
+  # last turn still runs when the numbers are taken. 664 requests, 664 tool calls, $70.42.
+  - id: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Produce episode 7 from the approved script."
+      - work: { requests: 212, tools: 212, usage: { input: 1123778, cache_read: 22482600, output: 224932 }, over: 3h20m }
+      - compact
+      - stop
+      - pause: 30m
+      - prompt: "The clips are reviewed. Go on with the finish."
+      - work: { requests: 117, tools: 117, usage: { input: 620198, cache_read: 12407850, output: 124137 }, over: 1h50m }
+      - compact
+      - stop
+      - pause: 10m
+      - prompt: "Then the texts and the thumbnail."
+      - work: { requests: 117, tools: 117, usage: { input: 620198, cache_read: 12407850, output: 124137 }, over: 1h50m }
+      - compact
+      - stop
+      - pause: 20m
+      - prompt: "I watched it. One more finishing pass."
+      - work: { requests: 53, tools: 53, usage: { input: 280944, cache_read: 5620650, output: 56233 }, over: 50m }
+      - compact
+      - stop
+      - pause: 40m
+      - prompt: "I listened. Voice these lines again."
+      - work: { requests: 74, tools: 74, usage: { input: 392262, cache_read: 7847700, output: 78514 }, over: 1h10m }
+      - compact
+      - stop
+      - pause: 10m
+      - prompt: "And redo the shot of the bridge."
+      - work: { requests: 64, tools: 64, usage: { input: 339253, cache_read: 6787200, output: 67904 }, over: 1h }
+      - compact
+      - stop
+      - pause: 10m
+      - prompt: "Check the fixes against the script."
+      - work: { requests: 27, tools: 27, usage: { input: 143127, cache_read: 2863350, output: 28647 }, over: 25m }
+  # Render on rented GPUs: 4 sessions, one after another, 473 requests, 688 tool calls, 164
+  # minutes, $39.47.
+  - id: "render-${n}"
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    count: 3
+    starts: 22m
+    every: 41m
+    plays:
+      - prompt: "Render the next shots on a rented GPU."
+      - work: { requests: 118, tools: 172, usage: { input: 492565, cache_read: 9845920, output: 98412 }, over: 41m }
+      - stop
+      - end
+  - id: render-4
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 2h25m
+    plays:
+      - prompt: "Render the last shots on a rented GPU."
+      - work: { requests: 119, tools: 172, usage: { input: 496743, cache_read: 9929360, output: 99246 }, over: 41m }
+      - stop
+      - end
+  # Review the pilot clips: 1 session, 119 requests, 130 tool calls, 16 minutes, $8.42.
+  - id: pilot-review
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 1h3m
+    plays:
+      - prompt: "Review the pilot clips."
+      - work: { requests: 119, tools: 130, usage: { input: 421089, cache_read: 8418060, output: 84133 }, over: 16m }
+      - stop
+      - end
+  # Review the rendered clips: 4 readers side by side, 215 requests, 390 tool calls, 85 minutes,
+  # $19.59.
+  - id: "reader-${n}"
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    count: 3
+    starts: 2h58m
+    plays:
+      - prompt: "Review your share of the rendered clips."
+      - work: { requests: 54, tools: 98, usage: { input: 245981, cache_read: 4919940, output: 49194 }, over: 21m15s }
+      - stop
+      - end
+  - id: reader-4
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 2h58m
+    plays:
+      - prompt: "Review your share of the rendered clips."
+      - work: { requests: 53, tools: 96, usage: { input: 241427, cache_read: 4828830, output: 48283 }, over: 21m15s }
+      - stop
+      - end
+  # Finish the film: one worker through ten generations, 626 requests, 734 tool calls, 161
+  # minutes, $28.14.
+  - id: finish
+    parent: coordinator
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 4h18m
+    plays:
+      - prompt: "Assemble and finish the film."
+      - part: { name: generation, times: 9, with: { requests: 62, tools: 73, input: 232304, cache_read: 4644420, output: 46438, over: 16m } }
+      - work: { requests: 68, tools: 77, usage: { input: 254794, cache_read: 5093880, output: 50932 }, over: 17m }
+      - stop
+      - end
+  # Texts for the video page: 1 session, 47 requests, 72 tool calls, 14 minutes, $2.99.
+  - id: texts
+    parent: coordinator
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 6h59m
+    plays:
+      - prompt: "Write the texts for the video page."
+      - work: { requests: 47, tools: 72, usage: { input: 248868, cache_read: 4979650, output: 49820 }, over: 14m }
+      - stop
+      - end
+  # Thumbnail and dry run: one worker through two generations, 122 requests, 152 tool calls, 26
+  # minutes, $4.79.
+  - id: thumbnail
+    parent: coordinator
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 7h13m
+    plays:
+      - prompt: "Make the thumbnail, then a dry run of the upload."
+      - part: { name: generation, with: { requests: 61, tools: 76, input: 199495, cache_read: 3990010, output: 39894, over: 13m } }
+      - work: { requests: 61, tools: 76, usage: { input: 199496, cache_read: 3990010, output: 39894 }, over: 13m }
+      - stop
+      - end
+  # The second finishing pass: one worker through three generations, 170 requests, 212 tool
+  # calls, 44 minutes, $7.90.
+  - id: second-pass
+    parent: coordinator
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 8h3m
+    plays:
+      - prompt: "A second finishing pass, from the notes."
+      - part: { name: generation, times: 2, with: { requests: 57, tools: 71, input: 220754, cache_read: 4413510, output: 44118, over: 15m } }
+      - work: { requests: 56, tools: 70, usage: { input: 216882, cache_read: 4336080, output: 43344 }, over: 14m }
+      - stop
+      - end
+  # Voice fixes: one worker through six generations, 393 requests, 454 tool calls, 142 minutes,
+  # $32.54.
+  - id: voice
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 9h37m
+    plays:
+      - prompt: "Voice the marked lines again."
+      - part: { name: generation, times: 3, with: { requests: 66, tools: 76, input: 273218, cache_read: 5464140, output: 54648, over: 24m } }
+      - part: { name: generation, with: { requests: 65, tools: 76, input: 269078, cache_read: 5381350, output: 53820, over: 24m } }
+      - part: { name: generation, with: { requests: 65, tools: 75, input: 269078, cache_read: 5381350, output: 53820, over: 23m } }
+      - work: { requests: 65, tools: 75, usage: { input: 269083, cache_read: 5381350, output: 53820 }, over: 23m }
+      - stop
+      - end
+  # One shot redone: one worker through three generations, 220 requests, 246 tool calls, 52
+  # minutes, $14.75.
+  - id: reshoot
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 11h
+    plays:
+      - prompt: "Render the shot of the bridge again."
+      - part: { name: generation, with: { requests: 74, tools: 82, input: 248128, cache_read: 4960960, output: 49580, over: 18m } }
+      - part: { name: generation, with: { requests: 73, tools: 82, input: 244775, cache_read: 4893920, output: 48910, over: 17m } }
+      - work: { requests: 73, tools: 82, usage: { input: 244777, cache_read: 4893920, output: 48910 }, over: 17m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: ep-7
+  # The first four stages of the work, as the coordinator lays them out from the script: the
+  # render, the review of the clips, the finish, and the texts with the thumbnail.
+  - { when: "+0s", kind: task.created, run: ep-7, data: { id: "${made:render}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: ep-7, data: { id: "${made:review}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: ep-7, data: { id: "${made:finish}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: ep-7, data: { id: "${made:page}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  # A fix round from the person's notes, and the coordinator's check of the fixes, which it does
+  # itself.
+  - { when: coordinator.prompt#4, kind: task.created, run: ep-7, data: { id: "${made:pass}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: coordinator.prompt#5, kind: task.created, run: ep-7, data: { id: "${made:voice}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: coordinator.prompt#6, kind: task.created, run: ep-7, data: { id: "${made:shot}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: coordinator.prompt#7, kind: task.created, run: ep-7, data: { id: "${made:check}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: coordinator.prompt#7, kind: task.updated, session: coordinator, data: { task: "${made:check}", status: doing, owner: "${agent}", checklist: null } }
+  # Each worker said that it is done, and the check behind it held. The last worker of a stage
+  # marks its task done.
+  - { when: render-1.end, kind: agent.finished, session: render-1, data: { outcome: done } }
+  - { when: render-2.end, kind: agent.finished, session: render-2, data: { outcome: done } }
+  - { when: render-3.end, kind: agent.finished, session: render-3, data: { outcome: done } }
+  - { when: render-4.end, kind: task.updated, session: render-4, data: { task: "${made:render}", status: done, owner: "${agent}", checklist: null } }
+  - { when: render-4.end, kind: agent.finished, session: render-4, data: { outcome: done } }
+  - { when: pilot-review.end, kind: agent.finished, session: pilot-review, data: { outcome: done } }
+  - { when: reader-1.end, kind: agent.finished, session: reader-1, data: { outcome: done } }
+  - { when: reader-2.end, kind: agent.finished, session: reader-2, data: { outcome: done } }
+  - { when: reader-3.end, kind: agent.finished, session: reader-3, data: { outcome: done } }
+  - { when: reader-4.end, kind: task.updated, session: reader-4, data: { task: "${made:review}", status: done, owner: "${agent}", checklist: null } }
+  - { when: reader-4.end, kind: agent.finished, session: reader-4, data: { outcome: done } }
+  - { when: finish.end, kind: task.updated, session: finish, data: { task: "${made:finish}", status: done, owner: "${agent}", checklist: null } }
+  - { when: finish.end, kind: agent.finished, session: finish, data: { outcome: done } }
+  - { when: texts.end, kind: agent.finished, session: texts, data: { outcome: done } }
+  - { when: thumbnail.end, kind: task.updated, session: thumbnail, data: { task: "${made:page}", status: done, owner: "${agent}", checklist: null } }
+  - { when: thumbnail.end, kind: agent.finished, session: thumbnail, data: { outcome: done } }
+  - { when: second-pass.end, kind: task.updated, session: second-pass, data: { task: "${made:pass}", status: done, owner: "${agent}", checklist: null } }
+  - { when: second-pass.end, kind: agent.finished, session: second-pass, data: { outcome: done } }
+  - { when: voice.end, kind: task.updated, session: voice, data: { task: "${made:voice}", status: done, owner: "${agent}", checklist: null } }
+  - { when: voice.end, kind: agent.finished, session: voice, data: { outcome: done } }
+  - { when: reshoot.end, kind: task.updated, session: reshoot, data: { task: "${made:shot}", status: done, owner: "${agent}", checklist: null } }
+  - { when: reshoot.end, kind: agent.finished, session: reshoot, data: { outcome: done } }
+checkpoints:
+  - "+1h"
+  - "+2h"
+  - "+3h"
+  - "+4h"
+  - "+5h"
+  - finish.rotate#1
+  - "+6h"
+  - finish.rotate#9
+  - "+7h"
+  - "+8h"
+  - "+9h"
+  - "+10h"
+  - "+11h"
+  - "+12h"
+  - "+12h25m"                                  # when the numbers of the page were taken
+expect:
+  events: ep-7
+  inbox: empty

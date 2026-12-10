@@ -2,7 +2,7 @@
 
 How Hive is tested: what each kind of test asks, what stands in for a harness and a model, how the three operating systems and real nodes take part, and what no test can show.
 
-This page belongs to the [build plan](plan.md). Every block of the plan names its tests by the layers below. Decisions D23 and D24 of the [architecture](architecture.md#13-decisions) are spelled out here. Nothing is built yet.
+This page belongs to the [build plan](plan.md). Every block of the plan names its tests by the layers below. Decisions D23 and D24 of the [architecture](architecture.md#13-decisions) are spelled out here. What blocks B01 to B06 built, the checks of a change and the test kit among them, is described as it is. The rest of the page is the plan.
 
 - [The idea](#the-idea)
 - [The layers](#the-layers)
@@ -54,7 +54,7 @@ A block names each of its tests by one of these layers.
 | `fuzz` | does a parser survive what another program wrote | every parser of input that Hive did not write | nightly |
 | `mutation` | would a test notice if the code were wrong | the pure cores | nightly |
 
-A property test of any crate runs from the one configuration of `hive-core`, `strategy::config()`: a fixed seed and no file of failures, so that a failure in CI is the same failure on every machine. The generators of `hive-core` make values of every type, events of every kind that keep every rule, and texts of events that a reader keeps unread. They are there for the tests of every crate behind the feature `testing` of `hive-core`, which a crate turns on under its `[dev-dependencies]` alone, so that the release binary is built without it, and a crate draws the events of its tests from them rather than making its own.
+A property test of any crate runs from the one configuration of `hive-core`, `strategy::config()`: a fixed seed and no file of failures, so that a failure in CI is the same failure on every machine. The generators of `hive-core` make values of every type, events of every kind that keep every rule, and texts of events that a reader keeps unread. They are there for the tests of every crate behind the feature `testing` of `hive-core`, and a crate draws the events of its tests from them rather than making its own. A crate turns the feature on under its `[dev-dependencies]` alone, so that the release binary is built without it, and the test kit, from which nothing but a test is built, is the one exception ([The test kit](#the-test-kit)).
 
 How many of each the blocks of the plan name. Each stands for a suite, not for a single case.
 
@@ -74,19 +74,19 @@ How many of each the blocks of the plan name. Each stands for a suite, not for a
 
 `hive-testkit` is a crate for tests only. It is never linked into the release binary. Its first version is block B06, built before the contract freeze, because every later block is tested with it.
 
-The same holds for every feature of a crate of the Cargo workspace, such as `testing` of `hive-core`, which holds the generators of the property tests: a feature is for tests, a manifest names it under `[dev-dependencies]` alone, and no crate turns a feature on by default. `node plan/owners.mjs lint` holds both, and refuses a manifest that names a crate of Hive with a feature under `[dependencies]` or `[build-dependencies]`, or that has a `default` other than `default = []`. Both hold only because the manifest of the Cargo workspace names `resolver = "3"` in `[workspace]`, which keeps the features that a crate names under `[dev-dependencies]` to the builds of its tests, and the same check refuses a manifest of the Cargo workspace that names no resolver, resolver `"1"` or one that it does not know.
+The same holds for every feature of a crate of the Cargo workspace, such as `testing` of `hive-core`, which holds the generators of the property tests: a feature is for tests, a manifest names it under `[dev-dependencies]` alone, and no crate turns a feature on by default. `node plan/owners.mjs lint` holds both, and refuses a manifest that names a crate of Hive with a feature under `[dependencies]` or `[build-dependencies]`, or that has a `default` other than `default = []`. Both hold only because the manifest of the Cargo workspace names `resolver = "3"` in `[workspace]`, which keeps the features that a crate names under `[dev-dependencies]` to the builds of its tests, and the same check refuses a manifest of the Cargo workspace that names no resolver, resolver `"1"` or one that it does not know. The test kit is the one crate that the check lets name a feature of a crate of Hive under `[dependencies]`, since nothing but a test is built from it: it names `hive-adapter` with the feature `suite` there, and `suite` turns on `testing` of `hive-core`. Cargo turns a feature on for every crate of one build, so a build meant to be free of the features of tests leaves the kit out: the recipe `rust` of the justfile builds the Cargo workspace with `--exclude hive-testkit`, and the release binary is built alone, with `-p hive` (B22).
 
 | Part | Stands in for | Block |
 |---|---|---|
-| **the fake harness** | a harness and its model. It plays a scenario file: hooks of both types, the status line, the JSON stream, a transcript, telemetry, launch flags, a follow-up prompt, an interrupt, a stop and a resume | B06 |
-| **golden logs** | a day of real work. A text format for a recorded sequence of events. The first ones are the sample runs of the reviewed cockpit mock | B06 |
-| **the scenario runner** | a person at a terminal. It starts a daemon on a temporary home and a free port, starts fake sessions, drives the command line and the API, and cleans up | B06 |
+| **the fake harness** | a harness and its model. It plays a script, which the runner makes for each session of a scenario file: hooks of both types, the status line, the JSON stream, a transcript, telemetry, launch flags, a follow-up prompt, an interrupt, a stop and a resume | B06 |
+| **golden logs** | a day of real work. A folder of two text files: a recorded sequence of events, and what every view shows at named places of it, in the format of the mock API server. The kit has seven, each played from its scenario: the four sample runs of the reviewed cockpit mock, the sample `cache`, which no page shows and which holds the prompt cache of one session through its life, and two small logs of its own, `permission` and `project-moved` | B05, B06 |
+| **the scenario runner** | a person at a terminal. It plays a scenario two ways. On the bench, in the test's own process and on the scenario's clock, into a golden log. Live, against a server on a temporary home and a port that the system hands out, the mock API server until the daemon takes its place: it starts each fake session as a process, drives the command line and the API, and ends every process that it started | B06 |
 | **the simulated clock** | waiting. The expiry of a cache, a limit window, a wait of fourteen days and a week of schedules pass in milliseconds | B04 |
 | **the in-memory store** | the database, where a test is about something else | B04 |
 | **the mock API server** | the daemon, so that the three surfaces are built before it exists | B05 |
 | **the fault proxy** | a bad connection between two processes. It delays, drops, repeats and reorders, and never invents a message | B06 |
-| **the scrubber** | the names in a real recording. It keeps the structure and replaces every text, path and name | B06 |
-| **the conformance suite** | the question "does this adapter keep the contract". Every adapter has to pass it | B06 |
+| **the scrubber** | the names in a real recording. It keeps the structure and the keys that its rules name, and replaces every other key and every text, path and name | B06 |
+| **the conformance suites** | the question "does this adapter keep the contract". Every adapter has to pass both, each run by one line: `adapter_suite!` of `hive-adapter`, and `harness_suite!` of the kit, whose seven tests of control start the program of the fake harness, and whose two tests of observing play the script of the suite on the engine in the test's own process. Today the adapter of the kit's own fake harness is the one that runs both, since the program of the fake harness speaks the native dialect alone. The adapter of another harness passes them once the program speaks its dialect, a change to the kit that the block of that adapter asks for with a [contract change](../CONTRIBUTING.md#a-contract-change), made in the name of B06 | B04, B06 |
 | **fakes of other products** | a tracker's API, a carrier's command line, an ACP agent, a release list, a VPN and a tunnel that can be switched off | B25, B48, B54, B56, B58, B60 |
 | **the node runner and `hive-selftest`** | a hosted runner, where it resembles no real machine | B25 |
 
@@ -94,37 +94,60 @@ Three rules hold for everything built on it.
 
 - No test calls a model or needs a network. The two exceptions are named in [No model in a test](#no-model-in-a-test).
 - No fixture holds a real name, path or value. A recording of a real session enters the repository only through the scrubber, and a check fails on a fixture that still holds a home path or a known name.
-- No test waits for real time. A test that has to wait uses the simulated clock.
+- No test waits for real time. What a scenario waits for passes on the simulated clock, and nothing that a test plays reads the clock of the system. A test that waits for another process or for a socket waits within the timeout of a socket, a channel or a condition, and its failure names what did not come. A test that waits for what nothing signals, such as the end of a process or a line that a process writes to a file, looks again after each short pause, a sleep by another name, until a deadline read from the real clock: it goes on at the first look that finds what it waits for, and a wait bounded at 60 s gives up after 60 s on every system, so that a failure that names the bound is true. One helper of the process layer of the kit reads the real clock, for a deadline alone: the bound of a wait, or a time that a test holds, as the minute within which the bench plays the twelve hours of `ep-7`. Clippy refuses every other reading of it and `std::thread::sleep`. The mock API server, of block B05, still counts instead: two waits of its tests in `mock_api/serve.rs`, and the wait of its check for the place of a stream that a client reset, in `mock_api/check.rs`, are bounded by a count of their pauses, and the watch of its client holds a connection to its wait by a count of ticks, so a busy machine makes each of them last longer than its bound.
 
 ### A scenario
 
-A scenario is a file. The fake harness plays the sessions, the runner drives Hive from outside, and the end is compared with stored output.
+A scenario is a file under `crates/hive-testkit/scenarios/`. The fake harness plays the sessions, the runner drives Hive from outside, and the end is compared with stored output. This one is a shorter form of the scenario `permission.yaml` there:
 
 ```yaml
-# crates/hive-testkit/scenarios/permission.yaml   (syntax not final)
-name: a worker asks for a permission and the person answers from the command line
+scenario: 1
+name: a worker asks for a permission, the person allows it from the command line, and the call runs
 clock: simulated
+start: 2030-01-07T08:00:00Z
 sessions:
   - id: coordinator
     plays:
       - prompt: "Deliver the ticket."
       - spawn: developer                       # the harness's own way of starting a worker
       - usage: { input: 1200, cache_read: 48000, output: 900 }
-      - stop: { after: developer }
+      - wait: workers
+      - stop
   - id: developer
     parent: coordinator
     plays:
+      - prompt: "Run the tests and push."
       - tool: { name: Bash, input: "cargo test", takes: 40s }
-      - permission: { tool: Bash, input: "git push" }     # waits for an answer
+      - permission: { tool: Bash, input: "git push", decided: allow }   # at the answer
       - stop
-drive:
+hive:
   - when: developer.permission
+    kind: needs_you.raised
+    session: developer
+  - when: "+1m"
+    kind: needs_you.answered
+    session: developer
+drive:
+  - when: "+1m"
     run: hive answer 1 yes
 expect:
-  tree: permission.tree         # what `hive tree` prints at the end
-  events: permission.log        # the golden log
   inbox: empty
 ```
+
+| Key | Says |
+|---|---|
+| `scenario` | the version of the format. A build reads every version that a build ever read |
+| `name`, `clock`, `seed`, `start` | what the scenario shows, in one sentence, the simulated clock, the seed of every value that the play draws, and its start in UTC |
+| `world` | the installation, each name in it invented: the home node, the person, the zone, the projects with their parents and their moves, the accounts in their order, and the other nodes |
+| `runs` | each run with its project, its goal and its trigger: a `prompt`, a `schedule` or a `ticket`, the ticket where it has one, and its shape where its start names one, as the workflow that a schedule names |
+| `sessions` | what each session plays, in order: `prompt`, `spawn`, `usage`, `tool`, `permission`, which the harness decides, `allow` or `deny`, where its `decided` says so, after the entry `needs_you.answered` of `hive` that answers the item about it, `question`, `work` for many requests and tool calls at once, `rotate`, `limit`, `compact`, `status`, `pause`, `wait` for its workers, a follow-up, an interrupt or a stop, `stop` and `end`. A session names when it starts, and its parent, its run, its harness, its version, its model, its node and its surfaces where they are not the defaults, and `count` with `every` makes one entry stand for many |
+| `parts` | lists of plays with slots, which the play `part` uses as often as it says. Each play of a part is held to the form of a play where it is written, a part that no session uses as well |
+| `hive` | each event that Hive writes itself, by its kind, its place, and the session or the run that it is about. An entry of `run.started`, `needs_you.raised` or `needs_you.answered` may leave its data out, and the play makes it from the rest of the scenario. Without data, a `needs_you.raised` about a session raises an item about its latest ask that has none, and a `needs_you.answered` about a session answers its latest item that has no answer. A `permission` that is `decided` and whose item no answer reaches is refused, and so is an answer that reaches one that is not. Every other kind gives its data, with slots for the ids that the play makes |
+| `drive` | what drives Hive from outside at a place: a command of the command line, a call of the API, or a follow-up, an interrupt or a stop sent to a session. The first wait of a session for a follow-up, an interrupt or a stop, across the generations of its agent, takes the first drive of that kind to it in the order of the places, and so on, so the drives of one session and kind are written in the order of their times, and a file that writes them otherwise is refused with the line of the drive. A follow-up or an interrupt that no wait takes is refused. A stop that no wait takes ends its session at its place, and no later generation of it starts. A command line and a call of the API change nothing on the bench, where no daemon runs: what they make Hive write is an entry of `hive` |
+| `checkpoints` | the places where the golden log states what every view shows |
+| `expect` | the golden log of the play and the inbox at the end. A file of what `hive tree` prints is refused until the command line prints a tree (block B15) |
+
+A place is a time after the start, as `+1h30m`, or a play of a session, as `developer.permission`, and `finish.rotate#9` for the ninth of its kind. The module `hive_testkit::scenario` gives the whole format: its module doc and its types the keys and what Hive writes, and the module doc of `scenario::expand` what each play becomes, the one order, and what a wait and an answer take. The four sample runs of the cockpit, `export-214`, `ep-7`, `nightly-import` and `ep-8-plan`, are scenarios of this format, and their golden logs hold the numbers of their pages. The bench plays the twelve hours of `ep-7` in seconds.
 
 ### Planted values
 
@@ -320,8 +343,8 @@ What the blocks ask a real node to tick:
 
 | When | What | Where | Limit |
 |---|---|---|---|
-| **every change** | lint, and the `static`, `unit`, `property`, `contract`, `replay`, `snapshot`, `component` and `integration` tests of the crates the change touches and of those that depend on them. The end-to-end scenarios of the same crates. The docs checks | hosted runners: Linux x86_64 and aarch64, Windows | fifteen minutes with warm caches |
-| **before a merge**, in the merge queue | the whole workspace, and every end-to-end scenario | the same, and macOS | |
+| **every change** | lint, and the `static`, `unit`, `property`, `contract`, `replay`, `snapshot`, `component` and `integration` tests of the crates the change touches, of the crates whose tests read a page that it touches, and of those that depend on them. The end-to-end scenarios of the same crates. The docs checks | hosted runners: Linux x86_64 and aarch64, Windows | fifteen minutes with warm caches |
+| **before a merge**, in the merge queue | the whole workspace, and every end-to-end scenario, for a change of which a path needs a heavy job. A change of which no path needs one runs the light jobs alone there too | the same, and macOS | |
 | **every night** | soak, budgets, mutation, fuzzing, the ledger, the list of flaky tests. The harness canary and the live smoke. The tracker's sandbox. Browser flows in three engines | hosted runners | two hours |
 | **every week** | the canary on Windows and macOS, and what does not fit the night | hosted runners | |
 | **every release candidate** | install, `hive doctor`, a scenario, upgrade and undo on clean runners. Then `just nodes-check` across the test landscape | hosted runners, then real nodes | |
@@ -344,7 +367,7 @@ Three workflows run on hosted runners, and none needs a secret. A step calls a r
 | [`owners.yml`](../.github/workflows/owners.yml) | a pull request, the merge queue | the ownership check, from the scripts of the main branch |
 | [`nightly.yml`](../.github/workflows/nightly.yml) | every night, and by hand | `just ci`, built plainly on each system, and the advisories against the dependencies. Later blocks add their lanes |
 
-**What a change needs** is read from its paths by [`tools/ci/scope.mjs`](../tools/ci/scope.mjs). A path under `crates/<name>/` needs that crate, and cargo's own description of the workspace adds the crates that depend on it. A path under `ui/` needs the web UI, a Markdown page there included. A page outside `crates/` that a test of a crate reads when it runs needs that crate, as a path of the crate does, so that a change to the page alone runs that test. The script finds such a page in the sources of the crates: a string that leads from the folder of a crate to the page, as `env!("CARGO_MANIFEST_DIR")` joined with `../../docs/concepts/event.md`, or a string that leads from the folder of a crate to the root of the repository, `../..`, and another string of that crate that names the page from there, or a folder above it. Any other path under `docs/` or `plan/`, and any other Markdown page outside a crate, needs no heavy job. That rests on a rule: no crate reads a file outside `crates/` when it is built. A test of the scripts fails where a source file under `crates/` names a path outside `crates/` in `include_str!`, `include_bytes!`, `include!` or a `#[path]` attribute, where a crate's manifest names a file outside its crate with `path`, `build`, `readme` or `license-file`, and where it names a crate that it depends on outside `crates/`. What a program reads when it runs, no script of this repository sees beyond those pages: a build script, a macro of another crate and a test that read another file outside `crates/`, or a page by a path made of pieces or at run time. The reviewer holds a change to that rule. A path that the script does not know needs everything, so a new kind of file is checked in full until a line of the script names it. The light jobs run on every change: the plan, the docs and the tests of the scripts on Linux and Windows, and on macOS where the run has macOS, the spelling, the lint of the workflows with `actionlint`, `shellcheck` and `zizmor`, and the twins of the examples that do not compile. A test of a script under `tools/` runs with `just tools` wherever it lies, and a folder with packages of its own installs them in a recipe of its block.
+**What a change needs** is read from its paths by [`tools/ci/scope.mjs`](../tools/ci/scope.mjs). A path under `crates/<name>/` needs that crate, and cargo's own description of the workspace adds the crates that depend on it. A path under `ui/` needs the web UI, a Markdown page there included. A page outside `crates/` that a test of a crate reads when it runs needs that crate, as a path of the crate does, so that a change to the page alone runs that test. For a change that touches a page outside `crates/`, the script reads the sources of the crates and finds such a page there: a string that leads from the folder of a crate to the page or to a folder above it, as `env!("CARGO_MANIFEST_DIR")` joined with `../../docs/concepts/event.md`, or, in a crate with a string that leads from its folder to the root of the repository, `../..`, a string that names the page or a folder above it from that root. Where those sources cannot be read, such a change is checked in full. Any other path under `docs/` or `plan/`, and any other Markdown page outside a crate, needs no heavy job. That rests on a rule: no crate reads a file outside `crates/` when it is built. A test of the scripts fails where a source file under `crates/` names a path outside `crates/` in `include_str!`, `include_bytes!`, `include!` or a `#[path]` attribute, where a crate's manifest names a file outside its crate with `path`, `build`, `readme` or `license-file`, and where it names a crate that it depends on outside `crates/`. What a program reads when it runs, no script of this repository sees beyond those pages: a build script, a macro of another crate and a test that read another file outside `crates/`, or a page by a path made of pieces or at run time. The reviewer holds a change to that rule. A path that the script does not know needs everything, so a new kind of file is checked in full until a line of the script names it. The light jobs run on every change: the plan, the docs and the tests of the scripts on Linux and Windows, and on macOS where the run has macOS, the spelling, the lint of the workflows with `actionlint`, `shellcheck` and `zizmor`, and the twins of the examples that do not compile. A test of a script under `tools/` runs with `just tools` wherever it lies, and a folder with packages of its own installs them in a recipe of its block.
 
 **The tests** run under `cargo-nextest` on Linux x86_64 and aarch64, on Windows, and on macOS where the run has macOS, with line coverage measured by `cargo-llvm-cov`. Each system runs them in two shards, but macOS in one job, which also checks the plan and the docs: a run waits for one runner of macOS and no more, because those runners come one after the other and a job that has waited fifteen minutes for one is cancelled. A test that fails is run twice more, and one that passes then is marked flaky in the log of its job. The examples in the documentation of the crates run beside them, because nextest does not run those. Where the crates of a change hold no code to measure on a system, the report of that system is empty, and that is no failure. [`tools/ci/coverage.mjs`](../tools/ci/coverage.mjs) merges the reports of all systems and holds each crate whose tests ran against its floor in [`coverage.toml`](../coverage.toml). A line counts as covered where any system ran it, so code for one system is measured where it runs. The merge tells crates apart by their folder, so the folder of a crate bears the name of its package, and [`tools/ci/crates.mjs`](../tools/ci/crates.mjs) fails where it does not. A crate with fewer lines to measure than the file names is not judged, because a floor in per cent says nothing about a handful of lines. The floor file belongs to block B02, so a crate does not set its own floor.
 

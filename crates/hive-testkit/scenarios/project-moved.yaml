@@ -1,0 +1,60 @@
+# A project moves to another parent between two turns of its run, while a run of its old
+# parent works on. The log of the live case `moved_project`.
+scenario: 1
+name: a project moves to another parent between two turns of its run
+clock: simulated
+seed: 2
+start: 2030-01-08T09:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: clients
+    - name: internal
+    - name: billing
+      parent: clients
+      moves:
+        - when: "+20m"                         # while the clerk waits for its next prompt
+          parent: internal
+    - name: website
+      parent: clients
+runs:
+  - id: invoices
+    project: billing
+    goal: Send the invoices of the month.
+    trigger: prompt
+  - id: banner
+    project: website
+    goal: Change the banner of the front page.
+    trigger: prompt
+sessions:
+  - id: clerk
+    run: invoices
+    plays:
+      - prompt: "Send the invoices of the month."
+      - work: { requests: 3, tools: 3, usage: { input: 3000, output: 600 }, over: 9m }
+      - stop
+      - pause: 16m
+      - prompt: "Now the reminders."
+      - work: { requests: 3, tools: 3, usage: { input: 3000, output: 600 }, over: 9m }
+      - stop
+  - id: designer
+    run: banner
+    starts: 10m
+    plays:
+      - prompt: "Change the banner of the front page."
+      - work: { requests: 6, tools: 6, usage: { input: 6000, output: 1200 }, over: 20m }
+      - stop
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: invoices
+  - when: "+10m"
+    kind: run.started
+    run: banner
+checkpoints:
+  - "+15m"                                     # the tree before the move
+expect:
+  events: project-moved
+  inbox: empty

@@ -285,7 +285,7 @@ _Avoid_: hook, proxy, middleware
 
 **Sanitizer**:
 The interceptor rules that keep secret values out of what a model reads and out of what Hive stores.
-_Avoid_: redactor, scrubber, filter, guardrail
+_Avoid_: redactor, filter, guardrail; scrubber, which makes fixtures of recordings
 
 **Router**:
 The policy engine that chooses a placement for each session.
@@ -337,3 +337,9 @@ _Avoid_: insight, issue, alert
 **Proposal**:
 A suggested change to a definition, an instruction file or memory, written as a diff with its evidence. It takes effect only when a person accepts it.
 _Avoid_: recommendation, suggestion, auto-fix
+
+### How Hive is tested
+
+**Scrubber**:
+The door of the test kit through which a recording of a real session of a harness enters the repository as a fixture. It keeps the structure, the keys that its rules name and the words of the harness that they keep, replaces every other key and every name, path and text with invented ones and every secret with a mark, and fails where its output still holds a planted value, a name that the computer that runs it gives of itself, or a name that the person lists. A recording is scrubbed on the computer that made it, so that the names it looks for are those of the computer of the recording. It is no part of Hive at run time.
+_Avoid_: sanitizer, which keeps secrets out of what a model reads and Hive stores; redactor, anonymiser

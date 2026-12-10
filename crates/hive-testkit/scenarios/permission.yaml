@@ -1,0 +1,54 @@
+# A worker asks for a permission, the person answers from the command line, and the harness
+# decides it: it allows the call, which runs.
+scenario: 1
+name: a worker asks for a permission, the person allows it from the command line, and the call runs
+clock: simulated
+seed: 1
+start: 2030-01-07T08:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop-backend
+runs:
+  - id: export
+    project: shop-backend
+    goal: Deliver the ticket.
+    trigger: prompt
+sessions:
+  - id: coordinator                            # Hive launches it for the run
+    plays:
+      - prompt: "Deliver the ticket."
+      - spawn: developer                       # the harness's own way of starting a worker
+      - usage: { input: 1200, cache_read: 48000, output: 900 }
+      - wait: workers
+      - stop
+  - id: developer
+    parent: coordinator
+    starts: 5s
+    plays:
+      - prompt: "Run the tests and push."
+      - tool: { name: Bash, input: "cargo test", takes: 40s }
+      # The harness decides at the person's answer, at +1m, and the allowed call takes 5s.
+      - permission: { tool: Bash, input: "git push", decided: allow, takes: 5s }
+      - pause: 10s
+      - stop
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: export
+  - when: developer.permission
+    kind: needs_you.raised
+    session: developer
+  - when: "+1m"
+    kind: needs_you.answered
+    session: developer
+drive:
+  - when: "+1m"
+    run: hive answer 1 yes
+checkpoints:
+  - developer.permission
+expect:
+  events: permission            # the golden log, a folder under logs/
+  inbox: empty

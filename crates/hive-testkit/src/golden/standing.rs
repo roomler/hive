@@ -1,0 +1,2723 @@
+//! The standing of a log at a checkpoint, by the kit's own reading of its events.
+//!
+//! A golden log states what every view shows at each checkpoint, and those views are what the
+//! projections of the daemon are held to. So nothing of the daemon may write them. This module
+//! reads the events of a log up to a place, one by one, and gives the views as the contract of the
+//! API defines each field (`hive-api`, `contract/views.rs`). It is written to be read against that
+//! file, field by field, and not to be fast: it reads a log of twelve thousand events once for
+//! each checkpoint.
+//!
+//! What a scenario states and no event says comes in as [`Stated`]: the zone, the projects, the
+//! accounts and the nodes of its world, the prices, the context windows of the models, and how long
+//! a node counts as online after it last reported.
+//!
+//! # How a text is taken
+//!
+//! A text is read with `ReadEvent::from_text`. A text that is no event stops the standing at its
+//! position. An event that this build keeps unread, of a kind that no build knows, changes no view,
+//! and nor does a second text under an id already taken: the first text of an id stands. An event
+//! may come before the start of what it names, and counts from the moment that start is taken.
+//!
+//! # Where the contract leaves a choice
+//!
+//! The contract says what each field means. Where it leaves a choice open, the reading makes the
+//! one below, and the seed log of the mock, whose views are written by hand, holds the choices
+//! that it shows.
+//!
+//! | Field | The reading |
+//! |---|---|
+//! | a day | a day in `UTC`: the reading refuses a world in another zone |
+//! | a session's placement | the placement of the last `placement.decided` for it at the level `enforce`, or of a later `session.resumed` that names one; otherwise observed, with the harness, the node and the workspace of its start, and the model, the effort and the account of the first `session.reported` that says each |
+//! | a session's generation | its place among the sessions of its agent, by their starts. The contract counts an agent's generations as its sessions, so each later session counts as the next generation |
+//! | a session's state | `starting` from its start; `running` from a turn's start, a permission's decision, or an answer to its question; `waiting` from a permission's request or a question raised in it; `idle` from a turn's end, for the person where the turn finished and for nothing known otherwise. A worker's finished turn waits for nothing known too, by the contract's "waits for the person": the worker hands its work to the agent that started it, and that agent goes on; a compaction leaves the state as it was, since its own time; `ended` from its end; a resume takes the end back, `idle` for nothing known; `lost` where it has not ended and its node is offline, since the node went offline. No event says that an agent waits for its workers, so no session is idle for its workers |
+//! | a session's cache | none until a request writes to the cache, as the contract says. Then the lifetime of the last write, the longest where a request wrote with two; cold a lifetime after the last request that wrote to the cache or read from it; the cold start priced as writing the session's context, as the next row states it, to the cache with that lifetime, by the model of its last request and under the conditions of that request without its uses, at the time of the answer: the contract's "its context written again", which leaves open how the next message is billed, so the reading takes it to run as the last one ran. A compaction leaves the cache as it was, and where it states the context after it, the cold start writes that context |
+//! | a session's context | the prompt of its last request, or the context after a later compaction where the compaction says it; the window of that request's model as the world states it; its share rounded down |
+//! | a request | `model_request.completed` alone; priced at its own time by the prices of the world, and counted unpriced where they cannot price it; it counts where its session has started, under its own agent where that agent has started and under the agent of its session otherwise |
+//! | a cold start | a request that writes to the cache of its session when that cache is cold or was never written |
+//! | model time | the duration that the first `model_request.reported` about the request says, or the time since the event of its session before it |
+//! | the end of a call | the `tool.finished` of its session with the harness's id of the call, or where no id pairs them, the first open call of the same tool |
+//! | tool time | the duration that the first `tool.reported` about its end says, or the time from the call to its end; a call that has not ended counts to the end of its session or to the time of the answer |
+//! | a failure of a tool | a call that ended `failed` |
+//! | an agent's time | none for an agent without a session of its own; waiting is what is left of the total, and none where the parts pass it |
+//! | tasks | all the tasks but the dropped ones, done of them those whose status is `done`; an agent's are those that it owns |
+//! | a cost line | the requests of one session, one agent, one day, one model and one placement, in the order of their first request: the contract's "for each day, model and tier", with every key that a table groups by a fact of the line. A request's placement is the one that its session ran with when the request was taken, so that a later decision or resume leaves it where it ran; its account, as the accounts list it, is the account that an account's spending today counts it under |
+//! | the uses of an agent | its tools by class, a tool of no known class last, and then by name. An agent that called no tool has no entry |
+//! | a node's last report | the newest event at the node from a source other than Hive that names a session or no run: an event of a run or an agent without a session, such as `agent.finished`, is the record of the tree and no report of the node |
+//! | a node's state | online for [`Stated::online_for`] after its last report |
+//! | a limit | the newest reading of each window, the windows in the order of their kinds. No burn rate, and so no time when the window is used up: the contract leaves open which readings are recent and how many are enough |
+//! | an account | the accounts of the world in their order, then the accounts known only by a fingerprint that no account of the world has, by fingerprint. A fingerprint of an account of the world names that account |
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use hive_api::contract::cost::{CostAmounts, CostLine};
+use hive_api::contract::query::Day;
+use hive_api::contract::views::{
+    AccountView, AgentTime, AgentView, CacheView, ContextView, CostSum, HarnessSeen, IdleFor,
+    LimitView, NodeState, NodeView, PlacementView, Progress, ProjectView, RunView, SessionState,
+    SessionView, ToolUse, Uses,
+};
+use hive_core::account::{Account, Limit, LimitWindow, Share};
+use hive_core::cost::{
+    Billing, BillingFields, CacheLifetime, CacheWrite, Count, PriceTable, TokenCountFields,
+    TokenCounts,
+};
+use hive_core::event::placement::{Decided, Level};
+use hive_core::event::tool::{ToolClass, ToolOutcome};
+use hive_core::event::{Data, Event, EventId, ReadEvent, Source, model_request, session, tool};
+use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId, WorkspaceId};
+use hive_core::name::{HarnessName, LandscapeName};
+use hive_core::needs::{NeedsYouId, NeedsYouKind};
+use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
+use hive_core::spine::{
+    Agent, AgentEnd, AgentFields, AgentRole, Generation, Project, RotationCause, Run, RunEnd,
+    RunFields, Session, SessionEnd, SessionFields, TurnEndCause, current_session,
+};
+use hive_core::task::{TaskId, TaskStatus};
+use hive_core::time::{Duration, Timestamp};
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+use super::format::{AgentUses, Views};
+
+/// What a scenario states of its world and no event of its log says.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Stated {
+    /// The zone in which a day is counted. The kit counts a day in `UTC`, and its reading refuses
+    /// another zone.
+    pub zone: String,
+    /// The projects of the tree, as the registry holds them.
+    pub projects: Vec<Project>,
+    /// The person's accounts, in the account order.
+    pub accounts: Vec<Account>,
+    /// The nodes, each with the name that the person gave it, the home first.
+    pub nodes: Vec<(NodeId, Option<LandscapeName>)>,
+    /// The prices of the requests.
+    pub prices: PriceTable,
+    /// The context window of each model whose window is known.
+    pub windows: Vec<(DialSetting, Count)>,
+    /// How long a node counts as online after it last reported.
+    pub online_for: Duration,
+}
+
+/// Why the standing of a log cannot be given.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NoStanding {
+    /// The position of the text that it stopped at.
+    pub position: u32,
+    /// What is wrong with it.
+    pub what: String,
+}
+
+impl fmt::Display for NoStanding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "position {}: {}", self.position, self.what)
+    }
+}
+
+impl std::error::Error for NoStanding {}
+
+/// What the start of a session said.
+#[derive(Clone)]
+struct Start {
+    agent: AgentId,
+    at: Timestamp,
+    node: NodeId,
+    harness: HarnessName,
+    workspace: WorkspaceId,
+    harness_id: Option<ExternalId>,
+}
+
+/// What the log said of a session, whatever came first.
+#[derive(Default)]
+struct SessionFacts {
+    start: Option<Start>,
+    rotation: Option<RotationCause>,
+    model: Option<DialSetting>,
+    effort: Option<DialSetting>,
+    account: Option<AccountRef>,
+    /// The placement of an enforced decision or of a resume, the later of the two.
+    placed: Option<Placement>,
+    end: Option<SessionEnd>,
+    state: Option<(SessionState, Timestamp, Option<IdleFor>)>,
+    compactions: u64,
+    /// The context after the last compaction, with the place of the compaction in the log.
+    compacted: Option<(u32, Option<Count>)>,
+    /// The time of the last event of the session, for the time of a request.
+    last_event: Option<Timestamp>,
+}
+
+/// A model request that completed.
+struct Request {
+    id: EventId,
+    place: u32,
+    at: Timestamp,
+    session: SessionId,
+    agent: Option<AgentId>,
+    model: DialSetting,
+    tokens: TokenCounts,
+    billing: Billing,
+    /// The placement of an enforced decision or of a resume that its session ran with when the
+    /// request was taken, or `None` where none had come, so that it ran with the placement observed.
+    placed: Option<Placement>,
+    /// The time of the event of its session before it.
+    previous: Option<Timestamp>,
+}
+
+/// A tool call, with its end once the end is taken.
+struct Call {
+    session: SessionId,
+    agent: Option<AgentId>,
+    tool: ExternalId,
+    class: Option<ToolClass>,
+    harness_id: Option<ExternalId>,
+    at: Timestamp,
+    end: Option<(EventId, Timestamp, ToolOutcome)>,
+}
+
+/// A placement that the router decided.
+struct Decision {
+    event: EventId,
+    at: Timestamp,
+    session: SessionId,
+    agent: Option<AgentId>,
+    decided: Decided,
+}
+
+/// What the log said of a task.
+struct TaskFacts {
+    run: Option<RunId>,
+    owner: Option<AgentId>,
+    status: TaskStatus,
+}
+
+/// The reader of a log's standing.
+pub struct Standing {
+    stated: Stated,
+    taken: u32,
+    ids: BTreeSet<EventId>,
+    runs: BTreeMap<RunId, RunFields>,
+    run_ends: BTreeMap<RunId, RunEnd>,
+    agents: BTreeMap<AgentId, AgentFields>,
+    agent_ends: BTreeMap<AgentId, AgentEnd>,
+    sessions: BTreeMap<SessionId, SessionFacts>,
+    requests: Vec<Request>,
+    request_durations: BTreeMap<EventId, Duration>,
+    calls: Vec<Call>,
+    call_durations: BTreeMap<EventId, Duration>,
+    decisions: Vec<Decision>,
+    /// The newest reading of each window of each account, by the account as the accounts list it.
+    limits: BTreeMap<(String, LimitWindow), (Limit, Timestamp)>,
+    /// The accounts known only by a fingerprint, by the fingerprint as JSON.
+    fingerprints: BTreeMap<String, AccountRef>,
+    seen: BTreeMap<NodeId, Timestamp>,
+    tasks: BTreeMap<TaskId, TaskFacts>,
+    questions: BTreeMap<NeedsYouId, SessionId>,
+}
+
+/// A value as JSON, the key by which the reading compares references and sorts by text.
+fn json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("a value of hive-core is written as JSON")
+}
+
+/// The time from one moment to another, and none where the second is not later.
+fn between(from: Timestamp, to: Timestamp) -> Duration {
+    to.since(from).unwrap_or(Duration::ZERO)
+}
+
+fn plus(one: Duration, other: Duration) -> Duration {
+    one.checked_add(other)
+        .expect("a duration of a golden log stays within the bounds of a duration")
+}
+
+fn less(one: Duration, other: Duration) -> Duration {
+    Duration::from_millis(one.as_millis().saturating_sub(other.as_millis()))
+        .expect("a difference of two durations is a duration")
+}
+
+fn later(at: Timestamp, by: Duration) -> Timestamp {
+    at.checked_add(by)
+        .expect("a time of a golden log stays within the bounds of a time")
+}
+
+fn count(n: u64) -> Count {
+    Count::new(n).expect("a count of a golden log stays within the bounds of a count")
+}
+
+fn add(one: CostSum, other: CostSum) -> CostSum {
+    one.checked_add(other)
+        .expect("a sum of a golden log stays within the bounds of money")
+}
+
+fn add_tokens(one: &TokenCounts, other: &TokenCounts) -> TokenCounts {
+    one.checked_add(other)
+        .expect("a sum of tokens of a golden log stays within the bounds of a count")
+}
+
+/// The day of a time, in `UTC`.
+fn day(at: Timestamp) -> Day {
+    let text = at.to_string();
+    text[..10]
+        .parse()
+        .expect("a time is written with its day first")
+}
+
+/// The placement that a session runs with where no enforced decision and no resume gave it one:
+/// the harness, the node and the workspace of its start, and the model, the effort and the account
+/// of the first `session.reported` that says each.
+fn observed(start: &Start, facts: &SessionFacts) -> Placement {
+    Placement::new(PlacementFields::Observed {
+        harness: start.harness.clone(),
+        node: start.node,
+        workspace: start.workspace,
+        model: facts.model.clone(),
+        effort: facts.effort.clone(),
+        account: facts.account.clone(),
+    })
+    .expect("an observed placement keeps every rule of a placement")
+}
+
+/// The model, the account and the tier of a placement, whichever its kind.
+fn model_of(placement: &Placement) -> (Option<&DialSetting>, Option<&AccountRef>) {
+    match &**placement {
+        PlacementFields::Chosen { model, account, .. } => (Some(model), account.as_ref()),
+        PlacementFields::Observed { model, account, .. } => (model.as_ref(), account.as_ref()),
+    }
+}
+
+impl Standing {
+    /// The standing of an empty log in this world.
+    pub fn new(stated: Stated) -> Self {
+        Self {
+            stated,
+            taken: 0,
+            ids: BTreeSet::new(),
+            runs: BTreeMap::new(),
+            run_ends: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            agent_ends: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            requests: Vec::new(),
+            request_durations: BTreeMap::new(),
+            calls: Vec::new(),
+            call_durations: BTreeMap::new(),
+            decisions: Vec::new(),
+            limits: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
+            seen: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            questions: BTreeMap::new(),
+        }
+    }
+
+    /// Takes the next stored text of the log.
+    pub fn take(&mut self, text: &str) -> Result<(), NoStanding> {
+        self.taken += 1;
+        let position = self.taken;
+        let refuse = |what: String| NoStanding { position, what };
+        if self.stated.zone != "UTC" {
+            return Err(refuse(format!(
+                "the kit counts a day in UTC, and the world is in the zone {}",
+                self.stated.zone
+            )));
+        }
+        let raw = RawValue::from_string(text.to_owned())
+            .map_err(|why| refuse(format!("the text is no JSON: {why}")))?;
+        let event = match ReadEvent::from_text(raw) {
+            Ok(ReadEvent::Read(event)) => event,
+            Ok(ReadEvent::Unread(_)) => return Ok(()),
+            Err(_) => return Err(refuse("the text does not read as an event".to_owned())),
+        };
+        if !self.ids.insert(event.id) {
+            return Ok(());
+        }
+        if event.source != Source::Hive && (event.session.is_some() || event.run.is_none()) {
+            let seen = self.seen.entry(event.node).or_insert(event.at);
+            *seen = (*seen).max(event.at);
+        }
+        self.apply(&event, position).map_err(refuse)?;
+        if let Some(session) = event.session {
+            self.sessions.entry(session).or_default().last_event = Some(event.at);
+        }
+        Ok(())
+    }
+
+    /// The account as the accounts list it, or why the world has no such account.
+    fn listed(&self, reference: &AccountRef) -> Result<AccountRef, String> {
+        match reference {
+            AccountRef::Listed { account } => {
+                if self
+                    .stated
+                    .accounts
+                    .iter()
+                    .any(|known| known.id == *account)
+                {
+                    Ok(reference.clone())
+                } else {
+                    Err(format!(
+                        "the account {account} is not an account of the world"
+                    ))
+                }
+            }
+            AccountRef::Fingerprint { fingerprint } => Ok(self
+                .stated
+                .accounts
+                .iter()
+                .find(|known| known.fingerprint.as_ref() == Some(fingerprint))
+                .map_or_else(
+                    || reference.clone(),
+                    |known| AccountRef::Listed { account: known.id },
+                )),
+        }
+    }
+
+    /// Holds an account that an event names to the world, and keeps one known only by its
+    /// fingerprint.
+    fn account_named(&mut self, reference: Option<&AccountRef>) -> Result<(), String> {
+        let Some(reference) = reference else {
+            return Ok(());
+        };
+        let listed = self.listed(reference)?;
+        if let AccountRef::Fingerprint { fingerprint } = &listed {
+            self.fingerprints.insert(json(fingerprint), listed.clone());
+        }
+        Ok(())
+    }
+
+    /// Moves a session to a state, unless it has ended.
+    fn moved(&mut self, event: &Event, state: SessionState, idle_for: Option<IdleFor>) {
+        let Some(session) = event.session else {
+            return;
+        };
+        let facts = self.sessions.entry(session).or_default();
+        if facts.end.is_none() {
+            facts.state = Some((state, event.at, idle_for));
+        }
+    }
+
+    /// Whether a session waits now.
+    fn waits(&self, session: Option<SessionId>) -> bool {
+        session
+            .and_then(|session| self.sessions.get(&session))
+            .and_then(|facts| facts.state)
+            .is_some_and(|(state, _, _)| state == SessionState::Waiting)
+    }
+
+    fn apply(&mut self, event: &Event, place: u32) -> Result<(), String> {
+        let at = event.at;
+        let missing = |what: &str| format!("the event {} names no {what}", event.data.name());
+        match &event.data {
+            Data::RunStarted(data) => {
+                let run = event.run.ok_or_else(|| missing("run"))?;
+                let started_by = event.actor.clone().ok_or_else(|| missing("actor"))?;
+                if !self
+                    .stated
+                    .projects
+                    .iter()
+                    .any(|project| project.id == data.project)
+                {
+                    return Err(format!(
+                        "the project {} of the run {run} is not a project of the world",
+                        data.project
+                    ));
+                }
+                self.runs.entry(run).or_insert_with(|| RunFields {
+                    id: run,
+                    project: data.project,
+                    name: data.name.clone(),
+                    trigger: data.trigger,
+                    parent: data.parent,
+                    step: data.step.clone(),
+                    r#loop: data.r#loop,
+                    started_by,
+                    owner: data.owner,
+                    shape: data.shape.clone(),
+                    ticket: data.ticket.clone(),
+                    started_at: at,
+                    end: None,
+                });
+            }
+            Data::RunEnded(data) => {
+                let run = event.run.ok_or_else(|| missing("run"))?;
+                self.run_ends.insert(
+                    run,
+                    RunEnd {
+                        at,
+                        outcome: data.outcome,
+                    },
+                );
+            }
+            Data::AgentStarted(data) => {
+                let agent = event.agent.ok_or_else(|| missing("agent"))?;
+                let run = event.run.ok_or_else(|| missing("run"))?;
+                self.agents.entry(agent).or_insert_with(|| AgentFields {
+                    id: agent,
+                    run,
+                    parent: data.parent,
+                    step: data.step.clone(),
+                    template: data.template.clone(),
+                    name: data.name.clone(),
+                    role: data.role.clone(),
+                    hosting: data.hosting,
+                    end: None,
+                });
+            }
+            Data::AgentFinished(data) => {
+                let agent = event.agent.ok_or_else(|| missing("agent"))?;
+                self.agent_ends.insert(
+                    agent,
+                    AgentEnd {
+                        at,
+                        outcome: data.outcome,
+                    },
+                );
+            }
+            Data::SessionStarted(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let agent = event.agent.ok_or_else(|| missing("agent"))?;
+                let facts = self.sessions.entry(session).or_default();
+                if facts.start.is_none() {
+                    facts.start = Some(Start {
+                        agent,
+                        at,
+                        node: event.node,
+                        harness: data.harness.clone(),
+                        workspace: data.workspace,
+                        harness_id: data.harness_id.clone(),
+                    });
+                }
+                if facts.state.is_none() {
+                    facts.state = Some((SessionState::Starting, at, None));
+                }
+            }
+            Data::SessionLaunched(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let facts = self.sessions.entry(session).or_default();
+                if facts.rotation.is_none() {
+                    facts.rotation = data.rotation;
+                }
+            }
+            Data::SessionReported(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let session::ReportOn::Started {
+                    model,
+                    effort,
+                    account,
+                    ..
+                } = &data.on;
+                self.account_named(account.as_ref())?;
+                let facts = self.sessions.entry(session).or_default();
+                if facts.model.is_none() {
+                    facts.model.clone_from(model);
+                }
+                if facts.effort.is_none() {
+                    facts.effort.clone_from(effort);
+                }
+                if facts.account.is_none() {
+                    facts.account.clone_from(account);
+                }
+            }
+            Data::SessionEnded(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let facts = self.sessions.entry(session).or_default();
+                facts.end = Some(SessionEnd {
+                    at,
+                    cause: data.cause,
+                });
+                facts.state = Some((SessionState::Ended, at, None));
+            }
+            Data::SessionCompacted(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let facts = self.sessions.entry(session).or_default();
+                facts.compactions += 1;
+                facts.compacted = Some((place, data.context_after));
+                if let Some((state, _, idle_for)) = facts.state {
+                    facts.state = Some((state, at, idle_for));
+                }
+            }
+            Data::SessionResumed(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                if let Some(placement) = &data.placement {
+                    self.account_named(model_of(placement).1)?;
+                }
+                let facts = self.sessions.entry(session).or_default();
+                facts.end = None;
+                facts.state = Some((SessionState::Idle, at, Some(IdleFor::Unknown)));
+                if let Some(placement) = &data.placement {
+                    facts.placed = Some(placement.clone());
+                }
+                if let Some(agent) = event.agent {
+                    self.agent_ends.remove(&agent);
+                    let by_template = self
+                        .agents
+                        .get(&agent)
+                        .is_some_and(|fields| fields.template.is_some());
+                    if let (Some(run), false) = (event.run, by_template) {
+                        self.run_ends.remove(&run);
+                    }
+                }
+            }
+            Data::TurnStarted(_) => self.moved(event, SessionState::Running, None),
+            Data::TurnEnded(data) => {
+                // A worker's session waits for nothing known instead: the reading says so where
+                // it gives the view of the session.
+                let idle_for = match data.cause {
+                    TurnEndCause::Finished {} => IdleFor::Person,
+                    TurnEndCause::Interrupted {} | TurnEndCause::SessionEnded {} => {
+                        IdleFor::Unknown
+                    }
+                };
+                self.moved(event, SessionState::Idle, Some(idle_for));
+            }
+            Data::PermissionRequested(_) => self.moved(event, SessionState::Waiting, None),
+            Data::PermissionDecided(_) => {
+                if self.waits(event.session) {
+                    self.moved(event, SessionState::Running, None);
+                }
+            }
+            Data::NeedsYouRaised(item) => {
+                if let (NeedsYouKind::Question {}, Some(session)) = (&item.kind, event.session) {
+                    self.questions.insert(item.id, session);
+                    self.moved(event, SessionState::Waiting, None);
+                }
+            }
+            Data::NeedsYouAnswered(data) => self.answered(event, data.item),
+            Data::NeedsYouExpired(data) => self.answered(event, data.item),
+            Data::PlacementDecided(decided) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                self.account_named(decided.placement.account.as_ref())?;
+                if decided.level == Level::Enforce {
+                    let placement = decided
+                        .placement
+                        .placement()
+                        .map_err(|why| format!("the chosen placement breaks a rule: {why}"))?;
+                    self.sessions.entry(session).or_default().placed = Some(placement);
+                }
+                self.decisions.push(Decision {
+                    event: event.id,
+                    at,
+                    session,
+                    agent: event.agent,
+                    decided: decided.clone(),
+                });
+            }
+            Data::ModelRequestCompleted(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let facts = self.sessions.get(&session);
+                let previous = facts.and_then(|facts| facts.last_event);
+                let placed = facts.and_then(|facts| facts.placed.clone());
+                self.requests.push(Request {
+                    id: event.id,
+                    place,
+                    at,
+                    session,
+                    agent: event.agent,
+                    model: data.model.clone(),
+                    tokens: data.tokens.clone(),
+                    billing: data.billing.clone(),
+                    placed,
+                    previous,
+                });
+            }
+            Data::ModelRequestReported(data) => {
+                if let model_request::ReportOn::Completed {
+                    duration: Some(duration),
+                    ..
+                } = &data.on
+                {
+                    self.request_durations
+                        .entry(data.about)
+                        .or_insert(*duration);
+                }
+            }
+            Data::ToolCalled(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                self.calls.push(Call {
+                    session,
+                    agent: event.agent,
+                    tool: data.tool.clone(),
+                    class: data.class.clone(),
+                    harness_id: data.harness_id.clone(),
+                    at,
+                    end: None,
+                });
+            }
+            Data::ToolFinished(data) => {
+                let session = event.session.ok_or_else(|| missing("session"))?;
+                let open = |call: &&Call| call.session == session && call.end.is_none();
+                let by_id = data.harness_id.as_ref().and_then(|id| {
+                    self.calls
+                        .iter()
+                        .position(|call| open(&call) && call.harness_id.as_ref() == Some(id))
+                });
+                let by_tool = || {
+                    self.calls.iter().position(|call| {
+                        open(&call)
+                            && call.tool == data.tool
+                            && (data.harness_id.is_none() || call.harness_id.is_none())
+                    })
+                };
+                if let Some(call) = by_id.or_else(by_tool) {
+                    self.calls[call].end = Some((event.id, at, data.outcome));
+                }
+            }
+            Data::ToolReported(data) => {
+                let tool::ReportOn::Finished {
+                    duration: Some(duration),
+                    ..
+                } = &data.on
+                else {
+                    return Ok(());
+                };
+                self.call_durations.entry(data.about).or_insert(*duration);
+            }
+            Data::AccountLimitObserved(limit) => {
+                self.account_named(Some(&limit.account))?;
+                let key = (json(&self.listed(&limit.account)?), limit.window.clone());
+                let newer = self
+                    .limits
+                    .get(&key)
+                    .is_none_or(|(_, read_at)| *read_at <= at);
+                if newer {
+                    self.limits.insert(key, (limit.clone(), at));
+                }
+            }
+            Data::TaskCreated(data) => {
+                self.tasks.entry(data.id).or_insert(TaskFacts {
+                    run: event.run,
+                    owner: data.owner,
+                    status: TaskStatus::Todo,
+                });
+            }
+            Data::TaskUpdated(data) => {
+                let task = self.tasks.entry(data.task).or_insert(TaskFacts {
+                    run: event.run,
+                    owner: None,
+                    status: TaskStatus::Todo,
+                });
+                task.status = data.status;
+                task.owner = data.owner;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// An answer to a question, or its expiry, lets the session that waits for it go on.
+    fn answered(&mut self, event: &Event, item: NeedsYouId) {
+        let Some(&session) = self.questions.get(&item) else {
+            return;
+        };
+        if self.waits(Some(session)) {
+            let facts = self.sessions.entry(session).or_default();
+            facts.state = Some((SessionState::Running, event.at, None));
+        }
+    }
+
+    /// What every view shows after the texts taken so far, at this time.
+    pub fn views(&self, at: Timestamp) -> Views {
+        Reading::new(self, at).views()
+    }
+}
+
+/// One request as the views count it: where it counts, the placement that it ran with, what it
+/// cost and whether it was a cold start.
+struct Counted<'a> {
+    request: &'a Request,
+    agent: AgentId,
+    run: RunId,
+    project: ProjectId,
+    placement: Placement,
+    cost: CostSum,
+    cold: bool,
+}
+
+/// The cache of a session after its requests.
+#[derive(Clone, Copy)]
+struct Cache {
+    lifetime: CacheLifetime,
+    cold_at: Timestamp,
+}
+
+/// The views at one time, worked out from what the standing took.
+struct Reading<'a> {
+    standing: &'a Standing,
+    at: Timestamp,
+    /// The sessions that have started and whose agent and run have started, by id.
+    sessions: BTreeMap<SessionId, Session>,
+    counted: Vec<Counted<'a>>,
+    caches: BTreeMap<SessionId, Cache>,
+    paths: BTreeMap<ProjectId, String>,
+}
+
+impl<'a> Reading<'a> {
+    fn new(standing: &'a Standing, at: Timestamp) -> Self {
+        let mut reading = Self {
+            standing,
+            at,
+            sessions: BTreeMap::new(),
+            counted: Vec::new(),
+            caches: BTreeMap::new(),
+            paths: BTreeMap::new(),
+        };
+        reading.sessions = reading.session_records();
+        reading.count_requests();
+        reading.paths = reading
+            .projects()
+            .into_iter()
+            .map(|view| (view.project.id, view.path))
+            .collect();
+        reading
+    }
+
+    fn views(&self) -> Views {
+        let sessions = self.session_views();
+        let agents = self.agent_views();
+        Views {
+            projects: self.projects(),
+            runs: self.run_views(&agents, &sessions),
+            placements: self.placement_views(),
+            accounts: self.account_views(),
+            nodes: self.node_views(),
+            cost_lines: self.cost_lines(),
+            uses: self.uses(&agents),
+            agents,
+            sessions,
+        }
+    }
+
+    /// The run of an agent that has started, where its run has started too.
+    fn run_of(&self, agent: AgentId) -> Option<&RunFields> {
+        let fields = self.standing.agents.get(&agent)?;
+        self.standing.runs.get(&fields.run)
+    }
+
+    /// The agent that an event of a session counts under: the agent of its envelope where that
+    /// agent has started, as an agent inside the session of another does, and the agent of the
+    /// session otherwise.
+    fn counts_under(&self, agent: Option<AgentId>, session: &Session) -> AgentId {
+        agent
+            .filter(|agent| self.run_of(*agent).is_some())
+            .unwrap_or(session.agent)
+    }
+
+    /// The agent that a call counts under, or `None` where its session does not count.
+    fn call_counts_under(&self, call: &Call) -> Option<AgentId> {
+        let session = self.sessions.get(&call.session)?;
+        Some(self.counts_under(call.agent, session))
+    }
+
+    /// The record of each session that counts: started, with its agent and its run started.
+    fn session_records(&self) -> BTreeMap<SessionId, Session> {
+        let standing = self.standing;
+        let mut of_agent: BTreeMap<AgentId, Vec<(Timestamp, SessionId)>> = BTreeMap::new();
+        for (id, facts) in &standing.sessions {
+            if let Some(start) = facts
+                .start
+                .as_ref()
+                .filter(|start| self.run_of(start.agent).is_some())
+            {
+                of_agent
+                    .entry(start.agent)
+                    .or_default()
+                    .push((start.at, *id));
+            }
+        }
+        let mut records = BTreeMap::new();
+        for sessions in of_agent.values_mut() {
+            sessions.sort();
+            for (place, (_, id)) in sessions.iter().enumerate() {
+                let facts = &standing.sessions[id];
+                let Some(start) = facts.start.clone() else {
+                    continue;
+                };
+                let generation = u32::try_from(place + 1)
+                    .ok()
+                    .and_then(Generation::new)
+                    .expect("an agent has fewer than 2^32 sessions");
+                let placement = facts
+                    .placed
+                    .clone()
+                    .unwrap_or_else(|| observed(&start, facts));
+                let record = Session::new(SessionFields {
+                    id: *id,
+                    agent: start.agent,
+                    generation,
+                    rotation: facts.rotation,
+                    placement,
+                    harness_id: start.harness_id,
+                    started_at: start.at,
+                    end: facts.end.clone(),
+                })
+                .unwrap_or_else(|why| panic!("the session {id} breaks a rule of a session: {why}"));
+                records.insert(*id, record);
+            }
+        }
+        records
+    }
+
+    /// The price of tokens of a model at a time, unpriced where the prices cannot price them.
+    fn price(
+        &self,
+        model: &DialSetting,
+        at: Timestamp,
+        tokens: &TokenCounts,
+        billing: &Billing,
+    ) -> CostSum {
+        match self.standing.stated.prices.cost(model, at, tokens, billing) {
+            Ok(money) => CostSum {
+                money,
+                unpriced: Count::ZERO,
+            },
+            Err(_) => CostSum {
+                money: hive_core::cost::Money::ZERO,
+                unpriced: count(1),
+            },
+        }
+    }
+
+    /// Counts each request whose session counts, in the order of the log, with its cost and
+    /// whether it was a cold start, and leaves the cache of each session after them.
+    fn count_requests(&mut self) {
+        let standing = self.standing;
+        let mut caches: BTreeMap<SessionId, Cache> = BTreeMap::new();
+        let mut counted = Vec::new();
+        for request in &standing.requests {
+            let Some(session) = self.sessions.get(&request.session) else {
+                continue;
+            };
+            let agent = self.counts_under(request.agent, session);
+            let Some(run) = self.run_of(agent) else {
+                continue;
+            };
+            let cache = caches.get(&request.session).copied();
+            let mut cold = false;
+            if let Some(write) = request.tokens.cache_write.last() {
+                cold = cache.is_none_or(|cache| request.at >= cache.cold_at);
+                caches.insert(
+                    request.session,
+                    Cache {
+                        lifetime: write.lifetime,
+                        cold_at: later(request.at, write.lifetime.duration()),
+                    },
+                );
+            } else if let Some(cache) = cache.filter(|_| request.tokens.cache_read.get() > 0) {
+                caches.insert(
+                    request.session,
+                    Cache {
+                        cold_at: later(request.at, cache.lifetime.duration()),
+                        ..cache
+                    },
+                );
+            }
+            // The placement that the request ran with: a later decision or resume changes the
+            // placement of the session from then on, and leaves this request where it ran.
+            let placement = request.placed.clone().unwrap_or_else(|| {
+                let facts = &standing.sessions[&request.session];
+                let start = facts
+                    .start
+                    .as_ref()
+                    .expect("a session that counts has started");
+                observed(start, facts)
+            });
+            counted.push(Counted {
+                request,
+                agent,
+                run: run.id,
+                project: run.project,
+                placement,
+                cost: self.price(
+                    &request.model,
+                    request.at,
+                    &request.tokens,
+                    &request.billing,
+                ),
+                cold,
+            });
+        }
+        self.caches = caches;
+        self.counted = counted;
+    }
+
+    /// What a group of counted requests consumed.
+    fn amounts<'b>(&self, requests: impl Iterator<Item = &'b Counted<'b>>) -> CostAmounts
+    where
+        'a: 'b,
+    {
+        let mut amounts = CostAmounts::default();
+        for counted in requests {
+            amounts.cost = add(amounts.cost, counted.cost);
+            amounts.requests = amounts
+                .requests
+                .checked_add(count(1))
+                .expect("a count of requests stays within its bounds");
+            amounts.tokens = add_tokens(&amounts.tokens, &counted.request.tokens);
+            if counted.cold {
+                amounts.cold_starts = amounts
+                    .cold_starts
+                    .checked_add(count(1))
+                    .expect("a count of cold starts stays within its bounds");
+                amounts.cold_start_cost = add(amounts.cold_start_cost, counted.cost);
+            }
+        }
+        amounts
+    }
+
+    /// The model time of a request.
+    fn model_time(&self, request: &Request) -> Duration {
+        self.standing
+            .request_durations
+            .get(&request.id)
+            .copied()
+            .unwrap_or_else(|| {
+                request
+                    .previous
+                    .map_or(Duration::ZERO, |previous| between(previous, request.at))
+            })
+    }
+
+    /// The time inside a tool call.
+    fn tool_time(&self, call: &Call) -> Duration {
+        match call.end {
+            Some((end, at, _)) => self
+                .standing
+                .call_durations
+                .get(&end)
+                .copied()
+                .unwrap_or_else(|| between(call.at, at)),
+            None => {
+                let until = self
+                    .sessions
+                    .get(&call.session)
+                    .and_then(|session| session.end.as_ref())
+                    .map_or(self.at, |end| end.at.min(self.at));
+                between(call.at, until)
+            }
+        }
+    }
+
+    /// The projects in the order of the tree, a parent before its children and siblings by name,
+    /// each with its path.
+    fn projects(&self) -> Vec<ProjectView> {
+        let projects = &self.standing.stated.projects;
+        let children = |parent: Option<ProjectId>| {
+            let mut list: Vec<&Project> = projects
+                .iter()
+                .filter(|project| project.parent == parent)
+                .collect();
+            list.sort_by(|one, other| {
+                (one.name.as_str(), one.id).cmp(&(other.name.as_str(), other.id))
+            });
+            list
+        };
+        let mut views = Vec::new();
+        let mut stack: Vec<(&Project, String)> = children(None)
+            .into_iter()
+            .rev()
+            .map(|project| (project, project.name.as_str().to_owned()))
+            .collect();
+        while let Some((project, path)) = stack.pop() {
+            for child in children(Some(project.id)).into_iter().rev() {
+                stack.push((child, format!("{path}/{}", child.name.as_str())));
+            }
+            views.push(ProjectView {
+                project: project.clone(),
+                path,
+            });
+        }
+        views
+    }
+
+    /// The state of each node at the time of the answer: when it last reported and whether it is
+    /// online.
+    fn node_state(&self, node: NodeId) -> (Option<Timestamp>, NodeState) {
+        let seen = self.standing.seen.get(&node).copied();
+        let online =
+            seen.is_some_and(|seen| later(seen, self.standing.stated.online_for) >= self.at);
+        (
+            seen,
+            if online {
+                NodeState::Online
+            } else {
+                NodeState::Offline
+            },
+        )
+    }
+
+    fn session_views(&self) -> Vec<SessionView> {
+        let standing = self.standing;
+        let mut views = Vec::new();
+        for (id, record) in &self.sessions {
+            let facts = &standing.sessions[id];
+            let run = self
+                .run_of(record.agent)
+                .expect("a session counts where its run has started");
+            let (mut state, mut since, mut idle_for) =
+                facts
+                    .state
+                    .unwrap_or((SessionState::Starting, record.started_at, None));
+            // A worker's finished turn hands its work to the agent that started it, which goes
+            // on with it: the session waits for that agent, which no value of the contract names,
+            // and not for the person. Its agent may start after the end of the turn in the log,
+            // so the reading asks here, where every agent taken so far is known.
+            let worker = standing
+                .agents
+                .get(&record.agent)
+                .is_some_and(|fields| fields.parent.is_some());
+            if worker && idle_for == Some(IdleFor::Person) {
+                idle_for = Some(IdleFor::Unknown);
+            }
+            if record.end.is_none() {
+                let (seen, node_state) = self.node_state(record.placement.node());
+                if node_state == NodeState::Offline {
+                    state = SessionState::Lost;
+                    since = seen.map_or(record.started_at, |seen| {
+                        later(seen, standing.stated.online_for)
+                    });
+                    idle_for = None;
+                }
+            }
+            let mine: Vec<&Counted<'_>> = self
+                .counted
+                .iter()
+                .filter(|counted| counted.request.session == *id)
+                .collect();
+            let amounts = self.amounts(mine.iter().copied());
+            let last = mine.last().map(|counted| counted.request);
+            // The context of the session: the prompt of its last request, or the context after a
+            // later compaction where the compaction states it. The view of the context shows it,
+            // and the cold start writes it to the cache again.
+            let context_tokens = last.map(|request| {
+                facts
+                    .compacted
+                    .filter(|(place, _)| *place > request.place)
+                    .and_then(|(_, after)| after)
+                    .unwrap_or_else(|| {
+                        count(
+                            u64::try_from(request.tokens.prompt())
+                                .expect("a prompt of a golden log is a count"),
+                        )
+                    })
+            });
+            let cache = self.caches.get(id).map(|cache| {
+                let cold_start = match (
+                    last,
+                    context_tokens.and_then(|tokens| Count::<1>::new(tokens.get()).ok()),
+                ) {
+                    (Some(request), Some(tokens)) => {
+                        let written = TokenCounts::new(TokenCountFields {
+                            cache_write: vec![CacheWrite {
+                                lifetime: cache.lifetime,
+                                tokens,
+                            }],
+                            ..TokenCountFields::default()
+                        })
+                        .expect("one write to the cache is a count of tokens");
+                        // The next message runs as the last one ran: under its conditions, such
+                        // as its speed, and without its uses, such as a web search, which were
+                        // its own and no part of writing the context again.
+                        let billing = Billing::new(BillingFields {
+                            conditions: request.billing.conditions.clone(),
+                            uses: Vec::new(),
+                        })
+                        .expect("the conditions of a billing keep its rules without its uses");
+                        self.price(&request.model, self.at, &written, &billing)
+                    }
+                    _ => CostSum::default(),
+                };
+                CacheView {
+                    warm: self.at < cache.cold_at,
+                    lifetime: cache.lifetime.duration(),
+                    cold_at: cache.cold_at,
+                    cold_start,
+                }
+            });
+            let context = last.zip(context_tokens).map(|(request, tokens)| {
+                let window = standing
+                    .stated
+                    .windows
+                    .iter()
+                    .find(|(model, _)| *model == request.model)
+                    .map(|(_, window)| *window);
+                let share = window.filter(|window| window.get() > 0).map(|window| {
+                    let parts = (u128::from(tokens.get()) * 1_000_000 / u128::from(window.get()))
+                        .min(1_000_000);
+                    Share::per_million(u32::try_from(parts).expect("a share is at most a million"))
+                        .expect("a share is at most a million parts")
+                });
+                ContextView {
+                    tokens,
+                    window,
+                    share,
+                }
+            });
+            views.push(SessionView {
+                session: record.clone(),
+                run: run.id,
+                project: run.project,
+                state,
+                since,
+                idle_for: if state == SessionState::Idle {
+                    idle_for
+                } else {
+                    None
+                },
+                cache,
+                context,
+                compactions: count(facts.compactions),
+                cost: amounts.cost,
+                requests: amounts.requests,
+                tokens: amounts.tokens,
+            });
+        }
+        views.sort_by(|one, other| {
+            (other.session.started_at, other.session.id)
+                .cmp(&(one.session.started_at, one.session.id))
+        });
+        views
+    }
+
+    /// The tasks among `tasks` as a card counts them, or `None` where there are none.
+    fn progress<'b>(tasks: impl Iterator<Item = &'b TaskFacts>) -> Option<Progress> {
+        let mut progress: Option<Progress> = None;
+        for task in tasks {
+            let entry = progress.get_or_insert(Progress { done: 0, of: 0 });
+            if task.status != TaskStatus::Dropped {
+                entry.of += 1;
+            }
+            if task.status == TaskStatus::Done {
+                entry.done += 1;
+            }
+        }
+        progress
+    }
+
+    fn agent_views(&self) -> Vec<AgentView> {
+        let standing = self.standing;
+        let mut views = Vec::new();
+        for (id, fields) in &standing.agents {
+            let Some(run) = self.run_of(*id) else {
+                continue;
+            };
+            let end = standing.agent_ends.get(id).cloned();
+            let sessions: Vec<Session> = self
+                .sessions
+                .values()
+                .filter(|session| session.agent == *id)
+                .cloned()
+                .collect();
+            let started_at = sessions.iter().map(|session| session.started_at).min();
+            let mine: Vec<&Counted<'_>> = self
+                .counted
+                .iter()
+                .filter(|counted| counted.agent == *id)
+                .collect();
+            let amounts = self.amounts(mine.iter().copied());
+            let time = match started_at {
+                None => AgentTime {
+                    total: Duration::ZERO,
+                    model: Duration::ZERO,
+                    tools: Duration::ZERO,
+                    waiting: Duration::ZERO,
+                },
+                Some(started_at) => {
+                    let until = end.as_ref().map_or(self.at, |end| end.at);
+                    let total = between(started_at, until);
+                    let model = mine.iter().fold(Duration::ZERO, |sum, counted| {
+                        plus(sum, self.model_time(counted.request))
+                    });
+                    let tools = standing
+                        .calls
+                        .iter()
+                        .filter(|call| self.call_counts_under(call) == Some(*id))
+                        .fold(Duration::ZERO, |sum, call| plus(sum, self.tool_time(call)));
+                    AgentTime {
+                        total,
+                        model,
+                        tools,
+                        waiting: less(total, plus(model, tools)),
+                    }
+                }
+            };
+            let agent = Agent::new(AgentFields {
+                end,
+                ..fields.clone()
+            })
+            .unwrap_or_else(|why| panic!("the agent {id} breaks a rule of an agent: {why}"));
+            views.push(AgentView {
+                agent,
+                project: run.project,
+                started_at,
+                current: current_session(&sessions).map(|session| session.id),
+                generations: u32::try_from(sessions.len()).expect("fewer than 2^32 sessions"),
+                time,
+                cost: amounts.cost,
+                requests: amounts.requests,
+                tokens: amounts.tokens,
+                tasks: Self::progress(
+                    standing
+                        .tasks
+                        .values()
+                        .filter(|task| task.owner == Some(*id)),
+                ),
+            });
+        }
+        views.sort_by(|one, other| {
+            (one.started_at.is_none(), one.started_at, one.agent.id).cmp(&(
+                other.started_at.is_none(),
+                other.started_at,
+                other.agent.id,
+            ))
+        });
+        views
+    }
+
+    fn run_views(&self, agents: &[AgentView], sessions: &[SessionView]) -> Vec<RunView> {
+        let standing = self.standing;
+        let mut views = Vec::new();
+        for (id, fields) in &standing.runs {
+            let end = standing.run_ends.get(id).cloned();
+            let until = end.as_ref().map_or(self.at, |end| end.at);
+            let mine: Vec<&AgentView> =
+                agents.iter().filter(|view| view.agent.run == *id).collect();
+            let amounts = self.amounts(self.counted.iter().filter(|counted| counted.run == *id));
+            let run = Run::new(RunFields {
+                end,
+                ..fields.clone()
+            })
+            .unwrap_or_else(|why| panic!("the run {id} breaks a rule of a run: {why}"));
+            views.push(RunView {
+                project_path: self.paths.get(&fields.project).cloned().unwrap_or_default(),
+                duration: between(fields.started_at, until),
+                agent_time: mine
+                    .iter()
+                    .fold(Duration::ZERO, |sum, view| plus(sum, view.time.total)),
+                cost: amounts.cost,
+                requests: amounts.requests,
+                agents: u32::try_from(mine.len()).expect("fewer than 2^32 agents"),
+                needs_you: u32::try_from(
+                    sessions
+                        .iter()
+                        .filter(|view| view.run == *id && view.needs_you())
+                        .count(),
+                )
+                .expect("fewer than 2^32 sessions"),
+                tasks: Self::progress(standing.tasks.values().filter(|task| task.run == Some(*id))),
+                run,
+            });
+        }
+        views.sort_by(|one, other| {
+            (other.run.started_at, other.run.id).cmp(&(one.run.started_at, one.run.id))
+        });
+        views
+    }
+
+    fn placement_views(&self) -> Vec<PlacementView> {
+        let mut views = Vec::new();
+        for decision in &self.standing.decisions {
+            let Some(agent) = decision.agent else {
+                continue;
+            };
+            let Some(run) = self.run_of(agent) else {
+                continue;
+            };
+            views.push(PlacementView {
+                event: decision.event,
+                at: decision.at,
+                session: decision.session,
+                agent,
+                run: run.id,
+                project: run.project,
+                decided: decision.decided.clone(),
+                runs_with: self
+                    .sessions
+                    .get(&decision.session)
+                    .map(|session| session.placement.clone()),
+            });
+        }
+        views.sort_by_key(|view| std::cmp::Reverse((view.at, view.event)));
+        views
+    }
+
+    /// The account of a placement, as the accounts list it.
+    fn account_of(&self, placement: &Placement) -> Option<AccountRef> {
+        model_of(placement)
+            .1
+            .and_then(|reference| self.standing.listed(reference).ok())
+    }
+
+    fn account_views(&self) -> Vec<AccountView> {
+        let standing = self.standing;
+        let today = day(self.at);
+        let listed = standing
+            .stated
+            .accounts
+            .iter()
+            .enumerate()
+            .map(|(place, account)| {
+                (
+                    AccountRef::Listed {
+                        account: account.id,
+                    },
+                    Some(account.clone()),
+                    Some(u32::try_from(place + 1).expect("fewer than 2^32 accounts")),
+                )
+            });
+        let known = standing
+            .fingerprints
+            .values()
+            .map(|reference| (reference.clone(), None, None));
+        listed
+            .chain(known)
+            .map(|(reference, account, order)| {
+                let key = json(&reference);
+                let limits = standing
+                    .limits
+                    .iter()
+                    .filter(|((account, _), _)| *account == key)
+                    .map(|(_, (limit, read_at))| LimitView {
+                        limit: limit.clone(),
+                        read_at: *read_at,
+                        used_now: limit.used_at(self.at),
+                        burn_per_hour: None,
+                        used_up_at: None,
+                    })
+                    .collect();
+                let live_sessions = self
+                    .sessions
+                    .values()
+                    .filter(|session| {
+                        session.end.is_none()
+                            && self.account_of(&session.placement).as_ref() == Some(&reference)
+                    })
+                    .count();
+                // A request is spent on the account of the placement that it ran with.
+                let spent = self.counted.iter().filter(|counted| {
+                    day(counted.request.at) == today
+                        && self.account_of(&counted.placement).as_ref() == Some(&reference)
+                });
+                AccountView {
+                    today: self.amounts(spent).cost,
+                    reference,
+                    account,
+                    order,
+                    limits,
+                    live_sessions: u32::try_from(live_sessions).expect("fewer than 2^32 sessions"),
+                    narrowed_today: None,
+                }
+            })
+            .collect()
+    }
+
+    fn node_views(&self) -> Vec<NodeView> {
+        let standing = self.standing;
+        let mut nodes: Vec<(NodeId, Option<LandscapeName>, bool)> = standing
+            .stated
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(place, (node, name))| (*node, name.clone(), place == 0))
+            .collect();
+        let mut unnamed: BTreeSet<NodeId> = standing.seen.keys().copied().collect();
+        unnamed.extend(
+            self.sessions
+                .values()
+                .map(|session| session.placement.node()),
+        );
+        unnamed.retain(|node| !nodes.iter().any(|(known, _, _)| known == node));
+        nodes.extend(unnamed.into_iter().map(|node| (node, None, false)));
+        nodes.sort_by(|one, other| {
+            let key = |(node, name, home): &(NodeId, Option<LandscapeName>, bool)| {
+                (
+                    !*home,
+                    name.is_none(),
+                    name.as_ref().map(|name| name.as_str().to_owned()),
+                    *node,
+                )
+            };
+            key(one).cmp(&key(other))
+        });
+        nodes
+            .into_iter()
+            .map(|(node, name, home)| {
+                let (seen_at, state) = self.node_state(node);
+                let on_node: Vec<&Session> = self
+                    .sessions
+                    .values()
+                    .filter(|session| session.placement.node() == node)
+                    .collect();
+                let mut harnesses: Vec<HarnessName> = on_node
+                    .iter()
+                    .map(|session| session.placement.harness().clone())
+                    .collect();
+                harnesses.sort_by(|one, other| one.as_str().cmp(other.as_str()));
+                harnesses.dedup();
+                NodeView {
+                    node,
+                    name,
+                    home,
+                    state,
+                    seen_at,
+                    live_sessions: u32::try_from(
+                        on_node
+                            .iter()
+                            .filter(|session| session.end.is_none())
+                            .count(),
+                    )
+                    .expect("fewer than 2^32 sessions"),
+                    narrowed_sessions: None,
+                    harnesses: harnesses
+                        .into_iter()
+                        .map(|harness| HarnessSeen {
+                            harness,
+                            version: None,
+                        })
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn cost_lines(&self) -> Vec<CostLine> {
+        let standing = self.standing;
+        let mut keys: Vec<(SessionId, AgentId, String, String, String)> = Vec::new();
+        let mut groups: Vec<Vec<&Counted<'_>>> = Vec::new();
+        for counted in &self.counted {
+            // Every key that a table groups by is a fact of the line, so the requests that ran
+            // with two placements of one session, as before and after a change of account, make
+            // two lines.
+            let key = (
+                counted.request.session,
+                counted.agent,
+                day(counted.request.at).as_str().to_owned(),
+                counted.request.model.as_str().to_owned(),
+                json(&counted.placement),
+            );
+            match keys.iter().position(|known| *known == key) {
+                Some(place) => groups[place].push(counted),
+                None => {
+                    keys.push(key);
+                    groups.push(vec![counted]);
+                }
+            }
+        }
+        groups
+            .into_iter()
+            .map(|group| {
+                let first = group[0];
+                let placement = &first.placement;
+                let tier = match &**placement {
+                    PlacementFields::Chosen { tier, .. } => Some(*tier),
+                    PlacementFields::Observed { .. } => None,
+                };
+                let role =
+                    standing
+                        .agents
+                        .get(&first.agent)
+                        .and_then(|fields| match &fields.role {
+                            Some(AgentRole::Role { role }) => Some(role.clone()),
+                            _ => None,
+                        });
+                CostLine {
+                    project: first.project,
+                    run: first.run,
+                    agent: first.agent,
+                    session: first.request.session,
+                    tier,
+                    role,
+                    account: self.account_of(placement),
+                    node: placement.node(),
+                    harness: placement.harness().clone(),
+                    model: Some(first.request.model.clone()),
+                    day: day(first.request.at),
+                    last_at: group
+                        .iter()
+                        .map(|counted| counted.request.at)
+                        .max()
+                        .unwrap_or(first.request.at),
+                    amounts: self.amounts(group.iter().copied()),
+                }
+            })
+            .collect()
+    }
+
+    fn uses(&self, agents: &[AgentView]) -> Vec<AgentUses> {
+        let mut uses = Vec::new();
+        for view in agents {
+            let mut tools: Vec<ToolUse> = Vec::new();
+            for call in self
+                .standing
+                .calls
+                .iter()
+                .filter(|call| self.call_counts_under(call) == Some(view.agent.id))
+            {
+                let failed = matches!(call.end, Some((_, _, ToolOutcome::Failed)));
+                let time = self.tool_time(call);
+                match tools
+                    .iter_mut()
+                    .find(|tool| tool.tool == call.tool && tool.class == call.class)
+                {
+                    Some(tool) => {
+                        tool.calls = tool.calls.checked_add(count(1)).expect("a count of calls");
+                        if failed {
+                            tool.failures = tool
+                                .failures
+                                .checked_add(count(1))
+                                .expect("a count of calls");
+                        }
+                        tool.time = plus(tool.time, time);
+                    }
+                    None => tools.push(ToolUse {
+                        tool: call.tool.clone(),
+                        class: call.class.clone(),
+                        calls: count(1),
+                        failures: count(u64::from(failed)),
+                        time,
+                    }),
+                }
+            }
+            if tools.is_empty() {
+                continue;
+            }
+            tools.sort_by(|one, other| {
+                (one.class.is_none(), &one.class, one.tool.as_str()).cmp(&(
+                    other.class.is_none(),
+                    &other.class,
+                    other.tool.as_str(),
+                ))
+            });
+            uses.push(AgentUses {
+                agent: view.agent.id,
+                uses: Uses { tools },
+            });
+        }
+        uses
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::cost::{Money, PriceTableFields, TokenClass, TokenRow};
+    use hive_core::event::{EventFields, EventKey, KindName, ReportKey};
+
+    use super::*;
+    use crate::golden::format::GoldenLog;
+    use crate::mock_api::seed;
+
+    /// The two models of the seed log that a price covers, as the seed log names them.
+    const PRICED: [&str; 2] = ["claude-opus-4-5", "claude-sonnet-4-5"];
+
+    fn seed_log() -> GoldenLog {
+        GoldenLog::of_texts(&seed::events_text(), &seed::views_text())
+            .unwrap_or_else(|why| panic!("the seed log reads: {why}"))
+    }
+
+    fn dial(model: &str) -> DialSetting {
+        DialSetting::from_reported(model).expect("a model of the test")
+    }
+
+    fn hour() -> Duration {
+        Duration::from_millis(3_600_000).expect("an hour")
+    }
+
+    /// The prices that give the money of the seed log's views. Its views state the cost of each
+    /// request and of each cold start, chosen by hand: no price list gives both with round prices,
+    /// so the rows are fitted to them, each a whole number of micro-dollars per million tokens.
+    fn seed_prices(from: Timestamp) -> PriceTable {
+        let lifetime = CacheLifetime::new(hour()).expect("a lifetime of a cache");
+        let row = |model: &str, class: TokenClass, per_million: u64| TokenRow {
+            model: dial(model),
+            class,
+            conditions: Vec::new(),
+            prompt_above: None,
+            from,
+            per_million: Money::from_micros(per_million).expect("a price of the test"),
+        };
+        let [opus, sonnet] = PRICED;
+        PriceTable::new(PriceTableFields {
+            as_of: from,
+            neutral: Vec::new(),
+            tokens: vec![
+                row(opus, TokenClass::Input {}, 15_000_000),
+                row(opus, TokenClass::Output {}, 164_385_245),
+                row(opus, TokenClass::CacheWrite { lifetime }, 24_590_164),
+                row(sonnet, TokenClass::Input {}, 3_000_000),
+                row(sonnet, TokenClass::Output {}, 87_815_220),
+                row(sonnet, TokenClass::CacheWrite { lifetime }, 8_695_652),
+            ],
+            uses: Vec::new(),
+        })
+        .expect("the prices of the test")
+    }
+
+    /// The world of the seed log: what its views state before its first event, which no event
+    /// says, with the prices, the windows and the time that a node counts as online.
+    fn seed_world(log: &GoldenLog) -> Stated {
+        let empty = &log.views.checkpoints[0];
+        assert_eq!(
+            empty.after, 0,
+            "the first checkpoint of the seed log is before its events"
+        );
+        Stated {
+            zone: log.views.installation.zone.clone(),
+            projects: empty
+                .views
+                .projects
+                .iter()
+                .map(|view| view.project.clone())
+                .collect(),
+            accounts: empty
+                .views
+                .accounts
+                .iter()
+                .filter_map(|view| view.account.clone())
+                .collect(),
+            nodes: empty
+                .views
+                .nodes
+                .iter()
+                .map(|view| (view.node, view.name.clone()))
+                .collect(),
+            prices: seed_prices(empty.at),
+            windows: PRICED
+                .iter()
+                .map(|model| (dial(model), count(200_000)))
+                .collect(),
+            online_for: hour(),
+        }
+    }
+
+    /// What the seed's views say of each session and no event of the seed log says: the model and
+    /// the account that it runs with. A source reports them in `session.reported`, so the test
+    /// writes that report right after the start of each session, by its position.
+    fn reports(log: &GoldenLog) -> BTreeMap<usize, String> {
+        let end = &log.views.checkpoints[log.views.checkpoints.len() - 1];
+        let mut reports = BTreeMap::new();
+        for (at, text) in log.texts.iter().enumerate() {
+            let raw = RawValue::from_string(text.clone()).expect("a text of the seed log is JSON");
+            let Ok(ReadEvent::Read(event)) = ReadEvent::from_text(raw) else {
+                continue;
+            };
+            let (Data::SessionStarted(_), Some(session)) = (&event.data, event.session) else {
+                continue;
+            };
+            let view = end
+                .views
+                .sessions
+                .iter()
+                .find(|view| view.session.id == session)
+                .unwrap_or_else(|| panic!("the seed's views show the session {session}"));
+            let (model, account) = model_of(&view.session.placement);
+            let data = session::Reported {
+                about: event.id,
+                on: session::ReportOn::Started {
+                    model: model.cloned(),
+                    effort: None,
+                    account: account.cloned(),
+                    derived_from: None,
+                },
+            };
+            let kind = KindName::try_from("session.reported".to_owned()).expect("a kind");
+            let report = Event::new(EventFields {
+                id: EventId::reported(&ReportKey {
+                    about: event.id,
+                    kind,
+                    source: event.source.clone(),
+                }),
+                at: event.at,
+                node: event.node,
+                source: event.source.clone(),
+                run: event.run,
+                agent: event.agent,
+                session: event.session,
+                turn: None,
+                actor: None,
+                data: data.into(),
+            })
+            .unwrap_or_else(|why| panic!("the report of the test keeps every rule: {why}"));
+            reports.insert(
+                at + 1,
+                serde_json::to_string(&report).expect("an event is written as JSON"),
+            );
+        }
+        reports
+    }
+
+    #[test]
+    fn the_standing_of_the_seed_log_is_its_views_at_every_checkpoint() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let reports = reports(&log);
+        assert_eq!(reports.len(), 3, "the seed log starts three sessions");
+        for checkpoint in &log.views.checkpoints {
+            let after = checkpoint.after;
+            let mut standing = Standing::new(world.clone());
+            for (at, text) in log.texts.iter().take(after as usize).enumerate() {
+                for text in std::iter::once(text).chain(reports.get(&(at + 1))) {
+                    standing
+                        .take(text)
+                        .unwrap_or_else(|why| panic!("after {after}: {why}"));
+                }
+            }
+            let views = standing.views(checkpoint.at);
+            let held = &checkpoint.views;
+            assert_eq!(day(checkpoint.at), checkpoint.today, "after {after}");
+            assert_eq!(views.projects, held.projects, "the projects after {after}");
+            assert_eq!(views.runs, held.runs, "the runs after {after}");
+            assert_eq!(views.agents, held.agents, "the agents after {after}");
+            assert_eq!(views.sessions, held.sessions, "the sessions after {after}");
+            assert_eq!(
+                views.placements, held.placements,
+                "the placements after {after}"
+            );
+            assert_eq!(views.accounts, held.accounts, "the accounts after {after}");
+            assert_eq!(views.nodes, held.nodes, "the nodes after {after}");
+            assert_eq!(
+                views.cost_lines, held.cost_lines,
+                "the cost lines after {after}"
+            );
+            assert_eq!(views.uses, held.uses, "the uses after {after}");
+        }
+    }
+
+    /// The texts of the seed log with the reports of the test after the start of each session.
+    fn with_reports(log: &GoldenLog) -> Vec<String> {
+        let reports = reports(log);
+        let mut texts = Vec::new();
+        for (at, text) in log.texts.iter().enumerate() {
+            texts.push(text.clone());
+            texts.extend(reports.get(&(at + 1)).cloned());
+        }
+        texts
+    }
+
+    /// The standing after `texts`.
+    fn standing_of<'t>(world: &Stated, texts: impl IntoIterator<Item = &'t String>) -> Standing {
+        let mut standing = Standing::new(world.clone());
+        for text in texts {
+            standing
+                .take(text)
+                .unwrap_or_else(|why| panic!("the texts of the test are taken: {why}"));
+        }
+        standing
+    }
+
+    /// The event of the first text of the seed log that holds `part`.
+    fn event_with(log: &GoldenLog, part: &str) -> Event {
+        let text = log
+            .texts
+            .iter()
+            .find(|text| text.contains(part))
+            .unwrap_or_else(|| panic!("the seed log holds a text with {part}"));
+        let raw = RawValue::from_string(text.clone()).expect("a text of the seed log is JSON");
+        match ReadEvent::from_text(raw) {
+            Ok(ReadEvent::Read(event)) => *event,
+            _ => panic!("the text with {part} reads"),
+        }
+    }
+
+    /// The time `minute` minutes after the start of the seed log.
+    fn minute(log: &GoldenLog, minute: i64) -> Timestamp {
+        let start = log.views.checkpoints[0].at.unix_millis();
+        Timestamp::from_unix_millis(start + minute * 60_000).expect("a time of the test")
+    }
+
+    /// The text of a new event with the envelope of `like`, at `at`, the turn of `like` where
+    /// `turn` says so, and `data`. Its id is the one that `Event::new` asks of its kind: derived
+    /// from the event it reports on, or from the harness's id of the occurrence, and otherwise made
+    /// from `n`.
+    fn like(
+        like: &Event,
+        at: Timestamp,
+        n: u8,
+        turn: bool,
+        actor: Option<hive_core::actor::Actor>,
+        data: impl Into<Data>,
+    ) -> String {
+        let mut random = [0; hive_core::id::RANDOM_BYTES];
+        random[1] = 0x1e;
+        random[3] = n;
+        let data: Data = data.into();
+        let kind = KindName::try_from(data.name().to_owned()).expect("a kind of this build");
+        let id = match (data.about(), data.key().zip(like.session)) {
+            (Some(about), _) => EventId::reported(&ReportKey {
+                about,
+                kind,
+                source: like.source.clone(),
+            }),
+            (None, Some((harness_id, session))) => EventId::derived(&EventKey {
+                session,
+                kind,
+                harness_id: harness_id.clone(),
+            }),
+            (None, None) => EventId::new(at, random),
+        };
+        let event = Event::new(EventFields {
+            id,
+            at,
+            node: like.node,
+            source: like.source.clone(),
+            run: like.run,
+            agent: like.agent,
+            session: like.session,
+            turn: if turn { like.turn } else { None },
+            actor,
+            data,
+        })
+        .unwrap_or_else(|why| panic!("the event of the test keeps every rule: {why}"));
+        serde_json::to_string(&event).expect("an event is written as JSON")
+    }
+
+    /// A body of the test, by one letter of its hash.
+    fn body(letter: char) -> hive_core::body::BodyRef {
+        hive_core::body::BodyRef::try_from(format!("sha256:{}", letter.to_string().repeat(64)))
+            .expect("a body of the test")
+    }
+
+    fn session_view(views: &Views, session: Option<SessionId>) -> &SessionView {
+        views
+            .sessions
+            .iter()
+            .find(|view| Some(view.session.id) == session)
+            .expect("the session of the test is in the views")
+    }
+
+    fn agent_view<'v>(views: &'v Views, name: &str) -> &'v AgentView {
+        views
+            .agents
+            .iter()
+            .find(|view| view.agent.name.as_str() == name)
+            .unwrap_or_else(|| panic!("the agent {name} is in the views"))
+    }
+
+    fn minutes(n: u64) -> Duration {
+        Duration::from_millis(n * 60_000).expect("a duration of the test")
+    }
+
+    #[test]
+    fn a_text_that_is_no_event_or_that_the_world_does_not_hold_stops_the_standing() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let mut standing = standing_of(&world, &log.texts[..3]);
+        let refused = standing
+            .take("no event")
+            .expect_err("a text that is no JSON");
+        assert_eq!(refused.position, 4);
+        assert!(refused.what.contains("no JSON"), "{refused}");
+        let refused = standing
+            .take(r#"{"id":1,"kind":"run.started"}"#)
+            .expect_err("a text that is no event");
+        assert_eq!(refused.position, 5);
+        assert!(
+            refused.what.contains("does not read as an event"),
+            "{refused}"
+        );
+
+        let elsewhere = Stated {
+            zone: "Europe/Vienna".to_owned(),
+            ..world.clone()
+        };
+        let refused = Standing::new(elsewhere)
+            .take(&log.texts[0])
+            .expect_err("a world in another zone");
+        assert_eq!(refused.position, 1);
+        assert!(refused.what.contains("UTC"), "{refused}");
+
+        let without_a = Stated {
+            accounts: world.accounts[1..].to_vec(),
+            ..world.clone()
+        };
+        let without_clips = Stated {
+            projects: world
+                .projects
+                .iter()
+                .filter(|project| project.name.as_str() != "clips")
+                .cloned()
+                .collect(),
+            ..world.clone()
+        };
+        for (world, position, what) in [
+            (without_a, 9, "is not an account of the world"),
+            (without_clips, 16, "is not a project of the world"),
+        ] {
+            let mut standing = Standing::new(world);
+            let refused = log
+                .texts
+                .iter()
+                .find_map(|text| standing.take(text).err())
+                .unwrap_or_else(|| panic!("a world without what the log names: {what}"));
+            assert_eq!(refused.position, position, "{refused}");
+            assert!(refused.what.contains(what), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_unread_text_and_a_second_text_under_one_id_change_nothing() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let texts = with_reports(&log);
+        let end = minute(&log, 60);
+        let all = standing_of(&world, &texts).views(end);
+        let mut ids = BTreeSet::new();
+        let fewer: Vec<String> = texts
+            .iter()
+            .filter(|text| {
+                let raw = RawValue::from_string((*text).clone()).expect("a text is JSON");
+                match ReadEvent::from_text(raw) {
+                    Ok(ReadEvent::Read(event)) => ids.insert(event.id),
+                    _ => false,
+                }
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            texts.len() - fewer.len(),
+            10,
+            "nine unread texts and one repeated id"
+        );
+        assert_eq!(standing_of(&world, &fewer).views(end), all);
+    }
+
+    #[test]
+    fn a_session_waits_runs_ends_comes_back_and_is_lost_as_its_events_and_its_node_say() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let mut texts = with_reports(&log);
+        let asked = event_with(&log, r#""kind":"permission.requested""#);
+        let person = log.views.installation.person;
+        let item = hive_core::needs::RaisedItem::new(hive_core::needs::RaisedItemFields {
+            id: hive_core::needs::NeedsYouId::new(
+                minute(&log, 58),
+                [0; hive_core::id::RANDOM_BYTES],
+            ),
+            kind: NeedsYouKind::Question {},
+            question: body('a'),
+            options: Vec::new(),
+            recommended: None,
+            deadline: None,
+        })
+        .expect("an item of the test");
+        let steps: Vec<(i64, String, SessionState, Option<IdleFor>)> = vec![
+            (
+                56,
+                like(
+                    &asked,
+                    minute(&log, 56),
+                    1,
+                    true,
+                    None,
+                    hive_core::event::permission::Decided {
+                        harness_id: None,
+                        tool: asked_tool(&asked),
+                        verdict: hive_core::event::permission::PermissionVerdict::Allow,
+                    },
+                ),
+                SessionState::Running,
+                None,
+            ),
+            (
+                57,
+                like(
+                    &asked,
+                    minute(&log, 57),
+                    2,
+                    true,
+                    None,
+                    hive_core::event::turn::Ended {
+                        cause: TurnEndCause::Interrupted {},
+                    },
+                ),
+                SessionState::Idle,
+                Some(IdleFor::Unknown),
+            ),
+            (
+                58,
+                like(&asked, minute(&log, 58), 3, false, None, item.clone()),
+                SessionState::Waiting,
+                None,
+            ),
+            (
+                59,
+                like(
+                    &asked,
+                    minute(&log, 59),
+                    4,
+                    false,
+                    Some(hive_core::actor::Actor::Person { person }),
+                    hive_core::event::needs::Answered {
+                        item: item.id,
+                        choice: None,
+                        text: Some(body('c')),
+                    },
+                ),
+                SessionState::Running,
+                None,
+            ),
+            (
+                59,
+                like(
+                    &asked,
+                    minute(&log, 59),
+                    5,
+                    false,
+                    None,
+                    session::Ended {
+                        cause: hive_core::spine::EndCause::Closed {},
+                    },
+                ),
+                SessionState::Ended,
+                None,
+            ),
+        ];
+        for (at, text, state, idle_for) in steps {
+            texts.push(text);
+            let views = standing_of(&world, &texts).views(minute(&log, 60));
+            let view = session_view(&views, asked.session);
+            assert_eq!(
+                (view.state, view.since, view.idle_for),
+                (state, minute(&log, at), idle_for),
+                "after the event at minute {at}"
+            );
+        }
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let laptop = &views.nodes[0];
+        assert_eq!(laptop.live_sessions, 1, "the coordinator's session alone");
+        assert_eq!(views.accounts[0].live_sessions, 1);
+        assert_eq!(
+            views.runs[1].needs_you, 1,
+            "the coordinator waits for the person"
+        );
+        texts.push(like(
+            &asked,
+            minute(&log, 59),
+            6,
+            false,
+            None,
+            session::Resumed {
+                rotation: None,
+                placement: None,
+            },
+        ));
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let view = session_view(&views, asked.session);
+        assert_eq!(
+            (
+                view.state,
+                view.since,
+                view.idle_for,
+                view.session.end.clone()
+            ),
+            (
+                SessionState::Idle,
+                minute(&log, 59),
+                Some(IdleFor::Unknown),
+                None
+            ),
+            "a resume takes the end back"
+        );
+        let late = standing_of(&world, &texts).views(minute(&log, 120));
+        let view = session_view(&late, asked.session);
+        assert_eq!(
+            (view.state, view.since, view.idle_for),
+            (SessionState::Lost, minute(&log, 119), None),
+            "the node of the session last reported at minute 59, and an hour later it is offline"
+        );
+        assert_eq!(late.nodes[0].state, NodeState::Offline);
+        assert_eq!(late.nodes[1].state, NodeState::Offline);
+    }
+
+    /// The tool of a permission's request.
+    fn asked_tool(asked: &Event) -> ExternalId {
+        match &asked.data {
+            Data::PermissionRequested(data) => data.tool.clone(),
+            _ => panic!("the event of the test is a permission's request"),
+        }
+    }
+
+    #[test]
+    fn a_failed_call_and_the_durations_that_sources_report_are_counted() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let called = event_with(&log, r#""kind":"tool.called""#);
+        let finished = event_with(&log, r#""kind":"tool.finished""#);
+        let request = event_with(&log, r#""kind":"model_request.completed""#);
+        let tool = ExternalId::from_reported("Bash").expect("a tool");
+        let mut texts = with_reports(&log);
+        texts.extend([
+            like(
+                &called,
+                minute(&log, 8),
+                1,
+                true,
+                None,
+                tool::Called {
+                    harness_id: None,
+                    tool: tool.clone(),
+                    class: Some(ToolClass::Execute),
+                },
+            ),
+            like(
+                &called,
+                minute(&log, 9),
+                2,
+                true,
+                None,
+                tool::Finished {
+                    harness_id: None,
+                    tool: tool.clone(),
+                    outcome: ToolOutcome::Failed,
+                },
+            ),
+            like(
+                &finished,
+                minute(&log, 10),
+                3,
+                true,
+                None,
+                tool::Reported {
+                    about: finished.id,
+                    on: tool::ReportOn::Finished {
+                        result_size: None,
+                        duration: Some(Duration::from_millis(30_000).expect("a duration")),
+                    },
+                },
+            ),
+            like(
+                &request,
+                minute(&log, 10),
+                4,
+                true,
+                None,
+                model_request::Reported {
+                    about: request.id,
+                    on: model_request::ReportOn::Completed {
+                        asked: None,
+                        effort: None,
+                        first_token: None,
+                        duration: Some(Duration::from_millis(90_000).expect("a duration")),
+                        thinking: None,
+                        harness_cost: None,
+                    },
+                },
+            ),
+        ]);
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let ninety = Duration::from_millis(90_000).expect("a duration");
+        assert_eq!(
+            views.uses[0].uses.tools,
+            [ToolUse {
+                tool,
+                class: Some(ToolClass::Execute),
+                calls: count(2),
+                failures: count(1),
+                time: ninety,
+            }]
+        );
+        let coordinator = agent_view(&views, "coordinator");
+        assert_eq!(
+            coordinator.time,
+            AgentTime {
+                total: minutes(58),
+                model: ninety,
+                tools: ninety,
+                waiting: minutes(55),
+            }
+        );
+    }
+
+    #[test]
+    fn a_decision_at_the_level_enforce_is_the_placement_of_its_session() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let texts: Vec<String> = with_reports(&log)
+            .into_iter()
+            .map(|text| text.replace(r#""level":"shadow""#, r#""level":"enforce""#))
+            .collect();
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let decided = &views.placements[0].decided;
+        let chosen = decided.placement.placement().expect("a chosen placement");
+        assert_eq!(decided.level, Level::Enforce);
+        assert_eq!(views.placements[0].runs_with.as_ref(), Some(&chosen));
+        let session = session_view(&views, Some(views.placements[0].session));
+        assert_eq!(session.session.placement, chosen);
+        let line = views
+            .cost_lines
+            .iter()
+            .find(|line| line.session == session.session.id)
+            .expect("the session has a cost line");
+        assert_eq!(line.tier, Some(decided.placement.tier));
+    }
+
+    #[test]
+    fn a_request_that_finds_the_cache_cold_is_a_cold_start() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let request = event_with(&log, r#""kind":"model_request.completed""#);
+        let Data::ModelRequestCompleted(first) = &request.data else {
+            panic!("the first request of the seed log");
+        };
+        let mut texts = with_reports(&log);
+        for (n, at) in [(1, 50), (2, 115)] {
+            texts.push(like(
+                &request,
+                minute(&log, at),
+                n,
+                true,
+                None,
+                model_request::Completed {
+                    harness_id: None,
+                    ..first.clone()
+                },
+            ));
+        }
+        let views = standing_of(&world, &texts).views(minute(&log, 120));
+        let session = session_view(&views, request.session);
+        let cache = session.cache.as_ref().expect("the session has a cache");
+        assert_eq!(cache.cold_at, minute(&log, 175));
+        assert!(cache.warm);
+        let line = views
+            .cost_lines
+            .iter()
+            .find(|line| Some(line.session) == request.session)
+            .expect("the session has a cost line");
+        assert_eq!(line.amounts.requests, count(3));
+        assert_eq!(
+            line.amounts.cold_starts,
+            count(2),
+            "the first request and the one after the cache went cold at minute 110"
+        );
+        assert_eq!(line.last_at, minute(&log, 115));
+    }
+
+    /// The contract prices the cold start as "its context written again", so the cold start and
+    /// the view of the context count the same tokens: after a compaction that states the context
+    /// after it, after one that does not, and after a request that follows a compaction.
+    #[test]
+    fn the_cold_start_writes_the_context_of_its_session_again_after_a_compaction_too() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let compaction = event_with(&log, r#""kind":"session.compacted""#);
+        let Data::SessionCompacted(compacted) = &compaction.data else {
+            panic!("the compaction of the seed log");
+        };
+        let request = event_with(&log, r#""kind":"model_request.completed""#);
+        let Data::ModelRequestCompleted(first) = &request.data else {
+            panic!("the first request of the seed log");
+        };
+        assert_eq!(
+            request.session, compaction.session,
+            "the first request and the compaction of the seed log are of one session"
+        );
+        let cold_start_and_context = |texts: &[String]| {
+            let views = standing_of(&world, texts).views(minute(&log, 60));
+            let session = session_view(&views, compaction.session);
+            let cache = session.cache.as_ref().expect("the session has a cache");
+            let context = session.context.as_ref().expect("the session has a context");
+            (
+                cache.cold_start.money.micros(),
+                cache.cold_start.unpriced.get(),
+                context.tokens.get(),
+            )
+        };
+        let texts = with_reports(&log);
+        assert_eq!(
+            cold_start_and_context(&texts),
+            (61_475, 0, 2_500),
+            "the 2,500 tokens after the compaction, at the price that gives 300,000 for 12,200"
+        );
+        let unstated: Vec<String> = texts
+            .iter()
+            .map(|text| {
+                if text.contains(r#""kind":"session.compacted""#) {
+                    like(
+                        &compaction,
+                        compaction.at,
+                        7,
+                        false,
+                        None,
+                        session::Compacted {
+                            context_after: None,
+                            ..compacted.clone()
+                        },
+                    )
+                } else {
+                    text.clone()
+                }
+            })
+            .collect();
+        assert_eq!(
+            cold_start_and_context(&unstated),
+            (300_000, 0, 12_200),
+            "a compaction that does not state the context after it leaves the prompt of the last request"
+        );
+        let mut later = texts.clone();
+        later.push(like(
+            &request,
+            minute(&log, 58),
+            3,
+            true,
+            None,
+            model_request::Completed {
+                harness_id: None,
+                ..first.clone()
+            },
+        ));
+        assert_eq!(
+            cold_start_and_context(&later),
+            (300_000, 0, 12_200),
+            "a request after the compaction makes its prompt the context again"
+        );
+    }
+
+    /// The next message writes the context again as the last one ran: under its conditions, and
+    /// without its uses.
+    #[test]
+    fn the_cold_start_is_priced_under_the_conditions_of_the_last_request_without_its_uses() {
+        let log = seed_log();
+        let mut world = seed_world(&log);
+        let request = event_with(&log, r#""kind":"model_request.completed""#);
+        let text = |name: &str| ExternalId::from_reported(name).expect("a name of the test");
+        // The world prices a write to the cache in fast mode at 40 dollars a million tokens, and
+        // has no price for a web search.
+        let mut prices = (*world.prices).clone();
+        let standard = prices
+            .tokens
+            .iter()
+            .find(|row| {
+                row.model == dial(PRICED[0])
+                    && matches!(row.class, hive_core::cost::TokenClass::CacheWrite { .. })
+            })
+            .expect("the seed's prices write to the cache")
+            .clone();
+        prices.tokens.push(TokenRow {
+            conditions: vec![hive_core::cost::Condition {
+                name: text("speed"),
+                setting: text("fast"),
+            }],
+            per_million: Money::from_micros(40_000_000).expect("a price of the test"),
+            ..standard
+        });
+        world.prices = PriceTable::new(prices).expect("the prices of the test");
+        let billed = r#""billing":{"conditions":[{"name":"speed","setting":"fast"}],"uses":[{"unit":"web_search_requests","count":2}]}"#;
+        let texts: Vec<String> = with_reports(&log)
+            .into_iter()
+            .map(|line| {
+                if line.contains(&request.id.to_string()) {
+                    line.replace(r#""billing":{"conditions":[],"uses":[]}"#, billed)
+                } else {
+                    line
+                }
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|line| line.contains(billed)),
+            "the first request of the seed log is billed in fast mode with two web searches"
+        );
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let cache = session_view(&views, request.session)
+            .cache
+            .as_ref()
+            .expect("the session has a cache");
+        assert_eq!(
+            (
+                cache.cold_start.money.micros(),
+                cache.cold_start.unpriced.get()
+            ),
+            (100_000, 0),
+            "the 2,500 tokens of the context written in fast mode, and no web search"
+        );
+    }
+
+    /// A resume that changes the placement of a session, as after a change of account, changes it
+    /// for the requests after it: each request counts under the placement that it ran with, in its
+    /// cost line and in its account's spending today.
+    #[test]
+    fn a_request_counts_under_the_placement_that_it_ran_with() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let request = event_with(&log, r#""kind":"model_request.completed""#);
+        let Data::ModelRequestCompleted(first) = &request.data else {
+            panic!("the first request of the seed log");
+        };
+        let decision = event_with(&log, r#""kind":"placement.decided""#);
+        let Data::PlacementDecided(decided) = &decision.data else {
+            panic!("the decision of the seed log");
+        };
+        let texts = with_reports(&log);
+        let lines = |views: &Views| -> Vec<CostLine> {
+            views
+                .cost_lines
+                .iter()
+                .filter(|line| Some(line.session) == request.session)
+                .cloned()
+                .collect()
+        };
+        let today = |views: &Views, reference: &AccountRef| {
+            views
+                .accounts
+                .iter()
+                .find(|view| view.reference == *reference)
+                .expect("the account is listed")
+                .today
+        };
+        let before = standing_of(&world, &texts).views(minute(&log, 60));
+        let [was] = &lines(&before)[..] else {
+            panic!("the session has one cost line before the resume");
+        };
+        let ran_on = was.account.clone().expect("the session runs on an account");
+        let other = world
+            .accounts
+            .iter()
+            .map(|account| AccountRef::Listed {
+                account: account.id,
+            })
+            .find(|reference| *reference != ran_on)
+            .expect("the world lists a second account");
+        let mut fields = (*decided.placement.placement().expect("a chosen placement")).clone();
+        if let PlacementFields::Chosen { account, .. } = &mut fields {
+            *account = Some(other.clone());
+        }
+        let moved = Placement::new(fields).expect("the placement of the test");
+        let mut resumed = texts.clone();
+        resumed.push(like(
+            &request,
+            minute(&log, 56),
+            4,
+            false,
+            None,
+            session::Resumed {
+                rotation: None,
+                placement: Some(moved),
+            },
+        ));
+        resumed.push(like(
+            &request,
+            minute(&log, 57),
+            5,
+            true,
+            None,
+            model_request::Completed {
+                harness_id: None,
+                ..first.clone()
+            },
+        ));
+        let after = standing_of(&world, &resumed).views(minute(&log, 60));
+        let after_lines = lines(&after);
+        let [kept, new] = &after_lines[..] else {
+            panic!("the session has a line for each placement: {after_lines:?}");
+        };
+        assert_eq!(kept, was, "the request before the resume keeps its line");
+        assert_eq!(
+            (new.tier, new.account.as_ref(), new.amounts.requests),
+            (Some(decided.placement.tier), Some(&other), count(1)),
+            "the request after the resume counts under the placement that the resume gave"
+        );
+        assert_eq!(
+            today(&after, &ran_on),
+            today(&before, &ran_on),
+            "the account that the first request ran on keeps its spending"
+        );
+        assert_eq!(
+            today(&after, &other),
+            add(today(&before, &other), new.amounts.cost),
+            "the second request is spent on the account that it ran on"
+        );
+    }
+
+    /// A worker's finished turn hands its work to the agent that started it: its session waits for
+    /// nothing known, and needs no one. The finished turn of an agent that no agent started waits
+    /// for the person.
+    #[test]
+    fn a_finished_turn_of_a_worker_waits_for_nothing_known() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let asked = event_with(&log, r#""kind":"permission.requested""#);
+        let parent = |views: &Views, agent: AgentId| {
+            views
+                .agents
+                .iter()
+                .find(|view| view.agent.id == agent)
+                .expect("the agent is in the views")
+                .agent
+                .parent
+        };
+        let needs_you = |views: &Views| {
+            views
+                .runs
+                .iter()
+                .find(|view| Some(view.run.id) == asked.run)
+                .expect("the run of the worker is in the views")
+                .needs_you
+        };
+        let texts = with_reports(&log);
+        let before = standing_of(&world, &texts).views(minute(&log, 60));
+        let mut finished = texts.clone();
+        finished.push(like(
+            &asked,
+            minute(&log, 58),
+            6,
+            true,
+            None,
+            hive_core::event::turn::Ended {
+                cause: TurnEndCause::Finished {},
+            },
+        ));
+        let after = standing_of(&world, &finished).views(minute(&log, 60));
+        let worker = session_view(&after, asked.session);
+        assert!(
+            parent(&after, worker.session.agent).is_some(),
+            "the session that asked is a worker's"
+        );
+        assert_eq!(
+            (worker.state, worker.idle_for, worker.needs_you()),
+            (SessionState::Idle, Some(IdleFor::Unknown), false),
+            "the worker finished its turn and waits for nothing known"
+        );
+        assert_eq!(
+            needs_you(&after),
+            needs_you(&before) - 1,
+            "the worker waited for a permission before, and needs no one now"
+        );
+        let for_the_person: Vec<&SessionView> = after
+            .sessions
+            .iter()
+            .filter(|view| view.idle_for == Some(IdleFor::Person))
+            .collect();
+        assert!(
+            !for_the_person.is_empty()
+                && for_the_person
+                    .iter()
+                    .all(|view| parent(&after, view.session.agent).is_none()),
+            "the agent that no agent started finished its turn and waits for the person"
+        );
+    }
+
+    #[test]
+    fn tasks_count_done_of_all_but_the_dropped_ones() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let started = event_with(&log, r#""name":"ep-7""#);
+        let editor = event_with(&log, r#""name":"editor-1""#)
+            .agent
+            .expect("the editor's start names it");
+        let person = log.views.installation.person;
+        let by = Some(hive_core::actor::Actor::Person { person });
+        let title = body('b');
+        let mut texts = with_reports(&log);
+        let mut ids = Vec::new();
+        for n in 1..=3 {
+            let at = minute(&log, 50 + i64::from(n));
+            let mut random = [0; hive_core::id::RANDOM_BYTES];
+            random[3] = n;
+            let id = TaskId::new(at, random);
+            ids.push(id);
+            texts.push(like(
+                &started,
+                at,
+                n,
+                false,
+                by.clone(),
+                hive_core::event::task::Created {
+                    id,
+                    title: title.clone(),
+                    description: None,
+                    owner: (n < 3).then_some(editor),
+                    checklist: Vec::new(),
+                    ticket: None,
+                },
+            ));
+        }
+        for (n, (task, status)) in [(ids[0], TaskStatus::Done), (ids[1], TaskStatus::Dropped)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = u8::try_from(n).expect("a small number") + 4;
+            texts.push(like(
+                &started,
+                minute(&log, 54),
+                n,
+                false,
+                by.clone(),
+                hive_core::event::task::Updated {
+                    task,
+                    status,
+                    owner: Some(editor),
+                    checklist: None,
+                },
+            ));
+        }
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let run = views
+            .runs
+            .iter()
+            .find(|view| view.run.name.as_str() == "ep-7")
+            .expect("the run ep-7");
+        assert_eq!(run.tasks, Some(Progress { done: 1, of: 2 }));
+        assert_eq!(
+            agent_view(&views, "editor-1").tasks,
+            Some(Progress { done: 1, of: 1 })
+        );
+        assert_eq!(agent_view(&views, "coordinator").tasks, None);
+        assert_eq!(views.runs[0].tasks, None, "trailer-2 records no task");
+    }
+
+    #[test]
+    fn a_fingerprint_names_an_account_of_the_world_or_an_account_of_its_own() {
+        let log = seed_log();
+        let provider = "anthropic".parse().expect("a provider");
+        let fingerprint = |organisation: &str| {
+            hive_core::id::AccountFingerprint::derive(
+                &provider,
+                &ExternalId::from_reported(organisation).expect("an organisation"),
+            )
+        };
+        let mut world = seed_world(&log);
+        let mut fields = world.accounts[1].clone().into_fields();
+        fields.fingerprint = Some(fingerprint("org-b"));
+        world.accounts[1] = Account::new(fields).expect("an account of the test");
+        let reading = event_with(&log, r#""kind":"account.limit_observed""#);
+        let Data::AccountLimitObserved(limit) = &reading.data else {
+            panic!("a reading of a limit");
+        };
+        let mut texts = with_reports(&log);
+        for (n, organisation) in [(1, "org-b"), (2, "org-x")] {
+            texts.push(like(
+                &reading,
+                minute(&log, 50),
+                n,
+                false,
+                None,
+                Limit {
+                    account: AccountRef::Fingerprint {
+                        fingerprint: fingerprint(organisation),
+                    },
+                    ..limit.clone()
+                },
+            ));
+        }
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        assert_eq!(views.accounts.len(), 3);
+        assert_eq!(
+            views.accounts[1].limits.len(),
+            1,
+            "the reading of org-b is account B's"
+        );
+        let own = &views.accounts[2];
+        assert_eq!(
+            (
+                &own.reference,
+                own.account.as_ref(),
+                own.order,
+                own.limits.len()
+            ),
+            (
+                &AccountRef::Fingerprint {
+                    fingerprint: fingerprint("org-x")
+                },
+                None,
+                None,
+                1
+            )
+        );
+    }
+}

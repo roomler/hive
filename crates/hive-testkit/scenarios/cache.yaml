@@ -1,0 +1,62 @@
+# The sample run `cache`: the prompt cache of one session through its life. The session writes
+# its context to the cache, reads it back two minutes later, waits for the person longer than the
+# five minutes that a write lives, writes its context again on the next prompt, and compacts.
+#
+# No page of the cockpit shows this run. Its views hold what no other log of the kit holds, since
+# no request of theirs writes to the cache: the cache of a session, warm after a write and after a
+# read with the time when it goes cold, and cold after the pause; each write that found no warm
+# cache a cold start, with what it cost; and the cold start that the next message would pay, its
+# context written again. The tokens are invented, and set so that the kit's prices give amounts
+# that a reader works out by hand: $0.12025 in all, $0.11225 of it in the two cold starts.
+#
+# What no event of this log carries: the context after the compaction, which the native dialect
+# does not state, so that the context stays the prompt of the last request; and any lifetime but
+# five minutes, since the native dialect names no lifetime and its adapter takes five minutes.
+scenario: 1
+name: the prompt cache of one session is written, read, goes cold, is written again and compacted
+clock: simulated
+seed: 5
+start: 2030-01-09T10:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: research
+runs:
+  - id: cache
+    project: research
+    goal: Sum up the report.
+    trigger: prompt
+sessions:
+  - id: analyst
+    run: cache
+    plays:
+      - prompt: "Sum up the report."
+      # The context of 42,000 tokens written to the cache, which lives five minutes from then: a
+      # cold start, since nothing was written before. $0.056 at the kit's prices.
+      - usage: { input: 2000, cache_write: 40000, output: 800, takes: 20s }
+      - pause: 2m
+      # The context read back, which keeps the cache five minutes more: $0.008.
+      - usage: { input: 1000, cache_read: 40000, output: 600, takes: 10s }
+      - stop
+      # The person comes back after ten minutes, when the cache has gone cold.
+      - pause: 10m
+      - prompt: "Now the appendix."
+      # The context of 42,500 tokens written again: the second cold start, $0.05625.
+      - usage: { input: 1500, cache_write: 41000, output: 700, takes: 20s }
+      - compact
+      - stop
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: cache
+checkpoints:
+  - analyst.usage#1                            # warm after the first write
+  - analyst.usage#2                            # warm for five minutes more after the read
+  - "+10m"                                     # cold while the person is away
+  - analyst.usage#3                            # warm again after the second cold start
+  - analyst.compact                            # the compaction leaves the cache as it was
+expect:
+  events: cache
+  inbox: empty
