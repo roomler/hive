@@ -332,16 +332,15 @@ mod tests {
                 .unwrap_or_else(|error| panic!("the accept failed: {error}"));
             let _ = accept.join();
             let _ = stream.set_read_timeout(Some(QUIET));
-            let during = (&stream).read(&mut [0; 1]).map_err(|error| error.kind());
+            let during = (&stream).read(&mut [0; 1]);
             seen = Some((stream, during));
         })
         .unwrap_or_else(|error| panic!("the wake did not connect: {error}"));
         let (stream, during) = seen.unwrap_or_else(|| panic!("wake ran no `ended`"));
+        // A read whose timeout ran out, as each system says it: Windows now and then says error
+        // 997 for it, which has no kind of its own (the module doc of `mock_api/client.rs`).
         assert!(
-            matches!(
-                during,
-                Err(io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-            ),
+            matches!(&during, Err(error) if carry::ran_out(error)),
             "the side of the wake that the accept took read {during:?} while `ended` ran, where it reads nothing until `ended` returned: wake in fake/catch.rs resets its connection only after `ended`"
         );
         let _ = stream.set_read_timeout(Some(SERVER_WAIT));

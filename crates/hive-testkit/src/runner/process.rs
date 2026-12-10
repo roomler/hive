@@ -255,14 +255,21 @@ impl Group {
         proc.killed(killed_by, asked.as_ref().err())
     }
 
-    /// Ends every program of the group, the last started first, each as [`Group::end`] does,
-    /// within one bound for them all: every program has until `wait` from the call to end by
-    /// itself, and the system until [`KILLED_WAIT`] after that to end what still runs. A program
-    /// that started later may lean on one that started before, so the later one ends while what
-    /// it leans on still runs. The programs that still run once each had its input closed and its
-    /// wait are ended by the system in one call for them all, the last started first: a call of
-    /// the system is the start of a program, which takes seconds on a loaded machine (the module
-    /// doc, Ending).
+    /// Ends every program of the group, the last started first, within one bound for them all: one
+    /// deadline, `wait` from the call, for the programs to end by themselves, and [`KILLED_WAIT`]
+    /// after it for the system to end what still runs. It closes the input of one program at a
+    /// time, as [`Group::end`] does, and waits until that deadline for its end before it closes the
+    /// input of the program started before it, so that a program that started later, which may
+    /// lean on one that started before, ends while what it leans on still runs. A program started
+    /// before one that runs out the wait has its input closed only at the deadline, and one look
+    /// before the kill. The programs that still run then are ended by the system in one call for
+    /// them all, the last started first, which ends every program that outlasted the wait at once,
+    /// whatever leans on what: a call of the system is the start of a program, which takes seconds
+    /// on a loaded machine (the module doc, Ending).
+    ///
+    /// Besides the drop of a group, its one caller is the end of a live play (`runner/play.rs`).
+    /// There the conductor says first that the play is over, and a session ends at that whatever
+    /// its input does, so the order of this end does not touch the sessions.
     pub fn end_all(&mut self, wait: Duration) -> Vec<(String, io::Result<Ended>)> {
         self.end_all_with(wait, system::end_trees)
     }

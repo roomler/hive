@@ -72,11 +72,15 @@
 //! soon as its command ends, so the end holds the standard output of the session before it ends
 //! the command: nothing that the session says after its end reaches that output.
 //!
-//! The end waits for that output for a second at the most (`END_WAIT`). A line that the session
-//! writes as its conductor ends it is ended first, since a reader that reads takes it at once. A
-//! reader that holds the output open and does not read it would hold that line, and the end with
-//! it, for ever: the process then ends after the bound, and its line ends where the pipe took no
-//! more of it. What the end says on standard error is bounded with it.
+//! The end waits for that output for a second at the most (`END_WAIT`), or as long as the variable
+//! `HIVE_FAKE_END_WAIT_MS` says, which a test sets far past what a thread, of the test or of the
+//! end, takes on a loaded machine. A line that the session writes as its conductor ends it is
+//! ended first, since a reader that reads takes it at once. A reader that holds the output open
+//! and does not read it would hold that line, and the end with it, for ever: the process then ends
+//! after the bound, and its line ends where the pipe took no more of it. What the end says on
+//! standard error, where the conductor is gone, is said by a thread of its own, beside the one that
+//! holds the output, so that an output that is held does not keep it from its reader; the end
+//! waits for both within the one bound.
 //!
 //! A shim reads its standard input to its end, sends it to its server, and prints the answer.
 
@@ -86,7 +90,7 @@ use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -115,9 +119,9 @@ const SHIM_WAIT: Duration = Duration::from_secs(60);
 const CONNECT_WAIT: Duration = Duration::from_secs(10);
 
 /// How long the end of a session that its conductor ended waits to hold its standard output and
-/// to say why it ends (the module doc): a line under way to a reader that reads goes into the pipe
-/// at once, so far past what that takes. Only a reader that holds an output open and does not read
-/// it makes the end wait it out.
+/// to say why it ends (the module doc), where [`args::END_WAIT_MS`] sets no other wait: a line
+/// under way to a reader that reads goes into the pipe at once, so far past what that takes. Only
+/// a reader that holds an output open and does not read it makes the end wait it out.
 const END_WAIT: Duration = Duration::from_secs(1);
 
 /// The most bytes that a shim reads on its standard input, and of one line that a session reads
@@ -249,6 +253,10 @@ fn session(flags: &[String]) -> i32 {
         Ok(ends) => ends,
         Err(why) => return refused(USAGE, &why),
     };
+    let end_wait = match args::end_wait(&|name| std::env::var(name).ok()) {
+        Ok(wait) => wait.unwrap_or(END_WAIT),
+        Err(why) => return refused(USAGE, &why),
+    };
     let going_on = if started.goes_on() {
         installed.said(&session)
     } else {
@@ -272,7 +280,13 @@ fn session(flags: &[String]) -> i32 {
     let (events, taken) = mpsc::channel();
     let mut conductor = None;
     if let Ok(address) = std::env::var(args::CONDUCTOR) {
-        match Conductor::connect(&address, events.clone(), &running, commands.clone()) {
+        match Conductor::connect(
+            &address,
+            events.clone(),
+            &running,
+            commands.clone(),
+            end_wait,
+        ) {
             Ok(connected) => conductor = Some(connected),
             Err(why) => {
                 running.end();
@@ -464,15 +478,16 @@ impl Conductor {
     /// ends the process with 0 where the conductor says that the play is over, and with
     /// [`CONDUCTOR_GONE`] where the connection ends or says a line past [`GRANT_MOST`], unless the
     /// session ended first, and with the code of the script where the engine came to its end. It
-    /// holds the standard output of the session from then on, within [`END_WAIT`]
-    /// ([`held_at_the_end`]), and ends the command that the session runs then before it ends the
-    /// process (the module doc). Nothing that it does from the end of the process to its exit can
-    /// unwind or wait without a bound.
+    /// holds the standard output of the session from then on, within `end_wait` ([`END_WAIT`]
+    /// where [`args::END_WAIT_MS`] sets no other, [`held_at_the_end`]), and ends the command that
+    /// the session runs then before it ends the process (the module doc). Nothing that it does
+    /// from the end of the process to its exit can unwind or wait without a bound.
     fn connect(
         address: &str,
         events: Sender<Event>,
         running: &Arc<Running>,
         commands: Commands,
+        end_wait: Duration,
     ) -> Result<Self, String> {
         let at: SocketAddr = address
             .parse()
@@ -520,7 +535,7 @@ impl Conductor {
                         running.session
                     )
                 });
-                held_at_the_end(why, END_WAIT);
+                held_at_the_end(why, end_wait);
                 // The session may wait for a command, which would hold its standard output open.
                 commands.end();
                 // Read after the wait for the standard output, which the last step holds while it
@@ -540,27 +555,69 @@ impl Conductor {
     }
 }
 
-/// Holds the standard output of a session that its conductor ended, and then says `why` on
-/// standard error, on a thread of its own, which holds the output until the process exits. It gives
-/// back once that thread did both, or after `wait`, whichever comes first (the module doc). A line
-/// that the session writes on its standard output is so ended first, and none starts after it: the
-/// session goes on as soon as the command that it waits for ends, and would say what comes next
-/// before the process ends. A reader that holds an output open and does not read it holds that
-/// thread, and the end goes on without it. Where no thread can be started, the end goes on at once.
+/// Holds the standard output of a session that its conductor ended, on a thread of its own, which
+/// holds it until the process exits, and says `why` on standard error on another thread beside it.
+/// It gives back once both did so, or after `wait`, whichever comes first: the one wait bounds
+/// both (the module doc). A line that the session writes on its standard output is so ended first,
+/// and none starts after it: the session goes on as soon as the command that it waits for ends,
+/// and would say what comes next before the process ends. A reader that holds an output open and
+/// does not read it holds the thread that waits for that output, and the end goes on without it
+/// once the wait is over: so a session whose standard output is held still says why it ends to a
+/// reader of its standard error. A thread that cannot be started is not waited for.
 fn held_at_the_end(why: Option<String>, wait: Duration) {
-    let (done, held) = mpsc::channel();
-    // A thread that does not start drops its sender, and the wait below ends at once.
-    let _ = thread::Builder::new().spawn(move || {
-        let _whole = io::stdout().lock();
-        if let Some(why) = why {
-            note(&why);
+    let done = Arc::new(Done::default());
+    let mut started = 0;
+    let holding = Arc::clone(&done);
+    if thread::Builder::new()
+        .spawn(move || {
+            let _whole = io::stdout().lock();
+            holding.one();
+            loop {
+                thread::park();
+            }
+        })
+        .is_ok()
+    {
+        started += 1;
+    }
+    if let Some(why) = why {
+        let saying = Arc::clone(&done);
+        if thread::Builder::new()
+            .spawn(move || {
+                note(&why);
+                saying.one();
+            })
+            .is_ok()
+        {
+            started += 1;
         }
-        let _ = done.send(());
-        loop {
-            thread::park();
-        }
-    });
-    let _ = held.recv_timeout(wait);
+    }
+    done.all(started, wait);
+}
+
+/// How many of the threads of the end of a session did their part ([`held_at_the_end`]), under a
+/// lock that the end waits on.
+#[derive(Default)]
+struct Done {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Done {
+    /// One thread did its part.
+    fn one(&self) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `all` threads did their part, or until `wait` is over: the wait of the
+    /// condition bounds the whole of it, however often the condition wakes.
+    fn all(&self, all: usize, wait: Duration) {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self
+            .changed
+            .wait_timeout_while(count, wait, |count| *count < all);
+    }
 }
 
 /// One session in play.

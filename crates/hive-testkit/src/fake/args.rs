@@ -18,6 +18,7 @@
 //! | `HIVE_FAKE_HOOK_COMMAND`, `HIVE_FAKE_STATUS_LINE` | the command of each of the two, as a JSON array of the program and its arguments, so that a path with a space stays one argument |
 //! | `HIVE_FAKE_TRANSCRIPT` | the transcript file |
 //! | `HIVE_FAKE_HOOK_WAIT_MS` | how long a hook is waited for, in milliseconds, 60000 where it is not set |
+//! | `HIVE_FAKE_END_WAIT_MS` | how long the end of a session that its conductor ended waits for its standard output and to say why it ends, in milliseconds, 1000 where it is not set |
 //!
 //! A session has each surface whose variable is set, and the stream on its standard output
 //! always. It shows the line that its status-line command printed on its standard error, as
@@ -49,6 +50,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use super::carry::Ends;
 use super::engine::{Surface, Surfaces};
@@ -77,6 +79,8 @@ pub const STATUS_LINE: &str = "HIVE_FAKE_STATUS_LINE";
 pub const TRANSCRIPT: &str = "HIVE_FAKE_TRANSCRIPT";
 /// The variable of the wait for a hook, in milliseconds.
 pub const HOOK_WAIT_MS: &str = "HIVE_FAKE_HOOK_WAIT_MS";
+/// The variable of the wait of the end of a session for its standard output, in milliseconds.
+pub const END_WAIT_MS: &str = "HIVE_FAKE_END_WAIT_MS";
 
 /// Every variable that a session reads, for a runner that starts one with none that it inherited.
 pub const VARIABLES: &[&str] = &[
@@ -89,6 +93,7 @@ pub const VARIABLES: &[&str] = &[
     STATUS_LINE,
     TRANSCRIPT,
     HOOK_WAIT_MS,
+    END_WAIT_MS,
 ];
 
 /// The wait for a hook where its variable is not set, in milliseconds.
@@ -177,6 +182,19 @@ pub fn ends(var: &dyn Fn(&str) -> Option<String>) -> Result<(Ends, Surfaces), St
         })
         .collect();
     Ok((ends, Surfaces(surfaces)))
+}
+
+/// The wait of the end of a session for its standard output, where the variable [`END_WAIT_MS`]
+/// that `var` gives sets one: the program waits a second where it does not. A test sets it far
+/// past what a thread, of the test or of the end, takes on a loaded machine.
+pub fn end_wait(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<Duration>, String> {
+    var(END_WAIT_MS)
+        .map(|text| {
+            text.parse()
+                .map(Duration::from_millis)
+                .map_err(|_| format!("{END_WAIT_MS} holds no count of milliseconds: `{text}`"))
+        })
+        .transpose()
 }
 
 /// Why a test did not find the program.
@@ -567,6 +585,18 @@ pub(crate) mod live {
             self.awaited_line(&self.err, "standard error")
         }
 
+        /// The next line on its standard error, with its line feed, or `None` where it ended its
+        /// standard error first, for a test that names what it found missing itself. The test
+        /// fails where neither came within [`WAIT`].
+        pub(crate) fn error_line_or_end(&self) -> Option<String> {
+            self.err.recv_timeout(WAIT).unwrap_or_else(|_| {
+                panic!(
+                    "no line came on the standard error of `{}` within {WAIT:?}, and it did not end it",
+                    self.shown
+                )
+            })
+        }
+
         /// Every line that it writes on its standard output up to the end of it, and its exit
         /// code.
         pub(crate) fn rest(&mut self) -> (Vec<String>, i32) {
@@ -832,6 +862,7 @@ mod tests {
     use std::fs;
     use std::io::{self, BufRead, BufReader, Read};
     use std::net::{Ipv4Addr, TcpListener};
+    use std::process::ChildStdout;
     use std::sync::Mutex;
     use std::sync::mpsc;
     use std::thread;
@@ -2298,32 +2329,21 @@ mod tests {
     /// systems, which hold some KiB up to 64 KiB.
     const PAST_ANY_PIPE: usize = 4 * 1024 * 1024;
 
-    /// A session whose standard output a reader holds open and does not read ends as soon as its
-    /// play is over, with 0, and leaves no line under `running/`. Its prompt is a line that the
-    /// pipe does not hold, so that the session waits in that write and holds the lock of its
-    /// standard output meanwhile, which the end of the session waits for a second at the most
-    /// (`END_WAIT` in program.rs). The test reads the line of the start and the first bytes of the
-    /// line of the prompt, so that it knows that the session writes that line as the play ends,
-    /// and nothing after them.
-    #[test]
-    fn a_session_whose_output_is_not_read_ends_when_its_play_is_over() {
-        let scratch = Scratch::new();
-        let script = script(vec![
-            (0, Step::Start { resumed_from: None }),
-            (
-                0,
-                Step::Prompt {
-                    text: "x".repeat(PAST_ANY_PIPE),
-                },
-            ),
-            (61_000, Step::End { exit: 0 }),
-        ]);
-        let folder = harness(&scratch, &script);
-        let conductor = Conducting::new();
-        let (mut process, output) = Process::start_with_output_taken(
-            &STARTED,
-            &vars(&folder, &[(CONDUCTOR, conductor.address())]),
-        );
+    /// Starts a session of `folder` under `conductor`, with these variables besides, whose script
+    /// says its start and then a prompt of [`PAST_ANY_PIPE`] bytes, each at a place of its own. It
+    /// plays the first place, grants the place of the prompt, and reads the line of the start and
+    /// the first bytes of the line of the prompt on a thread of its own: the session then waits in
+    /// the write of that line, which the pipe does not hold, as long as no one reads on. It gives
+    /// the process, the connection of the session to its conductor, and the standard output,
+    /// unread after those bytes.
+    fn waiting_in_a_write(
+        folder: &Folder,
+        conductor: &Conducting,
+        besides: &[(&'static str, OsString)],
+    ) -> (Process, Led, BufReader<ChildStdout>) {
+        let mut given = vec![(CONDUCTOR, conductor.address())];
+        given.extend(besides.iter().cloned());
+        let (process, output) = Process::start_with_output_taken(&STARTED, &vars(folder, &given));
         let mut led = conductor.accept();
         led.place(SESSION, 1);
         assert_eq!(
@@ -2346,13 +2366,42 @@ mod tests {
                 && output.fill_buf().is_ok_and(|bytes| !bytes.is_empty());
             let _ = sender.send((read, output));
         });
-        let (read, _unread) = begun.recv_timeout(WAIT).unwrap_or_else(|_| {
+        let (read, unread) = begun.recv_timeout(WAIT).unwrap_or_else(|_| {
             panic!("the session did not begin the line of its prompt within {WAIT:?}")
         });
         assert!(
             read,
             "the standard output of the session ended before the line of its prompt"
         );
+        (process, led, unread)
+    }
+
+    /// The script of a session that says its start, then a prompt that the pipe of a standard
+    /// output does not hold, and its end a minute later.
+    fn a_prompt_past_any_pipe() -> Script {
+        script(vec![
+            (0, Step::Start { resumed_from: None }),
+            (
+                0,
+                Step::Prompt {
+                    text: "x".repeat(PAST_ANY_PIPE),
+                },
+            ),
+            (61_000, Step::End { exit: 0 }),
+        ])
+    }
+
+    /// A session whose standard output a reader holds open and does not read ends as soon as its
+    /// play is over, with 0, and leaves no line under `running/`. The session waits in the write of
+    /// its prompt ([`waiting_in_a_write`]) and so holds its standard output, which the end of the
+    /// session waits for a second at the most (`END_WAIT` in program.rs). The test knows that the
+    /// session writes that line as the play ends, and reads nothing after its first bytes.
+    #[test]
+    fn a_session_whose_output_is_not_read_ends_when_its_play_is_over() {
+        let scratch = Scratch::new();
+        let folder = harness(&scratch, &a_prompt_past_any_pipe());
+        let conductor = Conducting::new();
+        let (mut process, mut led, _unread) = waiting_in_a_write(&folder, &conductor, &[]);
         led.grant(&Grant::End);
         let exit = process.ended_within(WITH_ITS_SESSION);
         assert_eq!(
@@ -2365,19 +2414,57 @@ mod tests {
         );
     }
 
-    /// A session whose last step cannot be written ends with 1, in place of the code of its
-    /// script, also where the thread that hears the conductor ends the process. The last step is a
-    /// prompt that the pipe of the standard output does not hold, and the script runs out after it,
-    /// with 0. The test reads the line of the start and the first bytes of the prompt's line, so
-    /// that the session waits in that write, which holds the lock of its standard output. Then the
-    /// play is over, and the test waits until the line under `running/` is gone: the thread that
-    /// hears the conductor ended the process there, and waits for that lock (`END_WAIT` in
-    /// program.rs). The test then closes the output, the write fails, and the session keeps 1
-    /// before it lets the lock go, far within that wait.
+    /// The end wait that a test gives a session whose standard output stays held to its end
+    /// ([`END_WAIT_MS`]), so that the end waits it out: far past what a thread of the end takes to
+    /// say why on a loaded machine, and far within [`WITH_ITS_SESSION`], within which the test
+    /// waits for the end.
+    const HELD_TO_THE_END: Duration = Duration::from_secs(5);
+
+    /// A session whose standard output a reader holds open and does not read says on its standard
+    /// error that its conductor is gone, where its connection to its conductor ends, and ends with
+    /// 4 within its end wait, its output still held. The session waits in the write of its prompt
+    /// ([`waiting_in_a_write`]) and so holds its standard output, and the end of the session waits
+    /// for that output for the whole of its end wait, [`HELD_TO_THE_END`]: the end says why on a
+    /// thread of its own beside it. Said behind the wait for the output, it would never be said,
+    /// and the session would end after its end wait with nothing on its standard error.
     #[test]
-    fn a_last_step_that_cannot_be_written_ends_the_session_with_1_whichever_thread_ends_it() {
+    fn a_session_whose_output_is_not_read_says_that_its_conductor_is_gone() {
         let scratch = Scratch::new();
-        let script = script(vec![
+        let folder = harness(&scratch, &a_prompt_past_any_pipe());
+        let conductor = Conducting::new();
+        let (mut process, led, _unread) = waiting_in_a_write(
+            &folder,
+            &conductor,
+            &[(END_WAIT_MS, HELD_TO_THE_END.as_millis().to_string().into())],
+        );
+        drop(led);
+        assert_eq!(
+            process.error_line_or_end(),
+            Some(format!(
+                "hive-fake-harness: the conductor is gone, and {SESSION} ends\n"
+            )),
+            "the session whose conductor's connection ended as it waited in a write that no one reads did not say so on its standard error: look at held_at_the_end in crates/hive-testkit/src/fake/program.rs, which says why on a thread beside the one that holds the output"
+        );
+        let exit = process.ended_within(WITH_ITS_SESSION);
+        assert_eq!(
+            exit, 4,
+            "the session whose conductor's connection ended as it waited in a write that no one reads ended with {exit}"
+        );
+        assert!(
+            folder.running().is_empty(),
+            "the session whose conductor is gone left its line under running/"
+        );
+    }
+
+    /// The end wait that a test gives a session ([`END_WAIT_MS`]) whose end it holds for a step of
+    /// its own: far past what that step takes, a thread of the test held on a loaded machine among
+    /// it, so that the session waits there for the test whatever the load.
+    const PAST_ANY_LOAD: Duration = Duration::from_secs(30);
+
+    /// The script of a session whose last step is a prompt that the pipe of a standard output does
+    /// not hold: it says its start, and then that prompt, and runs out after it, with 0.
+    fn a_last_prompt_past_any_pipe() -> Script {
+        script(vec![
             (0, Step::Start { resumed_from: None }),
             (
                 0,
@@ -2385,8 +2472,63 @@ mod tests {
                     text: "x".repeat(PAST_ANY_PIPE),
                 },
             ),
-        ]);
-        let folder = harness(&scratch, &script);
+        ])
+    }
+
+    /// A session whose last step cannot be written ends with 1, in place of the code of its
+    /// script, where its conductor ends it: the thread that hears the conductor reads the code
+    /// after its wait for the standard output, which the write of that step holds. The script is
+    /// [`a_last_prompt_past_any_pipe`], and the session waits in the write of its prompt. Then the
+    /// play is over, and the test waits until the line under `running/` is gone: the thread that
+    /// hears the conductor ended the process there, and waits for the standard output within the
+    /// end wait that the test gives the session, [`PAST_ANY_LOAD`]. The test then closes the
+    /// output, the write fails, and the session keeps 1, which the thread reads after its wait.
+    ///
+    /// No test holds the lock of the standard output that the last step takes for every write of
+    /// its own and its count (`Session::place` in program.rs): without it, the write still holds
+    /// the output, and the failure is kept a few calls after the write lets the output go, a window
+    /// that no test can make sure of.
+    #[test]
+    fn a_last_step_that_cannot_be_written_ends_the_session_with_1_where_its_conductor_ends_it() {
+        let scratch = Scratch::new();
+        let folder = harness(&scratch, &a_last_prompt_past_any_pipe());
+        let conductor = Conducting::new();
+        let (mut process, mut led, unread) = waiting_in_a_write(
+            &folder,
+            &conductor,
+            &[(END_WAIT_MS, PAST_ANY_LOAD.as_millis().to_string().into())],
+        );
+        led.grant(&Grant::End);
+        assert!(
+            until(WAIT, LOOKED_AGAIN, || folder
+                .running()
+                .is_empty()
+                .then_some(()))
+            .is_some(),
+            "the session did not remove its line under running/ within {WAIT:?} after its play was over"
+        );
+        drop(unread);
+        let exit = process.ended_within(WITH_ITS_SESSION);
+        assert_eq!(
+            exit, 1,
+            "the session whose last step could not be written as its play ended, with a script that runs out with 0, ended with {exit}: look at Running::unwritten, and at the end of the session in Conductor::connect, which reads the code after its wait for the standard output, in crates/hive-testkit/src/fake/program.rs"
+        );
+    }
+
+    /// A session whose last step cannot be written ends with 1, in place of the code of its
+    /// script, where its main thread ends it. The script is [`a_last_prompt_past_any_pipe`], and
+    /// the reader of the standard output of the session closes it before the place of the prompt,
+    /// so that the write of the prompt fails. The prompt is past any pipe, so that the write waits
+    /// in a full pipe until the last copy of the output is closed, and fails then: on Linux a
+    /// process that another test starts holds a copy of every pipe of the test process until it
+    /// runs its program, and a shorter prompt would go into the pipe while such a copy is open.
+    /// The session then ends inside that place, by its main thread: its connection to its
+    /// conductor ends with nothing said of the place, while the conductor, which says nothing
+    /// more, holds it open. The session says on its standard error what could not be written.
+    #[test]
+    fn a_last_step_that_cannot_be_written_ends_the_session_with_1_where_its_main_thread_ends_it() {
+        let scratch = Scratch::new();
+        let folder = harness(&scratch, &a_last_prompt_past_any_pipe());
         let conductor = Conducting::new();
         let (mut process, output) = Process::start_with_output_taken(
             &STARTED,
@@ -2402,39 +2544,47 @@ mod tests {
             },
             "the session did not ask for the place of its last step"
         );
+        drop(output);
         led.grant(&Grant::Go { turn_of: 2 });
-        // Read on a thread of its own, which gives the output back, unread after them.
-        let (sender, begun) = mpsc::channel();
-        thread::spawn(move || {
-            let mut output = BufReader::new(output);
-            let mut start = Vec::new();
-            let read = output
-                .read_until(b'\n', &mut start)
-                .is_ok_and(|read| read > 0)
-                && output.fill_buf().is_ok_and(|bytes| !bytes.is_empty());
-            let _ = sender.send((read, output));
-        });
-        let (read, unread) = begun.recv_timeout(WAIT).unwrap_or_else(|_| {
-            panic!("the session did not begin the line of its last step within {WAIT:?}")
-        });
-        assert!(
-            read,
-            "the standard output of the session ended before the line of its last step"
+        led.ended(
+            "the session whose last step could not be written did not end inside that place: look at Session::place in crates/hive-testkit/src/fake/program.rs",
         );
-        led.grant(&Grant::End);
-        assert!(
-            until(WAIT, LOOKED_AGAIN, || folder
-                .running()
-                .is_empty()
-                .then_some(()))
-            .is_some(),
-            "the session did not remove its line under running/ within {WAIT:?} after its play was over"
-        );
-        drop(unread);
         let exit = process.ended_within(WITH_ITS_SESSION);
         assert_eq!(
             exit, 1,
-            "the session whose last step could not be written as its play ended, with a script that runs out with 0, ended with {exit}: look at Running::unwritten and at the lock of the last step in Session::place in crates/hive-testkit/src/fake/program.rs"
+            "the session whose last step could not be written, with a script that runs out with 0, ended with {exit} where its main thread ended it: look at the failure of a carry in Session::place in crates/hive-testkit/src/fake/program.rs"
+        );
+        let said = process.error_line();
+        assert!(
+            said.starts_with("hive-fake-harness: Stream could not be written: "),
+            "the session did not say why it ended: {said:?}"
+        );
+    }
+
+    /// The end wait of a session is what its variable says, in milliseconds, and none where the
+    /// variable is not set, so that the program waits its own second. A variable that holds no
+    /// count of milliseconds is refused, as the wait of a hook is.
+    #[test]
+    fn the_end_wait_of_a_session_is_what_its_variable_says() {
+        fn given(text: &'static str) -> impl Fn(&str) -> Option<String> {
+            move |name| (name == END_WAIT_MS).then(|| text.to_owned())
+        }
+        assert_eq!(
+            end_wait(&given("30000")),
+            Ok(Some(Duration::from_secs(30))),
+            "the end wait of 30000 ms was not read: look at end_wait in crates/hive-testkit/src/fake/args.rs"
+        );
+        assert_eq!(
+            end_wait(&|_| None),
+            Ok(None),
+            "an end wait was read where its variable is not set"
+        );
+        assert_eq!(
+            end_wait(&given("a second")),
+            Err(format!(
+                "{END_WAIT_MS} holds no count of milliseconds: `a second`"
+            )),
+            "an end wait that holds no count of milliseconds was not refused"
         );
     }
 
