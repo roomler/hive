@@ -32,7 +32,7 @@ CI runs more than `just ci`: `just lint`, `just cover`, `just doctest`, `just tw
 
 ## Review and merge
 
-A change is reviewed in a fresh session, from the diff and the ticket, and never from the conversation that wrote it. The merge is the person's decision, until a standing rule decides it for a kind of change. No agent merges a change without one of the two. A pull request holds one commit when it lands, and the message of that commit is the one that lands. Once every required check has passed, it enters the merge queue through `node tools/ci/genuine.mjs <pull request> --queue` and no other way.
+A change is reviewed in a fresh session, from the diff and the ticket, and never from the conversation that wrote it. The merge is the person's decision, until a standing rule decides it for a kind of change. No agent merges a change without one of the two. The merge of a change that names B01 is the person's decision for that change. The person merges it, or an agent does, on the person's words for that pull request or its ticket given in the agent's session, with a comment on the pull request that quotes those words and the day the person said so. No standing rule decides that merge. A pull request holds one commit when it lands, and the message of that commit is the one that lands. Once every required check has passed, it enters the merge queue through `node tools/ci/genuine.mjs <pull request> --queue` and no other way.
 
 ## What to read first
 
