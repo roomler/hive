@@ -18,13 +18,18 @@
 //!   its lines and names no turn and no request, so the harness's id of a turn is `t` and the
 //!   count of the prompt that began it, and of a model request `r` and the count of its step.
 //!   The start of a session that Hive launched is the one exception: the hook writes it alone,
-//!   under a made id, as the declaration names.
+//!   under a made id, as the declaration names. A session starts once: no source writes a start
+//!   of a session whose start Hive holds ([`hive_adapter::Known::started`]), and a source still
+//!   reports on the start that Hive holds, where its id is the one that the key derives.
+//! - The start of a worker and the end of a session are keyed by their occurrence as well, by the
+//!   harness's id of the worker and of the session, and the hook alone writes them: a step that
+//!   the hook says again gives the same event, and the log of the bench one text of each.
 //! - A report is written by each source that has one, under the id that its source derives: the
 //!   start of a session by each source that states it, the status by the status line, and the
 //!   time of a tool call and of a model request by telemetry.
 //! - A kind with no key is written by the one source that the declaration names, and by no other:
-//!   the hook writes the start of a worker, a compaction, the end of a turn and the end of a
-//!   session, and the status line a limit of the account.
+//!   the hook writes a compaction and the end of a turn, and the status line a limit of the
+//!   account.
 //!
 //! A line that does not read, a line of another version of the dialect or of another harness, and
 //! a step that needs an id that the harness gave and that is no external id, are skipped, each
@@ -174,9 +179,7 @@ pub fn declaration(harness: HarnessName) -> Declaration {
         (Point::PermissionRequested, Can::default()),
     ]);
     declaration.writers.unkeyed = BTreeMap::from([
-        (KindName::of::<agent::Started>(), Source::Hook),
         (KindName::of::<session::Compacted>(), Source::Hook),
-        (KindName::of::<session::Ended>(), Source::Hook),
         (KindName::of::<turn::Ended>(), Source::Hook),
         (KindName::of::<Limit>(), Source::StatusLine),
     ]);
@@ -404,14 +407,16 @@ impl NativeAdapter {
                 self.turn_ended(TurnEndCause::Interrupted {}, &place, observed);
             }
             Step::Stop => self.turn_ended(TurnEndCause::Finished {}, &place, observed),
-            Step::End { exit } => self.ended(*exit, &place, observed),
+            Step::End { exit } => self.ended(*exit, &session, &place, observed),
             Step::Await(_) => observed.skipped.push(SILENT_WAIT),
             Step::Limit { .. } => {}
         }
     }
 
     /// The start of a session, and the source's report on it: the model, and the session it was
-    /// forked from, where it was.
+    /// forked from, where it was. Where Hive holds a start of the session, the source writes no
+    /// second start and reports on the one that Hive holds, except for a session that Hive
+    /// launched, whose start has a made id that the source cannot name.
     fn start(
         &self,
         line: &Line,
@@ -420,20 +425,15 @@ impl NativeAdapter {
         place: &Place<'_>,
         observed: &mut Observed,
     ) {
-        let Ok(path) = ExternalId::from_reported(&line.workspace) else {
-            observed.skipped.push(Skipped::BadId {
-                what: "the workspace of the session",
-            });
-            return;
-        };
+        let held = place.cx.known.started(place.tree.session);
         let started = session::Started {
             harness: self.declaration.harness.clone(),
-            workspace: WorkspaceId::derived(place.cx.node, &path),
+            workspace: WorkspaceId::derived(place.cx.node, &line.workspace),
             harness_id: (!place.launched).then(|| session.clone()),
         };
         let id = if place.launched {
             let made = KindName::of::<session::Started>();
-            if self.declaration.writers.unidentified.get(&made) != Some(place.source) {
+            if held || self.declaration.writers.unidentified.get(&made) != Some(place.source) {
                 return;
             }
             let Some(id) = place.made("the start of a session that Hive launched", observed) else {
@@ -443,8 +443,13 @@ impl NativeAdapter {
         } else {
             place.keyed::<session::Started>(session)
         };
-        let Some(about) = write(observed, place.fields(id, None, started.into())) else {
-            return;
+        let about = if held {
+            id
+        } else {
+            let Some(about) = write(observed, place.fields(id, None, started.into())) else {
+                return;
+            };
+            about
         };
         // A session taken up again under its own id is the same session, and one under a new id
         // of its own was forked from the session it names.
@@ -484,9 +489,10 @@ impl NativeAdapter {
         write(observed, place.fields(id, Some(*turn), started.into()));
     }
 
-    /// A worker that the session started, the harness's own way, where Hive did not launch it.
+    /// A worker that the session started, the harness's own way, where Hive did not launch it,
+    /// which the hook alone writes, keyed by the harness's id of the worker.
     fn spawn(&self, worker: &str, role: Option<&str>, place: &Place<'_>, observed: &mut Observed) {
-        if !self.writes::<agent::Started>(place.source) {
+        if *place.source != Source::Hook {
             return;
         }
         let Ok(worker) = ExternalId::from_reported(worker) else {
@@ -498,9 +504,7 @@ impl NativeAdapter {
         if place.cx.known.session(&worker).is_some() {
             return;
         }
-        let Some(id) = place.made("the start of a worker", observed) else {
-            return;
-        };
+        let id = place.keyed::<agent::Started>(&worker);
         // The name is a label: the worker's id where it reads as a name, its role where that does,
         // and `worker` otherwise.
         let name = [
@@ -525,6 +529,10 @@ impl NativeAdapter {
                 .map(|name| AgentRole::Reported { name }),
             hosting: Hosting::InSession,
             brief: None,
+            worker: Some(agent::Worker {
+                session: place.tree.session,
+                harness_id: worker.clone(),
+            }),
         };
         let fields = EventFields {
             run: Some(place.tree.run),
@@ -929,12 +937,11 @@ impl NativeAdapter {
         );
     }
 
-    /// The end of the process, which the hook writes as the end of the session, and of the turn it
-    /// ends with it, where Hive did not end the session. Hive wrote that end, as what it meant.
-    fn ended(&self, exit: i32, place: &Place<'_>, observed: &mut Observed) {
-        if !self.writes::<session::Ended>(place.source)
-            || place.cx.known.ended(place.tree.session).is_some()
-        {
+    /// The end of the process, which the hook writes as the end of the session, keyed by the
+    /// harness's id of the session, and of the turn it ends with it, where Hive did not end the
+    /// session. Hive wrote that end, as what it meant.
+    fn ended(&self, exit: i32, session: &ExternalId, place: &Place<'_>, observed: &mut Observed) {
+        if *place.source != Source::Hook || place.cx.known.ended(place.tree.session).is_some() {
             return;
         }
         if let Some((_, turn)) = &place.turn
@@ -946,18 +953,17 @@ impl NativeAdapter {
             };
             write(observed, place.fields(id, Some(*turn), ended.into()));
         }
-        let Some(id) = place.made("the end of a session", observed) else {
-            return;
-        };
         let cause = if exit == 0 {
             EndCause::Closed {}
         } else {
             EndCause::Crashed {}
         };
-        write(
-            observed,
-            place.fields(id, None, session::Ended { cause }.into()),
-        );
+        let ended = session::Ended {
+            cause,
+            harness_id: Some(session.clone()),
+        };
+        let id = place.keyed::<session::Ended>(session);
+        write(observed, place.fields(id, None, ended.into()));
     }
 }
 
@@ -1651,7 +1657,7 @@ mod tests {
 
     hive_adapter::adapter_suite!(make, recording, controls);
 
-    /// What Hive knows in a test of the kit: nothing launched and nothing ended.
+    /// What Hive knows in a test of the kit: nothing launched, nothing ended and no start held.
     struct Nothing;
 
     impl hive_adapter::Known for Nothing {
@@ -1661,6 +1667,10 @@ mod tests {
 
         fn ended(&self, _: hive_core::id::SessionId) -> Option<EndCause> {
             None
+        }
+
+        fn started(&self, _: hive_core::id::SessionId) -> bool {
+            false
         }
     }
 
@@ -2492,10 +2502,7 @@ mod tests {
     /// A placement of the model `model-a`, as one observed.
     fn placement() -> Placement {
         let node = node();
-        let workspace = WorkspaceId::derived(
-            node,
-            &ExternalId::from_reported("shop-backend").unwrap_or_else(|error| panic!("{error:?}")),
-        );
+        let workspace = WorkspaceId::derived(node, "shop-backend");
         Placement::new(PlacementFields::Observed {
             harness: kit_harness(),
             node,

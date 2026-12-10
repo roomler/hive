@@ -59,6 +59,13 @@
 //! - **Every `405`.** Whatever case asked it, every `405` is held to its `Allow` in one place
 //!   (`Check::allow_held`): `GET, POST` where the door refused the method, one that no route
 //!   takes as it came, and else the methods that [`ROUTES`] gives for the path.
+//! - **The proof.** Every request that the check asks carries a nonce of its own, unless its case
+//!   names one, and every answer and every stream, whatever case asked it, carries the proof of
+//!   that nonce under the proof key of `api.json` (`hive_api::contract::proof`), held in one place
+//!   (`Check::proof_held`). The first answer that fails it is a failure, and the check
+//!   holds no later one to it, so that a server that does not prove its answers fails once and not
+//!   at each of thousands of requests. A nonce in upper case is proven as well, and a nonce of
+//!   another form, or two, gets no proof and no refusal (`Check::nonces`).
 //!
 //! # What it cannot hold on a still log
 //!
@@ -129,15 +136,17 @@
 //! last checkpoint of its views, and was started with the origin of development [`DEV_ORIGIN`].
 //! The daemon ingests the file `events.jsonl` of the seed log and sets its clock there.
 //!
-//! The check takes the address and the token as text, and no type of the mock or of the contract.
+//! The check takes the address, the token and the proof key as text, and no type of the mock or of
+//! the contract.
 //! The tests of `hive-api` depend on this crate, which depends on `hive-api`: a cycle of
 //! development dependencies, which cargo builds as two copies of `hive-api`. A type of `hive-api`
 //! that this crate sees is not the type that the unit tests of `hive-api` see, so a function that
 //! took one could not be called from them. So the check takes std types only, and the daemon calls
 //! it from a test under its `tests/`, which sees one `hive-api`.
 //!
-//! The token appears in no failure: every text that the check gives has the token, and every text
-//! of 43 characters of base64url that could be a code or a credential, written as `<secret>`.
+//! The token appears in no failure: every text that the check gives has the token and the proof
+//! key, and every text of 43 characters of base64url that could be a code or a credential, written
+//! as `<secret>`.
 //!
 //! # A case that waits
 //!
@@ -166,6 +175,7 @@ use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
 };
+use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
@@ -296,9 +306,10 @@ pub struct ExampleAnswer {
 }
 
 /// Runs the whole check against the server at `address` (`127.0.0.1:<port>`) whose `api.json`
-/// holds `token`, and gives every failure, the token written as `<secret>`.
-pub fn run(address: &str, token: &str) -> Vec<Failure> {
-    run_asking(address, token).0
+/// holds `token` and the proof key `proof`, and gives every failure, the token and the key written
+/// as `<secret>`.
+pub fn run(address: &str, token: &str, proof: &str) -> Vec<Failure> {
+    run_asking(address, token, proof).0
 }
 
 /// What a run of the check asked: the codes that its cases provoked, the parameters that it
@@ -319,8 +330,8 @@ pub struct Asked {
 }
 
 /// Runs the whole check as [`run`] does, and gives what it asked beside its failures.
-pub fn run_asking(address: &str, token: &str) -> (Vec<Failure>, Asked) {
-    run_within(address, token, client::CLIENT_WAIT, RUN_MOST)
+pub fn run_asking(address: &str, token: &str, proof: &str) -> (Vec<Failure>, Asked) {
+    run_within(address, token, proof, client::CLIENT_WAIT, RUN_MOST)
 }
 
 /// Runs the whole check as [`run`] does, under two bounds of its caller: each connection is held
@@ -340,29 +351,60 @@ pub fn run_asking(address: &str, token: &str) -> (Vec<Failure>, Asked) {
 /// that, so that the test ends with the failures of the run and not by its runner. A `wait` shorter
 /// than the slowest answer of a server fails that server, and a `wait` of zero counts as a
 /// millisecond, since a socket takes no timeout of zero.
-pub fn run_bounded(address: &str, token: &str, wait: Wait, most: Wait) -> Vec<Failure> {
-    run_within(address, token, wait.max(Wait::from_millis(1)), most).0
+pub fn run_bounded(
+    address: &str,
+    token: &str,
+    proof: &str,
+    wait: Wait,
+    most: Wait,
+) -> Vec<Failure> {
+    run_within(address, token, proof, wait.max(Wait::from_millis(1)), most).0
 }
 
 /// Runs the whole check as [`run_asking`] does, each connection held to `wait` and the whole run
 /// to `run_most`.
-fn run_within(address: &str, token: &str, wait: Wait, run_most: Wait) -> (Vec<Failure>, Asked) {
+fn run_within(
+    address: &str,
+    token: &str,
+    proof: &str,
+    wait: Wait,
+    run_most: Wait,
+) -> (Vec<Failure>, Asked) {
     let mut check = Check::new(address, token);
     check.wait = wait;
     let running = bound_run(check.stall.clone(), run_most);
-    check.all();
+    match ProofKey::try_from(proof.to_owned()) {
+        Ok(key) => {
+            check.proof = Some(key);
+            check.all();
+        }
+        Err(why) => check.fail(
+            "the proof key",
+            format!(
+                "the proof key given is not {why}: pass the proof of the api.json of the server under check"
+            ),
+        ),
+    }
     drop(running);
     // A wait that ran out at the end of the last stream, or a run that ran out after its last
     // case, has no later case to tell it.
     if let Some(why) = check.stall.why() {
         check.fail("the end of the check", why);
     }
+    let secret = |text: &str| {
+        let text = scrub(text, token);
+        if proof.is_empty() {
+            text
+        } else {
+            text.replace(proof, "<secret>")
+        }
+    };
     let failures = check
         .failures
         .into_iter()
         .map(|failure| Failure {
-            place: scrub(&failure.place, token),
-            what: scrub(&failure.what, token),
+            place: secret(&failure.place),
+            what: secret(&failure.what),
         })
         .collect();
     let asked = Asked {
@@ -440,6 +482,13 @@ struct Check {
     holding: Holding,
     /// How many times it asked for a stream again after a `503 busy`.
     again: u64,
+    /// The proof key of the `api.json` of the server, which every answer is held to, or `None` where
+    /// a test of one case asks without it.
+    proof: Option<ProofKey>,
+    /// The nonces that it sent, the next one made from their count.
+    nonces: u128,
+    /// Whether an answer failed its proof, after which it holds no answer to it.
+    proof_failed: bool,
 }
 
 impl Check {
@@ -456,7 +505,78 @@ impl Check {
             stopped: false,
             holding: Holding::default(),
             again: 0,
+            proof: None,
+            nonces: 0,
+            proof_failed: false,
         }
+    }
+
+    /// A nonce that no request of the check carried before.
+    fn nonce(&mut self) -> Nonce {
+        self.nonces += 1;
+        Nonce::from_bytes(self.nonces.to_be_bytes())
+    }
+
+    /// The headers of a request with a nonce of the check's own, unless they name one: the
+    /// headers that it sends, and the nonce whose proof the answer is held to.
+    fn with_nonce<'a>(
+        &mut self,
+        headers: &[(&'a str, String)],
+    ) -> (Vec<(&'a str, String)>, Option<Nonce>) {
+        let mut sent = headers.to_vec();
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(NONCE))
+        {
+            return (sent, None);
+        }
+        let nonce = self.nonce();
+        sent.push((NONCE, nonce.text()));
+        (sent, Some(nonce))
+    }
+
+    /// The one place where the check holds an answer to its proof, whatever case asked it: every
+    /// answer and every stream to a request with a nonce of the check's own passes here (the
+    /// module doc, The proof).
+    fn proof_held(
+        &mut self,
+        method: &str,
+        target: &str,
+        nonce: &Nonce,
+        headers: &[(String, String)],
+    ) {
+        if self.proof_failed {
+            return;
+        }
+        let Some(key) = &self.proof else {
+            return;
+        };
+        let proofs: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(PROOF))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        let what = match proofs[..] {
+            [proof] if key.proves(nonce, proof) => return,
+            [] => format!(
+                "the answer has no {PROOF}, where every answer to a request with one well-formed {NONCE} carries the proof of the nonce under the proof key of api.json"
+            ),
+            [proof] => format!(
+                "its {PROOF} {proof:?} is not the proof of the nonce {} under the proof key of api.json: the HMAC-SHA256 of the 16 bytes of the nonce under the key, in hexadecimal digits in lower case",
+                nonce.text()
+            ),
+            _ => format!(
+                "the answer has {} headers {PROOF}, where it has one",
+                proofs.len()
+            ),
+        };
+        self.proof_failed = true;
+        self.fail(
+            format!("the proof of {method} {target}"),
+            format!(
+                "{what} (the module doc of hive_api::contract::proof). The check holds no later answer to its proof"
+            ),
+        );
     }
 
     /// Whether a wait ran out, so that the check asks nothing more.
@@ -895,20 +1015,24 @@ impl Check {
                 "not asked: the check stopped at a wait that ran out, where {why}"
             ));
         }
-        let answer = client::ask_within(&self.address, method, target, headers, body, self.wait)
+        let (headers, nonce) = self.with_nonce(headers);
+        let answer = client::ask_within(&self.address, method, target, &headers, body, self.wait)
             .map_err(|why| {
-                if why.kind() == io::ErrorKind::TimedOut || client::gave_no_answer(&why) {
-                    let said = format!("{method} {target}: {why}");
-                    self.stall.set(&said);
-                    said
-                } else {
-                    format!(
-                        "{method} {target} got no answer: {why}. Is the server running on {}?",
-                        self.address
-                    )
-                }
-            })?;
+            if why.kind() == io::ErrorKind::TimedOut || client::gave_no_answer(&why) {
+                let said = format!("{method} {target}: {why}");
+                self.stall.set(&said);
+                said
+            } else {
+                format!(
+                    "{method} {target} got no answer: {why}. Is the server running on {}?",
+                    self.address
+                )
+            }
+        })?;
         self.allow_held(method, target, answer.status, &answer.headers);
+        if let Some(nonce) = &nonce {
+            self.proof_held(method, target, nonce, &answer.headers);
+        }
         Ok(answer)
     }
 
@@ -1009,7 +1133,8 @@ impl Check {
                 );
                 return None;
             }
-            let opened = match client::open(&self.address, target, &headers, self.wait) {
+            let (sent, nonce) = self.with_nonce(&headers);
+            let opened = match client::open(&self.address, target, &sent, self.wait) {
                 Ok(opened) => opened,
                 Err(why) => {
                     let said = format!("GET {target} got no answer: {why}");
@@ -1021,6 +1146,9 @@ impl Check {
                 }
             };
             self.allow_held("GET", target, opened.status, &opened.headers);
+            if let Some(nonce) = &nonce {
+                self.proof_held("GET", target, nonce, &opened.headers);
+            }
             if opened.status == 200 {
                 self.holding.0.fetch_add(1, Ordering::SeqCst);
             }
@@ -1086,6 +1214,7 @@ impl Check {
             return;
         }
         self.door();
+        self.nonces();
         self.paths();
         self.pages();
         let Some(whole) = self.whole() else {
@@ -1384,6 +1513,76 @@ impl Check {
                         code.status()
                     ),
                 );
+            }
+        }
+    }
+
+    /// The nonces that are proven and those that are not (the module doc, The proof): a nonce in
+    /// upper case is proven, on a request that passes and on one that the door refuses; a nonce of
+    /// another form, and two, get no proof and no refusal, the answer being that of the request
+    /// without them.
+    fn nonces(&mut self) {
+        let Some(key) = self.proof.clone() else {
+            return;
+        };
+        let target = "/v1/installation";
+        let passing = self.passing();
+        let host = passing[..1].to_vec();
+        let upper = self.nonce();
+        for (case, headers, status) in [
+            ("a request that passes", passing.clone(), 200),
+            ("a request that the door refuses", host.clone(), 401),
+        ] {
+            let place = format!("a nonce in upper case, {case}");
+            let mut headers = headers;
+            headers.push((NONCE, upper.text().to_uppercase()));
+            let Some(answer) = self.ask(&place, "GET", target, &headers, b"") else {
+                continue;
+            };
+            let proof = key.prove(&upper);
+            if answer.status != status || answer.header(PROOF) != [proof.as_str()] {
+                self.fail(
+                    place,
+                    format!(
+                        "GET {target} is answered {} with {PROOF} {:?}, where it is {status} with the proof of the nonce {proof:?}: a nonce is 32 hexadecimal digits in either case (the module doc of hive_api::contract::proof)",
+                        answer.status,
+                        answer.header(PROOF)
+                    ),
+                );
+            }
+        }
+        let well_formed = self.nonce().text();
+        let wrong: [(&str, Vec<String>); 5] = [
+            ("of 31 digits", vec![well_formed[..31].to_owned()]),
+            ("of 33 digits", vec![format!("{well_formed}0")]),
+            (
+                "that is no number",
+                vec![format!("{}zz", &well_formed[..30])],
+            ),
+            ("that is empty", vec![String::new()]),
+            ("given twice", vec![well_formed.clone(), well_formed]),
+        ];
+        for (case, nonces) in wrong {
+            for (refused, headers, status) in [
+                ("", passing.clone(), 200),
+                (", on a request that the door refuses", host.clone(), 401),
+            ] {
+                let place = format!("a nonce {case}{refused}");
+                let mut headers = headers;
+                headers.extend(nonces.iter().map(|nonce| (NONCE, nonce.clone())));
+                let Some(answer) = self.ask(&place, "GET", target, &headers, b"") else {
+                    continue;
+                };
+                if answer.status != status || !answer.header(PROOF).is_empty() {
+                    self.fail(
+                        place,
+                        format!(
+                            "GET {target} is answered {} with {PROOF} {:?}, where it is {status}, as without the nonce, and has no proof: a nonce of another form, or two, gets no proof and no refusal (the module doc of hive_api::contract::proof)",
+                            answer.status,
+                            answer.header(PROOF)
+                        ),
+                    );
+                }
             }
         }
     }
@@ -2607,7 +2806,11 @@ mod tests {
     #[test]
     fn the_mock_passes_its_own_check_and_the_check_asks_every_code_and_every_parameter() {
         let api = checked();
-        let (failures, asked) = run_asking(&api.address().to_string(), api.token().as_str());
+        let (failures, asked) = run_asking(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
         let opened = api.accepted();
         assert!(
             opened <= RUN_CONNECTIONS_MOST + asked.again,
@@ -2737,7 +2940,11 @@ mod tests {
     #[test]
     fn the_check_reads_a_server_that_sends_its_answers_and_its_streams_in_chunks() {
         let api = super::super::serve::tests::start_with(|options| options.chunked = true);
-        let failures = run(&api.address().to_string(), api.token().as_str());
+        let failures = run(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
         assert!(
             failures.is_empty(),
             "the check fails a mock that sends in chunks, where an answer is read by its framing in client.rs:\n{}",
@@ -3102,7 +3309,8 @@ mod tests {
             }
         });
         let token = Token::from_bytes(draw());
-        let failures = run(&address, token.as_str());
+        let proof = ProofKey::from_bytes(draw()).text();
+        let failures = run(&address, token.as_str(), &proof);
         if let Ok(mut stop) = TcpStream::connect(&address) {
             let _ = stop.write_all(b"STOP\r\n\r\n");
         }
@@ -3137,6 +3345,35 @@ mod tests {
     }
 
     #[test]
+    fn the_check_fails_once_a_server_whose_answers_carry_no_proof_under_the_key_given() {
+        let api = start(false);
+        let other = ProofKey::from_bytes(draw()).text();
+        let failures = run(&api.address().to_string(), api.token().as_str(), &other);
+        let proofs: Vec<&Failure> = failures
+            .iter()
+            .filter(|failure| failure.place.starts_with("the proof of "))
+            .collect();
+        assert!(
+            proofs.len() == 1 && proofs[0].what.contains(PROOF),
+            "a run of the check with a proof key that is not the server's fails the proof of the first answer, and of no later one, in Check::proof_held of mock_api/check.rs:\n{}",
+            listed(&failures)
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.place.starts_with("a nonce in upper case")),
+            "the case of the nonces fails as well, since it holds its answers to the key given:\n{}",
+            listed(&failures)
+        );
+        assert!(
+            failures
+                .iter()
+                .all(|failure| !failure.to_string().contains(&other)),
+            "a failure of the check holds the proof key given: every text of run goes through the scrub of run_within in mock_api/check.rs"
+        );
+    }
+
+    #[test]
     fn the_check_needs_the_origin_of_development() {
         let home = std::env::temp_dir().join(format!(
             "hive-mock-api-{}",
@@ -3150,7 +3387,11 @@ mod tests {
             ..Options::new(seed::folder(), home.clone(), draw())
         })
         .expect("a server");
-        let failures = run(&api.address().to_string(), api.token().as_str());
+        let failures = run(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
         drop(api);
         let _ = std::fs::remove_dir_all(&home);
         assert!(
@@ -3469,6 +3710,7 @@ mod tests {
         let api = start(false);
         let address = wrong(&api, how);
         let token = api.token().as_str().to_owned();
+        let proof = api.proof().text();
         let run_most = if matches!(how, Wrong::Slow) {
             SLOW_RUN_MOST
         } else {
@@ -3476,7 +3718,7 @@ mod tests {
         };
         let (told, tell) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = told.send(run_bounded(&address, &token, WRONG_WAIT, run_most));
+            let _ = told.send(run_bounded(&address, &token, &proof, WRONG_WAIT, run_most));
         });
         tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
             panic!(
@@ -3628,9 +3870,10 @@ mod tests {
         let api = start(false);
         let address = wrong(&api, Wrong::Silent);
         let token = api.token().as_str().to_owned();
+        let proof = api.proof().text();
         let (told, tell) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = told.send(run_bounded(&address, &token, Wait::ZERO, RUN_MOST));
+            let _ = told.send(run_bounded(&address, &token, &proof, Wait::ZERO, RUN_MOST));
         });
         let failures = tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
             panic!(
@@ -3853,9 +4096,10 @@ mod tests {
         api.notice(Notice::Never);
         let address = api.address().to_string();
         let token = api.token().as_str().to_owned();
+        let proof = api.proof().text();
         let (told, tell) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = told.send(run_bounded(&address, &token, WRONG_WAIT, RUN_MOST));
+            let _ = told.send(run_bounded(&address, &token, &proof, WRONG_WAIT, RUN_MOST));
         });
         let failures = tell.recv_timeout(WRONG_ENDS).unwrap_or_else(|_| {
             panic!(

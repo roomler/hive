@@ -100,6 +100,13 @@ impl Proc {
         self.child.stdin.as_mut()
     }
 
+    /// The exit code of the program where it has ended by itself, and `None` while it runs. Where
+    /// it ended, the look reaps it, as the end of the group does before it asks for what the
+    /// program started (the module doc, The id of a group), so the end still asks.
+    pub fn exited(&mut self) -> io::Result<Option<i32>> {
+        Ok(self.child.try_wait()?.map(code_of))
+    }
+
     /// Its standard output, where it was started with a pipe for it ([`Group::start_with`]):
     /// taken once.
     pub fn take_output(&mut self) -> Option<ChildStdout> {

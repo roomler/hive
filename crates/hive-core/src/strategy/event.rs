@@ -13,7 +13,7 @@ use super::{
     checker, count, dial, every, evidence, exit_status, external_id, finding, id, item, limit,
     money, name, placement, placement_decided, random_bytes, run_ended, run_started,
     session_launched, session_reported, session_started, step_instance, timestamp, token_counts,
-    visit,
+    visit, worker,
 };
 use crate::actor::Actor;
 use crate::finding::{ProposalId, ProposedChange};
@@ -86,11 +86,17 @@ fn spine_kinds() -> Vec<Generator> {
         });
     vec![
         kind(agent_started()),
-        kind(every().prop_map(|outcome| agent::Finished { outcome })),
+        kind(
+            (every(), proptest::option::of(worker()))
+                .prop_map(|(outcome, worker)| agent::Finished { outcome, worker }),
+        ),
         kind(session_started()),
         kind(session_launched()),
         kind(session_reported()),
-        kind(every().prop_map(|cause| session::Ended { cause })),
+        kind(
+            (every(), proptest::option::of(external_id()))
+                .prop_map(|(cause, harness_id)| session::Ended { cause, harness_id }),
+        ),
         kind(compacted),
         kind(resumed),
         kind(
@@ -688,6 +694,11 @@ pub fn generators() -> Vec<Generator> {
     kinds
 }
 
+/// The kinds keyed by their occurrence that Hive writes as well, for what it did itself, with no
+/// id of a harness and a made id: the start and the end of an agent that it started, and an end of
+/// a session that it caused.
+pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.ended"];
+
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
 /// say: the one place that names them. Such a kind has no key, and its events name the source
 /// `hive`. This is no check on a source when an event is made, since a source is an open name.
@@ -741,11 +752,14 @@ pub enum Writer {
 }
 
 impl Writer {
-    /// Who may write the kind of this data.
+    /// Who may write the kind of this data: any source for a kind with no key, and for one of
+    /// [`ALSO_HIVE`] that names no id of a harness.
     pub fn of(data: &Data) -> Self {
         if ONLY_HIVE.contains(&data.name()) {
             Self::Hive
-        } else if data.keying() == Keying::Unkeyed {
+        } else if data.keying() == Keying::Unkeyed
+            || (ALSO_HIVE.contains(&data.name()) && data.key().is_none())
+        {
             Self::Any
         } else {
             Self::Harness
@@ -866,6 +880,19 @@ fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
         let node = (random[1] % 2 == 0).then_some(node);
         event.session = Some(SessionId::derived(&start.harness, node, harness_id));
     }
+    // The start or the end of a worker is about the agent derived from it.
+    if fit
+        && let Data::AgentStarted(agent::Started {
+            worker: Some(worker),
+            ..
+        })
+        | Data::AgentFinished(agent::Finished {
+            worker: Some(worker),
+            ..
+        }) = &event.data
+    {
+        event.agent = Some(AgentId::worker(worker.session, &worker.harness_id));
+    }
     if fit || random[0] % 2 == 0 {
         derive_id(&mut event);
     }
@@ -878,12 +905,8 @@ fn derive_id(event: &mut EventFields) {
     match event.data.keying() {
         Keying::Unkeyed => {}
         Keying::Occurrence => {
-            if let (Some(session), Some(harness_id)) = (event.session, event.data.key()) {
-                event.id = EventId::derived(&EventKey {
-                    session,
-                    kind,
-                    harness_id: harness_id.clone(),
-                });
+            if let Some(key) = event.key() {
+                event.id = EventId::derived(&key);
             }
         }
         Keying::Report => {

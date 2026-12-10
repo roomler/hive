@@ -1034,12 +1034,6 @@ enum Node {
 
 /// Expands a scenario.
 pub fn expand(scenario: &Scenario) -> Result<Plan, NotPlanned> {
-    if let Some(tree) = &scenario.expect.tree {
-        return refuse(format!(
-            "`expect.tree` names `{tree}`, what `hive tree` prints at the end, and the command \
-             line prints no tree until block B15: hold the end to `events` and `inbox` until then"
-        ));
-    }
     let start_ms = start_ms(&scenario.start)?;
     world(scenario)?;
     let entries = entries(scenario)?;
@@ -2831,16 +2825,20 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_is_refused_until_the_command_line_prints_one() {
-        let refusal = refused(&format!(
+    fn a_tree_names_the_file_of_what_hive_tree_prints() {
+        let text = format!(
             "{HEAD}sessions:\n  - id: one\n    plays:\n      - stop\nexpect:\n  tree: one.tree\n"
-        ));
-        assert!(
-            refusal.contains(
-                "`expect.tree` names `one.tree`, what `hive tree` prints at the end, and the \
-                 command line prints no tree until block B15"
-            ),
-            "{refusal}"
+        );
+        assert_eq!(
+            scenario(&text).expect.tree.as_deref(),
+            Some("one.tree"),
+            "the scenario keeps the name of the file of the tree"
+        );
+        let plan = planned(&text);
+        assert_eq!(
+            plan.scripts.len(),
+            1,
+            "a scenario that names the file of its tree expands as one that names none"
         );
     }
 

@@ -186,6 +186,7 @@ macro_rules! adapter_suite {
             a_session_by_hand_has_its_derived_id,
             a_launched_session_has_the_id_hive_gave,
             an_end_hive_caused_is_not_written_by_the_adapter,
+            a_start_hive_holds_is_not_written_again,
             an_id_is_never_cut,
             every_capability_is_reached_on_a_level_the_adapter_has,
             a_point_lets_an_answer_do_only_what_its_harness_can,
@@ -933,7 +934,7 @@ pub fn an_end_hive_caused_is_not_written_by_the_adapter<A: Adapter>(
             };
             if ends(&observe_all(&adapter, &recording, &scene)?).is_empty() {
                 return fail(String::from(
-                    "Its recording, where the harness ends the session by itself, gave no end of the session. Next: write the end that the harness reports, from the source that Writers::unkeyed names for session.ended, and give a recording whose session ends",
+                    "Its recording, where the harness ends the session by itself, gave no end of the session. Next: write the end that the harness reports, keyed by the harness's id of the session, and give a recording whose session ends",
                 ));
             }
             scene.known.ended.insert(tree.session, *cause);
@@ -941,6 +942,56 @@ pub fn an_end_hive_caused_is_not_written_by_the_adapter<A: Adapter>(
             if !written.is_empty() {
                 return fail(format!(
                     "Hive ended the session as {cause:?}, and the adapter wrote the ends {written:?}. Next: write no end of a session for which Known::ended says what Hive meant"
+                ));
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The recording gives no start of its session where Hive holds a start of it: a session starts
+/// once, and its folder is that of the first start of it that Hive took. It holds for a session by
+/// hand and for one that Hive launched.
+pub fn a_start_hive_holds_is_not_written_again<A: Adapter>(
+    make: impl Fn() -> A,
+    recording: impl Fn(&Take) -> Recording,
+    _controls: impl Fn() -> Controls<A>,
+) {
+    let adapter = make();
+    hold::<A, _>(
+        "a_start_hive_holds_is_not_written_again",
+        "the adapter writes no second start of a session",
+        OBSERVE,
+        (
+            version(adapter.declaration()),
+            fitting_session(),
+            scene(),
+            launched(),
+            any::<bool>(),
+        ),
+        |(version, session, scene, launched, by_hand)| {
+            let adapter = make();
+            let mut scene = scene.clone();
+            let tree = if *by_hand {
+                by_hand_tree(adapter.declaration(), &scene, session)
+            } else {
+                scene.known.sessions.insert(stored(session)?, *launched);
+                *launched
+            };
+            scene.known.started.insert(tree.session);
+            let take = Take::new(version.clone(), session.clone());
+            let started = KindName::of::<session::Started>();
+            let written: Vec<Event> = observe_all(&adapter, &recording(&take), &scene)?
+                .iter()
+                .flat_map(|(_, observed)| observed.events.iter())
+                .filter(|event| {
+                    event.data.name() == started.as_str() && event.session == Some(tree.session)
+                })
+                .cloned()
+                .collect();
+            if !written.is_empty() {
+                return fail(format!(
+                    "Hive held a start of the session, and the adapter wrote the starts {written:?}. Next: write no session.started of a session for which Known::started is true"
                 ));
             }
             Ok(())
@@ -1635,11 +1686,13 @@ pub fn taking_a_session_up_again_changes_nothing_of_it<A: Adapter>(
 
 // What the tests share.
 
-/// What Hive knows in a test: the sessions it launched and how it ended them.
+/// What Hive knows in a test: the sessions it launched, how it ended them, and the sessions whose
+/// start it holds.
 #[derive(Clone, Default, Debug)]
 struct Facts {
     sessions: BTreeMap<ExternalId, Tree>,
     ended: BTreeMap<SessionId, EndCause>,
+    started: BTreeSet<SessionId>,
 }
 
 impl Known for Facts {
@@ -1649,6 +1702,10 @@ impl Known for Facts {
 
     fn ended(&self, session: SessionId) -> Option<EndCause> {
         self.ended.get(&session).copied()
+    }
+
+    fn started(&self, session: SessionId) -> bool {
+        self.started.contains(&session)
     }
 }
 

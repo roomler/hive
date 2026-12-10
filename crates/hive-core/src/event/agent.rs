@@ -2,6 +2,12 @@
 //!
 //! The envelope's agent is the agent the event is about, and the envelope's run is the run it
 //! works on. The time it started or finished is the envelope's time.
+//!
+//! The start and the end of an agent are keyed by their occurrence. The start and the end of a
+//! worker that a harness started and reported with an id of its own name the worker as the harness
+//! does ([`Worker`]), and their ids are derived from it, so that a start or an end seen twice, as
+//! an input that a hook sends again or through two sources, is one event. Those of an agent that
+//! Hive started name no worker and have made ids.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -9,9 +15,40 @@ use serde::{Deserialize, Serialize};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::actor::Actor;
 use crate::body::BodyRef;
-use crate::id::AgentId;
+use crate::id::{AgentId, ExternalId, SessionId};
 use crate::name::{AgentName, TemplateName};
 use crate::spine::{Agent, AgentFields, AgentOutcome, AgentRole, Hosting, StepInstance};
+
+/// A worker as the harness that started it names it: the session that the harness reported it in,
+/// and the harness's own id of it, such as the `agent_id` of a sub-agent of Claude Code.
+///
+/// The two are the key of the start and of the end of the worker. The id of the event is derived
+/// from that session, the kind and the harness's id ([`EventKey`](super::EventKey)), and the
+/// agent's id from the same session and id ([`AgentId::worker`]): a writer refuses a start or an
+/// end of a worker under another agent. Serialised as
+/// `{"session":"<id>","harness_id":"a3f9c2e17b6d04e58"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    /// Hive's id of the session that the harness reported the worker in.
+    pub session: SessionId,
+    /// The harness's own id of the worker.
+    pub harness_id: ExternalId,
+}
+
+impl Worker {
+    /// The rule of a writer: an event of a worker is about the agent derived from it.
+    fn check_agent(worker: Option<&Self>, event: &EventFields) -> Result<(), EventError> {
+        match worker {
+            Some(worker)
+                if event.agent != Some(AgentId::worker(worker.session, &worker.harness_id)) =>
+            {
+                Err(EventError::Worker)
+            }
+            _ => Ok(()),
+        }
+    }
+}
 
 /// `agent.started`: an agent began, started by its parent, by a step of the run's workflow, by a
 /// template, or by the run itself.
@@ -28,11 +65,16 @@ use crate::spine::{Agent, AgentFields, AgentOutcome, AgentRole, Hosting, StepIns
 /// of the template to the agent, so that the use is priced. A session of such an agent that goes
 /// on takes back the agent's end and never its run's.
 ///
-/// The kind has no key. Hive writes the start of an agent that it launched. The start of an agent
-/// that Hive made up around a session started by hand, or of a worker that a harness reported, is
-/// written by one source for its occurrence: the one that the adapter of the harness names. Its id
-/// is derived from the session (`AgentId::derived`, `AgentId::worker`). Serialised as
-/// `{"parent":"<id>","step":null,"template":null,"name":"developer-2","role":{"kind":"role","role":"developer"},"hosting":"own_session","brief":"sha256:..."}`.
+/// The kind is keyed by its occurrence. The start of a worker that a harness started and reported
+/// names the worker as the harness does (`worker`), and its id is derived from that key, so that
+/// every source that sees the start writes one event, and a hook sent again writes nothing new.
+/// The agent's id is derived from the same key (`AgentId::worker`). Hive writes the start of an
+/// agent that it launched, and the ingest of the home the start of the agent that Hive made up
+/// around a session started by hand, once, from the source `hive`, with the start of its run and
+/// right before the start of the session, whose id is derived from the session
+/// (`AgentId::derived`). Neither names a worker, and each has a made id, as a kind keyed by its
+/// occurrence has where the harness gives no id of it. Serialised as
+/// `{"parent":"<id>","step":null,"template":null,"name":"developer-2","role":{"kind":"role","role":"developer"},"hosting":"own_session","brief":"sha256:...","worker":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Started {
@@ -59,6 +101,9 @@ pub struct Started {
     /// For the root agent of a planned run the lines of the brief of `plan.checked` are the
     /// source, and this body is composed from them. It is never read back into them.
     pub brief: Option<BodyRef>,
+    /// The worker as the harness that started it names it, the key of this start, or `None` for
+    /// an agent that Hive started.
+    pub worker: Option<Worker>,
 }
 
 impl Kind for Started {
@@ -66,7 +111,20 @@ impl Kind for Started {
     const VERSION: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Agent, Depth::Agent);
     const WHO: Who = Who::Either;
-    const KEYING: Keying = Keying::Unkeyed;
+    const KEYING: Keying = Keying::Occurrence;
+
+    fn key(&self) -> Option<&ExternalId> {
+        self.worker.as_ref().map(|worker| &worker.harness_id)
+    }
+
+    fn key_session(&self) -> Option<SessionId> {
+        self.worker.as_ref().map(|worker| worker.session)
+    }
+
+    /// The start of a worker is about the agent derived from it.
+    fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
+        Worker::check_agent(self.worker.as_ref(), event)
+    }
 
     /// The rules of an agent that one event carries, held by making the agent it starts, and an
     /// agent as the actor that is its parent.
@@ -104,19 +162,24 @@ impl Kind for Started {
 /// `outcome` is `closed`, the actor is none: its run closed while it was idle, and it ended by
 /// nobody's act.
 ///
-/// The kind has no key: Hive writes it, or for an agent that Hive made up around what a harness
-/// reported, one source for its occurrence, the one that the adapter of the harness names.
+/// The kind is keyed by its occurrence, as the start is. The end of a worker that a harness
+/// reported names the worker as the start does (`worker`), and its id is derived from that key, so
+/// that a hook sent again writes nothing new. Hive writes the end of an agent that it started,
+/// with no worker and a made id.
 ///
 /// No event takes an end back on its own. A session of the agent that goes on, by
 /// `session.resumed` or by a later generation, takes back the agent's end and its run's, and only
 /// the agent's where a template started the agent: the projection takes them back, and this event
 /// stays in the log as it was. Serialised as
-/// `{"outcome":"done"}`.
+/// `{"outcome":"done","worker":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Finished {
     /// How the agent ended.
     pub outcome: AgentOutcome,
+    /// The worker as the harness that started it names it, the key of this end, or `None` for an
+    /// agent that Hive started.
+    pub worker: Option<Worker>,
 }
 
 impl Kind for Finished {
@@ -124,7 +187,20 @@ impl Kind for Finished {
     const VERSION: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Agent, Depth::Agent);
     const WHO: Who = Who::Either;
-    const KEYING: Keying = Keying::Unkeyed;
+    const KEYING: Keying = Keying::Occurrence;
+
+    fn key(&self) -> Option<&ExternalId> {
+        self.worker.as_ref().map(|worker| &worker.harness_id)
+    }
+
+    fn key_session(&self) -> Option<SessionId> {
+        self.worker.as_ref().map(|worker| worker.session)
+    }
+
+    /// The end of a worker is about the agent derived from it.
+    fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
+        Worker::check_agent(self.worker.as_ref(), event)
+    }
 
     /// An agent closed with its run ended by nobody's act, and names no actor. One that was
     /// stopped names who stopped it.
@@ -216,7 +292,8 @@ impl MessageType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, read, round_trip, text};
+    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, made, read, round_trip, text};
+    use crate::event::{EventId, EventKey, KindName};
     use crate::spine::SpineError;
 
     #[test]
@@ -276,7 +353,7 @@ mod tests {
     #[test]
     fn an_agent_started_is_written_with_its_place_in_the_tree() {
         let by_parent = format!(
-            r#"{{"parent":"{OTHER}","step":null,"template":null,"name":"developer-2","role":{{"kind":"role","role":"developer"}},"hosting":"in_session","brief":"{BRIEF}"}}"#
+            r#"{{"parent":"{OTHER}","step":null,"template":null,"name":"developer-2","role":{{"kind":"role","role":"developer"}},"hosting":"in_session","brief":"{BRIEF}","worker":null}}"#
         );
         let actor = format!(r#"{{"kind":"agent","agent":"{OTHER}"}}"#);
         round_trip(&text(
@@ -287,7 +364,7 @@ mod tests {
             Depth::Agent,
         ));
         let reported = format!(
-            r#"{{"parent":null,"step":{STEP},"template":null,"name":"reviewer","role":{{"kind":"reported","name":"Code Reviewer"}},"hosting":"own_session","brief":null}}"#
+            r#"{{"parent":null,"step":{STEP},"template":null,"name":"reviewer","role":{{"kind":"reported","name":"Code Reviewer"}},"hosting":"own_session","brief":null,"worker":null}}"#
         );
         round_trip(&text(
             EVENT,
@@ -297,7 +374,7 @@ mod tests {
             Depth::Agent,
         ));
         let of_a_template = format!(
-            r#"{{"parent":null,"step":null,"template":{TEMPLATE},"name":"diagnosis","role":null,"hosting":"own_session","brief":"{BRIEF}"}}"#
+            r#"{{"parent":null,"step":null,"template":{TEMPLATE},"name":"diagnosis","role":null,"hosting":"own_session","brief":"{BRIEF}","worker":null}}"#
         );
         round_trip(&text(
             EVENT,
@@ -319,10 +396,10 @@ mod tests {
             .is_err()
         );
         for outcome in ["done", "stopped"] {
-            let data = format!(r#"{{"outcome":"{outcome}"}}"#);
+            let data = format!(r#"{{"outcome":"{outcome}","worker":null}}"#);
             round_trip(&text(EVENT, "agent.finished", &data, PERSON, Depth::Agent));
         }
-        let closed = r#"{"outcome":"closed"}"#;
+        let closed = r#"{"outcome":"closed","worker":null}"#;
         round_trip(&text(EVENT, "agent.finished", closed, "null", Depth::Agent));
         let by_person = read(&text(EVENT, "agent.finished", closed, PERSON, Depth::Agent));
         assert_eq!(by_person.unwrap_err(), EventError::Actor);
@@ -335,6 +412,54 @@ mod tests {
             Depth::Agent,
         ));
         assert_eq!(by_nobody.unwrap_err(), EventError::NoActor);
+    }
+
+    /// The start and the end of a worker that a harness named are keyed by the worker: the id of
+    /// each is derived from the session that it names, the kind and the harness's id, so that the
+    /// start sent twice is one event, and its agent is the one derived from the same session and
+    /// id. A writer refuses a made id, and an agent other than the derived one. An agent that Hive
+    /// started names no worker and has a made id.
+    #[test]
+    fn the_start_and_the_end_of_a_worker_are_keyed_by_the_worker() {
+        let session: SessionId = OTHER.parse().unwrap();
+        let harness_id = ExternalId::try_from("a3f9c2e17b6d04e58".to_owned()).unwrap();
+        let agent = AgentId::worker(session, &harness_id).to_string();
+        let worker = format!(r#"{{"session":"{session}","harness_id":"{harness_id}"}}"#);
+        let started = format!(
+            r#"{{"parent":"{OTHER}","step":null,"template":null,"name":"explore","role":{{"kind":"reported","name":"Explore"}},"hosting":"in_session","brief":null,"worker":{worker}}}"#
+        );
+        let finished = format!(r#"{{"outcome":"done","worker":{worker}}}"#);
+        for (kind, data) in [("agent.started", &started), ("agent.finished", &finished)] {
+            let id = EventId::derived(&EventKey {
+                session,
+                kind: KindName::known(kind),
+                harness_id: harness_id.clone(),
+            })
+            .to_string();
+            let event = text(&id, kind, data, "null", Depth::Agent).replace(AGENT, &agent);
+            round_trip(&event);
+            assert!(made(&event).is_ok(), "{kind}");
+            let made_id = text(EVENT, kind, data, "null", Depth::Agent).replace(AGENT, &agent);
+            assert!(read(&made_id).is_ok(), "{kind}");
+            assert_eq!(made(&made_id).unwrap_err(), EventError::Id, "{kind}");
+            let other_agent = text(&id, kind, data, "null", Depth::Agent);
+            assert!(read(&other_agent).is_ok(), "{kind}");
+            assert_eq!(
+                made(&other_agent).unwrap_err(),
+                EventError::Worker,
+                "{kind}: a start or an end of a worker about another agent than the one derived from it is made. Hold it in Worker::check_agent in src/event/agent.rs"
+            );
+        }
+        let by_hive = [
+            ("agent.started", started.replace(&worker, "null")),
+            ("agent.finished", finished.replace(&worker, "null")),
+        ];
+        for (kind, data) in &by_hive {
+            assert!(
+                made(&text(EVENT, kind, data, "null", Depth::Agent)).is_ok(),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

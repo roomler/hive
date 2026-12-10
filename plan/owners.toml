@@ -207,11 +207,16 @@ B07 = [
   "crates/hive-api/src/server/**",
   "crates/hive/src/daemon/**",
   "crates/hive/src/cli/**",
+  "crates/hive/fixtures/skeleton/**",
+  "crates/hive/tests/skeleton.rs",
   "crates/hive-store/src/ingest/**",
   "crates/hive-store/src/projections/tree/**",
+  "crates/hive-store/tests/tree.rs",
   # the first fixtures, recorded through the scrubber
   "crates/hive-claude/fixtures/hooks/**",
   "crates/hive-claude/fixtures/transcripts/**",
+  "crates/hive-claude/tests/fixtures.rs",
+  "crates/hive-claude/tests/keys.rs",
   # the same path in CI on the three systems
   ".github/workflows/ci.yml",
   # the corrections to the contracts that the skeleton forces

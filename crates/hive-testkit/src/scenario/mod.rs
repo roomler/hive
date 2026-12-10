@@ -1,10 +1,12 @@
 //! The scenario: a file that says what the sessions of a test play, what Hive writes itself, what
 //! drives Hive from outside, and what the end is held to.
 //!
-//! A scenario is a YAML file under `crates/hive-testkit/scenarios/`, read into [`Scenario`] by
-//! [`read::read`]. [`expand::expand`] turns it into a [`expand::Plan`]: one script for each
-//! session, and one order of every step of the scenario. Everything after the plan is the same on
-//! every system, since a plan holds no clock, no random value and no order that a system decides.
+//! A scenario is a YAML file under `crates/hive-testkit/scenarios/`, or among the fixtures of the
+//! crate whose test plays it where its log needs what the kit cannot name, such as the adapter of a
+//! harness. It is read into [`Scenario`] by [`read::read`]. [`expand::expand`] turns it into a
+//! [`expand::Plan`]: one script for each session, and one order of every step of the scenario.
+//! Everything after the plan is the same on every system, since a plan holds no clock, no random
+//! value and no order that a system decides.
 //!
 //! # Its version
 //!
@@ -55,14 +57,14 @@
 //! invented body, a new one at each use. Where the kind keys its id by an occurrence or by the
 //! event that a report is about, the id is derived as the kind says.
 //!
-//! What Hive does around a session needs no entry. A session of a run that no `spawn` starts is a
-//! session that Hive launched: Hive writes `agent.started` for its first generation and
-//! `session.launched` for each generation, at the place of its start, and for a rotation
-//! `session.ended` as `rotated`, with `session.launched` of the next generation, at the place of
-//! the end. The actor of a launch and of a rotation is the agent of the parent session. A session
-//! without a parent is launched by nobody, as the run itself launches it, and rotated by the
-//! person. A session that a `spawn` starts is the harness's own worker, and a session of no run
-//! one that the person started by hand: Hive writes nothing around either. A stop that a drive
+//! What Hive does around a session needs no entry, but around a session that the person started
+//! by hand (below). A session of a run that no `spawn` starts is a session that Hive launched:
+//! Hive writes `agent.started` for its first generation and `session.launched` for each
+//! generation, at the place of its start, and for a rotation `session.ended` as `rotated`, with
+//! `session.launched` of the next generation, at the place of the end. The actor of a launch and
+//! of a rotation is the agent of the parent session. A session without a parent is launched by
+//! nobody, as the run itself launches it, and rotated by the person. A session that a `spawn`
+//! starts is the harness's own worker, and Hive writes nothing around it. A stop that a drive
 //! sends and that no wait of its session takes ends the session at once, through Hive: Hive
 //! writes `session.ended` as `stopped`, by the person, and no later generation of it starts
 //! ([`expand::Steered`]).
@@ -71,6 +73,17 @@
 //! project, the owner, the item, the request that it is about) and bodies that a test does not
 //! read, so data written in the file would be a slot for each, saying again what `runs:` and the
 //! sessions say once.
+//!
+//! A session of no run is one that the person started by hand. Hive writes the run and its root
+//! agent around it, as the ingest of the daemon does: `run.started` and `agent.started`, from the
+//! source `hive`, at the time of the session's start and before it, in the tree that the adapter
+//! derives for the session. Whoever plays the file composes neither, so the file states both
+//! under `hive:`, each about the `session`, with the data that the ingest gives them: the run of
+//! the shape `one_agent` and the trigger `person`, with the person as its owner, and the agent
+//! `coordinator` in a session of its own. The skeleton of the daemon
+//! (`crates/hive/fixtures/skeleton/scenario.yaml`) is such a file. The check of a golden log
+//! (`crate::golden::check`) holds a log to it: the start of a session that states the id that its
+//! harness gave it lies in a run that the log starts.
 
 pub mod expand;
 pub mod read;
@@ -510,12 +523,15 @@ pub struct Drive {
 #[derive(Clone, PartialEq, Eq, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
-    /// The file that holds what `hive tree` prints at the end, beside the scenario. The command
-    /// line prints no tree until block B15, so [`expand::expand`] refuses a scenario that names
-    /// one until then.
+    /// The file that holds what `hive tree` prints at the end, beside the scenario: a snapshot
+    /// that a test of a live play holds what the command line printed to
+    /// ([`crate::golden::hold::snapshot`]). The bench runs no command line, and holds nothing to
+    /// it.
     #[serde(default)]
     pub tree: Option<String>,
-    /// The golden log, by the name of its folder under `crates/hive-testkit/logs/`.
+    /// The golden log, by its name: for a scenario of the kit, the name of its folder under
+    /// `crates/hive-testkit/logs/`. A scenario of another crate keeps its log beside it, where the
+    /// test that plays it holds it.
     #[serde(default)]
     pub events: Option<String>,
     /// The inbox at the end: `empty`, or the count of its items.

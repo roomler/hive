@@ -13,11 +13,14 @@ workspace = true
 
 [dependencies]
 hive-core = { path = "../hive-core" }
+hive-store = { path = "../hive-store" }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
 proptest.workspace = true
+regex.workspace = true

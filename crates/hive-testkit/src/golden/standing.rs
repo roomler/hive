@@ -38,7 +38,8 @@
 //! | the end of a call | the `tool.finished` of its session with the harness's id of the call, or where no id pairs them, the first open call of the same tool |
 //! | tool time | the duration that the first `tool.reported` about its end says, or the time from the call to its end; a call that has not ended counts to the end of its session or to the time of the answer |
 //! | a failure of a tool | a call that ended `failed` |
-//! | an agent's time | none for an agent without a session of its own; waiting is what is left of the total, and none where the parts pass it |
+//! | an agent's time | from its start, as the contract counts it: the start of its first session, or for an agent hosted in its parent's session that has no session of its own the time of the first `agent.started` of it in the log; none for an agent of its own session before its first session; to its end, as the contract counts it, or to the time of the answer; waiting is what is left of the total, and none where the parts pass it |
+//! | an agent's end | its last `agent.finished`, or for an agent hosted in its parent's session the end of the session that hosts it where that comes first, as the contract counts it: the parent's session that the agent started in is the last of the parent's sessions to start no later than the first `agent.started` of the agent in the log |
 //! | tasks | all the tasks but the dropped ones, done of them those whose status is `done`; an agent's are those that it owns |
 //! | a cost line | the requests of one session, one agent, one day, one model and one placement, in the order of their first request: the contract's "for each day, model and tier", with every key that a table groups by a fact of the line. A request's placement is the one that its session ran with when the request was taken, so that a later decision or resume leaves it where it ran; its account, as the accounts list it, is the account that an account's spending today counts it under |
 //! | the uses of an agent | its tools by class, a tool of no known class last, and then by name. An agent that called no tool has no entry |
@@ -70,8 +71,9 @@ use hive_core::name::{HarnessName, LandscapeName};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{
-    Agent, AgentEnd, AgentFields, AgentRole, Generation, Project, RotationCause, Run, RunEnd,
-    RunFields, Session, SessionEnd, SessionFields, TurnEndCause, current_session,
+    Agent, AgentEnd, AgentFields, AgentOutcome, AgentRole, EndCause, Generation, Hosting, Project,
+    RotationCause, Run, RunEnd, RunFields, Session, SessionEnd, SessionFields, TurnEndCause,
+    current_session,
 };
 use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::{Duration, Timestamp};
@@ -199,6 +201,8 @@ pub struct Standing {
     runs: BTreeMap<RunId, RunFields>,
     run_ends: BTreeMap<RunId, RunEnd>,
     agents: BTreeMap<AgentId, AgentFields>,
+    /// The time of the first `agent.started` of each agent in the log.
+    agent_starts: BTreeMap<AgentId, Timestamp>,
     agent_ends: BTreeMap<AgentId, AgentEnd>,
     sessions: BTreeMap<SessionId, SessionFacts>,
     requests: Vec<Request>,
@@ -295,6 +299,7 @@ impl Standing {
             runs: BTreeMap::new(),
             run_ends: BTreeMap::new(),
             agents: BTreeMap::new(),
+            agent_starts: BTreeMap::new(),
             agent_ends: BTreeMap::new(),
             sessions: BTreeMap::new(),
             requests: Vec::new(),
@@ -450,6 +455,7 @@ impl Standing {
             Data::AgentStarted(data) => {
                 let agent = event.agent.ok_or_else(|| missing("agent"))?;
                 let run = event.run.ok_or_else(|| missing("run"))?;
+                self.agent_starts.entry(agent).or_insert(at);
                 self.agents.entry(agent).or_insert_with(|| AgentFields {
                     id: agent,
                     run,
@@ -1192,6 +1198,61 @@ impl<'a> Reading<'a> {
         progress
     }
 
+    /// The session that hosts an agent hosted in its parent's session, as the contract finds it
+    /// (`AgentView`): the session of its parent that it started in, which is the last of the
+    /// parent's sessions to start no later than the agent's first `agent.started`, or the
+    /// parent's first session where none did. Where the parent has no session of its own and is
+    /// itself hosted in its own parent's session, the session is found the same way among the
+    /// sessions of that parent, and so on up.
+    fn host(&self, agent: AgentId) -> Option<&Session> {
+        let standing = self.standing;
+        let at = *standing.agent_starts.get(&agent)?;
+        let mut hosted = standing.agents.get(&agent)?;
+        // A ring of agents that name each other as parents hosts nothing.
+        for _ in 0..standing.agents.len() {
+            if hosted.hosting != Hosting::InSession {
+                return None;
+            }
+            let parent = hosted.parent?;
+            hosted = standing.agents.get(&parent)?;
+            let mut sessions: Vec<&Session> = self
+                .sessions
+                .values()
+                .filter(|session| session.agent == parent)
+                .collect();
+            sessions.sort_by_key(|session| (session.started_at, session.id));
+            if let Some(first) = sessions.first().copied() {
+                let live = sessions
+                    .iter()
+                    .rev()
+                    .find(|session| session.started_at <= at)
+                    .copied();
+                return Some(live.unwrap_or(first));
+            }
+        }
+        None
+    }
+
+    /// The end of an agent, as the contract counts it (`AgentView`): its own end, or for an agent
+    /// hosted in its parent's session the end of the session that hosts it, where that session
+    /// ended earlier or the agent has no end of its own, `stopped` where the session was stopped
+    /// and `closed` otherwise. Of two ends at one time, the agent's own stands.
+    fn end_of(&self, agent: AgentId) -> Option<AgentEnd> {
+        let own = self.standing.agent_ends.get(&agent).cloned();
+        let hosting = self.host(agent).and_then(|session| session.end.as_ref());
+        match (own, hosting) {
+            (Some(own), Some(hosting)) if own.at <= hosting.at => Some(own),
+            (own, None) => own,
+            (_, Some(hosting)) => Some(AgentEnd {
+                at: hosting.at,
+                outcome: match hosting.cause {
+                    EndCause::Stopped {} => AgentOutcome::Stopped,
+                    _ => AgentOutcome::Closed,
+                },
+            }),
+        }
+    }
+
     fn agent_views(&self) -> Vec<AgentView> {
         let standing = self.standing;
         let mut views = Vec::new();
@@ -1199,14 +1260,24 @@ impl<'a> Reading<'a> {
             let Some(run) = self.run_of(*id) else {
                 continue;
             };
-            let end = standing.agent_ends.get(id).cloned();
+            let end = self.end_of(*id);
             let sessions: Vec<Session> = self
                 .sessions
                 .values()
                 .filter(|session| session.agent == *id)
                 .cloned()
                 .collect();
-            let started_at = sessions.iter().map(|session| session.started_at).min();
+            // An agent hosted in its parent's session that has no session of its own starts with
+            // its agent.started, as the contract counts it.
+            let started_at = sessions
+                .iter()
+                .map(|session| session.started_at)
+                .min()
+                .or_else(|| {
+                    (fields.hosting == Hosting::InSession)
+                        .then(|| standing.agent_starts.get(id).copied())
+                        .flatten()
+                });
             let mine: Vec<&Counted<'_>> = self
                 .counted
                 .iter()
@@ -1598,7 +1669,7 @@ impl<'a> Reading<'a> {
 #[cfg(test)]
 mod tests {
     use hive_core::cost::{Money, PriceTableFields, TokenClass, TokenRow};
-    use hive_core::event::{EventFields, EventKey, KindName, ReportKey};
+    use hive_core::event::{EventFields, KindName, ReportKey};
 
     use super::*;
     use crate::golden::format::GoldenLog;
@@ -1839,21 +1910,8 @@ mod tests {
         random[3] = n;
         let data: Data = data.into();
         let kind = KindName::try_from(data.name().to_owned()).expect("a kind of this build");
-        let id = match (data.about(), data.key().zip(like.session)) {
-            (Some(about), _) => EventId::reported(&ReportKey {
-                about,
-                kind,
-                source: like.source.clone(),
-            }),
-            (None, Some((harness_id, session))) => EventId::derived(&EventKey {
-                session,
-                kind,
-                harness_id: harness_id.clone(),
-            }),
-            (None, None) => EventId::new(at, random),
-        };
-        let event = Event::new(EventFields {
-            id,
+        let mut fields = EventFields {
+            id: EventId::new(at, random),
             at,
             node: like.node,
             source: like.source.clone(),
@@ -1863,8 +1921,18 @@ mod tests {
             turn: if turn { like.turn } else { None },
             actor,
             data,
-        })
-        .unwrap_or_else(|why| panic!("the event of the test keeps every rule: {why}"));
+        };
+        if let Some(about) = fields.data.about() {
+            fields.id = EventId::reported(&ReportKey {
+                about,
+                kind,
+                source: like.source.clone(),
+            });
+        } else if let Some(key) = fields.key() {
+            fields.id = EventId::derived(&key);
+        }
+        let event = Event::new(fields)
+            .unwrap_or_else(|why| panic!("the event of the test keeps every rule: {why}"));
         serde_json::to_string(&event).expect("an event is written as JSON")
     }
 
@@ -2063,6 +2131,7 @@ mod tests {
                     None,
                     session::Ended {
                         cause: hive_core::spine::EndCause::Closed {},
+                        harness_id: None,
                     },
                 ),
                 SessionState::Ended,
@@ -2718,6 +2787,174 @@ mod tests {
                 None,
                 1
             )
+        );
+    }
+
+    #[test]
+    fn an_agent_in_its_parents_session_counts_from_its_start() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let coordinator = event_with(&log, r#""name":"coordinator""#);
+        let parent = coordinator.agent.expect("the start of an agent names it");
+        let at = |minutes: i64| {
+            Timestamp::from_unix_millis(coordinator.at.unix_millis() + minutes * 60_000)
+                .expect("a time of the test")
+        };
+        let mut random = [0; hive_core::id::RANDOM_BYTES];
+        random[1] = 0x1e;
+        let started = Event::new(EventFields {
+            id: EventId::new(at(1), random),
+            at: at(1),
+            node: coordinator.node,
+            source: coordinator.source.clone(),
+            run: coordinator.run,
+            agent: Some(AgentId::new(at(1), random)),
+            session: None,
+            turn: None,
+            actor: Some(hive_core::actor::Actor::Agent { agent: parent }),
+            data: hive_core::event::agent::Started {
+                parent: Some(parent),
+                step: None,
+                template: None,
+                name: "helper".parse().expect("a name of the test"),
+                role: None,
+                hosting: Hosting::InSession,
+                brief: None,
+                worker: None,
+            }
+            .into(),
+        })
+        .unwrap_or_else(|why| panic!("the start of the helper keeps every rule: {why}"));
+        // The starts of the run, of its coordinator and of a helper in the coordinator's session,
+        // before the coordinator's own session starts.
+        let texts: Vec<String> = log.texts[..2]
+            .iter()
+            .cloned()
+            .chain([serde_json::to_string(&started).expect("an event is written as JSON")])
+            .collect();
+        let views = standing_of(&world, &texts).views(at(4));
+        let helper = agent_view(&views, "helper");
+        assert_eq!(
+            (helper.started_at, helper.time.total),
+            (Some(at(1)), minutes(3)),
+            "an agent hosted in its parent's session that has no session of its own counts its start and its time from its agent.started"
+        );
+        let coordinator = agent_view(&views, "coordinator");
+        assert_eq!(
+            (coordinator.started_at, coordinator.time.total),
+            (None, Duration::ZERO),
+            "an agent of its own session before its first session has no start and no time"
+        );
+        let order: Vec<&str> = views
+            .agents
+            .iter()
+            .map(|view| view.agent.name.as_str())
+            .collect();
+        assert_eq!(
+            order,
+            ["helper", "coordinator"],
+            "an agent without a start stands last"
+        );
+    }
+
+    /// Two workers in the coordinator's session: one finishes before the session ends and keeps
+    /// its own end, and one never finishes and ends with the session, `closed`, its time counted
+    /// to the end of the session.
+    #[test]
+    fn an_agent_in_its_parents_session_ends_no_later_than_that_session() {
+        let log = seed_log();
+        let world = seed_world(&log);
+        let coordinator = event_with(&log, r#""name":"coordinator""#);
+        let session = event_with(&log, r#""kind":"session.started""#);
+        assert_eq!(
+            session.agent, coordinator.agent,
+            "the first session of the seed log is the coordinator's"
+        );
+        let parent = coordinator.agent.expect("the start of an agent names it");
+        let at = |minutes: i64| {
+            Timestamp::from_unix_millis(session.at.unix_millis() + minutes * 60_000)
+                .expect("a time of the test")
+        };
+        let worker = |n: u8, name: &str| {
+            let mut random = [0; hive_core::id::RANDOM_BYTES];
+            random[1] = 0x1e;
+            random[2] = n;
+            Event::new(EventFields {
+                id: EventId::new(at(1), random),
+                at: at(1),
+                node: session.node,
+                source: session.source.clone(),
+                run: session.run,
+                agent: Some(AgentId::new(at(1), random)),
+                session: None,
+                turn: None,
+                actor: Some(hive_core::actor::Actor::Agent { agent: parent }),
+                data: hive_core::event::agent::Started {
+                    parent: Some(parent),
+                    step: None,
+                    template: None,
+                    name: name.parse().expect("a name of the test"),
+                    role: None,
+                    hosting: Hosting::InSession,
+                    brief: None,
+                    worker: None,
+                }
+                .into(),
+            })
+            .unwrap_or_else(|why| panic!("the start of {name} keeps every rule: {why}"))
+        };
+        let (done, lost) = (worker(1, "done"), worker(2, "lost"));
+        let mut texts: Vec<String> = log.texts[..3].to_vec();
+        texts.extend(
+            [&done, &lost].map(|event| serde_json::to_string(event).expect("an event writes")),
+        );
+        texts.push(like(
+            &done,
+            at(2),
+            3,
+            false,
+            None,
+            hive_core::event::agent::Finished {
+                outcome: AgentOutcome::Done,
+                worker: None,
+            },
+        ));
+        texts.push(like(
+            &session,
+            at(3),
+            4,
+            false,
+            None,
+            session::Ended {
+                cause: EndCause::Closed {},
+                harness_id: None,
+            },
+        ));
+        let views = standing_of(&world, &texts).views(at(10));
+        let ends: Vec<(Option<AgentEnd>, Duration)> = ["done", "lost"]
+            .map(|name| agent_view(&views, name))
+            .iter()
+            .map(|view| (view.agent.end.clone(), view.time.total))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                (
+                    Some(AgentEnd {
+                        at: at(2),
+                        outcome: AgentOutcome::Done,
+                    }),
+                    minutes(1)
+                ),
+                (
+                    Some(AgentEnd {
+                        at: at(3),
+                        outcome: AgentOutcome::Closed,
+                    }),
+                    minutes(2)
+                ),
+            ],
+            "a worker in its parent's session ends no later than that session"
         );
     }
 }

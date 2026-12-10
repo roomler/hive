@@ -45,7 +45,8 @@ pub enum ErrorCode {
     /// A cursor of another store, or of a position this store does not have. `410`. On the live
     /// stream the same case is a `reset` frame instead.
     CursorUnknown,
-    /// A route of a reserved resource. `501`.
+    /// A route of a reserved resource, or a route of a resource that the server does not serve
+    /// yet: `GET /v1/installation` names under `serves` the resources that it serves. `501`.
     NotBuilt,
     /// The server takes no more live streams now. `503`.
     Busy,

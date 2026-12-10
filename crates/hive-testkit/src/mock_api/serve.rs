@@ -6,7 +6,9 @@
 //! log from [`EventItem::of`] and every `left` from [`EventItem::left`], every frame from
 //! [`Frame::text`], every cursor from [`Cursor::of`], the start of a stream from [`start_after`],
 //! what a read admits, now and at each earlier text of an id, from [`Narrowing`], the headers of
-//! every answer from [`headers`], and every sum of cost from [`cost::table`].
+//! every answer from [`headers`], the proof of every answer to a request with a nonce from
+//! [`proof_header`], under a proof key of its own beside its token ([`Options::proof`]), and every sum of
+//! cost from [`cost::table`].
 //!
 //! Its clock is the log's: the answers made from a checkpoint carry the time of the checkpoint, and
 //! one-time codes are made and redeemed at it. The times of the stream are waits on a socket or on
@@ -80,6 +82,7 @@ use hive_api::contract::live::{
     ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, CaughtUp, EventItem, EventPage, Frame, Narrowing,
     Reset, ResetReason, STREAMS_MOST, start_after,
 };
+use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
     self, AgentsQuery, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, Paging,
     PlacementsQuery, ProjectSet, ProjectsQuery, RunsQuery, SessionsQuery,
@@ -116,7 +119,8 @@ const _: () = assert!(
     "the streams fit within the connections"
 );
 
-/// How the mock server starts. It prints no token: its `Debug` shows `token: (..)`.
+/// How the mock server starts. It prints no secret: its `Debug` shows `token: (..)` and
+/// `proof: (..)`.
 #[derive(Clone)]
 pub struct Options {
     /// The folder of the golden log that it answers from.
@@ -125,6 +129,9 @@ pub struct Options {
     pub home: PathBuf,
     /// The 32 bytes of its token, which the caller draws, as with [`draw`].
     pub token: [u8; 32],
+    /// The 32 bytes of its proof key, which it writes beside its token into [`API_FILE`] and proves
+    /// its answers with: drawn by [`Options::new`] with [`draw`], unless a test sets it.
+    pub proof: [u8; 32],
     /// Whether it starts with nothing of the log released, until [`MockApi::release`]. Without it,
     /// the whole log is released from the start.
     pub hold: bool,
@@ -181,6 +188,7 @@ impl Options {
             log,
             home,
             token,
+            proof: draw(),
             hold: false,
             origins: Vec::new(),
             alive: Wait::from_millis(ALIVE_AFTER_MS),
@@ -198,6 +206,7 @@ impl fmt::Debug for Options {
             .field("log", &self.log)
             .field("home", &self.home)
             .field("token", &format_args!("(..)"))
+            .field("proof", &format_args!("(..)"))
             .field("hold", &self.hold)
             .field("origins", &self.origins)
             .field("alive", &self.alive)
@@ -256,6 +265,7 @@ const BIND: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 0);
 pub struct MockApi {
     address: SocketAddr,
     token: Token,
+    proof: ProofKey,
     shared: Arc<Shared>,
     accept: Option<JoinHandle<()>>,
     reaper: Option<JoinHandle<()>>,
@@ -284,9 +294,10 @@ impl MockApi {
             .local_addr()
             .map_err(|e| StartError::Io("reading the address", e))?;
         let token = Token::from_bytes(options.token);
+        let proof = ProofKey::from_bytes(options.proof);
         let shared = Arc::new(Shared::new(log, &options, address.port(), token.clone()));
         let api_file = options.home.join(API_FILE);
-        write_api_file(&api_file, address.port(), &token)
+        write_api_file(&api_file, address.port(), &token, &proof)
             .map_err(|e| StartError::Io("writing api.json", e))?;
         let accepting = Arc::clone(&shared);
         let accept = std::thread::Builder::new()
@@ -301,6 +312,7 @@ impl MockApi {
         let mut api = Self {
             address,
             token,
+            proof,
             shared,
             accept: Some(accept),
             reaper: None,
@@ -321,6 +333,11 @@ impl MockApi {
     /// `Token(..)`.
     pub fn token(&self) -> &Token {
         &self.token
+    }
+
+    /// The proof key of [`API_FILE`], with which it proves its answers. It prints as `ProofKey(..)`.
+    pub fn proof(&self) -> &ProofKey {
+        &self.proof
     }
 
     /// The file [`API_FILE`] in the home, which lies there while the server runs.
@@ -499,7 +516,12 @@ fn waker(bound: SocketAddr) -> SocketAddr {
 }
 
 /// Writes [`API_FILE`], readable by its owner only where the system has such modes.
-fn write_api_file(file: &std::path::Path, port: u16, token: &Token) -> io::Result<()> {
+fn write_api_file(
+    file: &std::path::Path,
+    port: u16,
+    token: &Token,
+    proof: &ProofKey,
+) -> io::Result<()> {
     if let Some(home) = file.parent() {
         std::fs::create_dir_all(home)?;
     }
@@ -507,6 +529,7 @@ fn write_api_file(file: &std::path::Path, port: u16, token: &Token) -> io::Resul
         api: MAJOR,
         port,
         token: token.clone(),
+        proof: proof.clone(),
     })?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -530,6 +553,8 @@ struct Shared {
     /// The name of the store in a cursor, which tells this log apart from another.
     store: String,
     door: Mutex<Door>,
+    /// The proof key of [`API_FILE`].
+    proof: ProofKey,
     state: Mutex<State>,
     /// Signalled at each change of the state that a party may wait for, as a release of the log,
     /// the stop of the server, the end of a connection or of a stream, a refusal as busy, and a
@@ -698,6 +723,7 @@ impl Shared {
             positions,
             store: format!("m1-{:016x}", fnv(joined.as_bytes())),
             door: Mutex::new(Door::new(port, token, actor, options.origins.clone())),
+            proof: ProofKey::from_bytes(options.proof),
             log,
             state: Mutex::new(State {
                 released,
@@ -819,8 +845,9 @@ impl Shared {
     }
 
     /// Reads one request from a connection and answers it: its head, the door on the head, and the
-    /// body only of a request that passed (the module doc of `http.rs`). An answer given before
-    /// the end of the request is followed by a close in stages ([`Shared::close_in_stages`]).
+    /// body only of a request that passed (the module doc of `http.rs`). Every answer to a head that
+    /// reads carries the proof of its nonce, where it has one. An answer given before the end of the
+    /// request is followed by a close in stages ([`Shared::close_in_stages`]).
     fn serve(self: &Arc<Self>, socket: &Arc<TcpStream>, number: u64) {
         let connection: &TcpStream = socket;
         let _ = connection.set_write_timeout(Some(self.cut_off));
@@ -865,6 +892,7 @@ impl Shared {
             path,
             headers: &pairs,
         };
+        let proof = proof_header(&self.proof, &pairs);
         let door = self.door();
         let admitted = admit(&door, &asked);
         drop(door);
@@ -872,7 +900,7 @@ impl Shared {
             Ok(passed) => passed,
             Err(code) => {
                 let refused = Reply::Problem(refusal(code), Method::ALL.to_vec());
-                let _ = self.write_reply(&mut out, refused, answers_head);
+                let _ = self.write_reply(&mut out, refused, answers_head, proof);
                 if head.framing != Framing::None {
                     Self::close_in_stages(connection, &mut reader);
                 }
@@ -883,16 +911,16 @@ impl Shared {
             Ok(body) => body,
             Err(Unread::Framing(why)) => {
                 let problem = Problem::new(ErrorCode::BadBody, format!("{why}."));
-                let _ = self.write_reply(&mut out, Reply::from(problem), answers_head);
+                let _ = self.write_reply(&mut out, Reply::from(problem), answers_head, proof);
                 Self::close_in_stages(connection, &mut reader);
                 return;
             }
             Err(_) => return,
         };
         match self.answer(passed, query, &pairs, &body) {
-            Reply::Stream(live) => self.stream(socket, number, live),
+            Reply::Stream(live) => self.stream(socket, number, live, proof),
             reply => {
-                let _ = self.write_reply(&mut out, reply, answers_head);
+                let _ = self.write_reply(&mut out, reply, answers_head, proof);
                 if matches!(body, Body::TooLong) {
                     Self::close_in_stages(connection, &mut reader);
                 }
@@ -1430,7 +1458,13 @@ impl Shared {
     /// `caught_up`, and then each event as the log is released, with a comment after each silence
     /// of [`Options::alive`]: the time since the last frame that it wrote, whatever else the mock
     /// serves meanwhile and whatever is released that gives this stream no frame.
-    fn stream(self: &Arc<Self>, socket: &Arc<TcpStream>, number: u64, live: Live) {
+    fn stream(
+        self: &Arc<Self>,
+        socket: &Arc<TcpStream>,
+        number: u64,
+        live: Live,
+        proof: Option<(&'static str, String)>,
+    ) {
         let mut out: &TcpStream = socket;
         let mut state = self.lock();
         if state.streams >= STREAMS_MOST {
@@ -1446,7 +1480,7 @@ impl Shared {
                 ErrorCode::Busy,
                 format!("The server serves {STREAMS_MOST} streams already: connect again later."),
             );
-            let _ = self.write_reply(&mut out, Reply::from(busy), false);
+            let _ = self.write_reply(&mut out, Reply::from(busy), false, proof);
             return;
         }
         state.streams += 1;
@@ -1462,6 +1496,7 @@ impl Shared {
         let closed = Arc::new(Mutex::new(false));
         self.watch(socket, number, Arc::clone(&closed));
         let mut head = headers(200, &[]);
+        head.extend(proof);
         head.push(("Content-Type", self.media(CONTENT_TYPE)));
         if self.chunks.is_some() {
             head.push(("Transfer-Encoding", "chunked".to_owned()));
@@ -1851,9 +1886,16 @@ fn tree(run: hive_api::contract::views::RunView, views: &super::golden::Views) -
 }
 
 impl Shared {
-    /// Writes an answer that is not a stream: with its body, or with its head alone where it
-    /// answers `HEAD`, which the door refuses; in chunks where the server was started so.
-    fn write_reply(&self, out: &mut impl Write, reply: Reply, head: bool) -> io::Result<()> {
+    /// Writes an answer that is not a stream, with the header of its proof where the request had a
+    /// nonce: with its body, or with its head alone where it answers `HEAD`, which the door refuses;
+    /// in chunks where the server was started so.
+    fn write_reply(
+        &self,
+        out: &mut impl Write,
+        reply: Reply,
+        head: bool,
+        proof: Option<(&'static str, String)>,
+    ) -> io::Result<()> {
         let (status, allow, body) = match reply {
             Reply::Json(status, body) => (status, Vec::new(), body),
             Reply::Problem(problem, allow) => {
@@ -1862,7 +1904,8 @@ impl Shared {
             }
             Reply::Stream(_) => return Ok(()),
         };
-        let set = headers(status, &allow);
+        let mut set = headers(status, &allow);
+        set.extend(proof);
         http::write_answer(
             out,
             status,
@@ -2861,11 +2904,16 @@ Authorization: Bearer {}
             !printed.contains(token.as_str()) && !printed.contains(&format!("{bytes:?}")),
             "the Debug of Options prints its token: it prints token: (..) in mock_api/serve.rs"
         );
+        let key = ProofKey::from_bytes(options.proof).text();
+        assert!(
+            !printed.contains(&key) && !printed.contains(&format!("{:?}", options.proof)),
+            "the Debug of Options prints its proof key: it prints proof: (..) in mock_api/serve.rs"
+        );
         let api = start(false);
         let printed = format!("{:?}", *api);
         assert!(
-            !printed.contains(api.token().as_str()),
-            "the Debug of MockApi prints its token: it prints the address and the file api.json only, in mock_api/serve.rs"
+            !printed.contains(api.token().as_str()) && !printed.contains(&api.proof().text()),
+            "the Debug of MockApi prints its token or its proof key: it prints the address and the file api.json only, in mock_api/serve.rs"
         );
     }
 

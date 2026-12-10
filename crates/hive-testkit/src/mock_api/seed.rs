@@ -403,6 +403,7 @@ pub fn events() -> Vec<String> {
                 hosting: Hosting::OwnSession,
                 template: None,
                 brief: None,
+                worker: None,
             },
         ),
         made(
@@ -469,6 +470,7 @@ pub fn events() -> Vec<String> {
                 hosting: Hosting::OwnSession,
                 template: None,
                 brief: None,
+                worker: None,
             },
         ),
         made(
@@ -552,6 +554,7 @@ pub fn events() -> Vec<String> {
                 hosting: Hosting::OwnSession,
                 template: None,
                 brief: None,
+                worker: None,
             },
         ),
         made(
@@ -593,6 +596,7 @@ pub fn events() -> Vec<String> {
             s3.clone(),
             session::Ended {
                 cause: EndCause::Closed {},
+                harness_id: None,
             },
         ),
         made(
@@ -604,6 +608,7 @@ pub fn events() -> Vec<String> {
             },
             agent::Finished {
                 outcome: AgentOutcome::Done,
+                worker: None,
             },
         ),
         made(

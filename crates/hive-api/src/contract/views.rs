@@ -250,21 +250,34 @@ pub struct RunView {
     pub tasks: Option<Progress>,
 }
 
-/// An agent, with its totals. The list is by `started_at`, an agent without a session last, then
-/// by id.
+/// An agent, with its totals. The list is by `started_at`, an agent without a start last, then by
+/// id.
+///
+/// An agent hosted in its parent's session ends no later than that session: the session of its
+/// parent that it started in, the last of the parent's sessions to start no later than the
+/// agent's `agent.started`, or the parent's first session where none did. Where the parent is
+/// itself hosted in its own parent's session, that session is found the same way among the
+/// sessions of that parent, and so on up. Where the session ended before the agent's own end, or
+/// the agent has none, the agent ends with the session: at its time, `stopped` where the session
+/// was stopped and `closed` otherwise. So its time counts to its own end or to the session's end,
+/// whichever comes first, and it shows as running no longer once the session ended.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AgentView {
-    /// The agent, as the projection of the tree holds it.
+    /// The agent, as the projection of the tree holds it, with its end as the paragraph above
+    /// counts it.
     pub agent: Agent,
     /// The project of its run.
     pub project: ProjectId,
-    /// The start of its first session, or `null` before it has one.
+    /// Its start: the start of its first session, or for an agent hosted in its parent's session
+    /// that has no session of its own the time of its `agent.started`. `null` for an agent of
+    /// its own session before its first session.
     pub started_at: Option<Timestamp>,
     /// Its current session: the live one, or where none is live the one that ended last.
     pub current: Option<SessionId>,
     /// How many sessions it had, which is its last generation.
     pub generations: u32,
-    /// Its time, from the start of its first session to its end or to the `at` of the answer.
+    /// Its time, from its `started_at` to its end, as `agent` states it, or to the `at` of the
+    /// answer, and none while it has no start.
     pub time: AgentTime,
     /// The cost of its requests.
     pub cost: CostSum,
@@ -279,7 +292,7 @@ pub struct AgentView {
 /// The time of an agent in its three parts. Model, tools and waiting add up to the total.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AgentTime {
-    /// From the start of its first session.
+    /// From the agent's `started_at`.
     pub total: Duration,
     /// The time its requests took.
     pub model: Duration,
@@ -295,8 +308,8 @@ pub struct RunTree {
     /// The run.
     pub run: RunView,
     /// Its agents, in the order of the tree: a parent before its children, siblings by
-    /// `started_at` and then by id. Each names its parent, so a client builds the tree from the
-    /// list.
+    /// `started_at`, an agent without a start last, and then by id. Each names its parent, so a
+    /// client builds the tree from the list.
     pub agents: Vec<AgentView>,
     /// Their sessions, by agent in the order above and then by generation.
     pub sessions: Vec<SessionView>,

@@ -96,6 +96,7 @@ use std::time::Duration;
 
 use hive_testkit::fake::args::{self, Role};
 use hive_testkit::fake::carry::{self, Carry, Commands, Wire};
+use hive_testkit::fake::claude::{self, Claude};
 use hive_testkit::fake::dialect::Dialect;
 use hive_testkit::fake::engine::{Came, Engine, Next, Surface};
 use hive_testkit::fake::install::{self, Installed, Reached};
@@ -170,9 +171,11 @@ fn note(line: &str) {
 fn dialect() -> Result<Box<dyn Dialect>, String> {
     match std::env::var(args::DIALECT).ok().as_deref() {
         None | Some("native") => Ok(Box::new(Native)),
+        Some(claude::HARNESS) => Ok(Box::new(Claude)),
         Some(other) => Err(format!(
-            "{} names the dialect `{other}`, and this build has the dialect `native` alone",
-            args::DIALECT
+            "{} names the dialect `{other}`, and this build has the dialects `native` and `{}`",
+            args::DIALECT,
+            claude::HARNESS
         )),
     }
 }

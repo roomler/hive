@@ -28,6 +28,21 @@
 //! What passes stands for one actor: the actor of its credential. In phase 1 every credential is
 //! the person's. A request never names its actor, and no header changes it.
 //!
+//! A server may take paths of its own outside `/v1`, such as the daemon's `POST /hooks/<harness>`,
+//! whose body and answer are a harness's own (B07). Each passes the four rules as a route does,
+//! takes a credential as a route does, and is answered after the door by the server, in the order
+//! of a route. Such a path is no route of the document, and no client of the API asks it.
+//!
+//! In B07 the path of the hooks takes the token of `api.json`. The one kind of hook that B07
+//! installs is a command, `hive hook`, which reads `api.json` at each call, posts to the port that
+//! the file names with the token that it holds, and takes an answer only where it carries the
+//! proof of the key that the file holds ([`super::proof`]). The daemon draws its token and its
+//! proof key, and the system picks its port, anew at each start, and the command follows all three
+//! across a restart. A hook of the kind `http` states its address and its headers in the settings
+//! of the harness, which a restart of the daemon leaves as they were: the credential and the
+//! address that such a hook takes across a restart are for block B12 to decide, and this module
+//! fixes neither.
+//!
 //! The one route that takes no credential is `POST /v1/open`, where a page of the web UI hands in a
 //! one-time code and gets a credential of its own. The table of routes says so ([`Route::takes`]),
 //! and [`admit`] reads the exception there and nowhere else. The page gets the code from whoever
@@ -106,11 +121,12 @@ use hive_core::actor::Actor;
 use hive_core::time::{Duration, Timestamp};
 
 use super::error::{ErrorCode, Problem};
+use super::proof::ProofKey;
 use super::resource::Resource;
 use super::routes::{Found, Method, ROUTES, Route, Takes, find};
 
 /// The name of the file in the home directory of Hive (`~/.hive/`) that says where the API is and
-/// holds its token. The server writes it when it starts listening, readable by its owner only, and
+/// holds its token and its proof key ([`ApiFile`]). The server writes it when it starts listening, readable by its owner only, and
 /// removes it when it stops. A client finds the API through it, and so does the scenario runner of
 /// the test kit with a home of its own.
 pub const API_FILE: &str = "api.json";
@@ -294,8 +310,8 @@ impl fmt::Display for Malformed {
 
 impl std::error::Error for Malformed {}
 
-/// The file [`API_FILE`]: `{"api":1,"port":47123,"token":"..."}`. A client of another revision
-/// reads it, so it takes a field that it does not know.
+/// The file [`API_FILE`]: `{"api":1,"port":47123,"token":"...","proof":"..."}`. A client of
+/// another revision reads it, so it takes a field that it does not know.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ApiFile {
     /// The major version of the API that the server serves.
@@ -304,6 +320,9 @@ pub struct ApiFile {
     pub port: u16,
     /// The token.
     pub token: Token,
+    /// The proof key, which nobody sends: the server proves its answers with it
+    /// ([`super::proof`]).
+    pub proof: ProofKey,
 }
 
 /// The answer of `POST /v1/codes`: a one-time code, for `POST /v1/open`.
@@ -663,10 +682,17 @@ pub fn about(name: &str) -> Option<&'static str> {
         "Cache-Control" => Some("no-store: no answer of the API is kept by a cache."),
         "X-Content-Type-Options" => Some("nosniff: a browser reads the body as its Content-Type."),
         "WWW-Authenticate" => Some("Bearer: the credential goes in Authorization: Bearer <token>."),
-        "Allow" => Some("The methods that the path takes, separated by a comma and a space."),
+        "Allow" => Some(
+            "The methods that the path takes, or every method of the API where no route takes the method of the request, in capitals and separated by a comma and a space.",
+        ),
         _ => None,
     }
 }
+
+/// The form of the value of the header `Allow` that [`headers`] writes: a method or more, each in
+/// capitals, separated by a comma and a space. The document holds the header to this form and to
+/// no list of its values, so that a path that gains a method only adds to the document.
+pub const ALLOW_PATTERN: &str = "^[A-Z]+(, [A-Z]+)*$";
 
 /// The headers of every answer of the API, whatever its status and its route: `Cache-Control:
 /// no-store` and `X-Content-Type-Options: nosniff`, with `WWW-Authenticate: Bearer` on a `401` and
@@ -1671,16 +1697,21 @@ mod tests {
     }
 
     #[test]
-    fn the_api_file_is_written_as_three_fields_and_read_with_more() {
+    fn the_api_file_is_written_as_four_fields_and_read_with_more() {
         let file = ApiFile {
             api: 1,
             port: PORT,
             token: token(),
+            proof: ProofKey::from_bytes([0xab; 32]),
         };
         let text = serde_json::to_string(&file).expect("the file api.json is written as JSON");
         assert_eq!(
             text,
-            format!(r#"{{"api":1,"port":47123,"token":"{}"}}"#, token().as_str())
+            format!(
+                r#"{{"api":1,"port":47123,"token":"{}","proof":"{}"}}"#,
+                token().as_str(),
+                "ab".repeat(32)
+            )
         );
         let later = text.replace("{", r#"{"pid":7,"#);
         let read: ApiFile =

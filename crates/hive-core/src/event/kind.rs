@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{EventError, EventFields, EventId};
-use crate::id::ExternalId;
+use crate::id::{ExternalId, SessionId};
 
 /// The stored name of a kind of event: its family and its kind, as the docs name them, joined by a
 /// dot, such as `run.started` or `model_request.fell_back`.
@@ -206,9 +206,12 @@ pub enum Keying {
     Unkeyed,
     /// Keyed by its occurrence: where the harness gives its own id of the occurrence, the event's
     /// id is derived from the session, the kind and that id ([`EventId::derived`](super::EventId)),
-    /// so that every source that writes it gives one id. A source that cannot form the key does
-    /// not write the kind. Where the harness gives no id of the occurrence, the event has a made
-    /// id, and one source writes the kind for that harness.
+    /// so that every source that writes it gives one id. The session is the envelope's, or for a
+    /// kind that sits above a session, the one that its data names ([`Kind::key_session`]), as
+    /// the start of a worker names the session that the harness reported it in. A source that
+    /// cannot form the key does not write the kind. Where the harness gives no id of the
+    /// occurrence, the event has a made id, and one source writes the kind for that harness, or
+    /// Hive for what it did itself, as the start of an agent that it launched.
     Occurrence,
     /// A source's report: what only some sources know about one event, said by each of them once.
     /// It names the event it adds to by that event's id, and the kind of that event, under which
@@ -302,6 +305,14 @@ pub trait Kind: sealed::Listed + Serialize + DeserializeOwned + JsonSchema {
     /// An event that names it has the id derived from it, so that the occurrence seen through two
     /// sources is one event.
     fn key(&self) -> Option<&ExternalId> {
+        None
+    }
+
+    /// The session that the key of the occurrence belongs to, where the data names it: for a kind
+    /// keyed by its occurrence that sits above a session, such as the start of a worker, which
+    /// names the session that the harness reported the worker in. `None` for a kind whose key
+    /// belongs to the envelope's session.
+    fn key_session(&self) -> Option<SessionId> {
         None
     }
 

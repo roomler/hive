@@ -20,6 +20,8 @@
 //!   build knows, each kept as it is stored;
 //! - a checkpoint at every place where a project moves in the project tree, and a checkpoint
 //!   between an event of a run and the start of that run where the event comes first;
+//! - around every session that the person started by hand, the start of the run that Hive writes
+//!   around it;
 //! - every text read by `ReadEvent::from_text`, and every event that reads passing the rules of
 //!   `Event::new` under the id that it carries;
 //! - no real name, path or value ([`crate::scrub::check`]).

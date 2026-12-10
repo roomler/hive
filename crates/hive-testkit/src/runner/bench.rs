@@ -2,15 +2,19 @@
 //!
 //! The bench does one place of the plan at a time, on one thread.
 //!
-//! - **A step of a session** goes through the engine and the dialect into bytes. A carrier of the
-//!   same process ([`Direct`]) hands them to the adapter of the session's harness as the input of
-//!   their surface's source, and the events of the adapter go into the log. An ask of the adapter
+//! - **A step of a session** goes through the engine and the dialect of the session's harness into
+//!   bytes. A carrier of the same process ([`Direct`]) hands them to the adapter of that harness as
+//!   the input of their surface's source, and the events of the adapter go into the log. An ask of the adapter
 //!   is answered as the rules answer where no rule matches, [`Answer::go_on`], through the reply of
 //!   the adapter, and the reply goes back to the engine: no list of rules runs on the bench.
 //! - **An event that Hive writes itself** is written as the scenario states it (the module doc of
 //!   [`crate::scenario`], "What Hive writes"). Its text is read by `ReadEvent::from_text`, and the
 //!   event is made again by `Event::new`: an entry that does not read in full as its kind fails the
-//!   play. Around a session that Hive launched, the bench writes the launch and the rotations.
+//!   play. Around a session that Hive launched, the bench writes the launch and the rotations. An
+//!   entry about a session that the person started may come before the first event of the
+//!   session, as the start of a run around it does: its tree is then the one that the adapter of
+//!   its harness derives for it ([`Tree::by_hand`]), and the start of such a run has the person as
+//!   its actor.
 //! - **A wait** is given what the plan pairs with it as the session comes to it
 //!   ([`Plan::steers`]): the follow-up, the interrupt or the stop of its drive, or for a wait for
 //!   the workers their end, which the plan puts before the wait. The bench pairs nothing of its
@@ -64,8 +68,8 @@ use hive_core::body::BodyRef;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::cost::{CacheLifetime, Money, PriceTable, PriceTableFields, TokenClass, TokenRow};
 use hive_core::event::{
-    Data, Event, EventError, EventFields, EventId, EventKey, Keying, KindName, ReadEvent,
-    ReportKey, Source, Why, agent, needs, run, session,
+    Data, Event, EventError, EventFields, EventId, Keying, KindName, ReadEvent, ReportKey, Source,
+    Why, agent, needs, run, session,
 };
 use hive_core::id::{
     AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
@@ -81,6 +85,7 @@ use serde_json::value::RawValue;
 
 use crate::fake::adapter::NativeAdapter;
 use crate::fake::carry::{Carry, Direct};
+use crate::fake::dialect::Dialect;
 use crate::fake::engine::{Came, Emitted, Engine, Next};
 use crate::fake::native::Native;
 use crate::fake::script::{Awaited, Step};
@@ -123,6 +128,9 @@ impl std::error::Error for NotPlayed {}
 
 /// The adapter that the bench reads the sessions of one harness with.
 pub type AdapterOf = dyn Fn(&str) -> Arc<dyn Adapter> + Send + Sync;
+
+/// The dialect that the fake harness speaks the sessions of one harness in on the bench.
+pub type DialectOf = dyn Fn(&str) -> Box<dyn Dialect> + Send + Sync;
 
 /// One model of the kit's price list: what a million tokens of each class cost, in micro-dollars,
 /// and the window of its context. The prices are invented, as every number of the kit is.
@@ -227,7 +235,7 @@ fn millis(ms: u64) -> Duration {
     Duration::from_millis(ms).expect("a span of the bench is a duration")
 }
 
-/// Plays a plan on the bench, with the adapter of the native dialect for every harness.
+/// Plays a plan on the bench, in the native dialect and with its adapter for every harness.
 pub fn play(plan: &Plan) -> Result<GoldenLog, NotPlayed> {
     let mut named = BTreeMap::new();
     for script in &plan.scripts {
@@ -247,18 +255,28 @@ pub fn play(plan: &Plan) -> Result<GoldenLog, NotPlayed> {
         let adapter: Arc<dyn Adapter> = Arc::new(NativeAdapter::observing(harness));
         named.insert(script.harness.clone(), adapter);
     }
-    play_with(plan, &move |harness: &str| {
-        Arc::clone(
-            named
-                .get(harness)
-                .expect("the bench asks for the adapter of a harness of the plan"),
-        )
-    })
+    play_with(
+        plan,
+        &move |harness: &str| {
+            Arc::clone(
+                named
+                    .get(harness)
+                    .expect("the bench asks for the adapter of a harness of the plan"),
+            )
+        },
+        &|_: &str| -> Box<dyn Dialect> { Box::new(Native) },
+    )
 }
 
-/// Plays a plan on the bench with adapters of the caller's, one for each harness that the plan
-/// names. A block that builds the adapter of a real harness plays the same scenarios through it.
-pub fn play_with(plan: &Plan, adapter_of: &AdapterOf) -> Result<GoldenLog, NotPlayed> {
+/// Plays a plan on the bench with dialects and adapters of the caller's, one of each for each
+/// harness that the plan names: the fake harness speaks the sessions of a harness in its dialect,
+/// and the adapter of that harness reads what they say. A block that builds the adapter of a real
+/// harness plays the same scenarios through it, in the dialect of that harness.
+pub fn play_with(
+    plan: &Plan,
+    adapter_of: &AdapterOf,
+    dialect_of: &DialectOf,
+) -> Result<GoldenLog, NotPlayed> {
     let mut adapters: BTreeMap<String, Arc<dyn Adapter>> = BTreeMap::new();
     for script in &plan.scripts {
         if !adapters.contains_key(&script.harness) {
@@ -270,7 +288,11 @@ pub fn play_with(plan: &Plan, adapter_of: &AdapterOf) -> Result<GoldenLog, NotPl
         .iter()
         .zip(&plan.sessions)
         .map(|(script, planned)| {
-            Engine::new(script.clone(), Box::new(Native), planned.surfaces.clone())
+            Engine::new(
+                script.clone(),
+                dialect_of(&script.harness),
+                planned.surfaces.clone(),
+            )
         })
         .collect();
     let log = Recorder::new(plan, adapters)?;
@@ -531,13 +553,16 @@ fn stepped(engine: &mut Engine, carry: &mut dyn Carry) -> io::Result<()> {
     Ok(())
 }
 
-/// What Hive knows of the sessions that it launched and ended, as the daemon tells an adapter.
+/// What Hive knows of the sessions, as the daemon tells an adapter: those that it launched and
+/// ended, and those whose start the log holds.
 #[derive(Default)]
 struct Launches {
     /// The tree of each session that Hive launched, by the harness's id of it.
     sessions: BTreeMap<ExternalId, Tree>,
     /// What Hive meant by each end that it caused.
     ended: BTreeMap<SessionId, EndCause>,
+    /// Each session whose start the log holds.
+    started: BTreeSet<SessionId>,
 }
 
 impl Known for Launches {
@@ -547,6 +572,10 @@ impl Known for Launches {
 
     fn ended(&self, session: SessionId) -> Option<EndCause> {
         self.ended.get(&session).copied()
+    }
+
+    fn started(&self, session: SessionId) -> bool {
+        self.started.contains(&session)
     }
 }
 
@@ -912,6 +941,9 @@ impl<'p> Recorder<'p> {
         self.last_text.insert(event.id, at);
         self.last_read = Some(at);
         self.take(text)?;
+        if let (Data::SessionStarted(_), Some(session)) = (&event.data, event.session) {
+            self.known.started.insert(session);
+        }
         if at == 0 {
             let later = self.later(event)?;
             self.take(later)?;
@@ -1084,6 +1116,7 @@ impl<'p> Recorder<'p> {
             role: None,
             hosting: Hosting::OwnSession,
             brief: None,
+            worker: None,
         };
         let tree = Tree::new(run, agent, session);
         let agent_only = Envelope {
@@ -1137,6 +1170,7 @@ impl<'p> Recorder<'p> {
         };
         let ended = session::Ended {
             cause: EndCause::Rotated {},
+            harness_id: None,
         };
         self.write(Envelope::of(before), Some(actor.clone()), ended.into())?;
         self.known
@@ -1167,6 +1201,7 @@ impl<'p> Recorder<'p> {
         };
         let ended = session::Ended {
             cause: EndCause::Stopped {},
+            harness_id: None,
         };
         self.write(Envelope::of(tree), Some(person), ended.into())?;
         self.known.ended.insert(tree.session, EndCause::Stopped {});
@@ -1294,9 +1329,9 @@ impl<'p> Recorder<'p> {
     /// The tree that an entry names: its session's, its run's, or none.
     fn envelope(&mut self, says: &HiveSays) -> Result<Envelope, String> {
         if let Some(entry) = &says.session {
-            let tree = self.trees.get(entry).copied().ok_or_else(|| {
+            let tree = self.tree_of(entry).ok_or_else(|| {
                 format!(
-                    "it is about the session {entry}, which Hive does not know at its place: name a step of it, after its start"
+                    "it is about the session {entry}, which Hive does not know at its place: name a step of it, after its start, or a session that the person started"
                 )
             })?;
             return Ok(Envelope::of(tree));
@@ -1316,6 +1351,34 @@ impl<'p> Recorder<'p> {
             }),
             None => Ok(Envelope::default()),
         }
+    }
+
+    /// The tree of a session of the file: the one that Hive knows at the place, else, for a session
+    /// that the person started and whose first event has not come, the one that the adapter of its
+    /// harness derives for it, as it will at that event (the module doc, An event that Hive writes
+    /// itself). A session of a run, which Hive launched, and a worker have none before their first
+    /// event.
+    fn tree_of(&self, entry: &str) -> Option<Tree> {
+        if let Some(tree) = self.trees.get(entry) {
+            return Some(*tree);
+        }
+        let first = self
+            .plan
+            .sessions
+            .iter()
+            .position(|planned| planned.entry == entry)?;
+        let script = &self.plan.scripts[first];
+        if self.plan.sessions[first].run.is_some() || script.parent.is_some() {
+            return None;
+        }
+        let declaration = self.adapters.get(&script.harness)?.declaration();
+        let harness_id = ExternalId::from_reported(&script.session).ok()?;
+        Some(Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            self.node_of(entry),
+            &harness_id,
+        ))
     }
 
     /// The run of the file that an entry is about: its own, else its session's.
@@ -1342,6 +1405,11 @@ impl<'p> Recorder<'p> {
             person: self.world.person,
         };
         Ok(match says.kind.as_str() {
+            // A run around a session that the person started is no run of the file, and the
+            // person started it.
+            "run.started" if says.session.is_some() && self.run_named(says).is_none() => {
+                Some(person)
+            }
             "run.started" => {
                 let run = self.run_of(says)?;
                 Some(match run.trigger.as_str() {
@@ -1524,7 +1592,7 @@ impl<'p> Recorder<'p> {
     /// The id that a slot stands for.
     fn slot(&self, slot: &str, says: &HiveSays) -> Result<Value, String> {
         let tree_of = |entry: &str| {
-            self.trees.get(entry).copied().ok_or_else(|| {
+            self.tree_of(entry).ok_or_else(|| {
                 format!("the slot `${{{slot}}}` names the session {entry}, which Hive does not know at its place")
             })
         };
@@ -1557,8 +1625,7 @@ impl<'p> Recorder<'p> {
             }
             ("workspace", None) => {
                 let entry = own()?;
-                let path = ExternalId::from_reported(entry).map_err(|why| format!("{why:?}"))?;
-                json(&WorkspaceId::derived(self.node_of(entry), &path))
+                json(&WorkspaceId::derived(self.node_of(entry), entry))
             }
             ("ask", None) => {
                 let entry = own()?;
@@ -1682,14 +1749,7 @@ fn id_of(fields: &EventFields) -> Result<EventId, String> {
         KindName::try_from(fields.data.name().to_owned()).map_err(|why| format!("{why:?}"))?;
     Ok(match fields.data.keying() {
         Keying::Unkeyed => fields.id,
-        Keying::Occurrence => match (fields.data.key(), fields.session) {
-            (Some(harness_id), Some(session)) => EventId::derived(&EventKey {
-                session,
-                kind,
-                harness_id: harness_id.clone(),
-            }),
-            _ => fields.id,
-        },
+        Keying::Occurrence => fields.key().map_or(fields.id, |key| EventId::derived(&key)),
         Keying::Report => match fields.data.about() {
             Some(about) => EventId::reported(&ReportKey {
                 about,
@@ -1795,7 +1855,14 @@ mod tests {
 
     use hive_api::contract::views::ProjectView;
 
+    use std::sync::{Mutex, PoisonError};
+
+    use hive_adapter::{Control, Declaration, ObserveError, Observed, Tested};
+    use hive_rules::contract::Point;
+
     use super::*;
+    use crate::fake::adapter::declaration;
+    use crate::fake::claude::{self, Claude};
     use crate::golden::format::EVENTS;
     use crate::golden::{build, check, hold, logs};
     use crate::runner::live::{Bounds, moved_project};
@@ -1852,6 +1919,149 @@ mod tests {
             "the inbox at the end of {}",
             scenario.name
         );
+    }
+
+    /// The head of a scenario of a test with no run: its sessions are started by the person.
+    const BY_HAND: &str = "scenario: 1\nname: a test\nclock: simulated\nseed: 3\nstart: 2030-01-07T08:00:00Z\nworld:\n  projects:\n    - name: shop\n";
+
+    /// The plan of a scenario of a test.
+    fn plan_of(text: &str) -> Plan {
+        let scenario = read(Path::new("test.yaml"), text).unwrap_or_else(|why| panic!("{why}"));
+        expand(&scenario).unwrap_or_else(|why| panic!("{why}"))
+    }
+
+    /// The first event of a kind in a log.
+    fn first<'l>(values: &'l [Value], kind: &str) -> &'l Value {
+        values
+            .iter()
+            .find(|value| value["kind"] == kind)
+            .unwrap_or_else(|| panic!("the log has no {kind}"))
+    }
+
+    /// The inputs that a [`Noting`] adapter was given, each with its harness, in their order.
+    type Noted = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
+    /// An adapter that notes each input that it is given, with its harness, and reads none.
+    struct Noting {
+        declaration: Declaration,
+        noted: Noted,
+    }
+
+    impl Adapter for Noting {
+        fn declaration(&self) -> &Declaration {
+            &self.declaration
+        }
+
+        fn observe(&self, input: Input<'_>, _: &Cx<'_>) -> Result<Observed, ObserveError> {
+            self.noted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((self.declaration.harness.to_string(), input.bytes.to_vec()));
+            Ok(Observed::default())
+        }
+
+        fn reply(&self, _: Point, _: &Answer, _: Option<&Tested>) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn control(&self) -> Option<&dyn Control> {
+            None
+        }
+    }
+
+    #[test]
+    fn each_harness_speaks_the_dialect_that_the_bench_is_given_for_it() {
+        let plan = plan_of(&format!(
+            "{BY_HAND}sessions:\n  - id: talker\n    harness: claude-code\n    surfaces: [hook_command]\n    plays:\n      - prompt: Begin.\n      - stop\n      - end\n  - id: other\n    starts: 10s\n    surfaces: [hook_command]\n    plays:\n      - prompt: Begin.\n      - stop\n"
+        ));
+        let noted: Noted = Arc::new(Mutex::new(Vec::new()));
+        let notes = Arc::clone(&noted);
+        let adapter_of = move |harness: &str| -> Arc<dyn Adapter> {
+            Arc::new(Noting {
+                declaration: declaration(harness.parse().expect("a harness of the test")),
+                noted: Arc::clone(&notes),
+            })
+        };
+        let dialect_of = |harness: &str| -> Box<dyn Dialect> {
+            if harness == claude::HARNESS {
+                Box::new(Claude)
+            } else {
+                Box::new(Native)
+            }
+        };
+        play_with(&plan, &adapter_of, &dialect_of)
+            .unwrap_or_else(|why| panic!("the scenario plays on the bench: {why}"));
+        let noted = std::mem::take(&mut *noted.lock().unwrap_or_else(PoisonError::into_inner));
+        let points = |harness: &str| -> Vec<String> {
+            noted
+                .iter()
+                .filter(|(of, _)| of == harness)
+                .map(|(_, bytes)| {
+                    let input: Value = serde_json::from_slice(bytes).unwrap_or_default();
+                    input["hook_event_name"].as_str().unwrap_or("").to_owned()
+                })
+                .collect()
+        };
+        assert_eq!(
+            points(claude::HARNESS),
+            ["SessionStart", "SessionEnd"],
+            "the session of Claude Code says its start and its end on its hooks, as its dialect does"
+        );
+        let native = points("hive-fake");
+        assert!(
+            !native.is_empty() && native.iter().all(String::is_empty),
+            "the session of the fake harness speaks the native dialect, whose inputs name no point of Claude Code: {native:?}"
+        );
+    }
+
+    #[test]
+    fn an_entry_about_a_session_that_the_person_started_may_come_before_its_start() {
+        let log = play(&plan_of(&format!(
+            "{BY_HAND}sessions:\n  - id: one\n    plays:\n      - prompt: Begin.\n      - stop\nhive:\n  - when: \"+0s\"\n    kind: run.started\n    session: one\n    data: {{ project: \"${{project:shop}}\", name: session-one, trigger: person, shape: {{ kind: one_agent }}, owner: \"${{person}}\" }}\n  - when: \"+0s\"\n    kind: agent.started\n    session: one\n    data: {{ name: coordinator, hosting: own_session }}\n"
+        )))
+        .unwrap_or_else(|why| panic!("the scenario plays on the bench: {why}"));
+        let values = values(&log);
+        let order: Vec<&str> = values
+            .iter()
+            .filter_map(|value| value["kind"].as_str())
+            .filter(|kind| ["run.started", "agent.started", "session.started"].contains(kind))
+            .collect();
+        assert_eq!(
+            order,
+            ["run.started", "agent.started", "session.started"],
+            "the start of the run and of its agent come before the start of the session"
+        );
+        let started = first(&values, "session.started");
+        let run = first(&values, "run.started");
+        let agent = first(&values, "agent.started");
+        assert_eq!(
+            (&run["run"], &agent["run"], &agent["agent"]),
+            (&started["run"], &started["run"], &started["agent"]),
+            "the entries have the tree that the adapter derives for the session at its start"
+        );
+        assert_eq!(
+            (&run["actor"]["kind"], &run["actor"]["person"]),
+            (&Value::from("person"), &run["data"]["owner"]),
+            "the person started the run around a session that the person started"
+        );
+        let findings = check::check(&log);
+        assert!(findings.is_empty(), "{}", findings.join("\n"));
+    }
+
+    #[test]
+    fn an_entry_about_a_worker_before_its_start_is_refused() {
+        let played = play(&plan_of(&format!(
+            "{BY_HAND}sessions:\n  - id: lead\n    plays:\n      - prompt: Begin.\n      - spawn: helper\n      - wait: workers\n      - stop\n  - id: helper\n    parent: lead\n    plays:\n      - tool: {{ name: Read, input: notes.md }}\n      - stop\nhive:\n  - when: \"+0s\"\n    kind: agent.finished\n    session: helper\n    data: {{ outcome: done }}\n"
+        )));
+        match played {
+            Err(NotPlayed::NotAnEvent(_, why)) => assert!(
+                why.contains(
+                    "it is about the session helper, which Hive does not know at its place"
+                ),
+                "{why}"
+            ),
+            other => panic!("an entry about a worker before its start played: {other:?}"),
+        }
     }
 
     /// The kinds of a log, in its order.

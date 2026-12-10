@@ -131,7 +131,6 @@ pub(crate) fn make() -> Toy {
         ),
         (Point::PromptSubmitted, Can::new(true, false, false, true)),
     ]);
-    declaration.writers.unkeyed = BTreeMap::from([(KindName::of::<Ended>(), Source::Hook)]);
     declaration.writers.unidentified = BTreeMap::from([(KindName::of::<Started>(), Source::Hook)]);
     let harness = Arc::new(ToyHarness::default());
     Toy {
@@ -216,9 +215,15 @@ impl Toy {
         }
     }
 
-    /// The tree of the session said: the one Hive gave it where Hive launched it, and the derived
-    /// one otherwise. An id that is no external id is never cut: the reading is reported.
-    fn tree(&self, said: &Said, cx: &Cx<'_>, observed: &mut Observed) -> Option<Tree> {
+    /// The tree of the session said, and the harness's id of it: the tree that Hive gave it where
+    /// Hive launched it, and the derived one otherwise. An id that is no external id is never cut:
+    /// the reading is reported.
+    fn tree(
+        &self,
+        said: &Said,
+        cx: &Cx<'_>,
+        observed: &mut Observed,
+    ) -> Option<(Tree, ExternalId)> {
         let Some(session) = &said.session else {
             observed.skipped.push(Skipped::Unreadable {
                 what: "a line before the harness named its session",
@@ -231,14 +236,15 @@ impl Toy {
             });
             return None;
         };
-        Some(cx.known.session(&id).unwrap_or_else(|| {
+        let tree = cx.known.session(&id).unwrap_or_else(|| {
             Tree::by_hand(
                 &self.declaration.harness,
                 self.declaration.session_ids,
                 cx.node,
                 &id,
             )
-        }))
+        });
+        Some((tree, id))
     }
 
     /// An event of the template, with the envelope of this line and the data changed so.
@@ -298,11 +304,11 @@ impl Toy {
         ask
     }
 
-    /// One line of the harness, of a session whose tree is known.
+    /// One line of the harness, of a session whose tree is known, with the harness's id of it.
     fn line(
         &self,
         line: &Value,
-        tree: Tree,
+        (tree, session): (Tree, &ExternalId),
         source: &Source,
         tested: Option<&Tested>,
         cx: &Cx<'_>,
@@ -418,24 +424,29 @@ impl Toy {
                 observed.ask = Some(self.ask(point, can, subject, at, tree, cx));
             }
             Some("end") => {
-                if !writes(&self.declaration.writers.unkeyed, KindName::of::<Ended>())
-                    || cx.known.ended(tree.session).is_some()
-                {
+                // The hook alone writes the end, keyed by the harness's id of the session.
+                if *source != Source::Hook || cx.known.ended(tree.session).is_some() {
                     return;
                 }
-                let Ok(made) = draw(cx.clock, cx.entropy) else {
-                    observed.skipped.push(Skipped::NoId { what: "an end" });
-                    return;
+                let key = EventKey {
+                    session: tree.session,
+                    kind: KindName::of::<Ended>(),
+                    harness_id: session.clone(),
+                };
+                let change = |data: &mut Data| {
+                    if let Data::SessionEnded(end) = data {
+                        end.harness_id = Some(session.clone());
+                    }
                 };
                 Self::event(
                     self.ended,
-                    made.id(EventId::new),
+                    EventId::derived(&key),
                     at,
                     source,
                     tree,
                     None,
                     cx,
-                    |_| {},
+                    change,
                     observed,
                 );
             }
@@ -460,10 +471,10 @@ impl Toy {
         };
         let tested = self.tested(&said, &mut observed);
         observed.tested.clone_from(&tested);
-        if let Some(tree) = self.tree(&said, cx, &mut observed) {
+        if let Some((tree, session)) = self.tree(&said, cx, &mut observed) {
             self.line(
                 &line,
-                tree,
+                (tree, &session),
                 &Source::Hook,
                 tested.as_ref(),
                 cx,
@@ -492,8 +503,15 @@ impl Toy {
                 said.session = line["session"].as_str().map(str::to_owned);
                 continue;
             }
-            if let Some(tree) = self.tree(&said, cx, &mut observed) {
-                self.line(&line, tree, input.source, None, cx, &mut observed);
+            if let Some((tree, session)) = self.tree(&said, cx, &mut observed) {
+                self.line(
+                    &line,
+                    (tree, &session),
+                    input.source,
+                    None,
+                    cx,
+                    &mut observed,
+                );
             }
         }
         self.tested(&said, &mut observed);

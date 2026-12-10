@@ -1110,9 +1110,12 @@ fn schema_hash(root: &Value, kind: &str) -> String {
 /// `HIVE_GOLDEN=add cargo test -p hive-core` to write the golden file and the line of the new
 /// version. Before the freeze nothing is stored in the field, so a kind may still be corrected in
 /// place: delete its golden file and its line, and those of the reports about it, and run the same,
-/// which writes them anew. An upgrade of `schemars` that moves every hash is entered again in the
-/// same change as the upgrade, the same way; the golden files, which do not change, prove that no
-/// stored form moved.
+/// which writes them anew.
+///
+/// An upgrade of `schemars` that moves the hashes moves no stored form, and the golden files, which
+/// do not change, prove it. The guard of the contract freeze refuses a change to a line of the
+/// ledger, so from the freeze such an upgrade keeps every hash, or it comes after a contract change
+/// to the guard.
 ///
 /// With `HIVE_GOLDEN=add` a missing line of the current version of a kind is added in its place in
 /// the order of the file by [`folder::open`], after the golden files, and a line that is there is
@@ -1134,7 +1137,7 @@ fn the_ledger_holds_the_form_of_every_kind() {
         match line {
             Some(line) if line.schema == schema => {}
             Some(line) => breaches.push(format!(
-                "the schema of {name} v{version} moved from its line in the ledger: the line holds {}, this build gives {schema}. From the freeze of B07 a change of form is a new version: raise the version, add the upcast, and run {ADD} to add the golden file and the line. Before it the kind may be corrected in place: delete golden/{name}/v{version}.jsonl and its line, and those of the reports about it, and run {ADD}, which writes them anew",
+                "the schema of {name} v{version} moved from its line in the ledger: the line holds {}, this build gives {schema}. From the freeze of B07 a change of form is a new version: raise the version, add the upcast, and run {ADD} to add the golden file and the line. Before it the kind may be corrected in place: delete golden/{name}/v{version}.jsonl and its line, and those of the reports about it, and run {ADD}, which writes them anew. Where an upgrade of schemars moved the hash, the upgrade keeps every hash, or it comes after a contract change to the guard of the contract freeze",
                 line.schema
             )),
             None => breaches.push(format!(

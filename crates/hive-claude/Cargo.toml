@@ -12,3 +12,13 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hive-adapter = { path = "../hive-adapter" }
+hive-core = { path = "../hive-core" }
+hive-rules = { path = "../hive-rules" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+hive-core = { path = "../hive-core", features = ["testing"] }
+hive-testkit = { path = "../hive-testkit" }
+proptest.workspace = true

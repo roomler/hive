@@ -1,14 +1,16 @@
 //! The cursor of the log and the token of a page: two texts that a server makes and a client hands
 //! back unread.
 //!
-//! A cursor names a position in the log of one store. The server makes it from the store's
-//! position (block B04): each event that the store holds has one. A read after a position gives
-//! each id at most once, at its last change, in the order of positions. A store holds one event per
-//! id, and a later text under the same id can take its place, at a new position: such an event
-//! comes again after a cursor that lies after its old place, and the reader is told so. Where the
-//! later text is not admitted by a narrowed read that admitted the earlier one, that read after
-//! the cursor names the id as `left`, at the position of its last change, and the reader drops it
-//! (the module doc of `live.rs`, "A narrowed read").
+//! A cursor names a position in the log of one store. The server makes it from the store's position
+//! (block B04): each event that the store holds has one. Before its first event a store has no
+//! position, and the cursor of an answer over an empty log is the server's own: it tells the store
+//! apart as every cursor does, and a read after it starts at the beginning of the log. A read after
+//! a position gives each id at most once, at its last change, in the order of positions. A store
+//! holds one event per id, and a later text under the same id can take its place, at a new
+//! position: such an event comes again after a cursor that lies after its old place, and the reader
+//! is told so. Where the later text is not admitted by a narrowed read that admitted the earlier
+//! one, that read after the cursor names the id as `left`, at the position of its last change, and
+//! the reader drops it (the module doc of `live.rs`, "A narrowed read").
 //!
 //! The server adds what tells its store apart from another, so that a cursor of another home, of a
 //! store that was replaced, of a copy of the store that went its own way, or of a position beyond

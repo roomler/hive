@@ -1,5 +1,5 @@
 //! The store's interface: what every store of events and bodies does, written once, with an
-//! implementation in memory for tests and the suite that every implementation passes.
+//! implementation in memory and the suite that every implementation passes.
 //!
 //! A store keeps the history: events as the texts that came, one event per id, and bodies by the
 //! hash of their content. Events are the source of truth, and everything derived from them is a
@@ -22,14 +22,14 @@
 //!   in which the events came, and the parts in which two events of an id differ.
 //! - [`blobs`]: bodies, behind a gate that only the sanitizer's pass opens.
 //! - [`projection`]: what a projection does, and how one is rebuilt or caught up.
-//! - `memory`: a store in memory, for tests, under the feature `suite`.
+//! - [`memory`]: a store in memory, built without the feature `suite`: the daemon's store until
+//!   block B08 brings the database, and the store of the tests of every crate that needs one.
 //! - `suite`: the tests every store passes, and the check of the order of arrival that every
 //!   projection passes, under the feature `suite`.
 
 pub mod blobs;
 pub mod events;
 pub mod held;
-#[cfg(any(test, feature = "suite"))]
 pub mod memory;
 pub mod position;
 pub mod projection;
@@ -42,7 +42,6 @@ pub use events::{
     Store, StoreError, Stored, Writer,
 };
 pub use held::{Candidate, differs, held_first};
-#[cfg(any(test, feature = "suite"))]
 pub use memory::{MemoryReader, MemoryStore};
 pub use position::{NotPosition, Position, Stale, StoreId};
 pub use projection::{Projection, Reads, catch_up, rebuild};

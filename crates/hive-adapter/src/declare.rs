@@ -197,12 +197,12 @@ impl Capability {
 /// use hive_core::event::{KindName, Source, session, turn};
 ///
 /// let mut writers = Writers::default();
-/// // `session.ended` has no key: the hook alone writes it.
-/// writers.unkeyed = BTreeMap::from([(KindName::of::<session::Ended>(), Source::Hook)]);
+/// // `session.compacted` has no key: the hook alone writes it.
+/// writers.unkeyed = BTreeMap::from([(KindName::of::<session::Compacted>(), Source::Hook)]);
 /// // `turn.started` is keyed by its occurrence: where the harness gives no id of the prompt, the
 /// // hook alone writes it, with a made id.
 /// writers.unidentified = BTreeMap::from([(KindName::of::<turn::Started>(), Source::Hook)]);
-/// assert_eq!(writers.unkeyed.keys().next().map(KindName::as_str), Some("session.ended"));
+/// assert_eq!(writers.unkeyed.keys().next().map(KindName::as_str), Some("session.compacted"));
 /// ```
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 #[non_exhaustive]

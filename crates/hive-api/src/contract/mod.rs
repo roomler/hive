@@ -45,6 +45,7 @@ pub mod document;
 pub mod door;
 pub mod error;
 pub mod live;
+pub mod proof;
 pub mod query;
 pub mod resource;
 pub mod routes;

@@ -9,6 +9,7 @@
 //! | unknown kind | no text is of a kind that no build knows |
 //! | unknown field | no event that reads holds a field of its envelope that no build knows |
 //! | start | an event of a run comes before the start of that run, and no checkpoint lies between the two |
+//! | by hand | a `session.started` that states the id that its harness gave the session lies in no run, or in a run that no `run.started` of the log starts. Hive writes the run and its root agent around such a session that the person started, and a scenario states both under `hive:` (the format of `crate::scenario`). A session that Hive launched lies in the run that launched it |
 //! | move | two checkpoints in a row give a project another path, and an event of a run of that project lies between them |
 //! | sums | the cost, the requests or the tokens of a run, an agent or a session, or what an account spent on the day of the checkpoint, differ from the sums of their cost lines |
 //! | scrub | the check of the fixtures ([`crate::scrub::check`]) finds something in one of the two files |
@@ -70,6 +71,7 @@ pub(crate) fn check_with(
     let mut findings = Vec::new();
     let said = read_all(log, &mut findings);
     starts(log, &said, &mut findings);
+    by_hand(&said, &mut findings);
     moves(log, &said, &mut findings);
     for checkpoint in &log.views.checkpoints {
         sums(checkpoint, &mut findings);
@@ -86,6 +88,11 @@ struct Said {
     run: Option<RunId>,
     /// The project of the run that it starts, where it is a `run.started` that reads.
     starts: Option<ProjectId>,
+    /// Whether its kind is `run.started`, read in full or not.
+    run_start: bool,
+    /// Whether it is a `session.started` that reads and states the id that its harness gave the
+    /// session.
+    named: bool,
 }
 
 /// Reads every text, and holds the rules of reading, of the unknown kind and of the unknown field.
@@ -110,6 +117,7 @@ fn read_all(log: &GoldenLog, findings: &mut Vec<Finding>) -> Vec<Said> {
             .map_or("no kind", |kind| kind.as_str())
             .to_owned();
         let mut starts = None;
+        let mut named = false;
         match &event {
             ReadEvent::Unread(unread) if unread.why() == Why::Kind && stated.kind.is_some() => {
                 kinds += 1;
@@ -129,14 +137,18 @@ fn read_all(log: &GoldenLog, findings: &mut Vec<Finding>) -> Vec<Said> {
                         event.id
                     ));
                 }
-                if let Data::RunStarted(started) = &event.data {
-                    starts = Some(started.project);
+                match &event.data {
+                    Data::RunStarted(started) => starts = Some(started.project),
+                    Data::SessionStarted(started) => named = started.harness_id.is_some(),
+                    _ => {}
                 }
             }
         }
         said.push(Said {
             run: stated.run,
             starts,
+            run_start: kind == "run.started",
+            named,
         });
     }
     if kinds == 0 {
@@ -204,6 +216,28 @@ fn starts(log: &GoldenLog, said: &[Said], findings: &mut Vec<Finding>) {
         findings.push(format!(
             "position {first}: {count} events of the run {run} from here on come before the start of that run at position {}, and no checkpoint lies between: the mock would judge them as of a known run, where the contract counts them under the installation",
             start[&run]
+        ));
+    }
+}
+
+/// The rule of a session by hand: the start of a session that states the id that its harness gave
+/// it lies in a run that a `run.started` of the log starts, read in full or not, since the rule of
+/// reading names one that does not read. One finding for each such start.
+fn by_hand(said: &[Said], findings: &mut Vec<Finding>) {
+    let started: BTreeSet<RunId> = said
+        .iter()
+        .filter(|one| one.run_start)
+        .filter_map(|one| one.run)
+        .collect();
+    for (at, one) in said.iter().enumerate().filter(|(_, one)| one.named) {
+        let lies = match one.run {
+            Some(run) if started.contains(&run) => continue,
+            Some(run) => format!("lies in the run {run}, which no run.started of the log starts"),
+            None => "lies in no run".to_owned(),
+        };
+        findings.push(format!(
+            "position {}: the start of a session that states the id that its harness gave it {lies}: Hive writes the run and its root agent around such a session that the person started, and a scenario states both under hive:",
+            at + 1
         ));
     }
 }
@@ -523,6 +557,56 @@ mod tests {
             findings[0].starts_with(&format!("position {early}:"))
                 && findings[0].contains(&format!("start of that run at position {begins}")),
             "{findings:#?}"
+        );
+    }
+
+    /// A scenario of a test with one session of Claude Code that the person started, and no run:
+    /// the reviewer's scenario of the finding that the kit wrote nothing around such a session.
+    const BY_HAND: &str = "scenario: 1\nname: a session by hand\nclock: simulated\nseed: 3\nstart: 2030-01-07T08:00:00Z\nworld:\n  projects:\n    - name: shop\nsessions:\n  - id: one\n    harness: claude-code\n    surfaces: [hook_command]\n    plays:\n      - prompt: Begin.\n      - stop\n";
+
+    /// The run and the root agent that Hive writes around the session of [`BY_HAND`], as the
+    /// file states them.
+    const AROUND: &str = "hive:\n  - when: \"+0s\"\n    kind: run.started\n    session: one\n    data: { project: \"${project:shop}\", name: session-one, trigger: person, shape: { kind: one_agent }, owner: \"${person}\" }\n  - when: \"+0s\"\n    kind: agent.started\n    session: one\n    data: { name: coordinator, hosting: own_session }\n";
+
+    /// The number of runs at the last checkpoint of a log.
+    fn runs_at_the_end(log: &GoldenLog) -> usize {
+        log.views
+            .checkpoints
+            .last()
+            .map_or(0, |checkpoint| checkpoint.views.runs.len())
+    }
+
+    /// The log of a scenario of a test, as the bench plays it.
+    fn played(text: &str) -> GoldenLog {
+        let scenario = crate::scenario::read::read(Path::new("test.yaml"), text)
+            .unwrap_or_else(|why| panic!("{why}"));
+        let plan = crate::scenario::expand::expand(&scenario).unwrap_or_else(|why| panic!("{why}"));
+        crate::runner::bench::play(&plan)
+            .unwrap_or_else(|why| panic!("the scenario plays on the bench: {why}"))
+    }
+
+    #[test]
+    fn a_session_that_the_person_started_lies_in_a_run_that_the_log_starts() {
+        // A file that states nothing under hive: gives the start of the session and nothing
+        // around it, where the daemon writes its run and its root agent and serves one run.
+        let bare = played(BY_HAND);
+        let findings = checked(&bare);
+        assert_eq!(findings.len(), 1, "{findings:#?}");
+        assert!(
+            findings[0].contains("which no run.started of the log starts"),
+            "{findings:#?}"
+        );
+        assert_eq!(runs_at_the_end(&bare), 0);
+        let around = played(&format!("{BY_HAND}{AROUND}"));
+        assert_eq!(
+            checked(&around),
+            Vec::<Finding>::new(),
+            "a file that states the run and its root agent under hive: keeps the rule"
+        );
+        assert_eq!(
+            runs_at_the_end(&around),
+            1,
+            "the log of such a file serves the run that the daemon serves"
         );
     }
 

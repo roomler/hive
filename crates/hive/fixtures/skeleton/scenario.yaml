@@ -1,0 +1,66 @@
+# The walking skeleton: the person starts a session of Claude Code by hand, which starts two
+# workers in its own session. One of them is done and the other still works when the person asks
+# for the tree. Its log is made by the adapter of `hive-claude`, which the kit cannot name, so it
+# lives with the crate `hive`, whose tests play it on the bench and live against the daemon.
+scenario: 1
+name: a session that the person started starts two workers, and hive tree prints the three
+clock: simulated
+seed: 7
+start: 2030-01-07T08:00:00Z
+world:
+  projects:
+    - name: unfiled                            # the project of the home for unfiled work
+sessions:
+  - id: coordinator                            # no run names it: the person started it
+    harness: claude-code
+    surfaces: [hook_command]
+    plays:
+      - prompt: "Find where the cart is priced, and review the change to it."
+      - spawn: explore                         # a sub-agent, in the session of its parent
+      # The two starts are apart, as each start is on a live play: siblings stand by their start.
+      - pause: 2s
+      - spawn: reviewer
+      - wait: workers
+  - id: explore
+    parent: coordinator
+    harness: claude-code
+    surfaces: [hook_command]
+    plays:
+      - prompt: "Find where the cart is priced."
+      - pause: 10s
+      - stop                                   # done before the tree is asked for
+  - id: reviewer
+    parent: coordinator
+    starts: 2s
+    harness: claude-code
+    surfaces: [hook_command]
+    plays:
+      - prompt: "Review the change to the cart."
+      - pause: 1m                              # still at work when the tree is asked for
+      - stop
+hive:
+  # The ingest of the daemon writes the run and its root agent around a session that the person
+  # started, from the source hive, before the start of the session.
+  - when: "+0s"
+    kind: run.started
+    session: coordinator
+    data:
+      project: "${project:unfiled}"
+      name: session-coordina
+      trigger: person
+      shape: { kind: one_agent }
+      owner: "${person}"
+  - when: "+0s"
+    kind: agent.started
+    session: coordinator
+    data:
+      name: coordinator
+      hosting: own_session
+drive:
+  - when: "+30s"
+    run: hive tree
+checkpoints:
+  - "+30s"
+expect:
+  events: skeleton                             # the golden log, in log/ beside this file
+  tree: tree.txt

@@ -1830,7 +1830,7 @@
           ]
         },
         {
-          "description": "An account known only by its fingerprint, such as one the person has not listed. The\nrecord of accounts says which listed account has this fingerprint.",
+          "description": "An account known only by its fingerprint, such as one the person has not listed. The\nlist of accounts says which listed account has this fingerprint.",
           "type": "object",
           "properties": {
             "fingerprint": {
@@ -6315,6 +6315,25 @@
       "maximum": 4294967295,
       "minimum": 1
     },
+    "Worker": {
+      "description": "A worker as the harness that started it names it: the session that the harness reported it in,\nand the harness's own id of it, such as the `agent_id` of a sub-agent of Claude Code.\n\nThe two are the key of the start and of the end of the worker. The id of the event is derived\nfrom that session, the kind and the harness's id ([`EventKey`](super::EventKey)), and the\nagent's id from the same session and id ([`AgentId::worker`]): a writer refuses a start or an\nend of a worker under another agent. Serialised as\n`{\"session\":\"<id>\",\"harness_id\":\"a3f9c2e17b6d04e58\"}`.",
+      "type": "object",
+      "properties": {
+        "harness_id": {
+          "description": "The harness's own id of the worker.",
+          "$ref": "#/$defs/ExternalId"
+        },
+        "session": {
+          "description": "Hive's id of the session that the harness reported the worker in.",
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "session",
+        "harness_id"
+      ]
+    },
     "WorkflowName": {
       "description": "The name of a workflow: a declared graph of steps that a run can follow, such as\n`daily-import`.",
       "type": "string",
@@ -6521,12 +6540,23 @@
       ]
     },
     "agent.finished": {
-      "description": "`agent.finished`: an agent ended, done, stopped or closed (`docs/concepts/agent.md`, the outer\nloop).\n\nAn agent that is done said so and the check behind it held. The actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `done`, the actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `stopped`, the actor is a person, an agent,\na schedule or a rule: who stopped it, such as a rule for a budget that ran out. Where its\n`outcome` is `closed`, the actor is none: its run closed while it was idle, and it ended by\nnobody's act.\n\nThe kind has no key: Hive writes it, or for an agent that Hive made up around what a harness\nreported, one source for its occurrence, the one that the adapter of the harness names.\n\nNo event takes an end back on its own. A session of the agent that goes on, by\n`session.resumed` or by a later generation, takes back the agent's end and its run's, and only\nthe agent's where a template started the agent: the projection takes them back, and this event\nstays in the log as it was. Serialised as\n`{\"outcome\":\"done\"}`.",
+      "description": "`agent.finished`: an agent ended, done, stopped or closed (`docs/concepts/agent.md`, the outer\nloop).\n\nAn agent that is done said so and the check behind it held. The actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `done`, the actor is none, a person, an\nagent, a schedule or a rule. Where its `outcome` is `stopped`, the actor is a person, an agent,\na schedule or a rule: who stopped it, such as a rule for a budget that ran out. Where its\n`outcome` is `closed`, the actor is none: its run closed while it was idle, and it ended by\nnobody's act.\n\nThe kind is keyed by its occurrence, as the start is. The end of a worker that a harness\nreported names the worker as the start does (`worker`), and its id is derived from that key, so\nthat a hook sent again writes nothing new. Hive writes the end of an agent that it started,\nwith no worker and a made id.\n\nNo event takes an end back on its own. A session of the agent that goes on, by\n`session.resumed` or by a later generation, takes back the agent's end and its run's, and only\nthe agent's where a template started the agent: the projection takes them back, and this event\nstays in the log as it was. Serialised as\n`{\"outcome\":\"done\",\"worker\":null}`.",
       "type": "object",
       "properties": {
         "outcome": {
           "description": "How the agent ended.",
           "$ref": "#/$defs/AgentOutcome"
+        },
+        "worker": {
+          "description": "The worker as the harness that started it names it, the key of this end, or `None` for an\nagent that Hive started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Worker"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -6565,7 +6595,7 @@
       ]
     },
     "agent.started": {
-      "description": "`agent.started`: an agent began, started by its parent, by a step of the run's workflow, by a\ntemplate, or by the run itself.\n\nThe agent is not its own parent, names at most one of a parent, a step and a template, and an\nin-session worker has a parent. The actor is none, a person, another agent, a schedule or a\nrule: who started it, where someone did. An agent as the actor is the parent, which asked for a\nworker: an agent names its parent and nobody else.\n\nAn agent that a template started, at the agent rung of its ladder (`docs/concepts/template.md`),\nsits in the run that the template acts on. A use that acts on no single run, such as a\ndiagnosis over many runs or a pass of the optimizer, sits in a run of its own that names no\nshape. This event's `template` is the source of that link, and `template.ran.agent` joins a use\nof the template to the agent, so that the use is priced. A session of such an agent that goes\non takes back the agent's end and never its run's.\n\nThe kind has no key. Hive writes the start of an agent that it launched. The start of an agent\nthat Hive made up around a session started by hand, or of a worker that a harness reported, is\nwritten by one source for its occurrence: the one that the adapter of the harness names. Its id\nis derived from the session (`AgentId::derived`, `AgentId::worker`). Serialised as\n`{\"parent\":\"<id>\",\"step\":null,\"template\":null,\"name\":\"developer-2\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"hosting\":\"own_session\",\"brief\":\"sha256:...\"}`.",
+      "description": "`agent.started`: an agent began, started by its parent, by a step of the run's workflow, by a\ntemplate, or by the run itself.\n\nThe agent is not its own parent, names at most one of a parent, a step and a template, and an\nin-session worker has a parent. The actor is none, a person, another agent, a schedule or a\nrule: who started it, where someone did. An agent as the actor is the parent, which asked for a\nworker: an agent names its parent and nobody else.\n\nAn agent that a template started, at the agent rung of its ladder (`docs/concepts/template.md`),\nsits in the run that the template acts on. A use that acts on no single run, such as a\ndiagnosis over many runs or a pass of the optimizer, sits in a run of its own that names no\nshape. This event's `template` is the source of that link, and `template.ran.agent` joins a use\nof the template to the agent, so that the use is priced. A session of such an agent that goes\non takes back the agent's end and never its run's.\n\nThe kind is keyed by its occurrence. The start of a worker that a harness started and reported\nnames the worker as the harness does (`worker`), and its id is derived from that key, so that\nevery source that sees the start writes one event, and a hook sent again writes nothing new.\nThe agent's id is derived from the same key (`AgentId::worker`). Hive writes the start of an\nagent that it launched, and the ingest of the home the start of the agent that Hive made up\naround a session started by hand, once, from the source `hive`, with the start of its run and\nright before the start of the session, whose id is derived from the session\n(`AgentId::derived`). Neither names a worker, and each has a made id, as a kind keyed by its\noccurrence has where the harness gives no id of it. Serialised as\n`{\"parent\":\"<id>\",\"step\":null,\"template\":null,\"name\":\"developer-2\",\"role\":{\"kind\":\"role\",\"role\":\"developer\"},\"hosting\":\"own_session\",\"brief\":\"sha256:...\",\"worker\":null}`.",
       "type": "object",
       "properties": {
         "brief": {
@@ -6625,6 +6655,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/TemplateName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "worker": {
+          "description": "The worker as the harness that started it names it, the key of this start, or `None` for\nan agent that Hive started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Worker"
             },
             {
               "type": "null"
@@ -7508,7 +7549,7 @@
       ]
     },
     "run.started": {
-      "description": "`run.started`: a trigger fired and a run began, before its plan and before the first agent of\nthe work.\n\nThe actor is a person, an agent, a schedule or a rule: who pulled the trigger, and it fits the\ntrigger. Where its `trigger` is `person`, the actor is a person. Where its `trigger` is\n`schedule`, the actor is a schedule. Where its `trigger` is `loop`, the actor is a rule: the\nloop. Where its `trigger` is `ticket`, the actor is a person or a rule. Where its `trigger` is\n`run`, the actor is an agent or a rule: an agent of the parent run, or a rule of its workflow.\nThe run names a parent run exactly when another run started it, the step of the parent's\nworkflow that opened it exactly when a rule of that workflow started it, the going of a loop\nexactly when a loop started it, and a run that a ticket event started names the ticket.\n\nThe kind has no key. Hive writes the start of a run that it launched. The start of a run that\nHive made up around a session started by hand, whose id is derived from that session, is\nwritten by one source for its occurrence: the one that the adapter of the harness names.\nSerialised as\n`{\"project\":\"<id>\",\"name\":\"export-214\",\"trigger\":\"person\",\"parent\":null,\"step\":null,\"loop\":null,\"shape\":{\"kind\":\"one_agent\"},\"ticket\":null,\"owner\":\"<id>\"}`.",
+      "description": "`run.started`: a trigger fired and a run began, before its plan and before the first agent of\nthe work.\n\nThe actor is a person, an agent, a schedule or a rule: who pulled the trigger, and it fits the\ntrigger. Where its `trigger` is `person`, the actor is a person. Where its `trigger` is\n`schedule`, the actor is a schedule. Where its `trigger` is `loop`, the actor is a rule: the\nloop. Where its `trigger` is `ticket`, the actor is a person or a rule. Where its `trigger` is\n`run`, the actor is an agent or a rule: an agent of the parent run, or a rule of its workflow.\nThe run names a parent run exactly when another run started it, the step of the parent's\nworkflow that opened it exactly when a rule of that workflow started it, the going of a loop\nexactly when a loop started it, and a run that a ticket event started names the ticket.\n\nThe kind has no key. Hive writes the start of a run that it launched. The start of a run that\nHive made up around a session started by hand, whose id is derived from that session, is\nwritten by the ingest of the home, once, from the source `hive`, right before the start of\nthat session: an adapter knows no project, person or name of a run, and a session that only an\nimporter saw has its run as well. The ingest asks the tree and the batch that it composes, so a\nsecond start of the session, from another source or after a restart, opens nothing.\nSerialised as\n`{\"project\":\"<id>\",\"name\":\"export-214\",\"trigger\":\"person\",\"parent\":null,\"step\":null,\"loop\":null,\"shape\":{\"kind\":\"one_agent\"},\"ticket\":null,\"owner\":\"<id>\"}`.",
       "type": "object",
       "properties": {
         "loop": {
@@ -7752,12 +7793,23 @@
       "additionalProperties": false
     },
     "session.ended": {
-      "description": "`session.ended`: a session ended, and why.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `rotated` or\n`stopped`, the actor is a person, an agent, a schedule or a rule: an end that Hive caused names\nwho caused it, and a budget that stopped it is named as a rule. A session that was rotated names\nwho asked for the rotation, the actor of the `session.launched` of the next generation, since\none command writes both. Where its `cause` is `closed`, `crashed`, `killed` or `lost`, the actor\nis none. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever\na watcher of the process saw. A terminal that the person closed ends the session as `closed`\nwhere the harness shut down in order, and as `killed` where its process was killed. The end is\nwhat the record says until a session of the agent goes on.\n\nThe kind has no key: Hive writes an end that it caused, and one source writes any other end\nfor its occurrence, the one that the adapter of the harness names. Serialised as\n`{\"cause\":{\"kind\":\"rotated\"}}`.",
+      "description": "`session.ended`: a session ended, and why.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `rotated` or\n`stopped`, the actor is a person, an agent, a schedule or a rule: an end that Hive caused names\nwho caused it, and a budget that stopped it is named as a rule. A session that was rotated names\nwho asked for the rotation, the actor of the `session.launched` of the next generation, since\none command writes both. Where its `cause` is `closed`, `crashed`, `killed` or `lost`, the actor\nis none. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever\na watcher of the process saw. A terminal that the person closed ends the session as `closed`\nwhere the harness shut down in order, and as `killed` where its process was killed. The end is\nwhat the record says until a session of the agent goes on.\n\nThe kind is keyed by its occurrence, which is the session: an end that a harness reported names\nthe harness's own id of the session (`harness_id`), and its id is derived from the session, the\nkind and that id, so that every source that sees the end writes one event, and a hook sent\nagain writes nothing new. Hive writes an end that it caused with no id of the harness and a\nmade id. A session that is resumed after its end and ends again reports the same key, so the\nstore holds the first end and keeps out the later one, or counts a difference: block B12, which\nreads the resume, decides the key of such a later end. Serialised as\n`{\"cause\":{\"kind\":\"rotated\"},\"harness_id\":null}`.",
       "type": "object",
       "properties": {
         "cause": {
           "description": "Why the session ended.",
           "$ref": "#/$defs/EndCause"
+        },
+        "harness_id": {
+          "description": "The harness's own id of the session, the key of an end that the harness reported, or `None`\nfor an end that Hive caused.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false,
@@ -7854,7 +7906,7 @@
       "additionalProperties": false
     },
     "session.started": {
-      "description": "`session.started`: a session of an agent began.\n\nIt says what every source of a start reports alike: the harness, the workspace, and the\nharness's own id of the session where the harness gives one. The node is the envelope's. It\nnames no actor: who asked Hive to launch the session is in `session.launched`.\n\nWhere the harness gives its own id of the session, the start is written once that id is known.\nThe session's id is then derived from it ([`SessionId::derived`]), and the event's id from the\nkey, so that the start seen through a hook and through the launch stream is one event. A writer\nrefuses a start whose session is not the one derived from the harness's id, with or without the\nnode, which the adapter of the harness chooses. A session of a harness that gives no id keeps the\nid that Hive made, and one source writes its start: a writer refuses a start without the\nharness's id under a derived session, which would be a second start of a session that the\nharness named. A reader keeps either, as the rules are a writer's. Serialised as\n`{\"harness\":\"claude-code\",\"workspace\":\"<id>\",\"harness_id\":\"...\"}`.",
+      "description": "`session.started`: a session of an agent began.\n\nIt says what every source of a start reports alike: the harness, the workspace, and the\nharness's own id of the session where the harness gives one. The node is the envelope's. It\nnames no actor: who asked Hive to launch the session is in `session.launched`.\n\nWhere the harness gives its own id of the session, the start is written once that id is known.\nThe session's id is then derived from it ([`SessionId::derived`]), and the event's id from the\nkey, so that the start seen through a hook and through the launch stream is one event. A writer\nrefuses a start whose session is not the one derived from the harness's id, with or without the\nnode, which the adapter of the harness chooses. A session of a harness that gives no id keeps the\nid that Hive made, and one source writes its start: a writer refuses a start without the\nharness's id under a derived session, which would be a second start of a session that the\nharness named. A reader keeps either, as the rules are a writer's.\n\nA session starts once. A harness reports a start again for a session that it takes up again,\nas Claude Code does for a resume and for a compaction, and the folder may have moved in\nbetween. The workspace of a session is that of the first start of it that Hive takes, and no\nwriter writes a start of a session whose start Hive holds, so a later start is no difference.\nSerialised as `{\"harness\":\"claude-code\",\"workspace\":\"<id>\",\"harness_id\":\"...\"}`.",
       "type": "object",
       "properties": {
         "harness": {
@@ -7873,7 +7925,7 @@
           ]
         },
         "workspace": {
-          "description": "The workspace the session runs in.",
+          "description": "The workspace the session runs in, as the first start of it that Hive takes says it.",
           "$ref": "#/$defs/WorkspaceId"
         }
       },
