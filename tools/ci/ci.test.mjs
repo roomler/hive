@@ -1492,10 +1492,10 @@ test("a ticket has a number from 1 on, and a line that names none is a problem a
 test("the ticket stands behind a change of the block: its own open ticket, or an open contract change in its name that the person approved", () => {
   assert.deepEqual(ticketFits("B02", 2, ticket(), TICKETS), [], "the block's own ticket needs no label");
   assert.deepEqual(ticketFits("B01", 71, change("B01", APPROVED), TICKETS, "write"), []);
-  // A contract change that the person has not approved: anybody can open one with the form.
+  // A contract change whose approval is not recorded: anybody can open one with the form.
   const unapproved = ticketFits("B01", 71, change("B01"), TICKETS, "write");
   assert.equal(unapproved.length, 1);
-  assert.match(unapproved[0], /^The contract change #71 does not carry the label `approved`, so the person has not approved it\. The person puts that label on the ticket\. The check does not start by itself when a ticket changes, so it is run again after that/);
+  assert.match(unapproved[0], /^The contract change #71 does not carry the label `approved`, so the person's approval is not recorded\. The person puts that label on, or an agent puts it on for the person: on the person's words for that ticket, given in the agent's session, or on a standing rule that the person gave for tickets of its kind\. An agent that puts the label on writes a comment on the ticket that quotes those words or names that rule, and gives the day on which the person said so\. The check does not start by itself when a ticket changes, so it is run again after that/);
   assert.deepEqual(ticketFits("B03", 71, ticket({ labels: [{ name: APPROVED }], body: change("B03").body }), TICKETS, "write"), ["#71 is not the ticket of B03, which is #3, and it is no contract-change ticket."], "the label alone makes no contract change");
   assert.match(ticketFits("B02", 2, ticket({ state: "closed" }), TICKETS)[0], /^Ticket #2 is closed\./);
   assert.match(ticketFits("B01", 71, { ...change("B01", APPROVED), state: "closed" }, TICKETS, "write")[0], /^Ticket #71 is closed\./);
@@ -1809,7 +1809,7 @@ test("on a pull request the change is held against the branch as it stands today
   assert.ok(after.out.includes(file), after.out);
 });
 
-test("a contract change stands behind a change only once the person has put the label `approved` on it", async (t) => {
+test("a contract change stands behind a change only once it carries the label `approved`", async (t) => {
   const f = await forge(t);
   const head = f.commit("contract", "main", { "plan/rates.mjs": `${fs.readFileSync(path.join(f.trusted, "plan", "rates.mjs"), "utf8")}// A note of B01.\n` });
   f.issues.set(500, { number: 500, ...change("B01") });
