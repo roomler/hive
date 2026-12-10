@@ -3,6 +3,7 @@
 //! Not built yet. Each module named below is a folder that belongs to one block of the build plan.
 //! `plan/owners.toml` says which.
 
+pub mod adapter;
 pub mod background;
 pub mod carry;
 pub mod hooks;
