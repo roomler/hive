@@ -14,7 +14,8 @@ import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
-import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine } from "./gate.mjs";
+import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf } from "./gate.mjs";
+import { LEDGER, GOLDEN, SCHEMA, DOCUMENT, FORMATS } from "./frozen.mjs";
 import { CHECK, WORKFLOW, EVENT, ESCAPES, ENQUEUE, QUEUE, USAGE, newest, judgedIn, verdict, genuine, askers, main as genuineMain } from "./genuine.mjs";
 import { REQUIRED, LABEL, PAGE, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
 import { NEXT as TWIN_NEXT, kindOf, docsOf, compare, problemsOf, check as checkTwins } from "./twins.mjs";
@@ -1995,6 +1996,68 @@ test("a change that takes back the merged change of another block, in a merge co
   const honest = f.commit("b04-honest", "main", { "crates/hive-core/src/clock/extra.rs": "// A file of B04.\n" });
   const fine = await f.propose(honest, f.named("B04"));
   assert.equal(fine.status, 0, fine.out);
+});
+
+test("the gate refuses where one of its checks refuses, and has no answer where none refuses and one could not run", () => {
+  assert.equal(statusOf(0, 0), 0);
+  assert.equal(statusOf(1, 0), 1);
+  assert.equal(statusOf(0, 1), 1);
+  assert.equal(statusOf(2, 1), 1, "a refusal is an answer, whatever the other check says");
+  assert.equal(statusOf(0, 2), 2);
+  assert.equal(statusOf(2, 0), 2);
+  assert.equal(statusOf(0, null), 2, "a check that a signal ended did not run to its end");
+  assert.equal(statusOf(0, 3), 2);
+});
+
+// The guard of the contract freeze runs in the gate after the ownership check. The main branch of
+// the test holds no frozen contract of the repository, only a ledger of its own, and gives it and
+// the guard to B04, so that the ownership check lets these changes through and only the guard can
+// stop them.
+test("the gate runs the guard of the contract freeze from the main branch, so a change cannot loosen its own guard", async (t) => {
+  const f = await forge(t);
+  const read = (name) => fs.readFileSync(path.join(f.trusted, name), "utf8");
+  const ledger = `# The ledger of the test.\nrun run.started 1 ${"a".repeat(64)} ${"b".repeat(64)}\n`;
+  f.git("checkout", "--quiet", "main");
+  for (const frozen of [GOLDEN, SCHEMA, DOCUMENT, ...FORMATS.map((x) => x.file)]) fs.rmSync(path.join(f.trusted, frozen), { recursive: true, force: true });
+  write(f.trusted, LEDGER, ledger);
+  write(f.trusted, "plan/owners.toml", read("plan/owners.toml").replace(/^B04 = \[$/m, 'B04 = [\n  "crates/hive-core/golden/**",\n  "tools/ci/frozen.mjs",'));
+  f.git("add", "-A");
+  f.git("commit", "--quiet", "-m", "a ledger of the test, and its paths given to B04");
+  f.land();
+  const main = f.git("rev-parse", "main");
+  const changed = ledger.replace("b".repeat(64), "c".repeat(64));
+  const guardLine = (head) => `\`node tools/ci/frozen.mjs --base ${main.slice(0, 9)} --head ${head.slice(0, 9)}\``;
+
+  // A line more passes both checks.
+  const adds = f.commit("adds", "main", { [LEDGER]: `${ledger}run run.ended 1 ${"d".repeat(64)} ${"e".repeat(64)}\n` });
+  const fine = await f.propose(adds, f.named("B04"));
+  assert.equal(fine.status, 0, fine.out);
+  assert.ok(fine.out.includes(`${guardLine(adds)}\n\n\`\`\`\nThe change holds every frozen contract of its base, ${main.slice(0, 9)}`), fine.out);
+  assert.ok(fine.out.includes(`- ${LEDGER}: every line of the base stands, and the head adds 1\n`), fine.out);
+  assert.ok(fine.out.includes(`- ${DOCUMENT}: not in the base, so nothing is frozen there\n`), fine.out);
+
+  // A changed line passes the ownership check and is refused by the guard.
+  const edits = f.commit("edits", "main", { [LEDGER]: changed });
+  const stopped = await f.propose(edits, f.named("B04"));
+  assert.equal(stopped.status, 1, stopped.out);
+  assert.match(stopped.out, /1 path\. 1 its own/);
+  assert.ok(stopped.out.includes(`${LEDGER}, line 2: the base has \`run run.started 1 ${"a".repeat(64)} ${"b".repeat(64)}\``), stopped.out);
+
+  // The same change, which also makes the guard pass everything, is refused all the same: the gate
+  // runs the guard of the main branch, and the change's own guard is never run.
+  const loose = "console.log('the guard of the change passes it');\nprocess.exit(0);\n";
+  const loosens = f.commit("loosens", "main", { "tools/ci/frozen.mjs": loose + read("tools/ci/frozen.mjs"), [LEDGER]: changed });
+  const own = await f.propose(loosens, f.named("B04"));
+  assert.equal(own.status, 1, own.out);
+  assert.match(own.out, /2 paths\. 2 its own/);
+  assert.ok(own.out.includes(`${guardLine(loosens)}\n\n\`\`\`\n${LEDGER}, line 2: the base has`), own.out);
+  assert.ok(!own.out.includes("the guard of the change passes it"), own.out);
+  assert.ok(!read("tools/ci/frozen.mjs").startsWith(loose), "the guard of the checkout is that of the main branch");
+
+  // In the merge queue the guard holds the commit that is about to land against its first parent.
+  const queued = await f.enqueue(own.number, loosens, main);
+  assert.equal(queued.status, 1, queued.out);
+  assert.ok(queued.out.includes(`${LEDGER}, line 2: the base has`), queued.out);
 });
 
 // ---- the genuine run, and the settings

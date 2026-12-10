@@ -11,6 +11,9 @@
 //                       lands on. The queue builds that commit on the entries ahead of it, so the
 //                       check sees this change alone and the map as the entries ahead left it.
 //                       What the event names as its base is said and not used.
+// After that, whatever the ownership check answered, it runs the guard of the contract freeze on
+// the same two commits and from the same checkout, `node tools/ci/frozen.mjs --base <commit> --head
+// <commit>`, and puts the lines of both into its report.
 //
 // On a pull request GitHub runs the workflow file of the main branch. In the merge queue it runs
 // the workflow file of the commit that is about to land, which holds the change. That run catches
@@ -51,7 +54,8 @@
 // are read here as data and never reach a shell. Nothing of the change is run.
 //
 // Reads GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_REPOSITORY and GITHUB_TOKEN. Ends with 0 where
-// the change keeps to the map, with 1 where it does not, and with 2 where the check could not run.
+// the change keeps to the map and holds the frozen contracts, with 1 where the gate or one of the
+// two checks refuses it, and with 2 where nothing refuses it and the gate or a check could not run.
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -184,6 +188,10 @@ export function runOf(event, payload) {
 // is the branch that the pull request is to be merged into.
 export const judgedLine = ({ pull, block, ticket, author, into, base, head, event }) => `judged: ${JSON.stringify({ pull, block, ticket, author, into, base, head, event })}`;
 
+// The status of the gate from the statuses of the checks that it ran: 1 where one refuses the
+// change, and otherwise 2 where one could not run or ended in any other way, and 0 where all passed.
+export const statusOf = (...statuses) => (statuses.includes(1) ? 1 : statuses.every((s) => s === 0) ? 0 : 2);
+
 if (isMain(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const { GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: repo, GITHUB_TOKEN: token } = process.env;
@@ -278,5 +286,10 @@ if (isMain(import.meta.url)) {
   const check = spawnSync(process.execPath, [path.join(root, "plan", "owners.mjs"), "check", names.block, "--base", base, "--head", run.head], { cwd: root, encoding: "utf8" });
   const out = `${check.stdout || ""}${check.stderr || ""}`.trim();
   say(`\`node plan/owners.mjs check ${names.block} --base ${base.slice(0, 9)} --head ${run.head.slice(0, 9)}\`\n\n\`\`\`\n${out}\n\`\`\``);
-  end(check.status === 0 ? 0 : check.status === 1 ? 1 : 2);
+  // The guard of the contract freeze, from this checkout as well, so that a change that edits the
+  // guard is judged by the guard of the main branch.
+  const guard = spawnSync(process.execPath, [path.join(root, "tools", "ci", "frozen.mjs"), "--base", base, "--head", run.head], { cwd: root, encoding: "utf8" });
+  const held = `${guard.stdout || ""}${guard.stderr || ""}`.trim();
+  say(`\`node tools/ci/frozen.mjs --base ${base.slice(0, 9)} --head ${run.head.slice(0, 9)}\`\n\n\`\`\`\n${held}\n\`\`\``);
+  end(statusOf(check.status, guard.status));
 }
