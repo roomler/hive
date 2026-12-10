@@ -1,0 +1,281 @@
+# The sample run `export-214`: a feature from ticket 214, three hours and twelve minutes in, as
+# the cockpit shows it (docs/concepts/cockpit.md, the terminal layout) and `hive tree` prints it
+# (docs/concepts/run.md, the sketch). A coordinator in its second generation, two developers in
+# workspaces of their own on the laptop, the second through three generations for its context and
+# then for the limit of its account, a researcher inside the coordinator's session, and a reviewer
+# on a second harness that waits for the person's answer: one item in the inbox. The coordinator
+# has every surface, so that one step is said by its hook, its stream and its telemetry and the
+# later text replaces the earlier position; the developers have the hook, the status line and
+# telemetry, the researcher the hook, and the reviewer the hook and the stream of its launch.
+#
+# The page's numbers that the log holds: the run's 3h12m, 7h40m of agent time, $18.40 and 4 of 6
+# tasks; each agent's generation, duration, state, requests and money, and the tier, the account
+# and the node of each session that Hive placed; the coordinator's context at 41 percent; the 101
+# tool calls of developer-1, and the 238 of developer-2 with the three that failed; and the time
+# of developer-2, 1h12m of model, 22m in tools and 57m of waiting. The tokens are invented, and set
+# so that the kit's prices give each agent its money.
+#
+# What no event of this log carries: the tier of the researcher, which no placement names since
+# the harness started it; the names `w1` and `w2` of the developers' workspaces, which come with
+# the workspaces of the orchestrator (B43, phase 3), so that each developer runs on the laptop in
+# a workspace that Hive made for it, known by its id; the class of a tool call, which the native
+# adapter cannot give, so that the developers' tool calls are kept as their totals, and not as the
+# page's reads, writes and executions or the 14 minutes of the executions; the cache of any
+# session, since no request of the log writes to the cache, so that no session shows how warm its
+# cache is or when it goes cold: the page's `warm 38m` of the coordinator and `cold in 9m` of the
+# reviewer, which waits 12 minutes, would need writes that live longer than the five minutes that
+# the native adapter takes, since the native dialect names no lifetime (the sample `cache` holds a
+# cache through its life); the tasks that the question blocks; the three nodes online of the
+# header, since every session of the run is on the laptop; and the limits panel.
+scenario: 1
+name: a feature run of a coordinator and four workers, with one question for the person
+clock: simulated
+seed: 214
+start: 2030-01-04T19:02:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop-backend
+  accounts: [a, b, c]
+runs:
+  - id: export-214
+    project: shop-backend
+    goal: Add an export of the orders as CSV.
+    trigger: ticket
+    ticket: "214"
+sessions:
+  # deep, account a, the laptop, g2: 212 requests, $6.10, its context at 41 percent at the end.
+  - id: coordinator
+    model: opus-5.5
+    surfaces: [hook_http, status_line, stream, telemetry]
+    plays:
+      - prompt: "Ticket 214: add an export of the orders as CSV."
+      - work: { requests: 24, tools: 12, usage: { input: 32979, cache_read: 658560, output: 6576 }, over: 18m }
+      - spawn: researcher
+      - work: { requests: 88, tools: 44, usage: { input: 120925, cache_read: 2414720, output: 24112 }, over: 1h20m }
+      - rotate: { why: context, from: pack }
+      - prompt: "Go on from the pack."
+      - work: { requests: 99, tools: 50, usage: { input: 136042, cache_read: 2716560, output: 27126 }, over: 1h33m }
+      - usage: { input: 12000, cache_read: 400000, output: 2000, takes: 1m }
+  # standard, account a, the laptop in a workspace of its own, g1, 47 minutes, done: 96 requests
+  # and 101 tool calls, $3.20.
+  - id: developer-1
+    parent: coordinator
+    model: sonnet-5.5
+    starts: 8m
+    plays:
+      - prompt: "Build the export endpoint and its CSV format."
+      - work: { requests: 96, tools: 101, usage: { input: 266410, cache_read: 5333760, output: 53376 }, over: 47m }
+      - stop
+      - end
+  # standard, the laptop in a workspace of its own, g3 on account b after g1 and g2 on a, 2h31m,
+  # running: 141 requests and 238 tool calls, three of them failed, $4.75. Its time is the
+  # page's, 1h12m of model, 22m in tools and 57m of waiting, over generations of 50, 40 and 61
+  # minutes.
+  - id: developer-2
+    parent: coordinator
+    model: sonnet-5.5
+    starts: 41m
+    plays:
+      - prompt: "Build the export job."
+      - work: { requests: 50, usage: { input: 140465, cache_read: 2807500, output: 28050 }, over: 25m32s }
+      - work: { requests: 0, tools: 83, usage: {}, over: 7m25s }
+      - pause: 17m3s
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - work: { requests: 40, usage: { input: 112372, cache_read: 2246000, output: 22440 }, over: 20m26s }
+      - work: { requests: 0, tools: 67, usage: {}, over: 5m59s }
+      - pause: 13m35s
+      - limit: { window: five_hour, used_percent: 100, resets_in: 1h47m }
+      - rotate: { why: account_limit, from: pack }
+      - prompt: "Go on from the pack, on the next account."
+      - work: { requests: 51, usage: { input: 143276, cache_read: 2863650, output: 28611 }, over: 26m2s }
+      - pause: 26m22s
+      # The tests fail three times before they pass.
+      - tool: { name: Bash, input: "cargo test", takes: 20s, fails: true }
+      - tool: { name: Bash, input: "cargo test", takes: 20s, fails: true }
+      - tool: { name: Bash, input: "cargo test", takes: 20s, fails: true }
+      - work: { requests: 0, tools: 85, usage: {}, over: 7m36s }
+  # Inside the coordinator's session, which starts it, 6 minutes, done: 11 requests, $0.35.
+  - id: researcher
+    parent: coordinator
+    model: haiku-5.5
+    surfaces: [hook_http]
+    starts: 18m
+    plays:
+      - prompt: "Find how the old export retried."
+      - work: { requests: 11, tools: 11, usage: { input: 196495, cache_read: 660000, output: 17501 }, over: 6m }
+      - stop
+      - end
+  # deep, account c, the laptop, on a second harness, g1, 1h04m, waiting for 12 minutes: 58
+  # requests, $4.00.
+  - id: reviewer
+    parent: coordinator
+    harness: hive-fake-two
+    model: opus-5.5
+    surfaces: [hook_http, stream]
+    starts: 2h8m
+    plays:
+      - prompt: "Review the export against the ticket."
+      - work: { requests: 58, tools: 29, usage: { input: 199874, cache_read: 4000260, output: 40020 }, over: 52m }
+      - question: "Keep the retry in the export, or take it out?"
+hive:
+  - when: "+0s"
+    kind: run.started
+  # Code matches the swarm that the ticket's label names, and preflight finds every need ready.
+  - when: "+0s"
+    kind: plan.matched
+    run: export-214
+    data:
+      shape: { kind: swarm, swarm: feature-delivery }
+      source: { kind: matched, version: "2" }
+  - when: "+0s"
+    kind: plan.checked
+    run: export-214
+    data:
+      brief:
+        - { part: goal, origin: request, text: "${body}" }
+        - { part: scope, origin: file, text: "${body}" }
+        - { part: done, origin: file, text: "${body}" }
+      shape: { kind: swarm, swarm: feature-delivery }
+      source: { kind: matched, version: "2" }
+      inputs: []
+      needs:
+        - { need: { kind: role, role: developer }, ready: true }
+        - { need: { kind: role, role: reviewer }, ready: true }
+        - { need: { kind: account }, ready: true }
+        - { need: { kind: node, node: "${node}" }, ready: true }
+      estimate: { kind: history, runs: 5, cost: [15000000, 22000000], time: [9000000, 14400000] }
+      over_budget: false
+      over_threshold: false
+  # The six tasks of the ticket, which Hive keeps.
+  - { when: "+0s", kind: task.created, run: export-214, data: { id: "${made:endpoint}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: export-214, data: { id: "${made:format}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: export-214, data: { id: "${made:history}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: export-214, data: { id: "${made:job}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: export-214, data: { id: "${made:retry}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: export-214, data: { id: "${made:review}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  # Where the router placed each session that Hive launched.
+  - when: coordinator.prompt#1
+    kind: placement.decided
+    session: coordinator
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: deep
+        model: opus-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: default }, tier: { kind: role, role: coordinator }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: project } }
+      level: enforce
+  - when: developer-1.prompt
+    kind: placement.decided
+    session: developer-1
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: default }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: made } }
+      level: enforce
+  - when: developer-2.prompt#1
+    kind: placement.decided
+    session: developer-2
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: default }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: made } }
+      level: enforce
+  - { when: researcher.end, kind: task.updated, session: researcher, data: { task: "${made:history}", status: done, owner: "${agent}", checklist: null } }
+  - { when: researcher.end, kind: agent.finished, session: researcher, data: { outcome: done } }
+  - { when: developer-1.end, kind: task.updated, session: developer-1, data: { task: "${made:endpoint}", status: done, owner: "${agent}", checklist: null } }
+  - { when: developer-1.end, kind: task.updated, session: developer-1, data: { task: "${made:format}", status: done, owner: "${agent}", checklist: null } }
+  - { when: developer-1.end, kind: agent.finished, session: developer-1, data: { outcome: done } }
+  - { when: developer-2.rotate#1, kind: task.updated, session: developer-2, data: { task: "${made:job}", status: done, owner: "${agent}", checklist: null } }
+  - when: developer-2.prompt#2
+    kind: placement.decided
+    session: developer-2
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: kept }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  - when: coordinator.prompt#2
+    kind: placement.decided
+    session: coordinator
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: deep
+        model: opus-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: coordinator }, downgraded_from: null, account: { kind: kept }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  # The limit of account a is used up, so the next generation runs on b, the next account of the
+  # order with headroom.
+  - when: developer-2.prompt#3
+    kind: placement.decided
+    session: developer-2
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:b}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: priority }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  - when: reviewer.prompt
+    kind: placement.decided
+    session: reviewer
+    data:
+      placement:
+        harness: hive-fake-two
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: deep
+        model: opus-5.5
+        effort: high
+        account: { kind: listed, account: "${account:c}" }
+        reason: { harness: { kind: swarm, swarm: feature-delivery }, tier: { kind: role, role: reviewer }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: made } }
+      level: enforce
+  # The reviewer's question reaches the inbox, and stays open.
+  - when: reviewer.question
+    kind: needs_you.raised
+    session: reviewer
+checkpoints:
+  - "+30m"
+  - "+1h"
+  - "+1h30m"
+  - "+2h"
+  - "+2h30m"
+  - "+3h"
+  - "+3h12m"                                   # what the cockpit shows
+expect:
+  events: export-214
+  inbox: 1

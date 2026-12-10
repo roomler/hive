@@ -1,0 +1,1872 @@
+//! The conformance suite of the kit: what an adapter is held to beyond the suite of `hive-adapter`,
+//! against a fake harness that runs as a program.
+//!
+//! The suite of `hive-adapter` (`adapter_suite!`) holds an adapter to the contract in one process.
+//! This suite holds what needs a harness that really runs: that a launch starts a program with the
+//! flags of its harness, that what Hive sends reaches the harness as that harness takes it, that a
+//! stop leaves no process, and that the sources agree. An adapter runs both from one line each:
+//!
+//! ```text
+//! hive_adapter::adapter_suite!(make, recording, controls);
+//! hive_testkit::harness_suite!(fixture);
+//! ```
+//!
+//! `fixture` is a function that gives a [`Fixture`], called once for each test. The kit runs both
+//! against the adapter of its native dialect, and so holds the fake harness itself.
+//!
+//! # The tests of control
+//!
+//! Each makes a home of its own ([`Home`]), installs the fake harness in a folder of it
+//! ([`Folder`]) at the first version that the declaration of the adapter was tested against, and
+//! makes the adapter under test for that harness. It launches, steers, carries over and stops
+//! sessions through the control of the adapter, so that each call starts or reaches a process of
+//! the program `hive-fake-harness`, and it holds what reached the harness by its folder: the
+//! journal of every call, the line of each process that runs, and the count at which each session
+//! goes on. It writes the script of each session under Hive's id of the session, and gives the
+//! launch that id where the declaration says that the harness takes one. The installed harness in
+//! a folder speaks the native dialect alone, as the program does, so the adapter of another
+//! harness passes these tests once the program speaks its dialect: a change to the kit that the
+//! block of that adapter asks for with a contract change, made in the name of B06.
+//!
+//! The fixture says whether its adapter controls ([`Fixture::controls`]), as `Controls` says it in
+//! the fixture of `hive-adapter`, where `Controls::Yes` also gives the stand-in harness that the
+//! control reaches: here the suite installs the harness itself. Each test of control holds the
+//! adapter to that word as it takes the adapter's control, and fails, with a message that names
+//! `Fixture::controls`, where the adapter gives a control and its fixture says that it only
+//! observes, or gives none and its fixture says that it controls, as
+//! `an_adapter_controls_as_its_fixture_says` of `hive-adapter` holds it. Where the fixture says
+//! that its adapter only observes, the tests of control have nothing to hold and pass at once, as
+//! those of `hive-adapter` do for `Controls::No`.
+//!
+//! # The tests of observing
+//!
+//! The installed harness in a folder starts the program with no surface but the stream, and reads
+//! the stream to its end and keeps it nowhere. So [`the_sources_agree_on_the_tree`] and
+//! [`every_step_of_the_script_gives_an_event_or_a_skip`] play the script of the suite
+//! ([`suite_script`]) on the engine in this process, through the dialect of the fixture, on one
+//! hook, the status line, the stream, the transcript and telemetry. The adapter observes each thing
+//! said as one input of its source, and each line of the transcript as the next part of one
+//! import. The engine says what the program carries over the wire, byte for byte, as the tests of
+//! the program hold.
+//!
+//! [`LINES`] names, for every capability that an adapter can declare, the tests of the two suites
+//! that hold it. A capability with no line fails the test `every_capability_has_a_line`, so a
+//! capability added to the contract gets its test or its reason here.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use hive_adapter::suite::{StandIn, Take};
+use hive_adapter::{
+    Adapter, Capability, CarryOver, Control, ControlError, Cx, Declaration, HarnessVersion, Input,
+    Known, Launch, Launched, Observed, Reach, Resume, Sink, Steer, Tested, Tree,
+};
+use hive_core::account::Limit;
+use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::event::permission::PermissionVerdict;
+use hive_core::event::{Data, Kind, session};
+use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, WorkspaceId};
+use hive_core::name::RuleName;
+use hive_core::placement::{DialSetting, Placement, PlacementFields};
+use hive_core::spine::EndCause;
+use hive_core::time::Timestamp;
+use hive_rules::contract::{Answer, Go, Point};
+use serde_json::value::to_raw_value;
+
+use crate::fake::adapter::suite_script;
+use crate::fake::args::{self, NotBuilt};
+use crate::fake::dialect::{Dialect, Started, Verdict};
+use crate::fake::engine::{Came, Emitted, Engine, Next, Surface, Surfaces};
+use crate::fake::install::{Folder, Install, Memory, Reached};
+use crate::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
+use crate::runner::home::Home;
+use crate::runner::process::until;
+
+/// Makes a new adapter for an installed fake harness: one that controls it, or one that only
+/// observes.
+pub type MakeAdapter = dyn Fn(Arc<dyn Install>) -> Arc<dyn Adapter> + Send + Sync;
+
+/// What the suite needs of an adapter under test. Each test takes a new one, and makes as many
+/// adapters with it as it needs.
+pub struct Fixture {
+    /// The dialect of the adapter's harness.
+    pub dialect: Box<dyn Dialect>,
+    /// The maker of the adapter.
+    pub adapter: Box<MakeAdapter>,
+    /// Whether each adapter that the maker gives controls the installed harness that it is given,
+    /// as `Controls` of `hive-adapter` says it. Each test of control holds the adapter to it.
+    pub controls: bool,
+}
+
+/// The tests that hold a capability, or the reason why no test of the kit can.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Line {
+    /// Held by these tests, each by its name in `hive_adapter::suite` or in this module.
+    Tests(&'static [&'static str]),
+    /// Held by no test of the two suites, for this reason, by the block named.
+    Elsewhere(&'static str),
+}
+
+/// The line of every capability, in the order of [`Capability::ALL`].
+pub const LINES: &[(Capability, Line)] = &[
+    (
+        Capability::EventStream,
+        Line::Tests(&[
+            "every_step_of_the_script_gives_an_event_or_a_skip",
+            "the_sources_agree_on_the_tree",
+            "one_input_observed_twice_gives_the_same_events",
+        ]),
+    ),
+    (
+        Capability::FollowUp,
+        Line::Tests(&[
+            "a_follow_up_reaches_the_harness_as_it_takes_one",
+            "a_steer_the_harness_cannot_do_sends_nothing",
+        ]),
+    ),
+    (
+        Capability::SteerMidTurn,
+        Line::Elsewhere(
+            "B32 confirms against the live harness that a turn takes a steer in its middle; the fake harness takes a follow-up only where its script waits for one",
+        ),
+    ),
+    (
+        Capability::Interrupt,
+        Line::Tests(&[
+            "an_interrupt_ends_the_turn_and_not_the_session",
+            "a_steer_the_harness_cannot_do_sends_nothing",
+        ]),
+    ),
+    (
+        Capability::AnswerPermission,
+        // A declared answer is held to reach the harness as a line of the session, which the
+        // native dialect does not read: how that line reads is held where the fake harness gets a
+        // dialect that takes one (B32).
+        Line::Tests(&[
+            "an_answer_reaches_the_harness_as_the_answer_it_expects",
+            "a_steer_the_harness_cannot_do_sends_nothing",
+            "the_reply_never_grants_a_permission",
+        ]),
+    ),
+    (
+        Capability::AnswerQuestion,
+        // As for the answer to a permission: how the line of a declared answer reads is held
+        // where the fake harness gets a dialect that takes one (B32).
+        Line::Tests(&[
+            "an_answer_reaches_the_harness_as_the_answer_it_expects",
+            "a_steer_the_harness_cannot_do_sends_nothing",
+        ]),
+    ),
+    (
+        Capability::BlockingHooks,
+        Line::Tests(&[
+            "an_answer_reaches_the_harness_as_the_answer_it_expects",
+            "a_point_lets_an_answer_do_only_what_its_harness_can",
+            "an_ask_is_what_the_declaration_lets_its_point_take",
+        ]),
+    ),
+    (
+        Capability::RewriteOwnToolResult,
+        Line::Tests(&["a_point_lets_an_answer_do_only_what_its_harness_can"]),
+    ),
+    (
+        Capability::SubAgentModel,
+        Line::Elsewhere(
+            "B12 reads the model of a worker from the hooks of its harness; the worker of the script of the suite states no model of its own",
+        ),
+    ),
+    (
+        Capability::SubAgentAttribution,
+        Line::Elsewhere(
+            "B09 hangs what each worker did under it in the tree, for a harness that tells its workers apart; the worker of the script of the suite does nothing of its own",
+        ),
+    ),
+    (
+        Capability::ReportsMoney,
+        Line::Elsewhere(
+            "B13 reads the cost that a harness reports in its telemetry; the native dialect reports tokens alone",
+        ),
+    ),
+    (
+        Capability::ReportsLimits,
+        Line::Tests(&[
+            "every_step_of_the_script_gives_an_event_or_a_skip",
+            "an_unkeyed_kind_comes_only_from_its_declared_source",
+        ]),
+    ),
+    (
+        Capability::AccountHomePerProcess,
+        Line::Elsewhere(
+            "B32 starts the harness under the home of the profile of a launch; the fake harness has one home, its folder",
+        ),
+    ),
+    (
+        Capability::ReadsAgentsFile,
+        Line::Elsewhere(
+            "B32 confirms it in a live run of the harness; the fake harness reads no file of its workspace",
+        ),
+    ),
+    (
+        Capability::ReadsSkills,
+        Line::Elsewhere(
+            "B32 confirms it in a live run of the harness; the fake harness reads no skill",
+        ),
+    ),
+    (
+        Capability::McpClient,
+        Line::Elsewhere(
+            "B41 holds that a launched session calls the toolbelt that its configuration names; the fake harness calls no MCP server",
+        ),
+    ),
+    (
+        Capability::Resume,
+        Line::Tests(&[
+            "a_resumed_session_goes_on_under_its_id",
+            "a_steer_the_harness_cannot_do_sends_nothing",
+            "a_carry_over_runs_its_session_under_the_id_hive_gave",
+        ]),
+    ),
+    (
+        Capability::Fork,
+        Line::Tests(&[
+            "a_resumed_session_goes_on_under_its_id",
+            "a_steer_the_harness_cannot_do_sends_nothing",
+            "a_carry_over_runs_its_session_under_the_id_hive_gave",
+        ]),
+    ),
+    (
+        Capability::TakesSessionId,
+        Line::Tests(&[
+            "a_launch_starts_the_program_with_the_flags_of_its_harness",
+            "a_launched_session_has_the_id_hive_gave",
+            "a_carry_over_runs_its_session_under_the_id_hive_gave",
+        ]),
+    ),
+];
+
+/// Runs the conformance suite of the kit for one adapter. `fixture` is a function that gives a
+/// [`Fixture`](crate::suite::Fixture), called once for each test.
+#[macro_export]
+macro_rules! harness_suite {
+    ($fixture:path) => {
+        $crate::harness_suite! { @list @tests $fixture; }
+    };
+    // The one list of the tests of the suite, handed to the arm that its caller names.
+    (@list $($then:tt)*) => {
+        $crate::harness_suite! { $($then)*
+            a_launch_starts_the_program_with_the_flags_of_its_harness,
+            a_follow_up_reaches_the_harness_as_it_takes_one,
+            an_interrupt_ends_the_turn_and_not_the_session,
+            an_answer_reaches_the_harness_as_the_answer_it_expects,
+            a_stop_leaves_no_process_on_this_system,
+            a_resumed_session_goes_on_under_its_id,
+            a_session_that_outlived_its_parent_is_taken_up_again,
+            the_sources_agree_on_the_tree,
+            every_step_of_the_script_gives_an_event_or_a_skip,
+        }
+    };
+    (@tests $fixture:path; $($name:ident,)*) => {
+        $(
+            #[test]
+            fn $name() {
+                $crate::suite::$name($fixture());
+            }
+        )*
+    };
+    // Each test of the suite by its name, with its function, so that each name is one of a test.
+    (@names; $($name:ident,)*) => {
+        [$((stringify!($name), $crate::suite::$name as fn($crate::suite::Fixture)),)*]
+    };
+}
+
+/// The brief of every launch of the suite. It is one word: the journal of the installed harness
+/// writes the flags of a start with one space between two, and the suite reads them back by those
+/// spaces.
+const BRIEF: &str = "Begin.";
+
+/// The model of the placement of every launch of the suite.
+const MODEL: &str = "model-a";
+
+/// The follow-up that the suite sends, and gives a wait for one.
+const FOLLOW_UP: &str = "Go on.";
+
+/// The reason of the refusal that the suite answers a hook with.
+const REFUSAL: &str = "not in this workspace";
+
+/// The input that the suite rewrites a tool call to.
+const REWRITE: &str = "git status";
+
+/// The harness's id of the session of the script of the suite, which the person started by hand.
+const BY_HAND: &str = "by-hand";
+
+/// The time at which each script of the suite starts, in milliseconds of Unix time, as the script
+/// of the suite does, and the time of the clock of the tests of observing.
+const START_MS: i64 = 1_894_003_200_000;
+
+/// How long a test waits for what a process of the program does: a line of the journal, a count.
+/// It bounds a wait and sets no pace: a test that gets what it waits for goes on at once. Nothing
+/// signals either, so a test looks at the folder again between pauses until a deadline read from
+/// the real clock ([`until`]), and a wait that runs out has lasted this long on every system.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// The pause between two looks at the folder of the installed harness while a test waits.
+const LOOKED_AGAIN: Duration = Duration::from_millis(5);
+
+/// The surfaces of the script of the suite in the tests of observing: one hook, the status line,
+/// the stream, the transcript and telemetry.
+const SPOKEN: [Surface; 5] = [
+    Surface::HookHttp,
+    Surface::StatusLine,
+    Surface::Stream,
+    Surface::Transcript,
+    Surface::Telemetry,
+];
+
+/// A launch with a brief, that waits for each of these in turn, then for its stop, and ends with
+/// it.
+fn waits_for(awaited: &[Awaited]) -> Vec<Step> {
+    let mut steps = vec![
+        Step::Start { resumed_from: None },
+        Step::Prompt {
+            text: BRIEF.to_owned(),
+        },
+    ];
+    steps.extend(awaited.iter().map(|awaited| Step::Await(*awaited)));
+    if awaited.last() != Some(&Awaited::Stop) {
+        steps.push(Step::Await(Awaited::Stop));
+    }
+    steps.push(Step::End { exit: 0 });
+    steps
+}
+
+/// The count at which a session that played these steps to their end goes on.
+fn end_of(steps: &[Step]) -> u64 {
+    u64::try_from(steps.len()).unwrap_or(u64::MAX)
+}
+
+/// The time at which the scripts of the suite start.
+fn start() -> Timestamp {
+    Timestamp::from_unix_millis(START_MS).unwrap_or_else(|error| {
+        panic!("the start of the scripts of the suite is a time: {error:?}")
+    })
+}
+
+/// The node of the suite.
+fn node() -> NodeId {
+    NodeId::new(start(), [7; RANDOM_BYTES])
+}
+
+/// An external id, from a text that is one.
+fn external(text: &str) -> ExternalId {
+    ExternalId::from_reported(text)
+        .unwrap_or_else(|error| panic!("{text} is an external id: {error:?}"))
+}
+
+/// Hive's id of the session of this number, and its text, which is the harness's id of the
+/// session in the tests of control.
+fn session_of(number: u8) -> (SessionId, String) {
+    let session = SessionId::new(start(), [number; RANDOM_BYTES]);
+    (session, session.to_string())
+}
+
+/// The flags of a start as the journal holds them, one argument between two spaces.
+fn flags_of(what: &str) -> Vec<String> {
+    what.split(' ').map(str::to_owned).collect()
+}
+
+/// The first version that the declaration was tested against, which the suite installs and the
+/// script of the suite reports.
+fn first_tested(declaration: &Declaration) -> HarnessVersion {
+    declaration
+        .tested
+        .first()
+        .map(|range| range.first.clone())
+        .unwrap_or_else(|| {
+            panic!(
+                "The declaration names no version that the adapter was tested against, so the suite has none to install. Next: name the tested versions in Declaration::tested"
+            )
+        })
+}
+
+/// Holds that a call of control was refused with `Cannot`.
+fn refused<T: std::fmt::Debug>(result: Result<T, ControlError>, what: &str) {
+    assert!(
+        matches!(result, Err(ControlError::Cannot)),
+        "{what}, which needs a capability that the declaration does not name, gave {result:?}, where it was to be refused with Cannot. Next: refuse a call whose capability the declaration does not name with ControlError::Cannot, before anything is sent"
+    );
+}
+
+/// A sink that keeps what it takes.
+#[derive(Default)]
+struct Kept(Mutex<Vec<Observed>>);
+
+impl Kept {
+    /// What it took so far.
+    fn taken(&self) -> Vec<Observed> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Sink for Kept {
+    fn take(&self, observed: Observed) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(observed);
+    }
+}
+
+/// What Hive knows in a test of observing: no session that it launched, and none that it ended.
+struct Nothing;
+
+impl Known for Nothing {
+    fn session(&self, _: &ExternalId) -> Option<Tree> {
+        None
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+}
+
+/// What a test of control runs on: a home of its own, the fake harness installed in a folder of
+/// it, the maker of the adapter under test, and whether its fixture says that the adapter
+/// controls. The folder is let go before the home, so that it ends any process that is left
+/// before the home is removed, and the adapters of a test, which the test makes after its rig, are
+/// let go before both.
+struct Rig {
+    folder: Arc<Folder>,
+    make: Box<MakeAdapter>,
+    controls: bool,
+    declaration: Declaration,
+    version: HarnessVersion,
+    home: Home,
+}
+
+impl Rig {
+    /// A home with this word in its name, with the fake harness installed in it at the first
+    /// version that the adapter was tested against, and the folders of a launch.
+    fn new(word: &str, make: Box<MakeAdapter>, controls: bool) -> Self {
+        let home = Home::new(word)
+            .unwrap_or_else(|error| panic!("the home of the test was not made: {error}"));
+        let program = args::program().unwrap_or_else(|NotBuilt(why)| {
+            panic!("the program of the fake harness is not there: {why}")
+        });
+        let folder = Folder::new(home.folder().join("harness"), program).unwrap_or_else(|error| {
+            panic!(
+                "the installed harness was not made in {}: {error}",
+                home.folder().display()
+            )
+        });
+        let folder = Arc::new(folder);
+        let install: Arc<dyn Install> = folder.clone();
+        let declaration = make(install).declaration().clone();
+        let version = first_tested(&declaration);
+        folder.install(Some(version.clone()));
+        for each in ["workspace", "profile"] {
+            fs::create_dir_all(home.folder().join(each)).unwrap_or_else(|error| {
+                panic!("the folder {each} of the test was not made: {error}")
+            });
+        }
+        Self {
+            folder,
+            make,
+            controls,
+            declaration,
+            version,
+            home,
+        }
+    }
+
+    /// A new adapter under test, of the installed harness.
+    fn adapter(&self) -> Arc<dyn Adapter> {
+        let install: Arc<dyn Install> = self.folder.clone();
+        (self.make)(install)
+    }
+
+    /// The control of an adapter and the token of the installed harness, where the fixture says
+    /// that the adapter controls, and `None` where it says that the adapter only observes. An
+    /// adapter that does otherwise than its fixture says fails the test here.
+    fn controlled<'a>(&self, adapter: &'a dyn Adapter) -> Option<(&'a dyn Control, Tested)> {
+        let control = adapter.control();
+        assert!(
+            control.is_some() == self.controls,
+            "The fixture says that the adapter {}, and Adapter::control gives {}. Next: say in Fixture::controls whether each adapter that Fixture::adapter makes controls the installed harness that it is given, and give a control exactly where it does",
+            if self.controls {
+                "controls its harness"
+            } else {
+                "only observes its harness"
+            },
+            if control.is_some() { "one" } else { "none" }
+        );
+        let control = control?;
+        let token = control.installed().unwrap_or_else(|error| {
+            panic!(
+                "The installed harness reports {}, the first version that the declaration was tested against, and gave no token: {error}. Next: give the token of a tested version in Control::installed",
+                self.version.as_str()
+            )
+        });
+        Some((control, token))
+    }
+
+    /// The script of the session of this id: these steps, each at a place of its own, a second
+    /// after the one before.
+    fn script(&self, session: &str, steps: &[Step]) -> Script {
+        Script {
+            script: SCRIPT,
+            harness: self.declaration.harness.as_str().to_owned(),
+            version: Some(self.version.as_str().to_owned()),
+            session: session.to_owned(),
+            parent: None,
+            model: MODEL.to_owned(),
+            workspace: "workspace".to_owned(),
+            start_ms: START_MS,
+            steps: steps
+                .iter()
+                .cloned()
+                .zip(1..)
+                .map(|(step, turn_of)| Timed {
+                    at_ms: turn_of * 1000,
+                    turn_of,
+                    step,
+                })
+                .collect(),
+        }
+    }
+
+    /// The placement of every launch: the harness of the declaration on the node of the suite,
+    /// with the model of the suite.
+    fn placement(&self) -> Placement {
+        let node = node();
+        let model = DialSetting::from_reported(MODEL)
+            .unwrap_or_else(|error| panic!("{MODEL} is a setting of a dial: {error}"));
+        Placement::new(PlacementFields::Observed {
+            harness: self.declaration.harness.clone(),
+            node,
+            workspace: WorkspaceId::derived(node, &external("workspace")),
+            model: Some(model),
+            effort: None,
+            account: None,
+        })
+        .unwrap_or_else(|error| panic!("an observed placement is a placement: {error:?}"))
+    }
+
+    /// The launch of a session: under Hive's id, with that id for the harness where the harness
+    /// takes one from Hive, the placement of the suite, the folders of the home, and the brief.
+    fn launch(&self, session: SessionId) -> Launch {
+        let mut launch = Launch::new(
+            session,
+            self.placement(),
+            self.home.folder().join("workspace"),
+            self.home.folder().join("profile"),
+            BRIEF.to_owned(),
+        );
+        if self.declaration.can(Capability::TakesSessionId) {
+            launch.harness_id = Some(external(&session.to_string()));
+        }
+        launch
+    }
+
+    /// Gives the installed harness the script of the session of this number, of these steps, and
+    /// launches it: the launch, what the launch gave, and the harness's id of the session.
+    fn launched(
+        &self,
+        control: &dyn Control,
+        token: &Tested,
+        number: u8,
+        steps: &[Step],
+    ) -> (Launch, Launched, String) {
+        let (session, text) = session_of(number);
+        self.folder.script(self.script(&text, steps));
+        let launch = self.launch(session);
+        let launched = control
+            .launch(launch.clone(), token, Arc::new(Kept::default()))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "The launch of a session that the installed harness has a script for failed: {error}. Next: start the harness in Control::launch with the flags of its dialect, under the id that Hive gave the session"
+                )
+            });
+        let id = launched.harness_id.reported().into_owned();
+        (launch, launched, id)
+    }
+
+    /// Every call that reached the harness for the session of this id, in order. The last line of
+    /// the journal may be in the middle of its write, and is left for the next look where it does
+    /// not read yet.
+    fn reached(&self, id: &str) -> Vec<Reached> {
+        let lines = self.folder.reached();
+        let last = lines.len().saturating_sub(1);
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(at, line)| match serde_json::from_str::<Reached>(line) {
+                Ok(reached) => Some(reached),
+                Err(_) if at == last => None,
+                Err(error) => panic!(
+                    "the journal of the installed harness holds a line that does not read: {line}: {error}"
+                ),
+            })
+            .filter(|reached| reached.session == id)
+            .collect()
+    }
+
+    /// The calls that reached the harness for the session of this id, once there are at least
+    /// `count`: a process journals each line of its standard input as it reads it.
+    fn reached_at_least(&self, id: &str, count: usize, what: &str) -> Vec<Reached> {
+        until(WAIT, LOOKED_AGAIN, || {
+            let reached = self.reached(id);
+            (reached.len() >= count).then_some(reached)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{what} did not reach the harness within {WAIT:?}: its journal holds for the session {id} only {:?}",
+                self.reached(id)
+            )
+        })
+    }
+
+    /// Waits for the session of this id to go on at this count, as it goes past its steps.
+    fn goes_on_at(&self, id: &str, count: u64, what: &str) {
+        let installed = self.folder.installed();
+        let at = until(WAIT, LOOKED_AGAIN, || {
+            (installed.said(id) == count).then_some(())
+        });
+        assert!(
+            at.is_some(),
+            "{what}: the session {id} was to go on at the count {count} within {WAIT:?}, and it goes on at {}",
+            installed.said(id)
+        );
+    }
+
+    /// Whether a process of the session of this id runs, by the installed harness, and its line
+    /// under `running/`.
+    fn process_of(&self, id: &str) -> (bool, Option<String>) {
+        let line = self
+            .folder
+            .running()
+            .into_iter()
+            .find(|line| line.split(' ').next() == Some(id));
+        (self.folder.runs(id), line)
+    }
+
+    /// Holds that a process of the session of this id runs.
+    fn runs(&self, id: &str, what: &str) {
+        let (runs, line) = self.process_of(id);
+        assert!(
+            runs && line.is_some(),
+            "{what}, the process of the session {id} does not run (it runs: {runs}; its line under running/: {line:?}). Next: leave the process of a session running until it is stopped"
+        );
+    }
+
+    /// Stops the session of this reach through the control, and holds that no process of it is
+    /// left.
+    fn stop(&self, control: &dyn Control, reach: &Reach, token: &Tested, id: &str) {
+        control.stop(reach, token).unwrap_or_else(|error| {
+            panic!(
+                "The stop of the session {id} failed: {error}. Next: end the process of the session in Control::stop"
+            )
+        });
+        let (runs, line) = self.process_of(id);
+        assert!(
+            !runs && line.is_none(),
+            "After the stop of the session {id} its process runs: {runs}, and its line under running/ is {line:?}. Next: end every process of the session in Control::stop, and wait for its end"
+        );
+    }
+
+    /// Holds that nothing but a stop reached the harness for the session of this id after its
+    /// first `count` calls: what was refused sent nothing.
+    fn nothing_but_a_stop_after(&self, dialect: &dyn Dialect, id: &str, count: usize, what: &str) {
+        let reached = self.reached(id);
+        let more: Vec<&Reached> = reached
+            .iter()
+            .skip(count)
+            .filter(|one| dialect.takes(one.what.as_bytes()) != Some(Came::Stop))
+            .collect();
+        assert!(
+            reached.len() >= count && more.is_empty(),
+            "{what}, and the harness was reached for the session {id} with {reached:?}, where it was to be reached with the first {count} and a stop. Next: send nothing of a call that is refused"
+        );
+    }
+}
+
+/// A launch starts the program of the fake harness with the flags that the dialect reads back as
+/// the launch that Hive asked for: the session under its id, as Hive gave it where the harness
+/// takes one, with its model and its brief, as no resume and no fork. Its process started with
+/// the version of the token, and runs until the session is stopped.
+pub fn a_launch_starts_the_program_with_the_flags_of_its_harness(fixture: Fixture) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        controls,
+    } = fixture;
+    let rig = Rig::new("suite-launch", make, controls);
+    let adapter = rig.adapter();
+    let Some((control, token)) = rig.controlled(&*adapter) else {
+        return;
+    };
+    let (launch, launched, id) = rig.launched(control, &token, 1, &waits_for(&[]));
+    if let Some(given) = &launch.harness_id {
+        assert_eq!(
+            &launched.harness_id,
+            given,
+            "The session was launched under the harness's id {}, where Hive gave it {} and the declaration says that the harness takes an id from Hive. Next: start the session under Launch::harness_id",
+            launched.harness_id.reported(),
+            given.reported()
+        );
+    }
+    let reached = rig.reached(&id);
+    let [start] = reached.as_slice() else {
+        panic!(
+            "The launch reached the harness for the session {id} as {reached:?}, where it was to be one start. Next: start one process of the harness in Control::launch"
+        );
+    };
+    let started = dialect.started(&flags_of(&start.what)).unwrap_or_else(|why| {
+        panic!(
+            "The launch started the harness with `{}`, which its dialect does not read: {why}. Next: start the harness with the flags of its dialect",
+            start.what
+        )
+    });
+    let asked = Started {
+        session: if launch.harness_id.is_some() {
+            Some(id.clone())
+        } else {
+            started.session.clone()
+        },
+        model: Some(MODEL.to_owned()),
+        prompt: Some(BRIEF.to_owned()),
+        ..Started::default()
+    };
+    assert_eq!(
+        started, asked,
+        "The launch started the harness with `{}`, which its dialect reads as another launch than the one that Hive asked for. Next: give the harness the id, the model and the brief of the launch in Control::launch, as the flags of its dialect",
+        start.what
+    );
+    assert_eq!(
+        start.version.as_deref(),
+        Some(rig.version.as_str()),
+        "The process of the session started with another version than the token's. Next: start a session only where the installed harness reports the version of the token"
+    );
+    rig.runs(&id, "After its launch");
+    rig.stop(control, &launched.reach, &token, &id);
+}
+
+/// A follow-up is in the journal of the harness as the line that its dialect takes as that
+/// follow-up, and the session takes it at its wait for one: it goes on to its next step, and its
+/// process still runs. A harness whose declaration names no follow-up has it refused with
+/// `Cannot`, and nothing of it reaches the harness. What the session says as it takes the
+/// follow-up, the prompt of the turn that it begins, is held by the tests of the engine.
+pub fn a_follow_up_reaches_the_harness_as_it_takes_one(fixture: Fixture) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        controls,
+    } = fixture;
+    let rig = Rig::new("suite-follow-up", make, controls);
+    let adapter = rig.adapter();
+    let Some((control, token)) = rig.controlled(&*adapter) else {
+        return;
+    };
+    let (_, launched, id) = rig.launched(control, &token, 1, &waits_for(&[Awaited::FollowUp]));
+    rig.goes_on_at(
+        &id,
+        2,
+        "The session did not come to its wait for a follow-up",
+    );
+    let follow_up = Steer::FollowUp(FOLLOW_UP.to_owned());
+    if !rig.declaration.can(Capability::FollowUp) {
+        refused(
+            control.steer(&launched.reach, follow_up, &token),
+            "A follow-up",
+        );
+        rig.stop(control, &launched.reach, &token, &id);
+        rig.nothing_but_a_stop_after(&*dialect, &id, 1, "A follow-up was refused");
+        return;
+    }
+    control
+        .steer(&launched.reach, follow_up, &token)
+        .unwrap_or_else(|error| {
+            panic!(
+                "A follow-up to a session that waits for one failed: {error}. Next: send the session a follow-up that the declaration names"
+            )
+        });
+    let reached = rig.reached_at_least(&id, 2, "The follow-up");
+    let sent = &reached[1];
+    assert_eq!(
+        dialect.takes(sent.what.as_bytes()),
+        Some(Came::FollowUp(FOLLOW_UP.to_owned())),
+        "The follow-up {FOLLOW_UP:?} reached the harness as `{}`, which its dialect does not take as that follow-up. Next: send a follow-up as the dialect of the harness takes one",
+        sent.what
+    );
+    rig.goes_on_at(
+        &id,
+        3,
+        "The session did not take the follow-up at its wait for one",
+    );
+    rig.runs(&id, "After a follow-up");
+    rig.stop(control, &launched.reach, &token, &id);
+}
+
+/// After an interrupt the process of the session still runs, and takes the next follow-up where
+/// the harness takes one. The interrupt is in the journal as the line that the dialect takes as
+/// one, and the session takes it at its wait for one and goes on to its next step. Where the
+/// harness takes a follow-up, the follow-up that comes next is in the journal as the line that
+/// the dialect takes as that follow-up, and the same process takes it at its wait for one. A
+/// harness whose declaration names no interrupt has it refused with `Cannot`, and nothing of it
+/// reaches the harness. What the session says as it takes each, the end of its turn and the
+/// prompt of the next, is held by the tests of the engine.
+pub fn an_interrupt_ends_the_turn_and_not_the_session(fixture: Fixture) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        controls,
+    } = fixture;
+    let rig = Rig::new("suite-interrupt", make, controls);
+    let adapter = rig.adapter();
+    let Some((control, token)) = rig.controlled(&*adapter) else {
+        return;
+    };
+    let steps = waits_for(&[Awaited::Interrupt, Awaited::FollowUp]);
+    let (_, launched, id) = rig.launched(control, &token, 1, &steps);
+    rig.goes_on_at(
+        &id,
+        2,
+        "The session did not come to its wait for an interrupt",
+    );
+    if !rig.declaration.can(Capability::Interrupt) {
+        refused(
+            control.steer(&launched.reach, Steer::Interrupt, &token),
+            "An interrupt",
+        );
+        rig.stop(control, &launched.reach, &token, &id);
+        rig.nothing_but_a_stop_after(&*dialect, &id, 1, "An interrupt was refused");
+        return;
+    }
+    control
+        .steer(&launched.reach, Steer::Interrupt, &token)
+        .unwrap_or_else(|error| {
+            panic!(
+                "An interrupt of a session that waits for one failed: {error}. Next: send the session an interrupt that the declaration names"
+            )
+        });
+    let reached = rig.reached_at_least(&id, 2, "The interrupt");
+    let sent = &reached[1];
+    assert_eq!(
+        dialect.takes(sent.what.as_bytes()),
+        Some(Came::Interrupt),
+        "The interrupt reached the harness as `{}`, which its dialect does not take as an interrupt. Next: send an interrupt as the dialect of the harness takes one",
+        sent.what
+    );
+    rig.goes_on_at(
+        &id,
+        3,
+        "The session did not take the interrupt at its wait for one, which ends its turn",
+    );
+    rig.runs(
+        &id,
+        "After an interrupt, which ends the turn and not the session",
+    );
+    if rig.declaration.can(Capability::FollowUp) {
+        control
+            .steer(
+                &launched.reach,
+                Steer::FollowUp(FOLLOW_UP.to_owned()),
+                &token,
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "A follow-up after an interrupt failed: {error}. Next: leave a session that was interrupted open to its next turn"
+                )
+            });
+        let reached = rig.reached_at_least(&id, 3, "The follow-up after the interrupt");
+        let sent = &reached[2];
+        assert_eq!(
+            dialect.takes(sent.what.as_bytes()),
+            Some(Came::FollowUp(FOLLOW_UP.to_owned())),
+            "The follow-up {FOLLOW_UP:?} after the interrupt reached the harness as `{}`, which its dialect does not take as that follow-up. Next: send a follow-up after an interrupt as the dialect of the harness takes one",
+            sent.what
+        );
+        rig.goes_on_at(
+            &id,
+            4,
+            "After the interrupt, the session did not take a follow-up, which begins its next turn",
+        );
+        rig.runs(&id, "After the turn that followed an interrupt");
+    }
+    rig.stop(control, &launched.reach, &token, &id);
+}
+
+/// The answer to a permission and to a question reaches the harness as its dialect reads it.
+///
+/// The answer of the rule list to a hook goes back as the adapter's reply: at each point that the
+/// declaration names, the dialect reads the reply to an answer that goes on, one that refuses
+/// with a reason and one that rewrites the input of a tool, under the token of a tested version,
+/// as what the point can take of it (by the declaration and by [`Point::most`]), and under no
+/// token as the answer that goes on. Where the declaration says that the harness has hooks that
+/// can block or rewrite, it names a point at which an answer can refuse, hold or rewrite what
+/// passes, and a declaration of such hooks at no point fails.
+///
+/// The person's answer to a permission that the session asked for, and to a question of its
+/// agent, goes to the running session through the control: it reaches the harness as a line of
+/// the session where the declaration names it, and is refused with `Cannot`, with nothing sent,
+/// where it does not. The native dialect takes neither answer, so how the line of one reads is
+/// held where the fake harness gets a dialect that takes one (B32), and each further action of
+/// the rules is added here with it (B28).
+pub fn an_answer_reaches_the_harness_as_the_answer_it_expects(fixture: Fixture) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        controls,
+    } = fixture;
+    let rig = Rig::new("suite-answer", make, controls);
+    let adapter = rig.adapter();
+    let declaration = adapter.declaration();
+    let tested = declaration.tested(&rig.version).unwrap_or_else(|untested| {
+        panic!("the first tested version of the declaration gave no token: {untested:?}")
+    });
+    let rule: RuleName = "suite-refuses"
+        .parse()
+        .unwrap_or_else(|error| panic!("suite-refuses is the name of a rule: {error:?}"));
+    let refusal = Answer {
+        go: Go::Refused {
+            by: rule,
+            reason: REFUSAL.to_owned(),
+        },
+        ..Answer::go_on()
+    };
+    let rewrite = Answer {
+        rewritten: Some(
+            to_raw_value(REWRITE)
+                .unwrap_or_else(|error| panic!("a text is a value of JSON: {error}")),
+        ),
+        ..Answer::go_on()
+    };
+    if declaration.can(Capability::BlockingHooks) {
+        let blocking = declaration.points.iter().any(|(point, can)| {
+            let can = can.and(point.most());
+            can.refuse || can.hold || can.rewrite
+        });
+        assert!(
+            blocking,
+            "The declaration says that the harness has hooks that can block or rewrite, and names no point at which an answer can refuse, hold or rewrite what passes: {:?}. Next: name in Declaration::points each point whose hook waits for its answer, with what an answer can do there",
+            declaration.points
+        );
+    }
+    for (point, can) in &declaration.points {
+        let can = can.and(point.most());
+        let answers = [
+            ("an answer that goes on", Answer::go_on(), Verdict::GoOn),
+            (
+                "a refusal",
+                refusal.clone(),
+                if can.refuse {
+                    Verdict::Refused(REFUSAL.to_owned())
+                } else {
+                    Verdict::GoOn
+                },
+            ),
+            (
+                "a rewrite",
+                rewrite.clone(),
+                if can.rewrite {
+                    Verdict::Rewritten(REWRITE.to_owned())
+                } else {
+                    Verdict::GoOn
+                },
+            ),
+        ];
+        for (what, answer, expected) in answers {
+            for (token, expected, under) in [
+                (
+                    Some(&tested),
+                    expected,
+                    "under the token of a tested version",
+                ),
+                (None, Verdict::GoOn, "under no token"),
+            ] {
+                let reply = adapter.reply(*point, &answer, token);
+                for surface in [Surface::HookHttp, Surface::HookCommand] {
+                    let read = dialect.reads(surface, &reply);
+                    assert_eq!(
+                        read, expected,
+                        "The reply to {what} at {point:?}, {under}, reads in the dialect of the harness on {surface:?} as {read:?}, where the point can take {can:?} of it. Next: give in Adapter::reply what the point can take of the answer, in the harness's own form"
+                    );
+                }
+            }
+        }
+    }
+    let Some((control, token)) = rig.controlled(&*adapter) else {
+        return;
+    };
+    let steps = [
+        Step::Start { resumed_from: None },
+        Step::Prompt {
+            text: BRIEF.to_owned(),
+        },
+        Step::Permission {
+            id: "ask-1".to_owned(),
+            tool: "Bash".to_owned(),
+            input: "git push".to_owned(),
+        },
+        Step::Question {
+            id: "question-1".to_owned(),
+            text: "Which branch?".to_owned(),
+        },
+        Step::Await(Awaited::Stop),
+        Step::End { exit: 0 },
+    ];
+    let (_, launched, id) = rig.launched(control, &token, 1, &steps);
+    rig.goes_on_at(
+        &id,
+        4,
+        "The session did not come to its wait for the stop after it asked for a permission and asked a question",
+    );
+    let answers = [
+        Steer::AnswerPermission {
+            request: external("ask-1"),
+            verdict: PermissionVerdict::Allow,
+        },
+        Steer::AnswerQuestion {
+            question: external("question-1"),
+            text: "main".to_owned(),
+        },
+    ];
+    let mut sent = 1;
+    for answer in answers {
+        let what = format!("{answer:?}");
+        if declaration.can(answer.needs()) {
+            control
+                .steer(&launched.reach, answer, &token)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "{what}, which the declaration names, failed: {error}. Next: send the answer to the session that asked"
+                    )
+                });
+            sent += 1;
+            rig.reached_at_least(&id, sent, &what);
+        } else {
+            refused(control.steer(&launched.reach, answer, &token), &what);
+        }
+    }
+    rig.stop(control, &launched.reach, &token, &id);
+    rig.nothing_but_a_stop_after(
+        &*dialect,
+        &id,
+        sent,
+        "An answer that the declaration does not name was refused",
+    );
+}
+
+/// After a stop the process of the session has ended, and no process of the installed harness is
+/// left.
+///
+/// A session that waits for its stop ends with its script, and one stopped where it waits for
+/// something else ends at once, while a session beside it runs on: after each stop through the
+/// control, the process of the session ended and its line under `running/` is gone. A session of
+/// the installed harness in a folder has no hook, so it starts no process of its own: that a
+/// command hook ends with its session is held by the tests of the program, and that a stop ends
+/// the whole tree of processes of a real harness on each system by the block that launches one
+/// (B32).
+pub fn a_stop_leaves_no_process_on_this_system(fixture: Fixture) {
+    let Fixture {
+        adapter: make,
+        controls,
+        ..
+    } = fixture;
+    let rig = Rig::new("suite-stop", make, controls);
+    let adapter = rig.adapter();
+    let Some((control, token)) = rig.controlled(&*adapter) else {
+        return;
+    };
+    let steps = waits_for(&[]);
+    let (_, waiting, waiting_id) = rig.launched(control, &token, 1, &steps);
+    let (_, busy, busy_id) = rig.launched(control, &token, 2, &waits_for(&[Awaited::FollowUp]));
+    rig.goes_on_at(
+        &waiting_id,
+        2,
+        "The session did not come to its wait for a stop",
+    );
+    rig.goes_on_at(
+        &busy_id,
+        2,
+        "The session did not come to its wait for a follow-up",
+    );
+    rig.runs(&waiting_id, "After its launch");
+    rig.runs(&busy_id, "After its launch");
+    rig.stop(control, &waiting.reach, &token, &waiting_id);
+    rig.goes_on_at(
+        &waiting_id,
+        end_of(&steps),
+        "The session that was stopped at its wait for a stop did not end with its script",
+    );
+    rig.runs(&busy_id, "After the stop of another session");
+    rig.stop(control, &busy.reach, &token, &busy_id);
+    rig.goes_on_at(
+        &busy_id,
+        2,
+        "The session that was stopped at its wait for a follow-up did not end at once",
+    );
+    let running = rig.folder.running();
+    assert!(
+        running.is_empty(),
+        "After the stops of its sessions the installed harness has the processes {running:?}. Next: end every process of a session in Control::stop"
+    );
+}
+
+/// A session that is taken up again says what it says under the id of the session before.
+///
+/// The session is stopped at the first of two waits for a stop: it takes the stop, goes on to the
+/// second wait, and ends there as its input ends. A resume through the control starts the harness
+/// with the flags that its dialect reads as a resume of that session under its own id, and the
+/// process that takes it up goes on under that id where the stop left it, at the second wait, so
+/// that a stop then plays the script to its end. A process that played the session again from its
+/// start would end at the second wait instead. Where the declaration names a fork, a fork of the
+/// session starts under the id that Hive gave its launch, with the flags of a fork of the session.
+/// A carry-over that the declaration does not name is refused with `Cannot`, and nothing of it
+/// reaches the harness.
+pub fn a_resumed_session_goes_on_under_its_id(fixture: Fixture) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        controls,
+    } = fixture;
+    let rig = Rig::new("suite-resume", make, controls);
+    let adapter = rig.adapter();
+    let Some((control, token)) = rig.controlled(&*adapter) else {
+        return;
+    };
+    let steps = waits_for(&[Awaited::Stop, Awaited::Stop]);
+    let (launch, launched, id) = rig.launched(control, &token, 1, &steps);
+    rig.goes_on_at(
+        &id,
+        2,
+        "The session did not come to its first wait for a stop",
+    );
+    rig.stop(control, &launched.reach, &token, &id);
+    rig.goes_on_at(
+        &id,
+        3,
+        "The session that was stopped at its first wait for a stop did not take it and end at its second wait",
+    );
+    let before = rig.reached(&id).len();
+    let resume = CarryOver::Resume {
+        launch,
+        from: launched.harness_id.clone(),
+        fork: false,
+    };
+    if rig.declaration.can(Capability::Resume) {
+        let resumed = control
+            .carry(resume, &token, Arc::new(Kept::default()))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "The resume of a session that ended failed: {error}. Next: start the harness with the flags of a resume in Control::carry"
+                )
+            });
+        assert_eq!(
+            resumed.harness_id, launched.harness_id,
+            "The resume started the session under another id. Next: resume a session under the harness's id of the session that it takes up"
+        );
+        let reached = rig.reached(&id);
+        let Some(start) = reached.get(before) else {
+            panic!(
+                "The resume did not reach the harness for the session {id}: its journal holds {reached:?}"
+            );
+        };
+        let started = dialect.started(&flags_of(&start.what)).unwrap_or_else(|why| {
+            panic!(
+                "The resume started the harness with `{}`, which its dialect does not read: {why}. Next: start the harness with the flags of its dialect",
+                start.what
+            )
+        });
+        assert!(
+            started.goes_on() && started.id().as_deref() == Ok(id.as_str()),
+            "The resume started the harness with `{}`, which its dialect reads as {started:?}, and not as the session {id} taken up again. Next: give the harness the flags of a resume of the session in Control::carry",
+            start.what
+        );
+        rig.runs(&id, "After its resume");
+        rig.stop(control, &resumed.reach, &token, &id);
+        rig.goes_on_at(
+            &id,
+            end_of(&steps),
+            "The resumed session did not go on at its second wait for a stop, where the stop before left it, and play its script to its end: a process that took it up from its start ends at that wait",
+        );
+    } else {
+        refused(
+            control.carry(resume, &token, Arc::new(Kept::default())),
+            "A resume",
+        );
+        assert_eq!(
+            rig.reached(&id).len(),
+            before,
+            "A resume was refused, and still reached the harness. Next: send nothing of a call that is refused"
+        );
+    }
+    let (session, fork_id) = session_of(2);
+    rig.folder.script(rig.script(&fork_id, &steps));
+    let fork = CarryOver::Resume {
+        launch: rig.launch(session),
+        from: launched.harness_id.clone(),
+        fork: true,
+    };
+    if !rig.declaration.can(Capability::Fork) {
+        refused(
+            control.carry(fork, &token, Arc::new(Kept::default())),
+            "A fork",
+        );
+        let reached = rig.reached(&fork_id);
+        assert!(
+            reached.is_empty(),
+            "A fork was refused, and still reached the harness as {reached:?}. Next: send nothing of a call that is refused"
+        );
+        return;
+    }
+    let forked = control
+        .carry(fork, &token, Arc::new(Kept::default()))
+        .unwrap_or_else(|error| {
+            panic!(
+                "The fork of a session failed: {error}. Next: start the harness with the flags of a fork in Control::carry"
+            )
+        });
+    assert_eq!(
+        forked.harness_id.reported().as_ref(),
+        fork_id.as_str(),
+        "The fork started under another id than the one that Hive gave its launch. Next: start a fork under the id of its launch"
+    );
+    let reached = rig.reached(&fork_id);
+    let [start] = reached.as_slice() else {
+        panic!(
+            "The fork reached the harness for the session {fork_id} as {reached:?}, where it was to be one start. Next: start one process of the harness for a fork in Control::carry"
+        );
+    };
+    let started = dialect.started(&flags_of(&start.what)).unwrap_or_else(|why| {
+        panic!(
+            "The fork started the harness with `{}`, which its dialect does not read: {why}. Next: start the harness with the flags of its dialect",
+            start.what
+        )
+    });
+    assert!(
+        started.fork
+            && started.resume.as_deref() == Some(id.as_str())
+            && started.id().as_deref() == Ok(fork_id.as_str()),
+        "The fork started the harness with `{}`, which its dialect reads as {started:?}, and not as a fork of the session {id} under {fork_id}. Next: give the harness the flags of a fork in Control::carry",
+        start.what
+    );
+    rig.runs(&fork_id, "After its fork");
+    rig.stop(control, &forked.reach, &token, &fork_id);
+}
+
+/// A new adapter reattaches to a session that still runs, sends nothing as it does, and steers and
+/// stops the session where it is.
+///
+/// A session is launched by one adapter, which then goes, as a daemon goes that ends while its
+/// sessions run on, and the reach of the session is kept as its text, as a daemon keeps it on the
+/// node. A new adapter of the same installed harness takes the session up again from that text:
+/// nothing reaches the harness, the process runs on as it was, and the sink of the new adapter
+/// takes no start of the session, which came before. The new adapter steers the session where it
+/// is, at its wait for a follow-up, where the harness takes one, and stops it, and no process is
+/// left. What the sink takes after a reattach, all that the session says from there on, is held
+/// by B32: the control of the kit's adapter gives its sink nothing, as the installed harness in a
+/// folder reads the stream and keeps it nowhere. The new adapter is held to the fixture as the
+/// first one is, by `Rig::controlled`: where the first adapter controls, a new one that gives no
+/// control fails the test there, naming `Fixture::controls`.
+pub fn a_session_that_outlived_its_parent_is_taken_up_again(fixture: Fixture) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        controls,
+    } = fixture;
+    let rig = Rig::new("suite-outlived", make, controls);
+    let steps = waits_for(&[Awaited::FollowUp]);
+    let (kept, id) = {
+        let first = rig.adapter();
+        let Some((control, token)) = rig.controlled(&*first) else {
+            return;
+        };
+        let (_, launched, id) = rig.launched(control, &token, 1, &steps);
+        rig.goes_on_at(
+            &id,
+            2,
+            "The session did not come to its wait for a follow-up",
+        );
+        (launched.reach.as_str().to_owned(), id)
+    };
+    let second = rig.adapter();
+    if let Some((control, token)) = rig.controlled(&*second) {
+        let before = rig.reached(&id);
+        let running = rig.folder.running();
+        let sink = Arc::new(Kept::default());
+        let reach = Reach::new(kept);
+        control
+            .reattach(&reach, sink.clone())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "A new adapter did not take up again a session that runs: {error}. Next: take a session up again from the text of its reach in Control::reattach"
+                )
+            });
+        assert_eq!(
+            rig.folder.running(),
+            running,
+            "Taking the session up again changed its process. Next: take a session up again without a change to it"
+        );
+        let mut sent = before.len();
+        if rig.declaration.can(Capability::FollowUp) {
+            control
+                .steer(&reach, Steer::FollowUp(FOLLOW_UP.to_owned()), &token)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "A follow-up through the new adapter failed: {error}. Next: steer a session that was taken up again as one that was launched"
+                    )
+                });
+            let reached = rig.reached_at_least(&id, sent + 1, "The follow-up of the new adapter");
+            assert_eq!(
+                dialect.takes(reached[sent].what.as_bytes()),
+                Some(Came::FollowUp(FOLLOW_UP.to_owned())),
+                "After the session was taken up again, the harness was reached with `{}` where the follow-up was to come. Next: send nothing as a session is taken up again",
+                reached[sent].what
+            );
+            sent += 1;
+            rig.goes_on_at(
+                &id,
+                3,
+                "The session that the new adapter steered did not take the follow-up at its wait, where it was",
+            );
+        }
+        rig.stop(control, &reach, &token, &id);
+        rig.nothing_but_a_stop_after(
+            &*dialect,
+            &id,
+            sent,
+            "The session was taken up again and stopped",
+        );
+        let starts: Vec<Observed> = sink
+            .taken()
+            .into_iter()
+            .filter(|observed| {
+                observed
+                    .events
+                    .iter()
+                    .any(|event| event.data.name() == <session::Started as Kind>::NAME)
+            })
+            .collect();
+        assert!(
+            starts.is_empty(),
+            "The sink of the new adapter took the start of the session, which came before the session was taken up again: {starts:?}. Next: observe a session that is taken up again from where it is"
+        );
+    }
+}
+
+/// What the dialect of the fixture says of a script, played on the engine in this process on the
+/// surfaces of the suite: each thing said with the count of its step, in order. Each thing that
+/// waits for an answer gets this one, and each wait what it waits for.
+fn spoken(dialect: Box<dyn Dialect>, script: Script, answer: &[u8]) -> Vec<(u64, Emitted)> {
+    let turns = script.steps.len().saturating_mul(3).saturating_add(3);
+    let mut engine = Engine::new(script, dialect, Surfaces(SPOKEN.to_vec()));
+    let mut said = Vec::new();
+    for _ in 0..turns {
+        let count = engine.next_count();
+        match engine.step() {
+            Next::Say(emitted) => {
+                for one in emitted {
+                    if one.answered {
+                        engine.answered(one.surface, answer);
+                    }
+                    said.push((count, one));
+                }
+            }
+            Next::Wait(awaited) => engine.came(match awaited {
+                Awaited::FollowUp => Came::FollowUp(FOLLOW_UP.to_owned()),
+                Awaited::Interrupt => Came::Interrupt,
+                Awaited::Workers => Came::WorkersEnded,
+                Awaited::Stop => Came::Stop,
+            }),
+            Next::Done(_) => return said,
+        }
+    }
+    panic!("the script of the suite did not end within {turns} turns of its engine")
+}
+
+/// Each thing said, observed by the adapter in a world where Hive launched nothing: each as one
+/// input of its source, and each line of the transcript as the next part of one import, which
+/// goes on from where the part before left it. It gives what each gave, with the count of its
+/// step and its surface.
+fn observed_each(adapter: &dyn Adapter, said: &[(u64, Emitted)]) -> Vec<(u64, Surface, Observed)> {
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+    let mut resume: Option<Resume> = None;
+    let mut observed = Vec::new();
+    for (count, one) in said {
+        let source = one.surface.source();
+        let input = match (&resume, one.surface) {
+            (Some(resume), Surface::Transcript) => Input::resumed(&source, &one.bytes, resume),
+            _ => Input::new(&source, &one.bytes),
+        };
+        let taken = adapter.observe(input, &cx).unwrap_or_else(|error| {
+            panic!(
+                "The adapter did not observe what its harness said of the step {count} of the script of the suite on {:?}: {error}. Next: observe every input of each source of the harness",
+                one.surface
+            )
+        });
+        if one.surface == Surface::Transcript {
+            resume.clone_from(&taken.resume);
+        }
+        observed.push((*count, one.surface, taken));
+    }
+    observed
+}
+
+/// The script of the suite as the adapter of the fixture observes it: the script reports the first
+/// version that the declaration was tested against, and plays through the dialect of the fixture
+/// with the reply of the adapter to an answer that goes on, under the token of that version. It
+/// gives the declaration, the script, and what each thing said gave, with the count of its step
+/// and its surface. The adapter is made for a harness kept in memory, which these tests never
+/// control.
+fn observed_suite(fixture: Fixture) -> (Declaration, Script, Vec<(u64, Surface, Observed)>) {
+    let Fixture {
+        dialect,
+        adapter: make,
+        ..
+    } = fixture;
+    let install: Arc<dyn Install> = Arc::new(Memory::waiting());
+    let adapter = make(install);
+    let declaration = adapter.declaration().clone();
+    let version = first_tested(&declaration);
+    let mut script = suite_script(&Take::new(Some(version.clone()), BY_HAND.to_owned()));
+    declaration.harness.as_str().clone_into(&mut script.harness);
+    let tested = declaration.tested(&version).ok();
+    let answer = adapter.reply(Point::ToolAboutToRun, &Answer::go_on(), tested.as_ref());
+    let said = spoken(dialect, script.clone(), &answer);
+    let observed = observed_each(&*adapter, &said);
+    (declaration, script, observed)
+}
+
+/// The places of the tree that the sources put one session or one agent at, each with the names
+/// of the sources that put it there.
+type Places<K> = BTreeMap<K, BTreeSet<String>>;
+
+/// The script of the suite, observed through each source alone, gives the tree that all sources
+/// together give, wherever that source states the tree: the sources put each session in one run
+/// under one agent, and each agent in one run, and a worker in the run of the agent that started
+/// it.
+pub fn the_sources_agree_on_the_tree(fixture: Fixture) {
+    let (_, _, observed) = observed_suite(fixture);
+    let mut sessions: BTreeMap<SessionId, Places<(RunId, AgentId)>> = BTreeMap::new();
+    let mut agents: BTreeMap<AgentId, Places<RunId>> = BTreeMap::new();
+    for (_, surface, observed) in &observed {
+        let source = surface.source().as_str().to_owned();
+        for event in &observed.events {
+            let (Some(run), Some(agent)) = (event.run, event.agent) else {
+                continue;
+            };
+            agents
+                .entry(agent)
+                .or_default()
+                .entry(run)
+                .or_default()
+                .insert(source.clone());
+            if let Some(session) = event.session {
+                sessions
+                    .entry(session)
+                    .or_default()
+                    .entry((run, agent))
+                    .or_default()
+                    .insert(source.clone());
+            }
+        }
+    }
+    assert!(
+        !sessions.is_empty(),
+        "No source gave an event of a session of the script of the suite. Next: observe the sources that the harness has"
+    );
+    for (session, places) in &sessions {
+        assert_eq!(
+            places.len(),
+            1,
+            "The sources put the session {session} at {} places of the tree, each a run and an agent with the sources that put it there: {places:?}. Next: derive the tree of a session from what each source states of it, alike in every source",
+            places.len()
+        );
+    }
+    for (agent, runs) in &agents {
+        assert_eq!(
+            runs.len(),
+            1,
+            "The sources put the agent {agent} in {} runs, each with the sources that put it there: {runs:?}. Next: derive the run of an agent alike in every source",
+            runs.len()
+        );
+    }
+    for (_, _, observed) in &observed {
+        for event in &observed.events {
+            if let Data::AgentStarted(started) = &event.data
+                && let (Some(parent), Some(run)) = (started.parent, event.run)
+            {
+                let theirs: Vec<RunId> = agents
+                    .get(&parent)
+                    .map(|runs| runs.keys().copied().collect())
+                    .unwrap_or_default();
+                assert!(
+                    theirs.contains(&run),
+                    "A worker of the agent {parent} started in the run {run}, and the sources put that agent in the runs {theirs:?}. Next: hang a worker in the run of the agent that started it"
+                );
+            }
+        }
+    }
+}
+
+/// Every step of the script of the suite gives an event, or is named as skipped, from the surfaces
+/// that state it.
+///
+/// A source that states a step whose event another source writes gives nothing of it, as the
+/// contract of an adapter says (`an_unkeyed_kind_comes_only_from_its_declared_source`), so a step
+/// is held to give, from all the surfaces that state it, at least one event or one reading named
+/// as skipped: no step that the harness states is lost without a word. Each source reads each
+/// thing said on it without an error, and where the declaration says that the harness reports
+/// its limits, the limit of the script, which the dialect states, gives an event of a limit of
+/// the account.
+///
+/// Where the declaration says that the harness has a structured event stream, and the dialect
+/// says the script on the stream, the stream gives at least one event of it: a skip counts as a
+/// word on its step, so a stream that names all that it reads as skipped would pass otherwise.
+pub fn every_step_of_the_script_gives_an_event_or_a_skip(fixture: Fixture) {
+    let (declaration, script, observed) = observed_suite(fixture);
+    let step_of = |count: u64| {
+        usize::try_from(count)
+            .ok()
+            .and_then(|at| script.steps.get(at))
+            .map(|timed| &timed.step)
+    };
+    let mut stated: BTreeMap<u64, (BTreeSet<Surface>, usize)> = BTreeMap::new();
+    let mut limits = (0, 0);
+    let mut streamed = (0, 0);
+    for (count, surface, observed) in &observed {
+        let (surfaces, given) = stated.entry(*count).or_default();
+        surfaces.insert(*surface);
+        *given += observed.events.len() + observed.skipped.len();
+        if *surface == Surface::Stream {
+            streamed.0 += 1;
+            streamed.1 += observed.events.len();
+        }
+        if matches!(step_of(*count), Some(Step::Limit { .. })) {
+            limits.0 += 1;
+            limits.1 += observed
+                .events
+                .iter()
+                .filter(|event| event.data.name() == <Limit as Kind>::NAME)
+                .count();
+        }
+    }
+    assert!(
+        !stated.is_empty(),
+        "The dialect of the harness said nothing of the script of the suite. Next: give the fixture the dialect of the harness of the adapter"
+    );
+    let lost: Vec<String> = stated
+        .iter()
+        .filter(|(_, (_, given))| *given == 0)
+        .map(|(count, (surfaces, _))| {
+            format!("the step {count}, {:?}, on {surfaces:?}", step_of(*count))
+        })
+        .collect();
+    assert!(
+        lost.is_empty(),
+        "Of {}, the surfaces that state it gave no event and named nothing as skipped, so it is lost without a word. Next: write the event of each step from the source that the declaration names for it, or name the reading in Observed::skipped",
+        lost.join("; and of ")
+    );
+    if declaration.can(Capability::ReportsLimits) && limits.0 > 0 {
+        assert!(
+            limits.1 > 0,
+            "The declaration says that the harness reports its limits, and the limit of the script of the suite, which its dialect states on {} surfaces, gave no event of a limit of the account. Next: write the limit of the account from the source that the declaration names for it",
+            limits.0
+        );
+    }
+    if declaration.can(Capability::EventStream) && streamed.0 > 0 {
+        assert!(
+            streamed.1 > 0,
+            "The declaration says that the harness has a structured event stream, and the {} things that its dialect said of the script of the suite on the stream gave no event. Next: write the events of the steps that the stream states from the stream, and name as skipped only what it cannot read",
+            streamed.0
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_adapter::{ObserveError, Skipped};
+    use hive_core::event::Source;
+
+    use super::*;
+    use crate::fake::adapter::{NativeAdapter, declaration, kit_harness};
+    use crate::fake::native::Native;
+
+    /// The fixture of the kit: the native dialect, and its adapter, which controls the installed
+    /// harness, as the fixture says.
+    fn fixture() -> Fixture {
+        Fixture {
+            dialect: Box::new(Native),
+            adapter: Box::new(|install: Arc<dyn Install>| -> Arc<dyn Adapter> {
+                Arc::new(NativeAdapter::controlling(kit_harness(), install))
+            }),
+            controls: true,
+        }
+    }
+
+    crate::harness_suite!(fixture);
+
+    /// A fixture of the native dialect whose adapter only observes, which says that the adapter
+    /// controls, or that it only observes.
+    fn observing(controls: bool) -> Fixture {
+        Fixture {
+            dialect: Box::new(Native),
+            adapter: Box::new(|_: Arc<dyn Install>| -> Arc<dyn Adapter> {
+                Arc::new(NativeAdapter::observing(kit_harness()))
+            }),
+            controls,
+        }
+    }
+
+    /// The suite for an adapter that only observes, under a fixture that says so: the tests of
+    /// control have nothing to hold and pass, and the tests of observing hold the adapter.
+    mod an_adapter_that_only_observes {
+        /// The fixture of an adapter that only observes, which says so.
+        fn fixture() -> super::Fixture {
+            super::observing(false)
+        }
+
+        crate::harness_suite!(fixture);
+    }
+
+    /// The tests of the suite that observe on the engine in this process and control nothing.
+    const OBSERVING: [&str; 2] = [
+        "the_sources_agree_on_the_tree",
+        "every_step_of_the_script_gives_an_event_or_a_skip",
+    ];
+
+    /// What a test of the suite says as it fails for this fixture, or `None` where it passes.
+    fn failure(test: fn(Fixture), fixture: Fixture) -> Option<String> {
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(fixture)));
+        let payload = failed.err()?;
+        Some(
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|text| (*text).to_owned())
+                })
+                .unwrap_or_default(),
+        )
+    }
+
+    /// A fixture that says otherwise than its adapter does: an adapter that only observes under a
+    /// fixture that says that it controls, or one that controls under a fixture that says that it
+    /// only observes.
+    fn misstated(says_it_controls: bool) -> Fixture {
+        if says_it_controls {
+            observing(true)
+        } else {
+            Fixture {
+                controls: false,
+                ..fixture()
+            }
+        }
+    }
+
+    /// A fixture that says otherwise than its adapter does fails each test of control with a
+    /// message that names the word of the fixture: one that says that an adapter that only
+    /// observes controls, and one that says that an adapter that controls only observes.
+    #[test]
+    fn a_test_of_control_fails_an_adapter_that_does_otherwise_than_its_fixture_says() {
+        for says_it_controls in [true, false] {
+            for (name, test) in crate::harness_suite!(@list @names;) {
+                if OBSERVING.contains(&name) {
+                    continue;
+                }
+                let failed = failure(test, misstated(says_it_controls));
+                assert!(
+                    failed
+                        .as_deref()
+                        .is_some_and(|message| message.contains("Fixture::controls")),
+                    "The test of control {name} gave {failed:?} for an adapter that does otherwise than its fixture, which says that it controls: {says_it_controls}. It was to fail with a message that names Fixture::controls"
+                );
+            }
+        }
+    }
+
+    /// A fixture that says that its adapters control, whose maker gives a control to the adapters
+    /// of a launch and none to the new adapter that takes the session up again, fails the test of
+    /// a session taken up again at that new adapter, with a message that names the word of the
+    /// fixture: `Rig::controlled` holds each adapter of the test to it.
+    #[test]
+    fn a_new_adapter_that_gives_no_control_fails_the_test_of_a_session_taken_up_again() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let made = AtomicUsize::new(0);
+        let fixture = Fixture {
+            dialect: Box::new(Native),
+            // The rig makes an adapter for the declaration, the test one for the launch, and then
+            // the new one.
+            adapter: Box::new(move |install: Arc<dyn Install>| -> Arc<dyn Adapter> {
+                if made.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Arc::new(NativeAdapter::controlling(kit_harness(), install))
+                } else {
+                    Arc::new(NativeAdapter::observing(kit_harness()))
+                }
+            }),
+            controls: true,
+        };
+        let failed = failure(
+            super::a_session_that_outlived_its_parent_is_taken_up_again,
+            fixture,
+        );
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|message| message.contains("Fixture::controls")),
+            "The test of a session taken up again gave {failed:?} for a new adapter that gives no control under a fixture that says that its adapters control. It was to fail with a message that names Fixture::controls"
+        );
+    }
+
+    /// The adapter of the kit with a declaration of its own, and a stream that names each event
+    /// that it reads as skipped, where `skips` says so.
+    struct Otherwise {
+        native: NativeAdapter,
+        declaration: Declaration,
+        skips: bool,
+    }
+
+    impl Adapter for Otherwise {
+        fn declaration(&self) -> &Declaration {
+            &self.declaration
+        }
+
+        fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+            let mut observed = self.native.observe(input, cx)?;
+            if self.skips && *input.source == Source::LaunchStream {
+                let read = std::mem::take(&mut observed.events);
+                observed
+                    .skipped
+                    .extend(read.iter().map(|_| Skipped::Unreadable {
+                        what: "a line of the stream",
+                    }));
+            }
+            Ok(observed)
+        }
+
+        fn reply(&self, point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> {
+            self.native.reply(point, answer, tested)
+        }
+
+        fn control(&self) -> Option<&dyn Control> {
+            self.native.control()
+        }
+    }
+
+    /// The fixture of the kit's adapter, with the kit's declaration as `declared` changes it, and a
+    /// stream that names each event that it reads as skipped where `skips` says so.
+    fn otherwise(declared: fn(&mut Declaration), skips: bool) -> Fixture {
+        Fixture {
+            adapter: Box::new(move |install: Arc<dyn Install>| -> Arc<dyn Adapter> {
+                let mut declaration = declaration(kit_harness());
+                declared(&mut declaration);
+                Arc::new(Otherwise {
+                    native: NativeAdapter::controlling(kit_harness(), install),
+                    declaration,
+                    skips,
+                })
+            }),
+            ..fixture()
+        }
+    }
+
+    /// A stream that names each event that it reads as skipped fails the test of the event stream,
+    /// though every step of the script still gives an event or a skip.
+    #[test]
+    fn a_stream_of_skips_fails_the_line_of_the_event_stream() {
+        let failed = failure(
+            super::every_step_of_the_script_gives_an_event_or_a_skip,
+            otherwise(|_| {}, true),
+        );
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|message| message.contains("structured event stream")),
+            "every_step_of_the_script_gives_an_event_or_a_skip gave {failed:?} for a declared stream that names each event that it reads as skipped, where it was to fail with a message that names the stream"
+        );
+    }
+
+    /// A declaration of hooks that can block or rewrite, at no point, fails the test of an answer.
+    #[test]
+    fn blocking_hooks_at_no_point_fail_the_line_of_the_hooks() {
+        let failed = failure(
+            super::an_answer_reaches_the_harness_as_the_answer_it_expects,
+            otherwise(|declared| declared.points.clear(), false),
+        );
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|message| message.contains("Declaration::points")),
+            "an_answer_reaches_the_harness_as_the_answer_it_expects gave {failed:?} for a declaration of hooks that can block or rewrite at no point, where it was to fail with a message that names Declaration::points"
+        );
+    }
+
+    /// Whether a reason names a block of the plan by its id: `B` and two digits.
+    fn names_a_block(reason: &str) -> bool {
+        reason
+            .split(|each: char| !each.is_ascii_alphanumeric())
+            .any(|word| {
+                word.len() == 3
+                    && word.starts_with('B')
+                    && word.bytes().skip(1).all(|each| each.is_ascii_digit())
+            })
+    }
+
+    /// Every capability that an adapter can declare has one line, in the order of
+    /// `Capability::ALL`: tests that hold it, or the reason why no test of the two suites does,
+    /// with the block that holds it.
+    #[test]
+    fn every_capability_has_a_line() {
+        let named: Vec<Capability> = LINES.iter().map(|(capability, _)| *capability).collect();
+        assert_eq!(
+            named,
+            Capability::ALL,
+            "suite::LINES does not give every capability of Capability::ALL one line, in its order: a capability added to the contract gets its line there"
+        );
+        for (capability, line) in LINES {
+            match line {
+                Line::Tests(tests) => {
+                    let different: BTreeSet<&&str> = tests.iter().collect();
+                    assert!(
+                        !tests.is_empty() && different.len() == tests.len(),
+                        "the line of {capability:?} names no test, or one test twice: {tests:?}"
+                    );
+                }
+                Line::Elsewhere(reason) => assert!(
+                    names_a_block(reason),
+                    "the reason of {capability:?}, {reason:?}, names no block of the plan that holds the capability, as B32 names one"
+                ),
+            }
+        }
+    }
+
+    /// Every test that a line names is a test of the suite of `hive-adapter` or of this suite.
+    #[test]
+    fn every_line_names_a_test_that_exists() {
+        let ours: Vec<&str> = crate::harness_suite!(@list @names;)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        let theirs = hive_adapter::adapter_suite!(@names);
+        for (capability, line) in LINES {
+            if let Line::Tests(tests) = line {
+                for test in *tests {
+                    assert!(
+                        ours.contains(test) || theirs.contains(test),
+                        "the line of {capability:?} names {test}, which is no test of the suite of hive-adapter or of this suite"
+                    );
+                }
+            }
+        }
+    }
+}

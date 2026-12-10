@@ -1,0 +1,891 @@
+//! The engine that plays a script.
+//!
+//! The engine reads no clock, opens no socket and writes no file. Its caller asks it what comes
+//! next, carries what it says, and tells it what came back. So the same script and the same
+//! answers give the same bytes on every surface, on every system, in one process or in many.
+//!
+//! # How a step is played
+//!
+//! - A step is said on every surface that the session has and that the dialect states it on, in
+//!   the order of [`Surface::ALL`], as one [`Next::Say`]. Its caller carries them in that order
+//!   and gives the answer of each answered one back with [`Engine::answered`] before it carries
+//!   the next.
+//! - A tool call is said twice where a surface states it before it runs: first before, and the
+//!   answers decide what runs. The first answer that refuses it keeps it from running: it is said
+//!   after as a call that never ran, which took no time. Otherwise the last answer that rewrites
+//!   its input gives the input that runs. An answer that does not read, and a hook that gives no
+//!   answer, let it run as its script says. The answer to anything else changes nothing.
+//! - A step that waits says nothing until what it waits for came. What came is said at the time
+//!   and the count of that step: a follow-up as the prompt of the turn that it begins, and an
+//!   interrupt as the wait itself, which ends its turn. The end of the workers and a stop are
+//!   said by nothing: the session goes on with the next step.
+//! - What comes before the step that takes it is kept for that step, in the order it came. A stop
+//!   is kept only where the step that comes next waits for one: otherwise the session ends at once
+//!   and says nothing more.
+//! - The end of the process ([`Step::End`]) is said, and then the session is done with its exit
+//!   code. A script that runs out is done with 0.
+//!
+//! # The one order
+//!
+//! Each step of a script has a place in the one order of its scenario ([`Engine::turn_of`]). A
+//! step keeps its place until the engine went past it: a tool call through both of its moments,
+//! and a step that waits until what it waits for came and was said. So a caller that is granted
+//! a place asks [`Engine::step`] until the place changes, and the plan that it plays puts what
+//! answers a wait before the wait.
+
+use std::collections::VecDeque;
+
+use hive_core::event::Source;
+
+use super::dialect::{Dialect, Moment, Said, Verdict};
+use super::script::{Awaited, Script, Step, Timed, ToolEnd};
+
+/// Where a harness puts what it says.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum Surface {
+    /// A hook that is an HTTP request, whose answer the harness waits for.
+    HookHttp,
+    /// A hook that is a command, fed on standard input, whose output is the answer.
+    HookCommand,
+    /// The command of the status line, fed on standard input.
+    StatusLine,
+    /// The JSON stream on standard output.
+    Stream,
+    /// The transcript file.
+    Transcript,
+    /// A telemetry request.
+    Telemetry,
+}
+
+impl Surface {
+    /// Every surface, in the order that the engine says one step on them.
+    pub const ALL: &'static [Self] = &[
+        Self::HookHttp,
+        Self::HookCommand,
+        Self::StatusLine,
+        Self::Stream,
+        Self::Transcript,
+        Self::Telemetry,
+    ];
+
+    /// The source that Hive takes this surface as.
+    pub fn source(self) -> Source {
+        match self {
+            Self::HookHttp | Self::HookCommand => Source::Hook,
+            Self::StatusLine => Source::StatusLine,
+            Self::Stream => Source::LaunchStream,
+            Self::Transcript => Source::TranscriptImport,
+            Self::Telemetry => Source::Telemetry,
+        }
+    }
+}
+
+/// Which surfaces a fake session has, as its harness was started and set up.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Surfaces(pub Vec<Surface>);
+
+/// One thing that the engine says on one surface.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Emitted {
+    /// The surface.
+    pub surface: Surface,
+    /// The bytes, whole: one request body, one input of a command, one line with its line feed.
+    pub bytes: Vec<u8>,
+    /// Whether the harness waits for an answer to it.
+    pub answered: bool,
+}
+
+/// What the engine does next.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Next {
+    /// It says this, in this order. Its caller gives the answer of each answered one back with
+    /// [`Engine::answered`] before it asks again.
+    Say(Vec<Emitted>),
+    /// It waits for this from outside.
+    Wait(Awaited),
+    /// The process ends with this exit code.
+    Done(i32),
+}
+
+/// What came to a session from outside.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Came {
+    /// A follow-up prompt.
+    FollowUp(String),
+    /// An interrupt.
+    Interrupt,
+    /// A stop.
+    Stop,
+    /// Every worker of the session ended.
+    WorkersEnded,
+}
+
+impl Came {
+    /// Whether this is what a step that waits for `awaited` takes.
+    fn answers(&self, awaited: Awaited) -> bool {
+        matches!(
+            (self, awaited),
+            (Self::FollowUp(_), Awaited::FollowUp)
+                | (Self::Interrupt, Awaited::Interrupt)
+                | (Self::Stop, Awaited::Stop)
+                | (Self::WorkersEnded, Awaited::Workers)
+        )
+    }
+}
+
+/// The answers so far to a tool call that was said before it runs.
+#[derive(Default)]
+struct Asked {
+    /// The reason of the first answer that refused it.
+    refused: Option<String>,
+    /// The input of the last answer that rewrote it.
+    input: Option<String>,
+}
+
+/// One fake session in play.
+pub struct Engine {
+    script: Script,
+    dialect: Box<dyn Dialect>,
+    surfaces: Surfaces,
+    at: usize,
+    /// The turn that is open: the count of the prompt that began it.
+    turn: Option<u64>,
+    /// What came from outside before the step that takes it, in the order it came.
+    kept: VecDeque<Came>,
+    /// The tool call at `at` was said before it runs, and these are its answers so far.
+    asked: Option<Asked>,
+    /// The exit code, once the session is done.
+    ended: Option<i32>,
+}
+
+impl Engine {
+    /// A session at the first step of its script.
+    pub fn new(script: Script, dialect: Box<dyn Dialect>, surfaces: Surfaces) -> Self {
+        Self {
+            script,
+            dialect,
+            surfaces,
+            at: 0,
+            turn: None,
+            kept: VecDeque::new(),
+            asked: None,
+            ended: None,
+        }
+    }
+
+    /// The same session at the step of this count, as a process takes it up that goes on after
+    /// another process said every step before it. It says nothing of the steps before, and knows
+    /// the turn that they left open.
+    pub fn going_on_at(mut self, count: u64) -> Self {
+        let at = usize::try_from(count).map_or(self.script.steps.len(), |at| {
+            at.min(self.script.steps.len())
+        });
+        for (index, timed) in self.script.steps.iter().take(at).enumerate() {
+            self.turn = match timed.step {
+                Step::Prompt { .. } | Step::Await(Awaited::FollowUp) => Some(Self::count_of(index)),
+                Step::Stop | Step::Await(Awaited::Interrupt) | Step::End { .. } => None,
+                _ => self.turn,
+            };
+        }
+        self.at = at;
+        self
+    }
+
+    /// The place in the one order of the scenario of the step that comes next, or none where the
+    /// session is done or its script ran out. The conductor grants by it.
+    pub fn turn_of(&self) -> Option<u64> {
+        if self.ended.is_some() {
+            return None;
+        }
+        self.script.steps.get(self.at).map(|timed| timed.turn_of)
+    }
+
+    /// The count of the step that comes next: where a process that takes the session up again
+    /// goes on.
+    pub fn next_count(&self) -> u64 {
+        Self::count_of(self.at)
+    }
+
+    /// What the step that comes next waits for, where it is a step that waits.
+    pub fn waits_for(&self) -> Option<Awaited> {
+        match self.script.steps.get(self.at) {
+            Some(Timed {
+                step: Step::Await(awaited),
+                ..
+            }) if self.ended.is_none() => Some(*awaited),
+            _ => None,
+        }
+    }
+
+    /// What the session does next.
+    pub fn step(&mut self) -> Next {
+        if let Some(exit) = self.ended {
+            return Next::Done(exit);
+        }
+        let Some(step) = self
+            .script
+            .steps
+            .get(self.at)
+            .map(|timed| timed.step.clone())
+        else {
+            return self.end(0);
+        };
+        match step {
+            Step::Await(awaited) => match self.take(awaited) {
+                Some(Came::FollowUp(text)) => self.said(Step::Prompt { text }),
+                Some(Came::Interrupt) => self.said(Step::Await(Awaited::Interrupt)),
+                Some(Came::Stop | Came::WorkersEnded) => {
+                    self.at += 1;
+                    Next::Say(Vec::new())
+                }
+                None => Next::Wait(awaited),
+            },
+            Step::Tool { .. } if self.asked.is_none() => {
+                let before = self.say(&step, Moment::Before);
+                if before.is_empty() {
+                    self.ran(step, Asked::default())
+                } else {
+                    self.asked = Some(Asked::default());
+                    Next::Say(before)
+                }
+            }
+            Step::Tool { .. } => {
+                let asked = self.asked.take().unwrap_or_default();
+                self.ran(step, asked)
+            }
+            step => self.said(step),
+        }
+    }
+
+    /// The answer to what the engine said on a surface that waits for one.
+    pub fn answered(&mut self, surface: Surface, answer: &[u8]) -> Verdict {
+        let verdict = self.dialect.reads(surface, answer);
+        if let Some(asked) = &mut self.asked {
+            match &verdict {
+                Verdict::Refused(why) => {
+                    asked.refused.get_or_insert_with(|| why.clone());
+                }
+                Verdict::Rewritten(input) => asked.input = Some(input.clone()),
+                Verdict::GoOn | Verdict::Unread => {}
+            }
+        }
+        verdict
+    }
+
+    /// Something came from outside while the session waited, or before the step that waits for
+    /// it. A stop that the step that comes next does not wait for ends the session at once.
+    pub fn came(&mut self, came: Came) {
+        if came == Came::Stop && self.waits_for() != Some(Awaited::Stop) {
+            self.ended.get_or_insert(0);
+            return;
+        }
+        self.kept.push_back(came);
+    }
+
+    /// The first kept thing that a step waiting for `awaited` takes.
+    fn take(&mut self, awaited: Awaited) -> Option<Came> {
+        let index = self.kept.iter().position(|came| came.answers(awaited))?;
+        self.kept.remove(index)
+    }
+
+    /// A tool call after its answers: refused, or run with the input that the answers left.
+    fn ran(&mut self, step: Step, asked: Asked) -> Next {
+        let Step::Tool {
+            id,
+            name,
+            input,
+            takes_ms,
+            ends,
+        } = step
+        else {
+            return self.said(step);
+        };
+        let ran = match asked.refused {
+            Some(why) => Step::Tool {
+                id,
+                name,
+                input,
+                takes_ms: 0,
+                ends: ToolEnd::Refused { text: why },
+            },
+            None => Step::Tool {
+                id,
+                name,
+                input: asked.input.unwrap_or(input),
+                takes_ms,
+                ends,
+            },
+        };
+        self.said(ran)
+    }
+
+    /// Says a step as it happened, and goes past it.
+    fn said(&mut self, step: Step) -> Next {
+        if matches!(step, Step::Prompt { .. }) {
+            self.turn = Some(Self::count_of(self.at));
+        }
+        let emitted = self.say(&step, Moment::After);
+        if matches!(
+            step,
+            Step::Stop | Step::Await(Awaited::Interrupt) | Step::End { .. }
+        ) {
+            self.turn = None;
+        }
+        if let Step::End { exit } = step {
+            self.ended = Some(exit);
+        }
+        self.at += 1;
+        Next::Say(emitted)
+    }
+
+    /// What the dialect says of a step at the place `at`, at a moment.
+    fn say(&self, step: &Step, moment: Moment) -> Vec<Emitted> {
+        let after = self
+            .script
+            .steps
+            .get(self.at)
+            .map_or(0, |timed| timed.at_ms);
+        let said = Said {
+            script: &self.script,
+            at_ms: self
+                .script
+                .start_ms
+                .saturating_add(i64::try_from(after).unwrap_or(i64::MAX)),
+            count: Self::count_of(self.at),
+            turn: self.turn,
+            moment,
+            step,
+        };
+        self.dialect.says(&said, &self.surfaces)
+    }
+
+    /// The session is done with this exit code.
+    fn end(&mut self, exit: i32) -> Next {
+        let exit = *self.ended.get_or_insert(exit);
+        Next::Done(exit)
+    }
+
+    /// The count of the step at an index of the script.
+    fn count_of(index: usize) -> u64 {
+        u64::try_from(index).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::native::{Line, Native, Reply};
+    use crate::fake::script::Usage;
+    use crate::fake::script::example::{START_MS, every_step, script, tool};
+
+    /// Every surface.
+    fn all() -> Surfaces {
+        Surfaces(Surface::ALL.to_vec())
+    }
+
+    /// A session of the native dialect.
+    fn engine(script: Script, surfaces: Surfaces) -> Engine {
+        Engine::new(script, Box::new(Native), surfaces)
+    }
+
+    /// The line that one thing said holds.
+    fn line(one: &Emitted) -> Line {
+        serde_json::from_slice(&one.bytes)
+            .unwrap_or_else(|error| panic!("the native dialect said no line: {error}"))
+    }
+
+    /// The lines of what the engine said, where it said something.
+    fn lines(next: Next) -> Vec<Line> {
+        match next {
+            Next::Say(emitted) => emitted.iter().map(line).collect(),
+            other => panic!("the engine did not say the step that comes next: {other:?}"),
+        }
+    }
+
+    /// An answer that lets the harness go on.
+    fn go_on(_: &Emitted) -> Option<Vec<u8>> {
+        Some(Reply::GoOn.bytes())
+    }
+
+    /// Plays a session to its end: each answered thing gets the answer of `answer`, and each step
+    /// that waits is given what it waits for. It gives what each `Say` said, in its order.
+    fn played(
+        engine: &mut Engine,
+        mut answer: impl FnMut(&Emitted) -> Option<Vec<u8>>,
+    ) -> Vec<Vec<Emitted>> {
+        let mut said = Vec::new();
+        for _ in 0..10_000 {
+            match engine.step() {
+                Next::Say(emitted) => {
+                    for one in &emitted {
+                        if one.answered
+                            && let Some(bytes) = answer(one)
+                        {
+                            engine.answered(one.surface, &bytes);
+                        }
+                    }
+                    said.push(emitted);
+                }
+                Next::Wait(awaited) => engine.came(match awaited {
+                    Awaited::FollowUp => Came::FollowUp("Go on.".into()),
+                    Awaited::Interrupt => Came::Interrupt,
+                    Awaited::Workers => Came::WorkersEnded,
+                    Awaited::Stop => Came::Stop,
+                }),
+                Next::Done(exit) => {
+                    assert_eq!(
+                        exit, 0,
+                        "the play ended with another exit code than its script"
+                    );
+                    return said;
+                }
+            }
+        }
+        panic!(
+            "the engine played 10000 times and did not end: look at Engine::step in crates/hive-testkit/src/fake/engine.rs"
+        )
+    }
+
+    /// The counts of the steps that one surface stated, in their order.
+    fn counts(said: &[Vec<Emitted>], surface: Surface) -> Vec<u64> {
+        said.iter()
+            .flatten()
+            .filter(|one| one.surface == surface)
+            .map(|one| line(one).count)
+            .collect()
+    }
+
+    /// The same script and the same answers give the same bytes, whatever else changed between
+    /// two plays, and a line of the version 1 has one form.
+    #[test]
+    fn one_script_gives_the_same_bytes_twice() {
+        let first = played(&mut engine(every_step(), all()), go_on);
+        let second = played(&mut engine(every_step(), all()), go_on);
+        assert!(!first.is_empty(), "a play of every step said nothing");
+        assert_eq!(
+            first, second,
+            "one script gave other bytes in a second play, so the engine or the native dialect reads something beside the script and the answers: look at crates/hive-testkit/src/fake/engine.rs and native.rs"
+        );
+        let prompt = first
+            .iter()
+            .flatten()
+            .find(|one| one.surface == Surface::Stream && line(one).count == 1)
+            .unwrap_or_else(|| panic!("the stream does not state the prompt"));
+        assert_eq!(
+            String::from_utf8_lossy(&prompt.bytes),
+            concat!(
+                r#"{"fake":1,"harness":"hive-fake","version":"1.0.0","session":"coordinator","parent":null,"model":"model-a","workspace":"shop-backend","at_ms":1894003200000,"count":1,"turn":1,"moment":"after","step":{"prompt":{"text":"Deliver the ticket."}}}"#,
+                "\n"
+            ),
+            "the form of a line of the version 1 changed, which an adapter that tests against LINE reads: look at Line in crates/hive-testkit/src/fake/native.rs"
+        );
+    }
+
+    /// One step is said on each surface that the session has and that states it, in the order of
+    /// `Surface::ALL`, as one line on all of them. What one surface says does not hang on which
+    /// other surfaces the session has.
+    #[test]
+    fn a_step_is_said_on_every_surface_the_session_has_in_one_order() {
+        let full = played(&mut engine(every_step(), all()), go_on);
+        let mut sets: Vec<Vec<Surface>> =
+            Surface::ALL.iter().map(|surface| vec![*surface]).collect();
+        sets.push(vec![Surface::HookCommand, Surface::Telemetry]);
+        sets.push(vec![Surface::Transcript, Surface::StatusLine]);
+        sets.push(Surface::ALL.iter().rev().copied().collect());
+        for set in sets {
+            let said = played(&mut engine(every_step(), Surfaces(set.clone())), go_on);
+            for emitted in &said {
+                let places: Vec<Option<usize>> = emitted
+                    .iter()
+                    .map(|one| {
+                        Surface::ALL
+                            .iter()
+                            .position(|surface| *surface == one.surface)
+                    })
+                    .collect();
+                assert!(
+                    places.windows(2).all(|pair| pair[0] < pair[1]),
+                    "one step was not said in the order of Surface::ALL on {set:?}: look at Native::says in crates/hive-testkit/src/fake/native.rs"
+                );
+                assert!(
+                    emitted.iter().all(|one| set.contains(&one.surface)),
+                    "a step was said on a surface that the session does not have, {set:?}: look at Native::says"
+                );
+                let lines: Vec<Line> = emitted.iter().map(line).collect();
+                assert!(
+                    lines.windows(2).all(|pair| pair[0] == pair[1]),
+                    "one step said two lines on two surfaces of {set:?}: look at Native::says"
+                );
+            }
+            for surface in &set {
+                let on = |said: &[Vec<Emitted>]| -> Vec<Emitted> {
+                    said.iter()
+                        .flatten()
+                        .filter(|one| one.surface == *surface)
+                        .cloned()
+                        .collect()
+                };
+                assert_eq!(
+                    on(&said),
+                    on(&full),
+                    "what {surface:?} says hangs on the other surfaces of the session, {set:?}: look at Native::says"
+                );
+            }
+        }
+        let tools_twice = vec![
+            0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 8, 9, 11, 14, 15, 16, 17, 19,
+        ];
+        for (surface, stated) in [
+            (Surface::HookHttp, tools_twice.clone()),
+            (Surface::HookCommand, tools_twice),
+            (Surface::StatusLine, vec![10, 12]),
+            (
+                Surface::Stream,
+                vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 19],
+            ),
+            (
+                Surface::Transcript,
+                vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 14, 15, 16, 17],
+            ),
+            (Surface::Telemetry, vec![3, 4, 5, 6, 10, 16]),
+        ] {
+            assert_eq!(
+                counts(&full, surface),
+                stated,
+                "{surface:?} does not state the steps that the table of the native dialect gives it: look at the module text and `states` in crates/hive-testkit/src/fake/native.rs"
+            );
+        }
+        let before: Vec<Line> = full
+            .iter()
+            .flatten()
+            .map(line)
+            .filter(|line| line.moment == Moment::Before)
+            .collect();
+        assert!(
+            before.len() == 6
+                && before
+                    .iter()
+                    .all(|line| matches!(line.step, Step::Tool { .. })),
+            "only a tool call is said before it runs, on each hook: look at Engine::step"
+        );
+    }
+
+    /// A short session of one tool call on five surfaces, each tool line answered by `answers`
+    /// before it runs: the first for the HTTP hook, the second for the command hook.
+    fn tool_play(answers: [Vec<u8>; 2]) -> Vec<Line> {
+        let script = script(vec![
+            (0, Step::Start { resumed_from: None }),
+            (
+                0,
+                Step::Prompt {
+                    text: "Clean up.".into(),
+                },
+            ),
+            (1000, tool("coordinator.t1", "cargo test")),
+            (41_000, Step::Stop),
+            (41_000, Step::End { exit: 0 }),
+        ]);
+        let surfaces = Surfaces(vec![
+            Surface::HookHttp,
+            Surface::HookCommand,
+            Surface::Stream,
+            Surface::Transcript,
+            Surface::Telemetry,
+        ]);
+        played(&mut engine(script, surfaces), |one| {
+            match (line(one).moment, one.surface) {
+                (Moment::Before, Surface::HookHttp) => Some(answers[0].clone()),
+                (Moment::Before, Surface::HookCommand) => Some(answers[1].clone()),
+                _ => go_on(one),
+            }
+        })
+        .iter()
+        .flatten()
+        .map(line)
+        .filter(|line| line.count == 2)
+        .collect()
+    }
+
+    /// The tool call of `tool_play` as it ran: its moments, and the step that the lines after it
+    /// state, one on each of the five surfaces.
+    fn ran(lines: &[Line]) -> Step {
+        let (before, after): (Vec<&Line>, Vec<&Line>) =
+            lines.iter().partition(|line| line.moment == Moment::Before);
+        assert_eq!(
+            before.len(),
+            2,
+            "the call was not said before it ran on both hooks"
+        );
+        assert!(
+            before
+                .iter()
+                .all(|line| line.step == tool("coordinator.t1", "cargo test")),
+            "the hook was not asked about the call that the model asked for"
+        );
+        assert_eq!(
+            after.len(),
+            5,
+            "the call was not said after it ran on five surfaces"
+        );
+        assert!(
+            after.windows(2).all(|pair| pair[0] == pair[1]),
+            "two surfaces disagree on how the call ran"
+        );
+        after[0].step.clone()
+    }
+
+    /// A refusal on either hook keeps the call from running: it is said as a call that never ran,
+    /// which took no time, and a rewrite beside the refusal does not run it either.
+    #[test]
+    fn a_refused_tool_is_not_run() {
+        let refuse = Reply::Refused {
+            why: "not on this branch".into(),
+        }
+        .bytes();
+        let rewrite = Reply::Rewritten {
+            input: "cargo test --offline".into(),
+        }
+        .bytes();
+        let refused = Step::Tool {
+            id: "coordinator.t1".into(),
+            name: "Bash".into(),
+            input: "cargo test".into(),
+            takes_ms: 0,
+            ends: ToolEnd::Refused {
+                text: "not on this branch".into(),
+            },
+        };
+        for answers in [
+            [refuse.clone(), Reply::GoOn.bytes()],
+            [Reply::GoOn.bytes(), refuse.clone()],
+            [rewrite.clone(), refuse.clone()],
+            [refuse.clone(), rewrite.clone()],
+        ] {
+            assert_eq!(
+                ran(&tool_play(answers)),
+                refused,
+                "a refused tool call ran, or was not said as refused: look at Engine::answered and Engine::ran in crates/hive-testkit/src/fake/engine.rs"
+            );
+        }
+    }
+
+    /// The last answer that rewrites the input of a call gives the input that runs, and the call
+    /// ends as its script says.
+    #[test]
+    fn a_rewritten_input_is_the_input_that_runs() {
+        let rewrite = |input: &str| {
+            Reply::Rewritten {
+                input: input.into(),
+            }
+            .bytes()
+        };
+        for (answers, runs) in [
+            (
+                [rewrite("cargo test --offline"), Reply::GoOn.bytes()],
+                "cargo test --offline",
+            ),
+            (
+                [Reply::GoOn.bytes(), rewrite("cargo test --offline")],
+                "cargo test --offline",
+            ),
+            (
+                [rewrite("cargo check"), rewrite("cargo test -q")],
+                "cargo test -q",
+            ),
+            ([Reply::GoOn.bytes(), Reply::GoOn.bytes()], "cargo test"),
+        ] {
+            assert_eq!(
+                ran(&tool_play(answers)),
+                tool("coordinator.t1", runs),
+                "the input that ran is not the input that the answers left: look at Engine::answered and Engine::ran in crates/hive-testkit/src/fake/engine.rs"
+            );
+        }
+    }
+
+    /// An answer that is no reply of the dialect, and a hook that gives no answer, let the harness
+    /// go on: the play is the play of answers that go on, byte for byte.
+    #[test]
+    fn an_answer_that_does_not_read_lets_the_harness_go_on() {
+        let going_on = played(&mut engine(every_step(), all()), go_on);
+        for answer in [
+            &b""[..],
+            &b"not json"[..],
+            &b"\"refused\""[..],
+            &b"{\"refused\":{}}"[..],
+            &b"{\"refused\":{\"why\":\"no\",\"more\":1}}"[..],
+            &b"{\"rewritten\":{\"input\":1}}"[..],
+            &b"{\"go_on\":null}{"[..],
+            &b"[\"go_on\"]"[..],
+        ] {
+            for surface in [Surface::HookHttp, Surface::HookCommand] {
+                assert_eq!(
+                    Native.reads(surface, answer),
+                    Verdict::Unread,
+                    "an answer that is no reply was read: look at Native::reads: {}",
+                    String::from_utf8_lossy(answer)
+                );
+            }
+            assert_eq!(
+                played(&mut engine(every_step(), all()), |_| Some(answer.to_vec())),
+                going_on,
+                "an answer that does not read changed the play: look at Engine::answered: {}",
+                String::from_utf8_lossy(answer)
+            );
+        }
+        assert_eq!(
+            played(&mut engine(every_step(), all()), |_| None),
+            going_on,
+            "a hook that gave no answer changed the play: look at Engine::step"
+        );
+    }
+
+    /// A step that waits says nothing and keeps its place until what it waits for came. What came
+    /// before is kept for it, what answers another wait does not end it, and what came is said at
+    /// the time and the count of the wait. A stop that no step waits for ends the session at once.
+    #[test]
+    fn a_session_that_waits_says_nothing_until_it_came() {
+        let mut waiting = engine(
+            script(vec![
+                (0, Step::Start { resumed_from: None }),
+                (
+                    0,
+                    Step::Prompt {
+                        text: "Deliver the ticket.".into(),
+                    },
+                ),
+                (5000, Step::Await(Awaited::Interrupt)),
+                (9000, Step::Await(Awaited::FollowUp)),
+                (
+                    10_000,
+                    Step::Request(Usage {
+                        input: 10,
+                        cache_read: 0,
+                        cache_write: 0,
+                        output: 5,
+                        takes_ms: 1000,
+                        model: None,
+                    }),
+                ),
+                (20_000, Step::Await(Awaited::Workers)),
+                (21_000, Step::Stop),
+                (30_000, Step::Await(Awaited::Stop)),
+                (30_000, Step::End { exit: 3 }),
+            ]),
+            Surfaces(vec![Surface::Stream]),
+        );
+        let at = |line: &Line| {
+            (
+                line.count,
+                line.turn,
+                line.at_ms - START_MS,
+                line.step.clone(),
+            )
+        };
+        let said = |next: Next| -> Vec<(u64, Option<u64>, i64, Step)> {
+            lines(next).iter().map(at).collect()
+        };
+        assert_eq!(said(waiting.step()).len(), 1);
+        assert_eq!(
+            said(waiting.step())[0].1,
+            Some(1),
+            "a prompt does not begin its turn"
+        );
+        let wait = |engine: &mut Engine, awaited: Awaited, place: u64| {
+            for _ in 0..3 {
+                assert_eq!(
+                    engine.step(),
+                    Next::Wait(awaited),
+                    "a step that waits said something, or went past before what it waits for came: look at Engine::step in crates/hive-testkit/src/fake/engine.rs"
+                );
+                assert_eq!(
+                    engine.turn_of(),
+                    Some(place),
+                    "a step that waits left its place"
+                );
+            }
+        };
+        wait(&mut waiting, Awaited::Interrupt, 3);
+        waiting.came(Came::FollowUp("Go on.".into()));
+        wait(&mut waiting, Awaited::Interrupt, 3);
+        waiting.came(Came::WorkersEnded);
+        wait(&mut waiting, Awaited::Interrupt, 3);
+        waiting.came(Came::Interrupt);
+        assert_eq!(
+            said(waiting.step()),
+            vec![(2, Some(1), 5000, Step::Await(Awaited::Interrupt))],
+            "an interrupt is not said as the end of its turn, at the time and the count of its wait"
+        );
+        assert_eq!(
+            said(waiting.step()),
+            vec![(
+                3,
+                Some(3),
+                9000,
+                Step::Prompt {
+                    text: "Go on.".into()
+                }
+            )],
+            "a follow-up that came before its wait is not said as the prompt of a turn, at the time and the count of its wait"
+        );
+        assert_eq!(said(waiting.step())[0].1, Some(3));
+        assert_eq!(
+            waiting.step(),
+            Next::Say(Vec::new()),
+            "the end of the workers, kept for its wait, said something"
+        );
+        assert_eq!(said(waiting.step())[0].3, Step::Stop);
+        wait(&mut waiting, Awaited::Stop, 8);
+        waiting.came(Came::Stop);
+        assert_eq!(
+            waiting.step(),
+            Next::Say(Vec::new()),
+            "a stop that its wait took ended the session or said something"
+        );
+        assert_eq!(
+            said(waiting.step())[0],
+            (8, None, 30_000, Step::End { exit: 3 })
+        );
+        assert_eq!(waiting.turn_of(), None, "a session that ended has a place");
+        assert_eq!(waiting.step(), Next::Done(3));
+        assert_eq!(waiting.step(), Next::Done(3));
+
+        let mut stopped = engine(every_step(), all());
+        assert!(matches!(stopped.step(), Next::Say(_)));
+        stopped.came(Came::Stop);
+        assert_eq!(
+            (stopped.turn_of(), stopped.step()),
+            (None, Next::Done(0)),
+            "a stop that no step waits for did not end the session at once: look at Engine::came"
+        );
+    }
+
+    /// A session taken up again at a count says what one play says from that count on, with the
+    /// turn that the steps before left open, and nothing of the steps before.
+    #[test]
+    fn a_session_taken_up_again_says_what_one_play_says_from_its_count() {
+        let full: Vec<Line> = played(&mut engine(every_step(), all()), go_on)
+            .iter()
+            .flatten()
+            .map(line)
+            .collect();
+        let steps = every_step().steps.len();
+        for count in 0..=steps + 1 {
+            let count = u64::try_from(count).unwrap_or(u64::MAX);
+            let mut resumed = engine(every_step(), all()).going_on_at(count);
+            let tail: Vec<Line> = played(&mut resumed, go_on)
+                .iter()
+                .flatten()
+                .map(line)
+                .collect();
+            let from: Vec<Line> = full
+                .iter()
+                .filter(|line| line.count >= count)
+                .cloned()
+                .collect();
+            assert_eq!(
+                tail, from,
+                "a session taken up again at the count {count} does not say what one play says from there: look at Engine::going_on_at in crates/hive-testkit/src/fake/engine.rs"
+            );
+        }
+    }
+}

@@ -12,11 +12,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hive-adapter = { path = "../hive-adapter", features = ["suite"] }
 hive-api = { path = "../hive-api" }
 hive-core = { path = "../hive-core" }
+hive-rules = { path = "../hive-rules" }
+proptest.workspace = true
+regex.workspace = true
 serde.workspace = true
+serde-saphyr.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
+
+[[bin]]
+name = "hive-fake-harness"
+path = "src/fake/program.rs"
 
 [[bin]]
 name = "hive-mock-api"

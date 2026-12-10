@@ -1,0 +1,92 @@
+# The sample run `ep-8-plan`: the plan of the run `ep-8`, which waits for the person's answer to
+# one question before anything runs. The row of the cockpit's inbox (docs/concepts/cockpit.md):
+# `planner  media/ep-8  plan: 1 question  not started`.
+#
+# The person asked for episode 8, to be published on Friday at 18:00. Code matched the workflow
+# `episode` and preflight found every need ready. The request left out one input of the
+# workflow, whose value a decision kept from an earlier run holds, so code worded one question:
+# yes, as last time, or no, texts and a thumbnail only. Nothing runs before the answer: no
+# session, no agent, no request and no cost. Nine minutes after the request it still waits.
+#
+# What no event of this log carries: the ten steps of the plan in their four groups, and which
+# of them is a script, an agent, a swarm, a gate or a wait.
+scenario: 1
+name: the plan of the next episode waits for the answer to one question, with no agent started
+clock: simulated
+seed: 8
+start: 2030-01-09T15:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: media
+runs:
+  - id: ep-8
+    project: media
+    goal: Produce episode 8 and publish it on Friday at 18:00.
+    trigger: prompt
+sessions: []
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: ep-8
+  - when: "+0s"
+    kind: plan.matched
+    run: ep-8
+    data:
+      shape: { kind: workflow, workflow: episode }
+      source: { kind: matched, version: "14" }
+  - when: "+0s"
+    kind: plan.checked
+    run: ep-8
+    data:
+      brief:
+        - { part: goal, origin: request, text: "${body}" }
+        - { part: constraint, origin: request, text: "${body}" }
+        - { part: done, origin: file, text: "${body}" }
+      shape: { kind: workflow, workflow: episode }
+      source: { kind: matched, version: "14" }
+      inputs:
+        - { name: episode, origin: request, value: "${body}" }
+        - { name: publish_at, origin: request, value: "${body}" }
+      needs:
+        - { need: { kind: connector, connector: gpu-rental }, ready: true }
+        - { need: { kind: connector, connector: video-platform }, ready: true }
+        - { need: { kind: route, from: "${node}", connector: gpu-rental }, ready: true }
+        - { need: { kind: route, from: "${node}", connector: video-platform }, ready: true }
+      # From 6 earlier runs: $150 to $230, ten to thirteen hours.
+      estimate: { kind: history, runs: 6, cost: [150000000, 230000000], time: [36000000, 46800000] }
+      over_budget: false
+      over_threshold: false
+  # The one question, about the input that the request left out, with the value kept from the
+  # last run recommended.
+  - when: "+0s"
+    kind: plan.question_asked
+    run: ep-8
+    data:
+      number: 1
+      about: { kind: input, name: promotion }
+      question: "${body}"
+      options:
+        - { text: "${body}", then: "${body}" }
+        - { text: "${body}", then: "${body}" }
+      recommended: 0
+  # The whole interview is one item of the inbox, of the kind plan.
+  - when: "+0s"
+    kind: needs_you.raised
+    run: ep-8
+    data:
+      id: "${made:interview}"
+      kind: { kind: plan }
+      question: "${body}"
+      options:
+        - { text: "${body}", then: "${body}" }
+        - { text: "${body}", then: "${body}" }
+      recommended: 0
+      deadline: null
+checkpoints:
+  - "+9m"                                      # the plan still waits, nine minutes on
+expect:
+  events: ep-8-plan
+  inbox: 1

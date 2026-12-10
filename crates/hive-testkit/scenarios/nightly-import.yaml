@@ -1,0 +1,101 @@
+# The sample run `nightly-import`: a schedule fires at two in the night, code plans the run, one
+# agent imports the statements of the day before in four minutes, and the run is done. The row of
+# the cockpit (docs/concepts/cockpit.md): `nightly-import  books  00h04m  $0.60  done`.
+#
+# The start of the run names the shape of the workflow that the schedule names. What no event of
+# this log carries: that the schedule wakes its node five minutes before it fires, that the node
+# has 8 of 8 sessions free, that the account is a key for the API with a budget of its own for a
+# day, and what the agent did through the connector. The tier and the effort of the agent are
+# what `placement.decided` carries for a session that Hive launched, as export-214 writes them:
+# this log writes no placement, so it holds neither.
+scenario: 1
+name: a schedule starts the nightly import, and one agent does it in four minutes
+clock: simulated
+seed: 11
+start: 2030-01-08T02:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: books
+runs:
+  - id: nightly-import
+    project: books
+    goal: Import the statements of the day before into the books.
+    trigger: schedule
+    shape: { kind: workflow, workflow: nightly-import }   # the workflow that the schedule names
+sessions:
+  # Hive launches the agent of the run in a session of its own, on a small model, with its hook
+  # and its status line.
+  - id: importer
+    run: nightly-import
+    model: haiku-5.5
+    surfaces: [hook_http, status_line]
+    plays:
+      - prompt: "Import the statements of yesterday into the books."
+      # 31 requests and 40 tool calls in four minutes: $0.60 at the kit's prices, and the last
+      # request fills 44,200 of the 200,000 tokens of the window, 22 percent.
+      - work: { requests: 31, tools: 40, usage: { input: 37200, cache_read: 1333000, output: 85900 }, over: 4m }
+      - stop
+      - end
+hive:
+  # The schedule of the run's own name fires on time and opens the run: the start of the run,
+  # and the firing that belongs to it.
+  - when: "+0s"
+    kind: run.started
+    run: nightly-import
+  - when: "+0s"
+    kind: schedule.fired
+    run: nightly-import
+    data: { due: "2030-01-08T02:00:00.000Z", outcome: started, unmet: [] }
+  # Code matches the workflow that the schedule names, and preflight finds every need ready. No
+  # question is asked, so nobody approves the plan, and the first agent starts.
+  - when: "+0s"
+    kind: plan.matched
+    run: nightly-import
+    data:
+      shape: { kind: workflow, workflow: nightly-import }
+      source: { kind: matched, version: "3" }
+  - when: "+0s"
+    kind: plan.checked
+    run: nightly-import
+    data:
+      brief:
+        - { part: goal, origin: request, text: "${body}" }
+        - { part: done, origin: file, text: "${body}" }
+      shape: { kind: workflow, workflow: nightly-import }
+      source: { kind: matched, version: "3" }
+      inputs:
+        - { name: day, origin: request, value: "${body}" }
+      needs:
+        - { need: { kind: connector, connector: bank-feed }, ready: true }
+        - { need: { kind: account }, ready: true }
+        - { need: { kind: node, node: "${node}" }, ready: true }
+        - { need: { kind: route, from: "${node}", connector: bank-feed }, ready: true }
+      # From 30 earlier runs: $0.50 to $0.70, three to five minutes.
+      estimate: { kind: history, runs: 30, cost: [500000, 700000], time: [180000, 300000] }
+      over_budget: false
+      over_threshold: false
+  - when: importer.prompt
+    kind: task.created
+    session: importer
+    data: { id: "${made:import}", title: "${body}", description: null, owner: "${agent}", checklist: [], ticket: null }
+  - when: importer.stop
+    kind: task.updated
+    session: importer
+    data: { task: "${made:import}", status: done, owner: "${agent}", checklist: null }
+  # The agent said that it is done and the check behind it held, and the run met its goal.
+  - when: importer.end
+    kind: agent.finished
+    session: importer
+    data: { outcome: done }
+  - when: importer.end
+    kind: run.ended
+    run: nightly-import
+    data: { outcome: met }
+checkpoints:
+  - "+2m"
+expect:
+  events: nightly-import
+  inbox: empty
