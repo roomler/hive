@@ -48,6 +48,14 @@ pub fn run_ended() -> impl Strategy<Value = run::Ended> {
     every().prop_map(|outcome| run::Ended { outcome })
 }
 
+/// Any worker as a harness names it: a session and the harness's id of the worker.
+pub fn worker() -> impl Strategy<Value = agent::Worker> {
+    (id(SessionId::new), external_id()).prop_map(|(session, harness_id)| agent::Worker {
+        session,
+        harness_id,
+    })
+}
+
 /// The data of any `agent.started`, which may break the rules of an agent. It names at most one of
 /// a parent, a step and a template more often than not, so that most of it keeps them.
 pub fn agent_started() -> impl Strategy<Value = agent::Started> {
@@ -64,8 +72,9 @@ pub fn agent_started() -> impl Strategy<Value = agent::Started> {
     ];
     let role = proptest::option::of(agent_role());
     let brief = proptest::option::of(body_ref());
-    (starter, name(), role, every(), brief).prop_map(
-        |((parent, step, template), name, role, hosting, brief)| agent::Started {
+    let worker = proptest::option::of(worker());
+    (starter, name(), role, every(), brief, worker).prop_map(
+        |((parent, step, template), name, role, hosting, brief, worker)| agent::Started {
             parent,
             step,
             template,
@@ -73,6 +82,7 @@ pub fn agent_started() -> impl Strategy<Value = agent::Started> {
             role,
             hosting,
             brief,
+            worker,
         },
     )
 }

@@ -1,0 +1,4 @@
+session-coordina · unfiled · 3 agents · needs you: 0
+  coordinator  claude-code  g1  starting
+  |- explore   in-session       done
+  `- reviewer  in-session       running

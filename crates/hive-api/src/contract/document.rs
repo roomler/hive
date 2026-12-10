@@ -16,10 +16,17 @@
 //! `x-hive-credential` which credential each route takes. No parameter is a cookie and no answer
 //! sets one. Every route lists the refusals that it can answer with, grouped by status, each status
 //! with its codes under `x-hive-codes`: those of the door, of finding the route, of reading a body,
-//! its own, and a fault of the server. Every answer names its headers, as [`door::headers`] sets
-//! them and [`door::about`] says them. Every parameter of a query is written from its
-//! [`Param`](crate::contract::query::Param): its schema with its values and its bounds, its
-//! default, and its sentence.
+//! its own, `not_built`, and a fault of the server. Every route lists `501 not_built`, since any
+//! route may belong to a resource that a server does not serve yet, and the document cannot know
+//! which. Every answer names its headers, as [`door::headers`] sets
+//! them and [`door::about`] says them, each by a reference to the one header of that name in
+//! `components`. The header `Allow` of a `405` is held to its form ([`door::ALLOW_PATTERN`]) and to
+//! no list of its values, so that a path that gains a method only adds. Every route takes the
+//! header `Hive-Nonce`, which no request needs, and every answer names the header `Hive-Proof`,
+//! which it carries where its request had one nonce of that form, each by a reference to the one of
+//! its name in `components`, with what [`proof`](super::proof) says it holds. Every parameter of a query
+//! is written from its [`Param`](crate::contract::query::Param): its schema with its values and its
+//! bounds, its default, and its sentence.
 //!
 //! The file is made by code and nothing in it is written by hand. A test holds the file equal to
 //! [`text`], byte for byte, on every system: the names of every object in the order of their
@@ -36,6 +43,7 @@ use super::error::{ErrorCode, Problem};
 use super::live::{
     ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, LAST_EVENT_ID, RETRY_MS, STREAMS_MOST,
 };
+use super::proof::{NONCE, NONCE_ABOUT, NONCE_PATTERN, PROOF, PROOF_ABOUT, PROOF_PATTERN};
 use super::query::Default;
 use super::resource::Resource;
 use super::routes::{Answer, Method, ROUTES, Route, SchemaFn, Takes};
@@ -63,7 +71,8 @@ const DEFINITIONS: &str = "/components/schemas";
 /// host and the origin of the door; the credential of the door, where the route takes one, and
 /// `token_needed` where it takes the token of `api.json` only; a method that no route takes, a
 /// path that names no route and a method that the path does not take; a body that does not read
-/// or is too long; and a fault of the server.
+/// or is too long; a resource that the server does not serve yet, which any route may belong to;
+/// and a fault of the server.
 pub fn refusals(route: &Route) -> Vec<ErrorCode> {
     let credential = route.takes != Takes::Code;
     ErrorCode::ALL
@@ -75,6 +84,7 @@ pub fn refusals(route: &Route) -> Vec<ErrorCode> {
             | ErrorCode::MethodNotAllowed
             | ErrorCode::BadBody
             | ErrorCode::BodyTooLarge
+            | ErrorCode::NotBuilt
             | ErrorCode::Internal => true,
             ErrorCode::TokenMissing | ErrorCode::TokenRefused => credential,
             ErrorCode::TokenNeeded => route.takes == Takes::Installation,
@@ -83,35 +93,30 @@ pub fn refusals(route: &Route) -> Vec<ErrorCode> {
         .collect()
 }
 
-/// The headers of the answers of a route with `status`, as [`door::headers`] sets them, each with
-/// what [`door::about`] says of it and the values that it takes: on a `405` those of the path and
-/// those of the door's own refusal.
-fn answer_headers(route: &Route, status: u16) -> Value {
-    let allow: Vec<Method> = ROUTES
-        .iter()
-        .filter(|other| other.path == route.path)
-        .map(|other| other.method)
-        .collect();
-    let mut set = door::headers(status, &allow);
-    if status == 405 {
-        set.extend(door::refused(ErrorCode::MethodNotAllowed));
-    }
-    let mut out = Map::new();
-    for (name, value) in set {
-        if name != "Allow" {
-            out.insert(
+/// The headers of the answers with `status`, as [`door::headers`] sets them, and the proof of the
+/// answer ([`PROOF`]), each by a reference to the one header of that name in `components`.
+/// Which headers an answer has depends on its status alone, and the methods in `Allow` are held to
+/// their form, so the headers of an answer do not depend on the methods of its path.
+fn answer_headers(status: u16) -> Value {
+    let out: Map<String, Value> = door::headers(status, &Method::ALL)
+        .into_iter()
+        .map(|(name, _)| name)
+        .chain([PROOF])
+        .map(|name| {
+            (
                 name.to_owned(),
                 json!({ "$ref": format!("{HEADERS}/{name}") }),
-            );
-            continue;
-        }
-        add_header(&mut out, name, value);
-    }
+            )
+        })
+        .collect();
     Value::Object(out)
 }
 
-/// Where the document keeps a header that is the same on every answer that has it.
+/// Where the document keeps the headers, each the same on every answer that has it.
 const HEADERS: &str = "#/components/headers";
+
+/// Where the document keeps the parameters that every route takes alike.
+const PARAMETERS: &str = "#/components/parameters";
 
 /// Adds the value of a header to its object in `out`, making the object where it is not there.
 fn add_header(out: &mut Map<String, Value>, name: &str, value: String) {
@@ -129,13 +134,33 @@ fn add_header(out: &mut Map<String, Value>, name: &str, value: String) {
     }
 }
 
-/// Every header that [`door::headers`] sets on an answer of any status, but `Allow`, which each
-/// answer says in place with the methods of its path.
+/// Every header that [`door::headers`] sets on an answer of any status, with what [`door::about`]
+/// says of it: a header of one value with that value, and `Allow`, whose methods are those of a
+/// path, with their form ([`door::ALLOW_PATTERN`]) and no list of its values. A list of whole values
+/// would lose one where a path gains a method: `GET` gives way to `GET, POST`. Beside them the
+/// proof of an answer, which an answer carries where its request had one well-formed nonce.
 fn header_components() -> Value {
     let mut out = Map::new();
+    out.insert(
+        PROOF.to_owned(),
+        json!({
+            "description": PROOF_ABOUT,
+            "required": false,
+            "schema": { "type": "string", "pattern": PROOF_PATTERN },
+        }),
+    );
     for status in 100..600 {
         for (name, value) in door::headers(status, &[]) {
-            if name != "Allow" {
+            if name == "Allow" {
+                out.insert(
+                    name.to_owned(),
+                    json!({
+                        "description": door::about(name).unwrap_or_default(),
+                        "required": true,
+                        "schema": { "type": "string", "pattern": door::ALLOW_PATTERN },
+                    }),
+                );
+            } else {
                 add_header(&mut out, name, value);
             }
         }
@@ -172,7 +197,7 @@ fn refused(route: &Route, problem: &Value) -> Map<String, Value> {
     }
     for (status, answer) in &mut by_status {
         let status: u16 = status.parse().unwrap_or_default();
-        answer["headers"] = answer_headers(route, status);
+        answer["headers"] = answer_headers(status);
         let codes: Vec<&str> = answer["x-hive-codes"]
             .as_array()
             .map(|codes| codes.iter().filter_map(Value::as_str).collect())
@@ -192,7 +217,7 @@ fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
     let answer = match route.answer {
         Answer::Json(schema) | Answer::Created(schema) => json!({
             "description": route.summary,
-            "headers": answer_headers(route, route.answer.status()),
+            "headers": answer_headers(route.answer.status()),
             "content": { "application/json": { "schema": made(generator, schema) } },
         }),
         Answer::Stream(frames) => {
@@ -212,7 +237,7 @@ fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
                     "{} The frames of {CONTENT_TYPE}, read with fetch: one retry, the backlog after the cursor or a reset, one caught_up, and each event as it comes, with a comment after every silence. The data of each frame is one line of JSON, as x-hive-frames says.",
                     route.summary
                 ),
-                "headers": answer_headers(route, route.answer.status()),
+                "headers": answer_headers(route.answer.status()),
                 "content": { CONTENT_TYPE: {
                     "schema": { "type": "string" },
                     "x-hive-frames": frames,
@@ -229,7 +254,22 @@ fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
     (status, answer)
 }
 
-/// The parameters of a route: its path, its query, and on the stream the cursor of a reconnect.
+/// The parameter that every route takes alike: the nonce of a request that asks for the proof of
+/// its answer ([`NONCE`]).
+fn parameter_components() -> Value {
+    json!({
+        NONCE: {
+            "name": NONCE,
+            "in": "header",
+            "required": false,
+            "description": NONCE_ABOUT,
+            "schema": { "type": "string", "pattern": NONCE_PATTERN },
+        },
+    })
+}
+
+/// The parameters of a route: its path, its query, on the stream the cursor of a reconnect, and
+/// the nonce that every route takes.
 fn parameters(route: &Route, generator: &mut SchemaGenerator) -> Vec<Value> {
     let mut parameters: Vec<Value> = route
         .path_params
@@ -284,6 +324,7 @@ fn parameters(route: &Route, generator: &mut SchemaGenerator) -> Vec<Value> {
             "schema": made(generator, |generator| generator.subschema_for::<Cursor>()),
         }));
     }
+    parameters.push(json!({ "$ref": format!("{PARAMETERS}/{NONCE}") }));
     parameters
 }
 
@@ -358,7 +399,7 @@ pub fn document() -> Value {
         "info": {
             "title": "Hive API",
             "version": format!("{MAJOR}.{REVISION}.0"),
-            "description": "The API of Hive, the only door to it. A client asks GET /v1/installation first: it holds no closed list and no record of hive-core, so a client of any revision reads it, and it names the revision of the server and what it serves. Within one major version a later revision only adds: a client ignores a name that it does not know, and reads a value of an open list that it does not know as other. The API takes GET and POST and no other method: any other is 405 with Allow: GET, POST. A head of a request that does not read, or that is too large, is refused by the server's own HTTP with 400 or 431 and no body of the contract. A page token names a place in the order of its list and never a row: a row that kept its place for a whole walk comes exactly once, and a row that moved may come twice or not at all. Every page says the cursor that it was read at, and a client that wants a list whole and current opens the live stream after the cursor of the first page.",
+            "description": "The API of Hive, the only door to it. A client asks GET /v1/installation first: it holds no closed list and no record of hive-core, so a client of any revision reads it, and it names the revision of the server and what it serves. A route of a resource that it does not name under serves is answered 501 not_built after the door, as a path under a reserved resource is, whatever its parameters, its query and its body. Within one major version a later revision only adds: a client ignores a name that it does not know, and reads a value of an open list that it does not know as other. The API takes GET and POST and no other method: any other is 405 with Allow: GET, POST. A head of a request that does not read, or that is too large, is refused by the server's own HTTP with 400 or 431 and no body of the contract. A page token names a place in the order of its list and never a row: a row that kept its place for a whole walk comes exactly once, and a row that moved may come twice or not at all. Every page says the cursor that it was read at, and a client that wants a list whole and current opens the live stream after the cursor of the first page.",
             "license": { "name": "MIT", "identifier": "MIT" },
         },
         "servers": [{
@@ -372,6 +413,7 @@ pub fn document() -> Value {
         "components": {
             "schemas": generator.take_definitions(true),
             "headers": header_components(),
+            "parameters": parameter_components(),
             "securitySchemes": {
                 SCHEME: {
                     "type": "http",
@@ -421,6 +463,8 @@ pub(crate) mod tests {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    use regex::Regex;
 
     use super::*;
     use crate::contract::door::{Token, Under, cases};
@@ -801,12 +845,20 @@ pub(crate) mod tests {
                 .filter_map(|case| case.expect.err())
                 .map(name)
                 .collect();
-            needed.extend([ErrorCode::NotFound, ErrorCode::MethodNotAllowed].map(name));
+            // Any route may belong to a resource that a server does not serve yet.
+            needed.extend(
+                [
+                    ErrorCode::NotFound,
+                    ErrorCode::MethodNotAllowed,
+                    ErrorCode::NotBuilt,
+                ]
+                .map(name),
+            );
             needed.extend(route.errors.iter().map(|code| name(*code)));
             let missing: Vec<&String> = needed.difference(&documented).collect();
             assert!(
                 missing.is_empty(),
-                "the route {} does not document {missing:?}, which the door, find or the route answers it with: refusals() in document.rs lists every code of the door, of find and of the route",
+                "the route {} does not document {missing:?}, which the door, find, a server that does not serve its resource yet, or the route answers it with: refusals() in document.rs lists every code of the door, of find, of a resource not served yet and of the route",
                 route.id
             );
             for (status, answer) in responses
@@ -1026,11 +1078,18 @@ pub(crate) mod tests {
                             .unwrap_or(&Value::Null),
                         None => header,
                     };
-                    assert!(
-                        header["schema"]["enum"]
+                    let schema = &header["schema"];
+                    let said = match schema["pattern"].as_str() {
+                        Some(pattern) => {
+                            Regex::new(pattern).is_ok_and(|pattern| pattern.is_match(&value))
+                        }
+                        None => schema["enum"]
                             .as_array()
                             .is_some_and(|values| values.contains(&Value::from(value.as_str()))),
-                        "the answer {status} of {} does not say the header {name}: {value}, which door::headers sets on it. The document writes the headers of every answer from door::headers in answer_headers() of document.rs; run {WRITE}",
+                    };
+                    assert!(
+                        said,
+                        "the answer {status} of {} does not say the header {name}: {value}, which door::headers sets on it. The document writes the headers of every answer from door::headers in answer_headers() and header_components() of document.rs; run {WRITE}",
                         route.id
                     );
                     assert!(
@@ -1042,6 +1101,147 @@ pub(crate) mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_route_takes_the_nonce_and_every_answer_names_the_proof() {
+        let document = document();
+        let resolved = |value: &Value| -> Value {
+            match value["$ref"].as_str() {
+                Some(pointer) => document
+                    .pointer(pointer.trim_start_matches('#'))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                None => value.clone(),
+            }
+        };
+        for route in ROUTES {
+            let operation = operation_of(&document, route);
+            let nonces: Vec<Value> = operation["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the route {} has its parameters", route.id))
+                .iter()
+                .map(resolved)
+                .filter(|parameter| parameter["name"] == NONCE)
+                .collect();
+            assert_eq!(
+                nonces,
+                [json!({
+                    "name": NONCE,
+                    "in": "header",
+                    "required": false,
+                    "description": NONCE_ABOUT,
+                    "schema": { "type": "string", "pattern": NONCE_PATTERN },
+                })],
+                "the route {} takes the header {NONCE} once, which no request needs: parameters() in document.rs; run {WRITE}",
+                route.id
+            );
+            let responses = operation["responses"]
+                .as_object()
+                .unwrap_or_else(|| panic!("the route {} has its answers", route.id));
+            for (status, answer) in responses {
+                assert_eq!(
+                    resolved(&answer["headers"][PROOF]),
+                    json!({
+                        "description": PROOF_ABOUT,
+                        "required": false,
+                        "schema": { "type": "string", "pattern": PROOF_PATTERN },
+                    }),
+                    "the answer {status} of {} names the header {PROOF}, which every answer to a request with a well-formed nonce carries: answer_headers() in document.rs; run {WRITE}",
+                    route.id
+                );
+            }
+        }
+        let nonce = Regex::new(NONCE_PATTERN).expect("the form of a nonce is a pattern");
+        let proof = Regex::new(PROOF_PATTERN).expect("the form of a proof is a pattern");
+        let written = crate::contract::proof::Nonce::from_bytes([0xab; 16]);
+        assert!(
+            nonce.is_match(&written.text()) && nonce.is_match(&written.text().to_uppercase()),
+            "the form of a nonce takes what a client writes, in either case"
+        );
+        assert!(
+            !nonce.is_match(&"ab".repeat(15)) && !nonce.is_match(&"ab".repeat(17)),
+            "the form of a nonce takes 32 digits and no other number"
+        );
+        let proven = crate::contract::proof::ProofKey::from_bytes([1; 32]).prove(&written);
+        assert!(
+            proof.is_match(&proven) && !proof.is_match(&proven.to_uppercase()),
+            "the form of a proof takes what a server writes, in lower case alone: {proven}"
+        );
+    }
+
+    /// The header `Allow` of a `405` is held to its form and to no list of its values: the `405`
+    /// of every route refers to the one header `Allow` of the document, whose pattern takes the
+    /// methods of every path and every method of the API, and no text of another form. So a path
+    /// that gains a method leaves the header as it was, and the document only adds, where a list
+    /// of whole values would give `GET` up for `GET, POST`.
+    #[test]
+    fn the_header_allow_is_held_to_its_form_and_not_to_its_values() {
+        let document = document();
+        let allow = &document["components"]["headers"]["Allow"];
+        assert!(
+            allow["schema"].get("enum").is_none(),
+            "the header Allow of the document lists its values, so a path that gains a method takes one of them away: {allow}. header_components() in document.rs holds it to door::ALLOW_PATTERN"
+        );
+        assert_eq!(allow["schema"]["pattern"], door::ALLOW_PATTERN);
+        let pattern = Regex::new(door::ALLOW_PATTERN).expect("the pattern of Allow reads");
+        let allow_of = |methods: &[Method]| -> String {
+            door::headers(405, methods)
+                .into_iter()
+                .find(|(name, _)| *name == "Allow")
+                .map(|(_, value)| value)
+                .expect("a 405 has Allow")
+        };
+        let mut values: BTreeSet<String> = ROUTES
+            .iter()
+            .map(|route| {
+                let methods: Vec<Method> = ROUTES
+                    .iter()
+                    .filter(|other| other.path == route.path)
+                    .map(|other| other.method)
+                    .collect();
+                allow_of(&methods)
+            })
+            .collect();
+        values.extend(
+            door::refused(ErrorCode::MethodNotAllowed)
+                .into_iter()
+                .filter(|(name, _)| *name == "Allow")
+                .map(|(_, value)| value),
+        );
+        let lists: [&[Method]; 3] = [&[Method::Get], &[Method::Post], &Method::ALL];
+        values.extend(lists.map(allow_of));
+        for value in &values {
+            assert!(
+                pattern.is_match(value),
+                "the form of Allow in the document does not take {value:?}, which door::headers writes"
+            );
+        }
+        for other in [
+            "",
+            "get",
+            "Get",
+            "GET,POST",
+            "GET ,POST",
+            "GET,  POST",
+            "GET POST",
+            "GET, ",
+            ", GET",
+            " GET",
+        ] {
+            assert!(
+                !pattern.is_match(other),
+                "the form of Allow takes {other:?}, which is no list of methods in capitals separated by a comma and a space"
+            );
+        }
+        for route in ROUTES {
+            assert_eq!(
+                operation_of(&document, route)["responses"]["405"]["headers"]["Allow"],
+                json!({ "$ref": format!("{HEADERS}/Allow") }),
+                "the 405 of {} does not refer to the one header Allow of the document",
+                route.id
+            );
         }
     }
 

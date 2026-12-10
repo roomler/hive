@@ -11,9 +11,8 @@
 //!   their steps one at a time ([`conductor`]), drives the command line and the API where the
 //!   scenario says so, and ends every process that it started.
 //!
-//! Until the daemon exists, the server of a live play is the mock server on a golden log. The
-//! daemon takes its place behind the same trait, [`server::Server`]. [`live`] holds the live
-//! phase of the API on a server whose log grows.
+//! The server of a live play is the mock server on a golden log, or the daemon, behind one trait,
+//! [`server::Server`]. [`live`] holds the live phase of the API on a server whose log grows.
 
 pub mod bench;
 pub mod conductor;

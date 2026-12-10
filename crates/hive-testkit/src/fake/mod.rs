@@ -13,7 +13,8 @@
 //!   harness writes it on each surface, reads that harness's launch flags and reads the answer to
 //!   a hook. [`native`] is the dialect of the kit's own, and [`adapter`] is the adapter that reads
 //!   it, which the kit holds to the conformance suite. The dialect of a real harness is added by
-//!   the block that builds its adapter, in a folder of its own below this one.
+//!   the block that builds its adapter, in a folder of its own below this one: [`claude`], the
+//!   hooks of Claude Code.
 //! - [`carry`] takes what the engine says to where a harness puts it: straight to a function of
 //!   the same process ([`carry::Direct`]), or over the wire as a harness does ([`carry::Wire`]):
 //!   an HTTP hook, a command hook, a status-line command, lines on standard output, a transcript
@@ -34,6 +35,7 @@ pub mod adapter;
 pub mod args;
 pub mod carry;
 pub mod catch;
+pub mod claude;
 pub mod dialect;
 pub mod engine;
 pub mod install;

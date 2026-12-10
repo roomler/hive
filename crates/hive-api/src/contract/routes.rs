@@ -13,7 +13,9 @@
 //! 1. The path and the method, found by the door from the request that it decided on, and handed
 //!    on in what passed ([`Passed::reach`]): `404 not_found` for a path of no route, whatever the
 //!    method, `405 method_not_allowed` for the path of a route under the method that it does not
-//!    take, and `501 not_built` for a path under a reserved resource.
+//!    take, and `501 not_built` for a path under a reserved resource and for a route of a resource
+//!    that the server does not serve yet, which `GET /v1/installation` does not name under
+//!    `serves`.
 //! 2. The values of the path, by [`path_value`]: `400 bad_parameter` for one that does not read.
 //! 3. The query, by the reader of the route ([`Route::query`]): `400 bad_parameter`, or
 //!    `cursor_malformed` for a cursor.
@@ -337,7 +339,7 @@ pub const ROUTES: &[Route] = &[
         request: None,
         answer: Answer::Json(schema::<AgentPage>),
         errors: LIST,
-        summary: "Agents, by the start of their first session.",
+        summary: "Agents, by their starts.",
     },
     Route {
         id: "agents.get",

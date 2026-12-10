@@ -1,5 +1,6 @@
-//! A store in memory, for tests. It passes the suite that every store passes, and keeps nothing
-//! when it is dropped.
+//! A store in memory. It passes the suite that every store passes, and keeps nothing when it is
+//! dropped. It is built without the feature `suite`: the daemon writes to it until block B08
+//! brings the database, and the tests of every crate that needs a store write to it.
 
 use core::fmt::Write as _;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -22,8 +23,9 @@ use super::events::{
 use super::held::{Candidate, differs, held_first};
 use super::position::{Position, Stale, StoreId};
 
-/// A store in memory, for the tests of every crate that needs a store. Its readers share its
-/// state, so a reader sees every append that returned.
+/// A store in memory: the daemon's store until block B08 brings the database, and the store of the
+/// tests of every crate that needs one. Its readers share its state, so a reader sees every append
+/// that returned.
 #[derive(Debug)]
 pub struct MemoryStore {
     id: StoreId,

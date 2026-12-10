@@ -12,7 +12,7 @@
 //! | Variable | Holds |
 //! |---|---|
 //! | `HIVE_FAKE_HOME` | the folder of the installed fake harness (`install.rs`) |
-//! | `HIVE_FAKE_DIALECT` | the name of the dialect, `native` where it is not set |
+//! | `HIVE_FAKE_DIALECT` | the name of the dialect: `native`, where it is not set, or `claude-code` |
 //! | `HIVE_FAKE_CONDUCTOR` | the address of the conductor, where a runner conducts the session |
 //! | `HIVE_FAKE_HOOK_HTTP`, `HIVE_FAKE_TELEMETRY` | the address of each of the two |
 //! | `HIVE_FAKE_HOOK_COMMAND`, `HIVE_FAKE_STATUS_LINE` | the command of each of the two, as a JSON array of the program and its arguments, so that a path with a space stays one argument |

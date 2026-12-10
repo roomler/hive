@@ -45,14 +45,19 @@ use crate::spine::{EndCause, RotationCause};
 /// node, which the adapter of the harness chooses. A session of a harness that gives no id keeps the
 /// id that Hive made, and one source writes its start: a writer refuses a start without the
 /// harness's id under a derived session, which would be a second start of a session that the
-/// harness named. A reader keeps either, as the rules are a writer's. Serialised as
-/// `{"harness":"claude-code","workspace":"<id>","harness_id":"..."}`.
+/// harness named. A reader keeps either, as the rules are a writer's.
+///
+/// A session starts once. A harness reports a start again for a session that it takes up again,
+/// as Claude Code does for a resume and for a compaction, and the folder may have moved in
+/// between. The workspace of a session is that of the first start of it that Hive takes, and no
+/// writer writes a start of a session whose start Hive holds, so a later start is no difference.
+/// Serialised as `{"harness":"claude-code","workspace":"<id>","harness_id":"..."}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Started {
     /// The harness the session runs in.
     pub harness: HarnessName,
-    /// The workspace the session runs in.
+    /// The workspace the session runs in, as the first start of it that Hive takes says it.
     pub workspace: WorkspaceId,
     /// The harness's own id of the session, where the harness gives one.
     pub harness_id: Option<ExternalId>,
@@ -282,14 +287,22 @@ pub enum DerivedHow {
 /// where the harness shut down in order, and as `killed` where its process was killed. The end is
 /// what the record says until a session of the agent goes on.
 ///
-/// The kind has no key: Hive writes an end that it caused, and one source writes any other end
-/// for its occurrence, the one that the adapter of the harness names. Serialised as
-/// `{"cause":{"kind":"rotated"}}`.
+/// The kind is keyed by its occurrence, which is the session: an end that a harness reported names
+/// the harness's own id of the session (`harness_id`), and its id is derived from the session, the
+/// kind and that id, so that every source that sees the end writes one event, and a hook sent
+/// again writes nothing new. Hive writes an end that it caused with no id of the harness and a
+/// made id. A session that is resumed after its end and ends again reports the same key, so the
+/// store holds the first end and keeps out the later one, or counts a difference: block B12, which
+/// reads the resume, decides the key of such a later end. Serialised as
+/// `{"cause":{"kind":"rotated"},"harness_id":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ended {
     /// Why the session ended.
     pub cause: EndCause,
+    /// The harness's own id of the session, the key of an end that the harness reported, or `None`
+    /// for an end that Hive caused.
+    pub harness_id: Option<ExternalId>,
 }
 
 impl Kind for Ended {
@@ -297,7 +310,11 @@ impl Kind for Ended {
     const VERSION: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
     const WHO: Who = Who::Either;
-    const KEYING: Keying = Keying::Unkeyed;
+    const KEYING: Keying = Keying::Occurrence;
+
+    fn key(&self) -> Option<&ExternalId> {
+        self.harness_id.as_ref()
+    }
 
     fn check(&self, event: &EventFields) -> Result<(), EventError> {
         let caused = matches!(self.cause, EndCause::Rotated {} | EndCause::Stopped {});
@@ -439,7 +456,10 @@ mod tests {
             ));
         }
         for (kind, data) in [
-            ("session.ended", r#"{"cause":{"kind":"rotated"}}"#),
+            (
+                "session.ended",
+                r#"{"cause":{"kind":"rotated"},"harness_id":null}"#,
+            ),
             (
                 "session.resumed",
                 r#"{"rotation":"context","placement":null}"#,
@@ -652,6 +672,35 @@ mod tests {
             Depth::Session,
         );
         assert_eq!(made(&made_id).unwrap_err(), EventError::Id);
+    }
+
+    /// An end that a harness reported is keyed by its session: its id is derived from the session,
+    /// the kind and the harness's id of the session, so that the end sent twice is one event. An
+    /// end that Hive caused names no id of the harness and has a made id.
+    #[test]
+    fn an_end_that_the_harness_reported_is_keyed_by_its_session() {
+        let data = r#"{"cause":{"kind":"closed"},"harness_id":"sess-9f86d081"}"#;
+        let id = EventId::derived(&EventKey {
+            session: SESSION.parse().unwrap(),
+            kind: KindName::known("session.ended"),
+            harness_id: ExternalId::try_from("sess-9f86d081".to_owned()).unwrap(),
+        });
+        let event = text(
+            &id.to_string(),
+            "session.ended",
+            data,
+            "null",
+            Depth::Session,
+        );
+        round_trip(&event);
+        assert!(made(&event).is_ok());
+        let made_id = text(EVENT, "session.ended", data, "null", Depth::Session);
+        assert!(read(&made_id).is_ok());
+        assert_eq!(made(&made_id).unwrap_err(), EventError::Id);
+        let caused = r#"{"cause":{"kind":"stopped"},"harness_id":null}"#;
+        let by_hive = text(EVENT, "session.ended", caused, PERSON, Depth::Session);
+        round_trip(&by_hive);
+        assert!(made(&by_hive).is_ok());
     }
 
     #[test]

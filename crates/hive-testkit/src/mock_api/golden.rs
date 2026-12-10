@@ -23,9 +23,9 @@
 //! checkpoint at or past its position ([`GoldenLog::standing`]).
 //!
 //! Each view is a list in the order of its route, unnarrowed: the runs and the sessions newest
-//! first, the agents by the start of their first session, the placements newest first, and the
-//! projects in the order of the tree. [`GoldenLog::read`] holds a log to these rules and names
-//! the file, the place and the rule of the first that it breaks.
+//! first, the agents by their starts, the placements newest first, and the projects in the order
+//! of the tree. [`GoldenLog::read`] holds a log to these rules and names the file, the place and
+//! the rule of the first that it breaks.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -101,7 +101,7 @@ pub struct Views {
     pub projects: Vec<ProjectView>,
     /// The runs, newest first.
     pub runs: Vec<RunView>,
-    /// The agents, by the start of their first session.
+    /// The agents, by their starts.
     pub agents: Vec<AgentView>,
     /// The sessions, newest first.
     pub sessions: Vec<SessionView>,
@@ -394,7 +394,7 @@ fn check_views(views: &Views) -> Result<(), (String, String)> {
     if !by_start.windows(2).all(|pair| pair[0] <= pair[1]) {
         return fail(
             "agents".to_owned(),
-            "the agents are by started_at, an agent without a session last, then by id",
+            "the agents are by started_at, an agent without a start last, then by id",
         );
     }
     let sessions: BTreeSet<_> = views.sessions.iter().map(|view| view.session.id).collect();

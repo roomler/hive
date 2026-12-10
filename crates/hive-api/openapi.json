@@ -1,6 +1,14 @@
 {
   "components": {
     "headers": {
+      "Allow": {
+        "description": "The methods that the path takes, or every method of the API where no route takes the method of the request, in capitals and separated by a comma and a space.",
+        "required": true,
+        "schema": {
+          "pattern": "^[A-Z]+(, [A-Z]+)*$",
+          "type": "string"
+        }
+      },
       "Cache-Control": {
         "description": "no-store: no answer of the API is kept by a cache.",
         "required": true,
@@ -8,6 +16,14 @@
           "enum": [
             "no-store"
           ],
+          "type": "string"
+        }
+      },
+      "Hive-Proof": {
+        "description": "The HMAC-SHA256 (RFC 2104) of the 16 bytes of the request's Hive-Nonce under the proof key of api.json, as 64 hexadecimal digits in lower case. Every answer to a request with one well-formed nonce carries it, and a client that read api.json takes an answer only where it is right.",
+        "required": false,
+        "schema": {
+          "pattern": "^[0-9a-f]{64}$",
           "type": "string"
         }
       },
@@ -28,6 +44,18 @@
           "enum": [
             "nosniff"
           ],
+          "type": "string"
+        }
+      }
+    },
+    "parameters": {
+      "Hive-Nonce": {
+        "description": "16 bytes of the client's randomness as 32 hexadecimal digits, fresh for each request. Every answer to a request with one nonce of this form carries Hive-Proof. A nonce of another form, or one given twice, gets no proof and is no refusal.",
+        "in": "header",
+        "name": "Hive-Nonce",
+        "required": false,
+        "schema": {
+          "pattern": "^[0-9A-Fa-f]{32}$",
           "type": "string"
         }
       }
@@ -145,7 +173,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "An account known only by its fingerprint, such as one the person has not listed. The\nrecord of accounts says which listed account has this fingerprint.",
+            "description": "An account known only by its fingerprint, such as one the person has not listed. The\nlist of accounts says which listed account has this fingerprint.",
             "properties": {
               "fingerprint": {
                 "$ref": "#/components/schemas/AccountFingerprint",
@@ -668,7 +696,7 @@
           },
           "total": {
             "$ref": "#/components/schemas/Duration",
-            "description": "From the start of its first session."
+            "description": "From the agent's `started_at`."
           },
           "waiting": {
             "$ref": "#/components/schemas/Duration",
@@ -684,11 +712,11 @@
         "type": "object"
       },
       "AgentView": {
-        "description": "An agent, with its totals. The list is by `started_at`, an agent without a session last, then\nby id.",
+        "description": "An agent, with its totals. The list is by `started_at`, an agent without a start last, then by\nid.\n\nAn agent hosted in its parent's session ends no later than that session: the session of its\nparent that it started in, the last of the parent's sessions to start no later than the\nagent's `agent.started`, or the parent's first session where none did. Where the parent is\nitself hosted in its own parent's session, that session is found the same way among the\nsessions of that parent, and so on up. Where the session ended before the agent's own end, or\nthe agent has none, the agent ends with the session: at its time, `stopped` where the session\nwas stopped and `closed` otherwise. So its time counts to its own end or to the session's end,\nwhichever comes first, and it shows as running no longer once the session ended.",
         "properties": {
           "agent": {
             "$ref": "#/components/schemas/Agent",
-            "description": "The agent, as the projection of the tree holds it."
+            "description": "The agent, as the projection of the tree holds it, with its end as the paragraph above\ncounts it."
           },
           "cost": {
             "$ref": "#/components/schemas/CostSum",
@@ -728,7 +756,7 @@
                 "type": "null"
               }
             ],
-            "description": "The start of its first session, or `null` before it has one."
+            "description": "Its start: the start of its first session, or for an agent hosted in its parent's session\nthat has no session of its own the time of its `agent.started`. `null` for an agent of\nits own session before its first session."
           },
           "tasks": {
             "anyOf": [
@@ -743,7 +771,7 @@
           },
           "time": {
             "$ref": "#/components/schemas/AgentTime",
-            "description": "Its time, from the start of its first session to its end or to the `at` of the answer."
+            "description": "Its time, from its `started_at` to its end, as `agent` states it, or to the `at` of the\nanswer, and none while it has no start."
           },
           "tokens": {
             "$ref": "#/components/schemas/TokenCounts",
@@ -1714,7 +1742,7 @@
           },
           {
             "const": "not_built",
-            "description": "A route of a reserved resource. `501`.",
+            "description": "A route of a reserved resource, or a route of a resource that the server does not serve\nyet: `GET /v1/installation` names under `serves` the resources that it serves. `501`.",
             "type": "string"
           },
           {
@@ -3609,7 +3637,7 @@
         "description": "The tree of one run, in one answer: `GET /v1/runs/{run}/tree`.",
         "properties": {
           "agents": {
-            "description": "Its agents, in the order of the tree: a parent before its children, siblings by\n`started_at` and then by id. Each names its parent, so a client builds the tree from the\nlist.",
+            "description": "Its agents, in the order of the tree: a parent before its children, siblings by\n`started_at`, an agent without a start last, and then by id. Each names its parent, so a\nclient builds the tree from the list.",
             "items": {
               "$ref": "#/components/schemas/AgentView"
             },
@@ -4855,7 +4883,7 @@
     }
   },
   "info": {
-    "description": "The API of Hive, the only door to it. A client asks GET /v1/installation first: it holds no closed list and no record of hive-core, so a client of any revision reads it, and it names the revision of the server and what it serves. Within one major version a later revision only adds: a client ignores a name that it does not know, and reads a value of an open list that it does not know as other. The API takes GET and POST and no other method: any other is 405 with Allow: GET, POST. A head of a request that does not read, or that is too large, is refused by the server's own HTTP with 400 or 431 and no body of the contract. A page token names a place in the order of its list and never a row: a row that kept its place for a whole walk comes exactly once, and a row that moved may come twice or not at all. Every page says the cursor that it was read at, and a client that wants a list whole and current opens the live stream after the cursor of the first page.",
+    "description": "The API of Hive, the only door to it. A client asks GET /v1/installation first: it holds no closed list and no record of hive-core, so a client of any revision reads it, and it names the revision of the server and what it serves. A route of a resource that it does not name under serves is answered 501 not_built after the door, as a path under a reserved resource is, whatever its parameters, its query and its body. Within one major version a later revision only adds: a client ignores a name that it does not know, and reads a value of an open list that it does not know as other. The API takes GET and POST and no other method: any other is 405 with Allow: GET, POST. A head of a request that does not read, or that is too large, is refused by the server's own HTTP with 400 or 431 and no body of the contract. A page token names a place in the order of its list and never a row: a row that kept its place for a whole walk comes exactly once, and a row that moved may come twice or not at all. Every page says the cursor that it was read at, and a client that wants a list whole and current opens the live stream after the cursor of the first page.",
     "license": {
       "identifier": "MIT",
       "name": "MIT"
@@ -4884,6 +4912,9 @@
               "uniqueItems": true
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -4899,6 +4930,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -4917,6 +4951,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -4939,6 +4976,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -4965,6 +5005,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -4987,6 +5030,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5006,18 +5052,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5040,6 +5081,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5061,12 +5105,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -5085,7 +5156,11 @@
     "/v1/actor": {
       "get": {
         "operationId": "actor.get",
-        "parameters": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -5099,6 +5174,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5117,6 +5195,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5139,6 +5220,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -5165,6 +5249,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5187,6 +5274,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5206,18 +5296,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5240,6 +5325,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5261,12 +5349,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -5348,6 +5463,9 @@
               "$ref": "#/components/schemas/PageToken"
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -5359,10 +5477,13 @@
                 }
               }
             },
-            "description": "Agents, by the start of their first session.",
+            "description": "Agents, by their starts.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5381,6 +5502,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5403,6 +5527,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -5429,6 +5556,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5451,6 +5581,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5470,18 +5603,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5504,6 +5632,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5525,12 +5656,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -5539,7 +5697,7 @@
             "token": []
           }
         ],
-        "summary": "Agents, by the start of their first session.",
+        "summary": "Agents, by their starts.",
         "tags": [
           "agents"
         ],
@@ -5560,6 +5718,9 @@
               "minLength": 1,
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -5575,6 +5736,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5593,6 +5757,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5615,6 +5782,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -5641,6 +5811,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5663,6 +5836,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5682,18 +5858,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5716,6 +5887,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5737,12 +5911,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -5772,6 +5973,9 @@
               "minLength": 1,
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -5787,6 +5991,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5805,6 +6012,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5827,6 +6037,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -5853,6 +6066,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5875,6 +6091,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5894,18 +6113,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -5928,6 +6142,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -5949,12 +6166,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -5973,7 +6217,11 @@
     "/v1/codes": {
       "post": {
         "operationId": "codes.make",
-        "parameters": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
         "responses": {
           "201": {
             "content": {
@@ -5987,6 +6235,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6005,6 +6256,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6027,6 +6281,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -6053,6 +6310,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6076,6 +6336,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6095,18 +6358,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "POST",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6129,6 +6387,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6150,12 +6411,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -6252,6 +6540,9 @@
               "$ref": "#/components/schemas/Day"
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -6267,6 +6558,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6285,6 +6579,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6307,6 +6604,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -6333,6 +6633,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6355,6 +6658,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6374,18 +6680,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6408,6 +6709,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6429,12 +6733,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -6558,6 +6889,9 @@
               "type": "integer"
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -6573,6 +6907,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6591,6 +6928,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6614,6 +6954,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -6640,6 +6983,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6662,6 +7008,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6681,18 +7030,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6715,6 +7059,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6735,6 +7082,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -6757,12 +7107,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -6881,6 +7258,9 @@
             "schema": {
               "$ref": "#/components/schemas/Cursor"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -6923,6 +7303,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6947,6 +7330,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -6969,6 +7355,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -6995,6 +7384,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7017,6 +7409,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7036,18 +7431,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7070,6 +7460,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7091,12 +7484,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           },
           "503": {
@@ -7111,6 +7531,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7147,6 +7570,9 @@
               "minLength": 1,
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -7162,6 +7588,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7180,6 +7609,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7202,6 +7634,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -7228,6 +7663,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7250,6 +7688,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7269,18 +7710,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7303,6 +7739,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7324,12 +7763,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -7348,7 +7814,11 @@
     "/v1/installation": {
       "get": {
         "operationId": "installation.get",
-        "parameters": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -7362,6 +7832,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7380,6 +7853,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7402,6 +7878,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -7428,6 +7907,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7450,6 +7932,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7469,18 +7954,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7503,6 +7983,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7524,12 +8007,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -7564,6 +8074,9 @@
               "uniqueItems": true
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -7579,6 +8092,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7597,6 +8113,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7619,6 +8138,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -7645,6 +8167,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7667,6 +8192,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7686,18 +8214,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7720,6 +8243,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7741,12 +8267,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -7765,7 +8318,11 @@
     "/v1/open": {
       "post": {
         "operationId": "open.redeem",
-        "parameters": [],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -7791,6 +8348,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7808,6 +8368,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7830,6 +8393,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -7855,6 +8421,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7877,6 +8446,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7896,18 +8468,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "POST",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -7930,6 +8497,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -7951,12 +8521,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -8034,6 +8631,9 @@
               "$ref": "#/components/schemas/PageToken"
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -8049,6 +8649,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8067,6 +8670,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8089,6 +8695,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -8115,6 +8724,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8137,6 +8749,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8156,18 +8771,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8190,6 +8800,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8211,12 +8824,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -8251,6 +8891,9 @@
               "uniqueItems": true
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -8266,6 +8909,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8284,6 +8930,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8306,6 +8955,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -8332,6 +8984,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8354,6 +9009,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8373,18 +9031,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8407,6 +9060,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8428,12 +9084,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -8515,6 +9198,9 @@
               "$ref": "#/components/schemas/PageToken"
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -8530,6 +9216,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8548,6 +9237,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8570,6 +9262,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -8596,6 +9291,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8618,6 +9316,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8637,18 +9338,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8671,6 +9367,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8692,12 +9391,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -8727,6 +9453,9 @@
               "minLength": 1,
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -8742,6 +9471,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8760,6 +9492,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8782,6 +9517,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -8808,6 +9546,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8830,6 +9571,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8849,18 +9593,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8883,6 +9622,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -8904,12 +9646,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -8939,6 +9708,9 @@
               "minLength": 1,
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -8954,6 +9726,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8972,6 +9747,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -8994,6 +9772,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -9020,6 +9801,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9042,6 +9826,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9061,18 +9848,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9095,6 +9877,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9116,12 +9901,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -9250,6 +10062,9 @@
               "$ref": "#/components/schemas/PageToken"
             },
             "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -9265,6 +10080,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9283,6 +10101,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9305,6 +10126,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -9331,6 +10155,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9353,6 +10180,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9372,18 +10202,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9406,6 +10231,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9427,12 +10255,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },
@@ -9462,6 +10317,9 @@
               "minLength": 1,
               "type": "string"
             }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
           }
         ],
         "responses": {
@@ -9477,6 +10335,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9495,6 +10356,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9517,6 +10381,9 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "WWW-Authenticate": {
                 "$ref": "#/components/headers/WWW-Authenticate"
@@ -9543,6 +10410,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9565,6 +10435,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9584,18 +10457,13 @@
             "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
             "headers": {
               "Allow": {
-                "description": "The methods that the path takes, separated by a comma and a space.",
-                "required": true,
-                "schema": {
-                  "enum": [
-                    "GET",
-                    "GET, POST"
-                  ],
-                  "type": "string"
-                }
+                "$ref": "#/components/headers/Allow"
               },
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
               },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
@@ -9618,6 +10486,9 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
@@ -9639,12 +10510,39 @@
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
               },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
               "X-Content-Type-Options": {
                 "$ref": "#/components/headers/X-Content-Type-Options"
               }
             },
             "x-hive-codes": [
               "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
             ]
           }
         },

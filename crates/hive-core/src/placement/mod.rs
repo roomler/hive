@@ -506,7 +506,7 @@ pub enum AccountRef {
         account: AccountId,
     },
     /// An account known only by its fingerprint, such as one the person has not listed. The
-    /// record of accounts says which listed account has this fingerprint.
+    /// list of accounts says which listed account has this fingerprint.
     Fingerprint {
         /// The fingerprint.
         fingerprint: AccountFingerprint,

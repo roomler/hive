@@ -156,6 +156,15 @@ macro_rules! kinds {
                 }
             }
 
+            /// The session that the key of the occurrence belongs to, where the data names it
+            /// ([`Kind::key_session`]).
+            pub fn key_session(&self) -> Option<SessionId> {
+                match self {
+                    $(Self::$variant(data) => data.key_session(),)*
+                    $(#[cfg(test)] Self::$test_variant(data) => data.key_session(),)*
+                }
+            }
+
             /// The id of the event that a source's report is about, for a report.
             pub fn about(&self) -> Option<EventId> {
                 match self {
@@ -624,6 +633,23 @@ impl EventFields {
         self.data.check(self)
     }
 
+    /// The key of the occurrence, for an event of a kind keyed by its occurrence that names the
+    /// harness's own id of it: the session that the key belongs to, the envelope's or the one that
+    /// the data names ([`Kind::key_session`]), the kind, and that id. `None` for an event of
+    /// another kind, and for one that names no id of the harness, whose id is made.
+    pub fn key(&self) -> Option<EventKey> {
+        if self.data.keying() != Keying::Occurrence {
+            return None;
+        }
+        let harness_id = self.data.key()?;
+        let session = self.data.key_session().or(self.session)?;
+        Some(EventKey {
+            session,
+            kind: KindName::known(self.data.name()),
+            harness_id: harness_id.clone(),
+        })
+    }
+
     /// Every rule of [`EventFields::rules`], the id, and the rules that only a writer holds
     /// ([`Kind::check_making`]). The id follows the kind's [`Keying`]: an event of a kind keyed by
     /// its occurrence that names the harness's own id of it has the id derived from its key, a
@@ -635,17 +661,7 @@ impl EventFields {
         let kind = KindName::known(self.data.name());
         let derived = match self.data.keying() {
             Keying::Unkeyed => None,
-            Keying::Occurrence => self
-                .data
-                .key()
-                .zip(self.session)
-                .map(|(harness_id, session)| {
-                    EventId::derived(&EventKey {
-                        session,
-                        kind,
-                        harness_id: harness_id.clone(),
-                    })
-                }),
+            Keying::Occurrence => self.key().map(|key| EventId::derived(&key)),
             Keying::Report => self.data.about().map(|about| {
                 EventId::reported(&ReportKey {
                     about,
@@ -735,6 +751,10 @@ pub enum EventError {
     /// from the harness's name and id, or a start that names no id of the harness under a derived
     /// session. Only a writer holds it.
     SessionId,
+    /// A start or an end of a worker that a harness named, about an agent other than the one
+    /// derived from the session that the harness reported it in and the harness's id of it. Only a
+    /// writer holds it.
+    Worker,
     /// A launch of a session with some but not all of a cause, a carry and the session it
     /// continues, or that continues itself.
     Launch,
@@ -834,6 +854,9 @@ impl fmt::Display for EventError {
             Self::Duplicate => f.write_str("a list names each thing once"),
             Self::SessionId => f.write_str(
                 "a session that the harness named has the id derived from the harness's name and id, and any other session a made id",
+            ),
+            Self::Worker => f.write_str(
+                "a start or an end of a worker that the harness named is about the agent derived from the worker",
             ),
             Self::Launch => f.write_str(
                 "a later generation names its cause, its carry and the session it continues, all three, and continues another session",

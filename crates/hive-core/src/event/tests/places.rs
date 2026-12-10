@@ -89,14 +89,27 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("agent.started", "/step/step", STEP),
     (
         "agent.started",
+        "/worker/harness_id",
+        Join(&[("agent.finished", "/worker/harness_id")]),
+    ),
+    (
+        "agent.started",
         "/template",
         Join(&[("template.ran", "/template")]),
+    ),
+    (
+        "agent.finished",
+        "/worker/harness_id",
+        Join(&[("agent.started", "/worker/harness_id")]),
     ),
     ("session.started", "/harness", HARNESS),
     (
         "session.started",
         "/harness_id",
-        Join(&[("session.reported", "/on(started)/derived_from/#/session")]),
+        Join(&[
+            ("session.reported", "/on(started)/derived_from/#/session"),
+            ("session.ended", "/harness_id"),
+        ]),
     ),
     ("session.launched", "/carry/body", Label),
     (
@@ -107,6 +120,11 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     (
         "session.reported",
         "/on(started)/derived_from/#/session",
+        Join(&[("session.started", "/harness_id")]),
+    ),
+    (
+        "session.ended",
+        "/harness_id",
         Join(&[("session.started", "/harness_id")]),
     ),
     (

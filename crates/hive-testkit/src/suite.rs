@@ -421,7 +421,8 @@ impl Sink for Kept {
     }
 }
 
-/// What Hive knows in a test of observing: no session that it launched, and none that it ended.
+/// What Hive knows in a test of observing: no session that it launched, none that it ended, and
+/// the start of none.
 struct Nothing;
 
 impl Known for Nothing {
@@ -431,6 +432,10 @@ impl Known for Nothing {
 
     fn ended(&self, _: SessionId) -> Option<EndCause> {
         None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        false
     }
 }
 
@@ -548,7 +553,7 @@ impl Rig {
         Placement::new(PlacementFields::Observed {
             harness: self.declaration.harness.clone(),
             node,
-            workspace: WorkspaceId::derived(node, &external("workspace")),
+            workspace: WorkspaceId::derived(node, "workspace"),
             model: Some(model),
             effort: None,
             account: None,

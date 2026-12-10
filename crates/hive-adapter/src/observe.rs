@@ -4,7 +4,7 @@ use core::fmt;
 
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::{Event, Source};
-use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId};
+use hive_core::id::{AgentId, ExternalId, NodeId, ReportedName, RunId, SessionId};
 use hive_core::name::HarnessName;
 use hive_core::spine::EndCause;
 use hive_rules::contract::{Answer, Ask, Point};
@@ -38,6 +38,8 @@ pub trait Adapter: Send + Sync {
     /// - A name the harness reports is a label, never an identity.
     /// - It writes no end of a session that Hive ended ([`Known::ended`]). Hive wrote that end, as
     ///   what it meant.
+    /// - It writes no `session.started` of a session whose start Hive holds ([`Known::started`]).
+    ///   A session starts once, and its folder is that of the first start of it that Hive takes.
     /// - Outside text reaches the rules only as the texts of [`Observed::ask`], which the
     ///   sanitizer's rules check first.
     /// - It reads the time and draws randomness through `cx` and through nothing else. A time the
@@ -155,8 +157,8 @@ impl fmt::Debug for Cx<'_> {
     }
 }
 
-/// What Hive knows of the sessions it launched and ended on the node of an input, as the daemon
-/// tells an adapter.
+/// What Hive knows of the sessions on the node of an input, as the daemon tells an adapter: those
+/// that it launched and ended, and those whose start it holds.
 pub trait Known: Send + Sync {
     /// The tree of a session that Hive launched, by the harness's own id of it, or `None` for a
     /// session that Hive did not launch.
@@ -165,6 +167,14 @@ pub trait Known: Send + Sync {
     /// What Hive meant by ending a session, where Hive ended it. The daemon records it before it
     /// stops the session, so it is known before the harness reports the end.
     fn ended(&self, session: SessionId) -> Option<EndCause>;
+
+    /// Whether Hive holds a start of the session: a `session.started` of it, from any source, that
+    /// Hive took before this input. A harness reports a start again for a session that it takes up
+    /// again, as Claude Code does for a resume and for a compaction, and the folder may have moved
+    /// in between. The folder of a session is that of the first start of it that Hive takes, so an
+    /// adapter writes no second `session.started` of a session that started, and a later start
+    /// counts as no difference.
+    fn started(&self, session: SessionId) -> bool;
 }
 
 /// Where a session stands in the tree: its run, its agent and the session.
@@ -287,6 +297,13 @@ pub enum Skipped {
         /// What it could not read.
         what: &'static str,
     },
+    /// The input is of a point of the harness's hooks that the adapter does not read, yet or at
+    /// all, and gives no reading. Such a point may come with every call of a tool, so the daemon
+    /// says it once for each harness and point, where it says every other skip each time.
+    PointNotRead {
+        /// The point, as the harness named it.
+        point: ReportedName,
+    },
     /// An event needed a made id, and the source of randomness gave no bytes.
     NoId {
         /// What the event was of.
@@ -396,6 +413,9 @@ mod tests {
             }
             fn ended(&self, _: SessionId) -> Option<EndCause> {
                 None
+            }
+            fn started(&self, _: SessionId) -> bool {
+                false
             }
         }
         let node = NodeId::new(hive_core::time::Timestamp::MIN, [1; 10]);

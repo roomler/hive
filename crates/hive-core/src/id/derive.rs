@@ -13,7 +13,9 @@
 //! 3. the 16 bytes of the UUID of what the thing belongs to, such as the session of a turn, or 16
 //!    zero bytes where it belongs to nothing that has an id;
 //! 4. the reported texts that the type names, in ASCII and in their stored form, with a zero byte
-//!    between two of them and none after the last.
+//!    between two of them and none after the last. A workspace names one text, the SHA-256 digest
+//!    of the bytes of its folder as the harness reported it, in lower-case hexadecimal: a folder
+//!    may be of any length and in any script, and its digest is 64 characters of ASCII.
 //!
 //! The id is a UUID of version 8 (RFC 9562, section 5.8): the first 16 bytes of the SHA-256 digest
 //! of those bytes, with the high four bits of byte 6 set to the version, `1000`, and the high two
@@ -148,11 +150,16 @@ impl RunId {
 
 impl WorkspaceId {
     /// Derives the id of a workspace that Hive learns of from a report, such as the folder of a
-    /// session started by hand, from its node and the path as the harness reported it. The path
-    /// goes into the hash and nowhere else. Type `workspace`, belonging to the node, the text the
-    /// path in its stored form.
-    pub fn derived(node: NodeId, path: &ExternalId) -> Self {
-        Self(derive_uuid("workspace", node.as_bytes(), &[path.as_str()]))
+    /// session started by hand, from its node and the folder as the harness reported it, byte for
+    /// byte. The folder goes into a digest and nowhere else, so a folder of any length and in any
+    /// script has an id: the long paths of Windows, and a deep folder whose names an external id
+    /// could not hold. Type `workspace`, belonging to the node, the text the SHA-256 digest of the
+    /// bytes of the folder in lower-case hexadecimal.
+    pub fn derived(node: NodeId, folder: &str) -> Self {
+        let digest = sha256(folder.as_bytes())
+            .map(|byte| format!("{byte:02x}"))
+            .concat();
+        Self(derive_uuid("workspace", node.as_bytes(), &[&digest]))
     }
 }
 
@@ -193,13 +200,8 @@ mod tests {
     }
 
     /// Each answer was computed apart from this crate, with the SHA-256 of Node, from the bytes
-    /// that the module documents.
-    ///
-    /// The workspace is derived from the stored text `%2Fsrv%2Fshop`, which
-    /// [`ExternalId::from_reported`] does not make, since it keeps `/` as it stands. How the path
-    /// of a workspace is spelled before an id is derived from it is not decided here: it is the
-    /// run tree's, block B09. The text stands for whatever spelling that block decides, and the
-    /// answer holds the layout of the bytes, which is the same for any text.
+    /// that the module documents. The workspace is derived from the folder `/srv/shop`, as a
+    /// harness reports it.
     #[test]
     fn every_derived_id_is_held_against_a_known_answer() {
         let session: SessionId = SESSION.parse().unwrap();
@@ -214,7 +216,7 @@ mod tests {
             AgentId::derived(session).to_string(),
             AgentId::worker(session, &reported("agent-7")).to_string(),
             RunId::derived(session).to_string(),
-            WorkspaceId::derived(node, &reported("%2Fsrv%2Fshop")).to_string(),
+            WorkspaceId::derived(node, "/srv/shop").to_string(),
             task.to_string(),
             ChecklistItemId::derived(task, &reported("1")).to_string(),
             NeedsYouId::derived(session, &reported("toolu_01")).to_string(),
@@ -234,11 +236,30 @@ mod tests {
         "71625481-5f9a-8b30-83ef-e2450b21f52b",
         "556f1336-10d8-8eec-a567-199f43ed5066",
         "d8dec244-11e7-878b-8e9a-141f2beb0691",
-        "08940092-5815-8fb5-99cf-12b469936be4",
+        "e78f3c1a-e12b-8084-bbd6-d3a0a4ec3955",
         "835fd4b6-a784-86a8-b840-bbacc6ac0ee1",
         "4ddd8101-b0af-86f4-8511-a37eefe97463",
         "e716feb3-fb1a-8999-9722-8f293b57ba57",
     ];
+
+    /// A folder that no external id could hold has a workspace all the same: a deep folder of
+    /// Cyrillic names, 65 characters and 312 once percent-encoded, and a long path of Windows.
+    #[test]
+    fn a_folder_of_any_length_and_any_script_has_a_workspace() {
+        let node: NodeId = NODE.parse().unwrap();
+        let deep = "/home/user/Документи/Проекти/Клиентски портал/фронтенд/компоненти";
+        assert!(
+            ExternalId::from_reported(deep).is_err(),
+            "no external id holds it"
+        );
+        let long = format!(r"\\?\C:\{}", r"папка\".repeat(4_000));
+        for folder in [deep, long.as_str()] {
+            let workspace = WorkspaceId::derived(node, folder);
+            assert!(workspace.is_derived());
+            assert_eq!(workspace, WorkspaceId::derived(node, folder));
+            assert_ne!(workspace, WorkspaceId::derived(node, &format!("{folder}x")));
+        }
+    }
 
     #[test]
     fn a_derived_id_is_read_and_has_no_time() {
@@ -258,6 +279,7 @@ mod tests {
         fn one_report_derives_one_id_and_two_reports_two(
             harness in name(), a in external_id(), b in external_id(),
             node in id(NodeId::new), session in id(SessionId::new),
+            folder in any::<String>(), other in any::<String>(),
         ) {
             let harness: HarnessName = harness;
             let local = SessionId::derived(&harness, Some(node), &a);
@@ -267,6 +289,10 @@ mod tests {
             prop_assert_ne!(AgentId::derived(session), AgentId::worker(session, &a));
             if a != b {
                 prop_assert_ne!(TurnId::derived(session, &a), TurnId::derived(session, &b));
+            }
+            prop_assert_eq!(WorkspaceId::derived(node, &folder), WorkspaceId::derived(node, &folder));
+            if folder != other {
+                prop_assert_ne!(WorkspaceId::derived(node, &folder), WorkspaceId::derived(node, &other));
             }
         }
     }

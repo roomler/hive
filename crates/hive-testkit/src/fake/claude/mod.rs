@@ -1,0 +1,481 @@
+//! The dialect of Claude Code, as far as its hooks go: the four points that the adapter of
+//! `hive-claude` reads, with the fields of a recorded session of release 2.1.332, and invented
+//! values. The doc of `hive_claude::hooks::HookInput` lists those fields beside the ones that the
+//! page "Hooks reference" of the documentation of Claude Code gives
+//! (<https://code.claude.com/docs/en/hooks>).
+//!
+//! Block B07 writes it from the page and from the fields of that recording, while no recording is
+//! in the repository. Block B12 holds it and the adapter to the recorded fixtures, and adds the
+//! points that it reads then.
+//!
+//! | Step | Point | Said by |
+//! |---|---|---|
+//! | the start of a session without a parent | `SessionStart`: `source` `startup`, or `resume` for a session taken up again, and the model of the script | the session |
+//! | the start of a session with a parent | `SubagentStart`, under the `session_id` of the parent, with its own id as `agent_id` and as `agent_type` | the worker |
+//! | the end of a turn of a session with a parent | `SubagentStop`, in the same way | the worker |
+//! | the end of the process of a session without a parent | `SessionEnd`, `reason` `prompt_input_exit`, as a person ends a session that they started | the session |
+//!
+//! Every other step says nothing, and so does every surface that is no hook: Claude Code states
+//! its status line, its transcript, its stream and its telemetry in forms of their own, which the
+//! blocks that read them add here. A session with a parent plays a sub-agent, which Claude Code
+//! hosts in the session of its parent. In a live play it runs as a process of its own, and speaks
+//! as the sub-agent of that session: under its parent's id. A sub-agent of Claude Code ends its
+//! work once, so a script of a worker ends one turn.
+//!
+//! The id of a sub-agent is the id of its script, since every id of the kit is a name of its
+//! scenario, where Claude Code gives `a` and 16 hexadecimal digits, and its type is that id too.
+//! The folder of a session (`cwd`) is the workspace of its script, as the scenario names it. The
+//! paths, the scratch folder, the id of a prompt and the effort are invented. A sub-agent ends
+//! with its last message, and with no task in the background and no schedule of its session.
+//!
+//! The answer to each of the four points lets the harness go on: an empty answer or any object of
+//! JSON. None of the four takes a refusal or a rewrite that the engine acts on.
+//!
+//! # Flags and standard input
+//!
+//! It takes the flags of Claude Code that a start of a session needs: `--version`, `--session-id`,
+//! `--resume`, `--fork-session` and `--model`, each at most once, and `--fork-session` only with
+//! `--resume`. A line on its standard input is a line of the kit's own form ([`super::native`]),
+//! which a runner writes to every session whatever its dialect.
+
+use serde_json::{Map, Value, json};
+
+use super::dialect::{Dialect, Moment, Said, Started, Verdict};
+use super::engine::{Came, Emitted, Surface, Surfaces};
+use super::native::Native;
+use super::script::{Script, Step};
+
+/// The name of the harness, which its adapter declares.
+pub const HARNESS: &str = "claude-code";
+
+/// The last message of a sub-agent, as `SubagentStop` states it: invented.
+const LAST_MESSAGE: &str = "The work is done.";
+
+/// The dialect of Claude Code.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Claude;
+
+/// The transcript of a session in the form of the page: invented, under the workspace.
+fn transcript(script: &Script, session: &str) -> String {
+    format!("~/.claude/projects/{}/{session}.jsonl", script.workspace)
+}
+
+/// The fields that every input has, for a session of this id.
+fn common(script: &Script, session: &str, point: &str) -> Map<String, Value> {
+    let mut input = Map::new();
+    input.insert("session_id".into(), json!(session));
+    input.insert("transcript_path".into(), json!(transcript(script, session)));
+    input.insert("cwd".into(), json!(script.workspace));
+    input.insert(
+        "scratchpad_dir".into(),
+        json!(format!("~/.claude/scratchpad/{session}")),
+    );
+    input.insert("hook_event_name".into(), json!(point));
+    input
+}
+
+/// The fields of a hook that fires inside a turn of a session of this id: the id of its prompt,
+/// and of the sub-agent where the script plays one.
+fn in_turn(script: &Script, session: &str, point: &str) -> Map<String, Value> {
+    let mut input = common(script, session, point);
+    input.insert("prompt_id".into(), json!(format!("{session}.prompt")));
+    if script.parent.is_some() {
+        input.insert("agent_id".into(), json!(script.session));
+        input.insert("agent_type".into(), json!(script.session));
+    }
+    input
+}
+
+/// The input of the hook that a step of a script fires, where it fires one.
+pub fn input_of(script: &Script, step: &Step) -> Option<Value> {
+    let input = match (step, script.parent.as_deref()) {
+        (Step::Start { resumed_from }, None) => {
+            let mut input = common(script, &script.session, "SessionStart");
+            let source = if resumed_from.is_some() {
+                "resume"
+            } else {
+                "startup"
+            };
+            input.insert("source".into(), json!(source));
+            input.insert("model".into(), json!(script.model));
+            input
+        }
+        (Step::Start { .. }, Some(parent)) => in_turn(script, parent, "SubagentStart"),
+        (Step::Stop, Some(parent)) => {
+            let mut input = in_turn(script, parent, "SubagentStop");
+            input.insert("permission_mode".into(), json!("default"));
+            input.insert("effort".into(), json!("medium"));
+            input.insert("stop_hook_active".into(), json!(false));
+            input.insert(
+                "agent_transcript_path".into(),
+                json!(format!(
+                    "~/.claude/projects/{}/{parent}/subagents/agent-{}.jsonl",
+                    script.workspace, script.session
+                )),
+            );
+            input.insert("last_assistant_message".into(), json!(LAST_MESSAGE));
+            input.insert("background_tasks".into(), json!([]));
+            input.insert("session_crons".into(), json!([]));
+            input
+        }
+        (Step::End { .. }, None) => {
+            let mut input = in_turn(script, &script.session, "SessionEnd");
+            input.insert("reason".into(), json!("prompt_input_exit"));
+            input
+        }
+        _ => return None,
+    };
+    Some(Value::Object(input))
+}
+
+impl Dialect for Claude {
+    fn harness(&self) -> &str {
+        HARNESS
+    }
+
+    fn says(&self, said: &Said<'_>, surfaces: &Surfaces) -> Vec<Emitted> {
+        if said.moment != Moment::After {
+            return Vec::new();
+        }
+        let Some(input) = input_of(said.script, said.step) else {
+            return Vec::new();
+        };
+        let bytes = input.to_string().into_bytes();
+        Surface::ALL
+            .iter()
+            .copied()
+            .filter(|surface| matches!(surface, Surface::HookHttp | Surface::HookCommand))
+            .filter(|surface| surfaces.0.contains(surface))
+            .map(|surface| Emitted {
+                surface,
+                bytes: bytes.clone(),
+                answered: true,
+            })
+            .collect()
+    }
+
+    fn reads(&self, surface: Surface, answer: &[u8]) -> Verdict {
+        let hook = matches!(surface, Surface::HookHttp | Surface::HookCommand);
+        let reads = answer.trim_ascii().is_empty()
+            || serde_json::from_slice::<Map<String, Value>>(answer).is_ok();
+        if hook && reads {
+            Verdict::GoOn
+        } else {
+            Verdict::Unread
+        }
+    }
+
+    fn started(&self, args: &[String]) -> Result<Started, String> {
+        let mut started = Started::default();
+        let mut seen = Vec::new();
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            if seen.contains(flag) {
+                return Err(format!("`{flag}` is given twice"));
+            }
+            seen.push(flag.clone());
+            let value = match flag.as_str() {
+                "--version" => {
+                    started.version_only = true;
+                    continue;
+                }
+                "--fork-session" => {
+                    started.fork = true;
+                    continue;
+                }
+                "--session-id" => &mut started.session,
+                "--resume" => &mut started.resume,
+                "--model" => &mut started.model,
+                other => {
+                    return Err(format!(
+                        "`{other}` is no flag that the dialect of Claude Code takes: it takes \
+                         --version, --session-id, --resume, --fork-session and --model"
+                    ));
+                }
+            };
+            let Some(given) = args.next() else {
+                return Err(format!("`{flag}` needs a value after it"));
+            };
+            *value = Some(given.clone());
+        }
+        if started.fork && started.resume.is_none() {
+            return Err(
+                "`--fork-session` forks the session that `--resume` names, and none is named"
+                    .into(),
+            );
+        }
+        Ok(started)
+    }
+
+    fn takes(&self, line: &[u8]) -> Option<Came> {
+        Native.takes(line)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::fake::engine::{Engine, Next};
+    use crate::fake::native;
+    use crate::fake::script::Awaited;
+    use crate::fake::script::example::script;
+
+    /// Every surface.
+    fn all() -> Surfaces {
+        Surfaces(Surface::ALL.to_vec())
+    }
+
+    /// A script of the session `coordinator` of Claude Code, of these steps.
+    fn of_claude(steps: Vec<(u64, Step)>) -> Script {
+        Script {
+            harness: HARNESS.into(),
+            version: None,
+            ..script(steps)
+        }
+    }
+
+    /// The coordinator of the examples: it starts, prompts, spawns a worker, waits for it, ends
+    /// its turn and ends.
+    fn coordinator() -> Script {
+        of_claude(vec![
+            (0, Step::Start { resumed_from: None }),
+            (
+                0,
+                Step::Prompt {
+                    text: "Review the change.".into(),
+                },
+            ),
+            (
+                1000,
+                Step::Spawn {
+                    session: "explore".into(),
+                    role: None,
+                },
+            ),
+            (2000, Step::Await(Awaited::Workers)),
+            (3000, Step::Stop),
+            (4000, Step::End { exit: 0 }),
+        ])
+    }
+
+    /// A worker of that coordinator: it starts, ends its turn, and its process ends.
+    fn worker() -> Script {
+        Script {
+            session: "explore".into(),
+            parent: Some("coordinator".into()),
+            ..of_claude(vec![
+                (1000, Step::Start { resumed_from: None }),
+                (1500, Step::Stop),
+                (1500, Step::End { exit: 0 }),
+            ])
+        }
+    }
+
+    /// Plays a script to its end on these surfaces, each wait given what it waits for: the input
+    /// of each hook said, as JSON, with its surface.
+    fn played(script: Script, surfaces: &Surfaces) -> Vec<(Surface, Value)> {
+        let mut engine = Engine::new(script, Box::new(Claude), surfaces.clone());
+        let mut said = Vec::new();
+        for _ in 0..1000 {
+            match engine.step() {
+                Next::Say(emitted) => {
+                    for one in emitted {
+                        assert!(one.answered, "a hook waits for its answer");
+                        let input = serde_json::from_slice(&one.bytes)
+                            .unwrap_or_else(|error| panic!("the dialect said no JSON: {error}"));
+                        said.push((one.surface, input));
+                        engine.answered(one.surface, b"");
+                    }
+                }
+                Next::Wait(awaited) => engine.came(match awaited {
+                    Awaited::Workers => Came::WorkersEnded,
+                    Awaited::Stop => Came::Stop,
+                    Awaited::Interrupt => Came::Interrupt,
+                    Awaited::FollowUp => Came::FollowUp("Go on.".into()),
+                }),
+                Next::Done(_) => return said,
+            }
+        }
+        panic!("the script did not end within 1000 steps");
+    }
+
+    /// The points of what a play said, in their order.
+    fn points(said: &[(Surface, Value)]) -> Vec<String> {
+        said.iter()
+            .map(|(_, input)| input["hook_event_name"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// The keys of an input.
+    fn keys(input: &Value) -> BTreeSet<&str> {
+        input
+            .as_object()
+            .map(|input| input.keys().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_session_says_its_start_and_its_end_on_its_hooks_alone() {
+        let said = played(coordinator(), &all());
+        assert_eq!(
+            points(&said),
+            ["SessionStart", "SessionStart", "SessionEnd", "SessionEnd"]
+        );
+        let surfaces: Vec<Surface> = said.iter().map(|(surface, _)| *surface).collect();
+        assert_eq!(
+            surfaces,
+            [
+                Surface::HookHttp,
+                Surface::HookCommand,
+                Surface::HookHttp,
+                Surface::HookCommand
+            ]
+        );
+        let start = &said[0].1;
+        assert_eq!(start["session_id"], "coordinator");
+        assert_eq!(start["source"], "startup");
+        assert_eq!(start["model"], "model-a");
+        assert_eq!(start["cwd"], "shop-backend");
+        assert_eq!(said[2].1["reason"], "prompt_input_exit");
+        let none = played(
+            coordinator(),
+            &Surfaces(vec![Surface::StatusLine, Surface::Stream]),
+        );
+        assert!(
+            none.is_empty(),
+            "a surface that is no hook states nothing: {none:?}"
+        );
+    }
+
+    #[test]
+    fn a_worker_speaks_as_the_sub_agent_of_its_parent() {
+        let said = played(worker(), &Surfaces(vec![Surface::HookCommand]));
+        assert_eq!(points(&said), ["SubagentStart", "SubagentStop"]);
+        for (_, input) in &said {
+            assert_eq!(input["session_id"], "coordinator", "{input}");
+            assert_eq!(input["agent_id"], "explore", "{input}");
+            assert_eq!(input["agent_type"], "explore", "{input}");
+        }
+    }
+
+    #[test]
+    fn each_point_has_the_fields_of_the_recorded_session() {
+        let common = [
+            "session_id",
+            "transcript_path",
+            "cwd",
+            "scratchpad_dir",
+            "hook_event_name",
+        ];
+        let with = |more: &[&'static str]| -> BTreeSet<&'static str> {
+            common.iter().chain(more).copied().collect()
+        };
+        let mut said = played(coordinator(), &Surfaces(vec![Surface::HookCommand]));
+        said.extend(played(worker(), &Surfaces(vec![Surface::HookCommand])));
+        let expected = [
+            ("SessionStart", with(&["source", "model"])),
+            ("SessionEnd", with(&["prompt_id", "reason"])),
+            (
+                "SubagentStart",
+                with(&["prompt_id", "agent_id", "agent_type"]),
+            ),
+            (
+                "SubagentStop",
+                with(&[
+                    "prompt_id",
+                    "agent_id",
+                    "agent_type",
+                    "permission_mode",
+                    "effort",
+                    "stop_hook_active",
+                    "agent_transcript_path",
+                    "last_assistant_message",
+                    "background_tasks",
+                    "session_crons",
+                ]),
+            ),
+        ];
+        let named: Vec<&str> = expected.iter().map(|(point, _)| *point).collect();
+        assert_eq!(points(&said), named);
+        for ((_, input), (point, fields)) in said.iter().zip(&expected) {
+            assert_eq!(&keys(input), fields, "{point}");
+        }
+    }
+
+    #[test]
+    fn a_session_taken_up_again_starts_as_a_resume() {
+        let resumed = of_claude(vec![(
+            0,
+            Step::Start {
+                resumed_from: Some("before".into()),
+            },
+        )]);
+        let said = played(resumed, &Surfaces(vec![Surface::HookCommand]));
+        assert_eq!(said[0].1["source"], "resume");
+    }
+
+    #[test]
+    fn every_answer_that_reads_lets_the_harness_go_on() {
+        for answer in [&b""[..], b"\n", b"{}", br#"{"continue":true}"#] {
+            assert_eq!(Claude.reads(Surface::HookCommand, answer), Verdict::GoOn);
+            assert_eq!(Claude.reads(Surface::HookHttp, answer), Verdict::GoOn);
+        }
+        assert_eq!(
+            Claude.reads(Surface::HookCommand, b"go on"),
+            Verdict::Unread
+        );
+        assert_eq!(Claude.reads(Surface::StatusLine, b"{}"), Verdict::Unread);
+    }
+
+    #[test]
+    fn its_flags_are_those_that_a_start_of_claude_code_needs() {
+        let args = |words: &[&str]| -> Vec<String> { words.iter().map(|w| (*w).into()).collect() };
+        let started = Claude
+            .started(&args(&["--session-id", "s1", "--model", "a-model"]))
+            .unwrap_or_else(|why| panic!("a start of a session is taken: {why}"));
+        assert_eq!(started.id(), Ok("s1".to_owned()));
+        assert_eq!(started.model.as_deref(), Some("a-model"));
+        let forked = Claude
+            .started(&args(&[
+                "--resume",
+                "s1",
+                "--fork-session",
+                "--session-id",
+                "s2",
+            ]))
+            .unwrap_or_else(|why| panic!("a fork is taken: {why}"));
+        assert_eq!(forked.id(), Ok("s2".to_owned()));
+        assert!(
+            Claude
+                .started(&args(&["--version"]))
+                .is_ok_and(|started| started.version_only)
+        );
+        for refused in [
+            &["--prompt", "x"][..],
+            &["--session-id", "a", "--session-id", "b"],
+            &["--fork-session", "--session-id", "s2"],
+            &["--model"],
+        ] {
+            assert!(
+                Claude.started(&args(refused)).is_err(),
+                "{refused:?} is taken"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_on_standard_input_is_of_the_kits_own_form() {
+        for came in [
+            Came::FollowUp("Go on.".into()),
+            Came::Interrupt,
+            Came::Stop,
+            Came::WorkersEnded,
+        ] {
+            let line = native::input_of(&came);
+            assert_eq!(Claude.takes(line.as_bytes()), Some(came));
+        }
+        assert_eq!(Claude.takes(b"{\"prompt\":\"x\"}"), None);
+    }
+}

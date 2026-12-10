@@ -389,7 +389,7 @@ fn every_id() -> Vec<(&'static str, Ids)> {
             "WorkspaceId",
             with(
                 made!(WorkspaceId),
-                &[WorkspaceId::derived(node, &harness_id).to_string()],
+                &[WorkspaceId::derived(node, harness_id.as_str()).to_string()],
             ),
         ),
         ("NodeId", (made!(NodeId), Vec::new())),

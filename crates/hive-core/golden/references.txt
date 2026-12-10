@@ -25,8 +25,12 @@ agent.started /role(reported)/name ReportedName label
 agent.started /role(role)/role RoleName definition of a role
 agent.started /step/step WorkflowStepName join workflow.step_started /step
 agent.started /template TemplateName join template.ran /template
+agent.started /worker/harness_id ExternalId join agent.finished /worker/harness_id
+agent.started /worker/session SessionId
+agent.finished /worker/harness_id ExternalId join agent.started /worker/harness_id
+agent.finished /worker/session SessionId
 session.started /harness HarnessName definition of a harness, as the installation's adapters name it
-session.started /harness_id ExternalId join session.reported /on(started)/derived_from/#/session
+session.started /harness_id ExternalId join session.reported /on(started)/derived_from/#/session, session.ended /harness_id
 session.started /workspace WorkspaceId
 session.launched /carry/body BodyRef label
 session.launched /continues SessionId
@@ -36,6 +40,7 @@ session.reported /on(started)/account(listed)/account AccountId
 session.reported /on(started)/derived_from/#/session ExternalId join session.started /harness_id
 session.reported /on(started)/effort DialSetting label
 session.reported /on(started)/model DialSetting label
+session.ended /harness_id ExternalId join session.started /harness_id
 session.resumed /placement(chosen)/account(fingerprint)/fingerprint AccountFingerprint label
 session.resumed /placement(chosen)/account(listed)/account AccountId
 session.resumed /placement(chosen)/effort DialSetting label

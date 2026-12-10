@@ -548,7 +548,7 @@ pub(crate) const TABLE: &[Row] = &[
         Depth::Agent,
         Depth::Agent,
         Who::Either,
-        Keying::Unkeyed,
+        Keying::Occurrence,
         &[
             By::Nobody,
             By::Person,
@@ -562,7 +562,7 @@ pub(crate) const TABLE: &[Row] = &[
         Depth::Agent,
         Depth::Agent,
         Who::Either,
-        Keying::Unkeyed,
+        Keying::Occurrence,
         &[
             By::Nobody,
             By::Person,
@@ -608,7 +608,7 @@ pub(crate) const TABLE: &[Row] = &[
         Depth::Session,
         Depth::Session,
         Who::Either,
-        Keying::Unkeyed,
+        Keying::Occurrence,
         &[
             By::Nobody,
             By::Person,
@@ -1503,7 +1503,15 @@ fn every_event_names_a_source_that_may_write_its_kind() {
 /// writes alike. A field added to one of these kinds shows here, and must be a fact that every
 /// such source reports alike; a fact that only some sources know goes to the family's report.
 const KEYED_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "agent.started",
+        &[
+            "parent", "step", "template", "name", "role", "hosting", "brief", "worker",
+        ],
+    ),
+    ("agent.finished", &["outcome", "worker"]),
     ("session.started", &["harness", "workspace", "harness_id"]),
+    ("session.ended", &["cause", "harness_id"]),
     ("turn.started", &["harness_id"]),
     ("tool.called", &["harness_id", "tool", "class"]),
     ("tool.finished", &["harness_id", "tool", "outcome"]),

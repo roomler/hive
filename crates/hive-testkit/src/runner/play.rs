@@ -15,11 +15,16 @@
 //! # What goes where
 //!
 //! - **A session** that the runner starts runs the program of the fake harness with the id of its
-//!   script, and with none of the variables of the fake harness that the runner has but those
-//!   that it sets: the installed harness, the conductor, and an end for each surface of the
-//!   session. Its hooks, its status line and its telemetry go to a catcher of the play until the
-//!   daemon takes them (B14), which answers each with nothing, so that the harness goes on as its
-//!   script says. Its stream, its standard error and its transcript go to files of the home.
+//!   script, and with none of the variables of the fake harness that the runner has but those of
+//!   the setup ([`Setup::variables`]), such as the dialect that it speaks, and those that the
+//!   runner sets after them: the installed harness, the conductor, [`HOME_VAR`] naming the home of
+//!   the server, and an end for each surface of the session. Its command hooks go where the setup
+//!   says ([`Hooks`]): to a catcher of the play, which answers each with nothing, so that the
+//!   harness goes on as its script says, or to a command of the setup's, such as
+//!   `hive hook claude-code`, which finds the server of the play by [`HOME_VAR`] as a command line
+//!   of a drive does. Its HTTP hooks, its status line and its telemetry go to the catcher until
+//!   the daemon takes them (B12, B14). Its stream, its standard error and its transcript go to
+//!   files of the home.
 //! - **What a wait takes**, the steer of the drive that the plan pairs with it or the end of the
 //!   workers, goes to the standard input of its session after the place before the wait, and a
 //!   stop that no wait takes goes to the session that it ends after the place of its drive, as the
@@ -55,6 +60,7 @@
 //! each place before the place, so a server in the process of the test stamps what a drive does
 //! with the time of the drive.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
@@ -93,6 +99,18 @@ const JOURNAL: &str = "journal.jsonl";
 /// token.
 pub const HOME_VAR: &str = "HIVE_HOME";
 
+/// Where the command hooks of a session that the runner starts go.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Hooks {
+    /// To the catcher of the play, through the shim of the fake harness, which answers each with
+    /// nothing.
+    #[default]
+    Caught,
+    /// To this command, the program and its arguments, as a harness runs its command hook: such as
+    /// `hive hook claude-code`, which posts the input to the server of the play.
+    Command(Vec<String>),
+}
+
 /// How a live play is set up.
 pub struct Setup {
     /// The program of the fake harness.
@@ -111,6 +129,13 @@ pub struct Setup {
     /// The clock of the play. The conductor sets it to the time of each place before the place,
     /// and a server in the process of the test reads it.
     pub clock: Arc<SimulatedClock>,
+    /// Where the command hooks of the sessions that the runner starts go.
+    pub hooks: Hooks,
+    /// The variables that each session that the runner starts gets, by name, such as
+    /// `HIVE_FAKE_DIALECT`, which names the dialect that the sessions speak. The runner sets its
+    /// own after them, so that none of these stands for the installed harness, the conductor, the
+    /// home of the server or the end of a surface.
+    pub variables: Vec<(String, OsString)>,
 }
 
 /// What a live play gave.
@@ -420,18 +445,26 @@ impl Live<'_> {
                 catcher.clone(),
             ])
         };
+        let hook = match &self.setup.hooks {
+            Hooks::Caught => shim("hook"),
+            Hooks::Command(argv) => args::command_text(argv),
+        };
         let mut command = Command::new(&self.setup.fake);
         command.args(["--session-id", &session]);
         for name in args::VARIABLES {
             command.env_remove(name);
         }
+        for (name, value) in &self.setup.variables {
+            command.env(name, value);
+        }
         command
+            .env(HOME_VAR, self.server.home())
             .env(args::HOME, self.installed.folder())
             .env(args::CONDUCTOR, self.conductor.address().to_string());
         for surface in &self.plan.sessions[script].surfaces.0 {
             match surface {
                 Surface::HookHttp => command.env(args::HOOK_HTTP, &catcher),
-                Surface::HookCommand => command.env(args::HOOK_COMMAND, shim("hook")),
+                Surface::HookCommand => command.env(args::HOOK_COMMAND, &hook),
                 Surface::StatusLine => command.env(args::STATUS_LINE, shim("status-line")),
                 Surface::Transcript => command.env(
                     args::TRANSCRIPT,
@@ -666,6 +699,7 @@ mod tests {
     use hive_core::event::Source;
     use hive_core::time::Timestamp;
     use hive_rules::contract::{Answer, Point};
+    use serde_json::Value;
 
     use super::*;
     use crate::fake::adapter::NativeAdapter;
@@ -761,6 +795,8 @@ mod tests {
             place_wait_ms: millis(place_wait),
             drive_wait_ms: None,
             clock: Arc::clone(clock),
+            hooks: Hooks::Caught,
+            variables: Vec::new(),
         }
     }
 
@@ -846,9 +882,9 @@ mod tests {
         }
     }
 
-    /// What the bench gives the adapter of a plan: the plan played by `bench::play_with` with the
-    /// adapter of the native dialect for each harness, which notes each input, and each input in
-    /// the order it came.
+    /// What the bench gives the adapter of a plan: the plan played by `bench::play_with` in the
+    /// native dialect, with its adapter for each harness, which notes each input, and each input
+    /// in the order it came.
     fn bench_gave(plan: &Plan) -> Vec<Given> {
         let given = Arc::new(Mutex::new(Vec::new()));
         let noted = Arc::clone(&given);
@@ -861,7 +897,9 @@ mod tests {
                 given: Arc::clone(&noted),
             })
         };
-        bench::play_with(plan, &adapter_of)
+        let native =
+            |_: &str| -> Box<dyn crate::fake::dialect::Dialect> { Box::new(native::Native) };
+        bench::play_with(plan, &adapter_of, &native)
             .unwrap_or_else(|why| panic!("the plan of the test does not play on the bench: {why}"));
         std::mem::take(&mut *given.lock().unwrap_or_else(PoisonError::into_inner))
     }
@@ -1636,6 +1674,103 @@ mod tests {
             played.printed.len() == 1 && played.printed[0].contains(&home),
             "a command line runs with {HOME_VAR} naming the home of the server of the play, where it finds the server and not the person's own: it printed {:?}, where it prints the home {home}",
             played.printed
+        );
+    }
+
+    /// The variable that names the file where [`keeps_its_hooks`] keeps what it is given.
+    const KEPT: &str = "HIVE_TESTKIT_KEPT_HOOKS";
+
+    /// The name of [`keeps_its_hooks`] among the tests of this executable.
+    fn keeps_its_hooks_test() -> String {
+        let path = module_path!();
+        format!(
+            "{}::keeps_its_hooks",
+            path.split_once("::").map_or(path, |(_, inside)| inside)
+        )
+    }
+
+    /// The command hook of [`a_hook_goes_to_the_command_of_the_setup_in_the_dialect_of_its_variables`]:
+    /// this test executable, run with this test alone, appends a line to the file that [`KEPT`]
+    /// names, with the home of Hive that it was given and the input of the hook on its standard
+    /// input, and answers nothing of its own. It does nothing where no file was named, as in a run
+    /// of every test.
+    #[test]
+    #[ignore = "a command hook that a test of this module runs; it keeps only what it was given"]
+    fn keeps_its_hooks() {
+        let Some(kept) = std::env::var_os(KEPT) else {
+            return;
+        };
+        let mut input = String::new();
+        io::stdin()
+            .read_to_string(&mut input)
+            .unwrap_or_else(|error| panic!("the hook reads no input: {error}"));
+        let home = std::env::var_os(HOME_VAR).map(|home| home.to_string_lossy().into_owned());
+        let line = serde_json::json!({ "home": home, "input": input }).to_string();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(kept)
+            .unwrap_or_else(|error| panic!("the hook opens no file to keep it in: {error}"));
+        writeln!(file, "{line}").unwrap_or_else(|error| panic!("the hook keeps no line: {error}"));
+    }
+
+    #[test]
+    fn a_hook_goes_to_the_command_of_the_setup_in_the_dialect_of_its_variables() {
+        let clock = clock();
+        let server = Recorder::start(&clock, Answering::Answers);
+        let plan = planned(&format!(
+            "{HEAD}sessions:\n  - id: one\n    harness: claude-code\n    surfaces: [hook_command]\n    plays:\n      - prompt: Begin.\n      - stop\n      - end\n"
+        ));
+        let scratch = Scratch::new();
+        let kept = scratch.path().join("kept.jsonl");
+        let test = std::env::current_exe()
+            .unwrap_or_else(|error| panic!("the test does not know its own program: {error}"));
+        let to_the_test = Setup {
+            hooks: Hooks::Command(vec![
+                test.to_string_lossy().into_owned(),
+                keeps_its_hooks_test(),
+                "--exact".to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+            ]),
+            variables: vec![
+                (args::DIALECT.to_owned(), "claude-code".into()),
+                (KEPT.to_owned(), kept.clone().into_os_string()),
+            ],
+            ..setup(&plan, WAIT, &clock)
+        };
+        let played = played(&plan, &server, &to_the_test);
+        assert!(
+            played.caught.is_empty(),
+            "the catcher of the play takes no hook that went to the command of the setup: {:?}",
+            played.caught
+        );
+        let text = fs::read_to_string(&kept)
+            .unwrap_or_else(|error| panic!("the command of the setup kept no hook: {error}"));
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a kept line is JSON"))
+            .collect();
+        let points: Vec<String> = lines
+            .iter()
+            .map(|line| {
+                let input: Value = serde_json::from_str(line["input"].as_str().unwrap_or_default())
+                    .unwrap_or_default();
+                input["hook_event_name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            points,
+            ["SessionStart", "SessionEnd"],
+            "the session speaks the dialect that a variable of the setup names, to the command of the setup: {text}"
+        );
+        let home = server.home().to_string_lossy().into_owned();
+        assert!(
+            lines.iter().all(|line| line["home"] == home.as_str()),
+            "a command hook runs with {HOME_VAR} naming the home of the server of the play, {home}: {text}"
         );
     }
 

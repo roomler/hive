@@ -33,7 +33,10 @@ use crate::spine::{Run, RunFields, RunOutcome, Shape, StepInstance, Trigger};
 ///
 /// The kind has no key. Hive writes the start of a run that it launched. The start of a run that
 /// Hive made up around a session started by hand, whose id is derived from that session, is
-/// written by one source for its occurrence: the one that the adapter of the harness names.
+/// written by the ingest of the home, once, from the source `hive`, right before the start of
+/// that session: an adapter knows no project, person or name of a run, and a session that only an
+/// importer saw has its run as well. The ingest asks the tree and the batch that it composes, so a
+/// second start of the session, from another source or after a restart, opens nothing.
 /// Serialised as
 /// `{"project":"<id>","name":"export-214","trigger":"person","parent":null,"step":null,"loop":null,"shape":{"kind":"one_agent"},"ticket":null,"owner":"<id>"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
