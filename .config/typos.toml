@@ -4,8 +4,10 @@
 
 [files]
 # What a tool writes, and what a spelling check cannot read. The golden files of `hive-core` are
-# events that a test wrote once from generated values, and the golden logs of the test kit are runs
-# that a test played once from scenarios with invented names and words. Their texts are no prose.
+# events that a test wrote once from generated values, the golden logs of the test kit are runs
+# that a test played once from scenarios with invented names and words, and the fixtures of
+# `hive-claude` are recordings of real sessions that the test kit's scrubber wrote, with ids of
+# digits and the letters a to f and texts of invented words. Their texts are no prose.
 extend-exclude = [
   "Cargo.lock",
   "package-lock.json",
@@ -13,6 +15,7 @@ extend-exclude = [
   "*.svg",
   "crates/hive-core/golden/",
   "crates/hive-testkit/logs/",
+  "crates/hive-claude/fixtures/",
 ]
 
 [default]
