@@ -1,6 +1,6 @@
 # Example: an engineering programme
 
-A month-long rework of a product's media path, run by agents and tracked in one public ticket: [roomler-ai #3293](https://github.com/gjovanov/roomler-ai/issues/3293). This page maps what that ticket shows onto Hive's concepts.
+A month-long rework of a product's media path, run by agents and tracked in one public ticket: [roomler-ai #3293](https://github.com/roomler/roomler-ai/issues/3293). This page maps what that ticket shows onto Hive's concepts.
 
 Nothing here changes how the programme is engineered. The point is to show which parts are held together by hand today and would be held by Hive.
 
