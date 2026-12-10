@@ -3,7 +3,8 @@
 # No crate reads the real clock, and no code sleeps. Time comes in as a value or through the clock
 # of `hive-core` (`hive_core::clock`), so that a test moves it by hand and waits for nothing, and
 # so that the same input gives the same events on every run. `docs/testing.md` says it for tests:
-# "No test waits for real time." This file holds it for all code.
+# "No test waits for real time." This file holds it for all code, and for the clock and the timers
+# of tokio as for those of the standard library.
 #
 # The one place that reads the system's clock is the module of the binary that holds the system's
 # sources. It allows the lint there by name, with its reason:
@@ -20,6 +21,14 @@ disallowed-methods = [
     { path = "std::time::Instant::now", reason = "read the time through a `hive_core::clock::Clock`, which a test can move" },
     { path = "std::time::Instant::elapsed", reason = "it reads the real clock: take two readings of a `hive_core::clock::Clock`" },
     { path = "std::thread::sleep", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "tokio::time::Instant::now", reason = "read the time through a `hive_core::clock::Clock`, which a test can move" },
+    { path = "tokio::time::Instant::elapsed", reason = "it reads the real clock: take two readings of a `hive_core::clock::Clock`" },
+    { path = "tokio::time::sleep", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "tokio::time::sleep_until", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "tokio::time::timeout", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "tokio::time::timeout_at", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "tokio::time::interval", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
+    { path = "tokio::time::interval_at", reason = "no code waits for real time: set a timer of `hive_core::clock`, and in a test move the simulated clock" },
     { path = "std::net::TcpStream::try_clone", reason = "on Windows a child process inherits the clone, which holds the connection open: share the stream through an `Arc`, since `&TcpStream` reads and writes" },
     { path = "std::net::TcpListener::try_clone", reason = "on Windows a child process inherits the clone, which holds the port: share the listener through an `Arc`" },
     { path = "std::net::UdpSocket::try_clone", reason = "on Windows a child process inherits the clone, which holds the port: share the socket through an `Arc`, since its calls take `&self`" },

@@ -1773,7 +1773,10 @@ test("a ticket says which paths are the block's alone, which it holds in turn an
     withFolder += folder ? 1 : 0;
   }
   assert.ok(withFolder > 5 && withFolder < p.blocks.length / 2, `${withFolder} blocks hold the folder of another block`);
-  assert.match(ticketBody(p, p.byId.B12), /No block that is built beside this one changes these paths\./);
+  assert.match(ticketBody(p, p.byId.B13), /No block that is built beside this one changes these paths\./);
+  // The folder of the adapter of Claude Code is B12's in turn, and its mod.rs is shared within the
+  // crate, so that B13 and B32 plug in their sources there side by side with B12.
+  assert.match(ticketBody(p, p.byId.B12), /No block that is built beside this one changes these paths, apart from what the next line names\..*\n- \*\*Inside them, and not its own\*\*: shared, each under the rule the map gives for it, `crates\/hive-claude\/src\/adapter\/mod\.rs`\.\n/);
   assert.match(turns, /- \*\*In turn\*\*, one block after the other and never side by side: with B07 `\.github\/workflows\/ci\.yml`; with B23 `\.github\/workflows\/nightly\.yml`; with B01, B25 and B51 `justfile`\./);
   assert.match(turns, /`justfile` \(the checks that CI runs\)/);
   assert.match(ticketBody(p, p.byId.B23), /`\.github\/workflows\/nightly\.yml` \(lanes\)/);

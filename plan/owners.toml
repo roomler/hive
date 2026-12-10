@@ -88,7 +88,7 @@ rule = "Written by cargo and by npm from the manifests. Never edited by hand. `c
 paths = ["Cargo.lock", "ui/package-lock.json"]
 
 [[shared]]
-rule = "A file that names the modules of a folder which several blocks fill: the root of a crate, or the mod.rs of a folder. It is for the blocks that own a path in that crate. A block adds or changes the lines that name and plug in its own module, and no other line. Where one block owns the folder around the file, that block writes the rest of it. B01 names a module here in the change that adds it empty."
+rule = "A file that names the modules of a folder which several blocks fill: the root of a crate, or the mod.rs of a folder. Or a file that plugs in the modules of several blocks, as the adapter of a harness plugs in the module of each of its sources. It is for the blocks that own a path in that crate. A block adds or changes the lines that name and plug in its own module, and no other line. Where one block owns the folder around the file, that block writes the rest of it. B01 names a module here in the change that adds it empty."
 paths = [
   # the roots of the crates that no one block owns
   "crates/hive/src/lib.rs",
@@ -115,6 +115,8 @@ paths = [
   "crates/hive-registry/src/kinds/mod.rs",
   "crates/hive-testkit/src/lib.rs",
   "crates/hive-tui/src/lib.rs",
+  # the adapter of a harness, which plugs in the module of each of its sources
+  "crates/hive-claude/src/adapter/mod.rs",
 ]
 within = "crates/*"
 
@@ -197,6 +199,7 @@ B06 = ["crates/hive-testkit/**"]
 B07 = [
   # the thin path from a hook to a printed tree
   "crates/hive-claude/src/hooks/**",
+  "crates/hive-claude/src/adapter/**",
   "crates/hive-api/src/server/**",
   "crates/hive/src/daemon/**",
   "crates/hive/src/cli/**",
@@ -238,6 +241,7 @@ B11 = ["crates/hive-registry/**", "tools/docs-check/definitions/**", "crates/hiv
 
 B12 = [
   "crates/hive-claude/src/hooks/**",
+  "crates/hive-claude/src/adapter/**",
   "crates/hive-claude/src/statusline/**",
   "crates/hive-claude/src/setup/**",
   "crates/hive-claude/src/versions/**",
