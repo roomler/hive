@@ -146,6 +146,10 @@ B01 = [
   ".github/ISSUE_TEMPLATE/**",
   ".github/pull_request_template.md",
   "CONTRIBUTING.md",
+  # What a coding agent is told at the start of a session: AGENTS.md, the short form of
+  # CONTRIBUTING.md, and CLAUDE.md, which brings it in for Claude Code.
+  "AGENTS.md",
+  "CLAUDE.md",
   "LICENSE",
   ".gitattributes",
   ".editorconfig",

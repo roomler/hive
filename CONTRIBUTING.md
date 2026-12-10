@@ -2,6 +2,8 @@
 
 Hive is built in blocks. A block is one ticket and one run, and it owns paths in the repository that no block built beside it changes. That is what lets many blocks be built side by side. The [build plan](docs/plan.md) lists the blocks with their order and their estimates. This page says how a change is made so that it fits the plan.
 
+[AGENTS.md](AGENTS.md), which a coding agent is told at the start of every session, is the short form of this page. Where the two differ, this page decides, and a change to a rule here that AGENTS.md states changes AGENTS.md in the same pull request.
+
 - [What you need](#what-you-need)
 - [The commands](#the-commands)
 - [Where things are](#where-things-are)
@@ -194,13 +196,14 @@ B01 holds the map, so the ownership check holds a change that names B01 against 
 
 The tickets are written to the tracker by `node plan/tickets.mjs`, from the main branch, after a change to the plan is merged. The person runs it. The script asks the tracker what is there and writes what differs. It leaves the repository as it is, unless it creates a ticket. `node plan/tickets.mjs --check` says what differs and changes nothing.
 
-The docs are written in plain declarative prose. They use the words of the [glossary](GLOSSARY.md), each with its one meaning: a ticket and not an issue, a node and not a host. The scripts of the plan refuse a long dash in a block.
+The docs are written in plain declarative prose, in British spelling, which no check holds them to. They use the words of the [glossary](GLOSSARY.md), each with its one meaning: a ticket and not an issue, a node and not a host. They hold no en or em dash, and the scripts of the plan refuse one in a block.
 
 ## Tests
 
 Every block brings the tests that its ticket names. The [testing page](docs/testing.md) describes the layers, the test kit, the three operating systems and the real nodes.
 
 - No test calls a model or needs a network. The two exceptions are named on [the testing page](docs/testing.md#no-model-in-a-test).
+- No code reads the real clock or waits for real time, in a test or outside one, but where [`clippy.toml`](clippy.toml) and [the testing page](docs/testing.md#the-test-kit) allow it by name. Time comes through the clock of `hive-core`, which a test moves by hand.
 - A change that differs between Windows, macOS and Linux is tested on all three.
 - The scripts under `plan/` and under `tools/` have tests of their own, run by `just plan` and `just tools`.
 
@@ -209,7 +212,7 @@ Every block brings the tests that its ticket names. The [testing page](docs/test
 The repository is public.
 
 - **No secret.** No token, key or password, in code, in a fixture, in a test or in a log.
-- **No real name.** No fixture, example or log holds the name of a real machine, organisation or person, a real path or a real value. A recording of a real session enters the repository only through the scrubber of the test kit. Sample data uses invented names.
+- **No real name.** No fixture, example or log holds the name of a real machine, organisation or person, a real path or a real value. Neither does what is written about a change: the message of a commit, a ticket, the text of a pull request, a comment. A product that the docs name, and the author and co-author lines that git and the forge write, are no such name. A recording of a real session enters the repository only through the scrubber of the test kit. Sample data uses invented names.
 - **No login of a harness.** Hive does not copy, pool or relay subscription logins, and no code opens the credential file, the keychain entry or the token file of a harness. A login stays where its vendor put it.
 
 ## Review and merge
