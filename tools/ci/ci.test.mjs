@@ -866,6 +866,68 @@ test("a kept build is named by cargo's build profiles in the root manifest, whic
   }
 });
 
+// The jobs of a workflow, each its name and its lines up to the next job.
+const jobsOf = (text) => {
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const jobs = [];
+  for (const line of lines.slice(lines.indexOf("jobs:") + 1)) {
+    const job = /^ {2}([\w-]+):$/.exec(line);
+    if (job) jobs.push([job[1], []]);
+    else if (jobs.length && (/^ {4}/.test(line) || line.trim() === "")) jobs.at(-1)[1].push(line);
+    else if (/^\S/.test(line)) break;
+  }
+  return jobs.map(([name, body]) => [name, body.join("\n")]);
+};
+
+// The steps of a job, each the lines of one step from its `- ` to its last line indented deeper,
+// without the comments between steps.
+const stepsOf = (text) => {
+  const steps = [];
+  let step = null;
+  for (const line of text.split("\n")) {
+    if (/^ {6}- /.test(line)) steps.push((step = [line]));
+    else if (step && /^ {8,}\S/.test(line)) step.push(line);
+    else step = null;
+  }
+  return steps;
+};
+
+test("just is installed at one version in every workflow, and on Windows by the script that holds its zip to a checksum", () => {
+  // The action unpacks the zip of just with an unzip that the Windows images lack since
+  // 20261207.335.1 (actions/runner-images#15504): eight jobs on that image failed so, and none passed.
+  const script = fs.readFileSync(path.join(root, "tools", "ci", "install-just.ps1"), "utf8");
+  const version = /^\$version = '(\d+\.\d+\.\d+)'\r?$/m.exec(script)?.[1];
+  assert.ok(version, "tools/ci/install-just.ps1 names the version of just in a line `$version = '<x.y.z>'`");
+  assert.match(script, /^\$sha256 = '[0-9a-f]{64}'\r?$/m, "tools/ci/install-just.ps1 names the SHA-256 of the zip in a line `$sha256 = '<64 hex digits>'`");
+  const INSTALL = /^ {8}uses: taiki-e\/install-action@/;
+  const BY_ACTION = "        if: runner.os != 'Windows'";
+  const BY_SCRIPT = ["        if: runner.os == 'Windows'", "        shell: pwsh", "        run: ./tools/ci/install-just.ps1"];
+  const folder = path.join(root, ".github", "workflows");
+  const onWindows = [];
+  for (const file of fs.readdirSync(folder).filter((name) => /\.ya?ml$/.test(name))) {
+    const text = fs.readFileSync(path.join(folder, file), "utf8").replace(/\r\n/g, "\n");
+    for (const [, named] of text.matchAll(/\bjust@([^\s,]+)/g)) assert.equal(named, version, `.github/workflows/${file} installs just ${named}, where tools/ci/install-just.ps1 installs ${version} on Windows. Name one version in both.`);
+    const jobs = jobsOf(text);
+    assert.equal(jobs.filter(([, body]) => /^ {4}runs-on:/m.test(body)).length, (text.match(/^ {4}runs-on:/gm) || []).length, `.github/workflows/${file}: the reading of the jobs misses one`);
+    for (const [job, body] of jobs) {
+      const windows = /\bwindows-/.test(body);
+      const steps = stepsOf(body);
+      steps.forEach((step, at) => {
+        const where = `.github/workflows/${file}, the job \`${job}\`, the step "${step[0].replace(/^ {6}- (name: )?/, "")}"`;
+        const byAction = step.some((line) => INSTALL.test(line)) && step.some((line) => /^ {10}tool: .*\bjust@/.test(line));
+        const byScript = step.some((line) => line.includes("install-just.ps1"));
+        if (byAction && windows) {
+          assert.ok(step.includes(BY_ACTION), `${where} installs just through the action in a job that runs on Windows. Give it \`if: runner.os != 'Windows'\`, and the step of the script after it.`);
+          assert.deepEqual((steps[at + 1] || []).slice(1), BY_SCRIPT, `${where}: the step right after it installs just on Windows by the script, with these lines.`);
+          onWindows.push(`${file} ${job}`);
+        }
+        if (byScript) assert.ok(windows && steps[at - 1]?.includes(BY_ACTION), `${where} runs the script of just. It belongs right after the step that installs just through the action where the job is not on Windows.`);
+      });
+    }
+  }
+  assert.ok(onWindows.length > 0, "no job of the workflows installs just on Windows: the reading of the jobs or the steps misses them");
+});
+
 // ---- crates
 
 const pkg = (name, ...deps) => ({ name, targets: [{ kind: [name === "hive-cli" ? "bin" : "lib"], doctest: name !== "hive-cli" }], dependencies: deps.map((d) => (typeof d === "string" ? { name: d, source: null } : d)) });

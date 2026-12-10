@@ -183,9 +183,16 @@ jobs:
         with:
           node-version: ${{ env.NODE }}
       - name: Install just
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just@1.59.0
+      # The action unpacks the zip of just with an unzip that the Windows images lack since
+      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
       - name: The plan, the docs and the tests of the scripts
         run: just plan tools
 
@@ -220,10 +227,21 @@ jobs:
         run: |
           rustup toolchain install
           rustup component add llvm-tools-preview
-      - name: Install just, nextest and cargo-llvm-cov
+      - name: Install just
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
-          tool: just@1.59.0,cargo-nextest@0.9.152,cargo-llvm-cov@0.9.3
+          tool: just@1.59.0
+      # The action unpacks the zip of just with an unzip that the Windows images lack since
+      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
+      - name: Install nextest and cargo-llvm-cov
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest@0.9.152,cargo-llvm-cov@0.9.3
       - name: Keep what was built between runs
         id: kept
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
