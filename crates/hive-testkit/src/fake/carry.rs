@@ -446,35 +446,70 @@ mod tests {
         );
     }
 
-    /// What PowerShell runs in the case on Windows: it closes every handle that it holds of its
-    /// standard output, the one that the system gave it and those that PowerShell made of it,
-    /// writes the file at `{closed}` to say so, and sleeps for a minute. An error ends it at once.
+    /// The program that stands in for such a command on Windows, where no shell closes its standard
+    /// output and runs on. It closes every handle that it holds of its standard output, the one
+    /// that the system gave it and any that its runtime made of it, writes the file that its
+    /// argument names to say so, and sleeps for a minute. It ends with 3 where it holds no such
+    /// handle, and with 4 where one does not close.
     #[cfg(windows)]
-    const CLOSES_ITS_OUTPUT: &str = r#"$ErrorActionPreference = 'Stop'
-Add-Type -Namespace HiveTest -Name Handles -MemberDefinition '
-[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int which);
-[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr handle);
-[DllImport("kernelbase.dll")] public static extern bool CompareObjectHandles(IntPtr one, IntPtr other);'
-$output = [HiveTest.Handles]::GetStdHandle(-11)
-$held = @(for ($value = 4; $value -lt 65536; $value += 4) { if ([HiveTest.Handles]::CompareObjectHandles($output, [IntPtr]$value)) { [IntPtr]$value } })
-if ($held.Count -eq 0) { exit 3 }
-foreach ($handle in $held) { if (-not [HiveTest.Handles]::CloseHandle($handle)) { exit 4 } }
-[IO.File]::WriteAllText('{closed}', 'closed')
-Start-Sleep -Seconds 60"#;
+    const CLOSES_ITS_OUTPUT: &str = r#"using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
 
-    /// The same on Windows, where no shell closes its standard output and runs on: PowerShell does
-    /// it ([`CLOSES_ITS_OUTPUT`]). The file that it writes once its output ended tells that the
-    /// command was killed by the bound of its end, and not by the wait for its answer, which a
-    /// PowerShell that started too slowly would meet; the wait leaves PowerShell seconds to start.
+public static class ClosesItsOutput
+{
+    [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernelbase.dll")] static extern bool CompareObjectHandles(IntPtr one, IntPtr other);
+
+    public static int Main(string[] args)
+    {
+        IntPtr output = GetStdHandle(-11);
+        List<IntPtr> held = new List<IntPtr>();
+        for (long value = 4; value < 65536; value += 4)
+        {
+            if (CompareObjectHandles(output, new IntPtr(value))) held.Add(new IntPtr(value));
+        }
+        if (held.Count == 0) return 3;
+        foreach (IntPtr handle in held)
+        {
+            if (!CloseHandle(handle)) return 4;
+        }
+        File.WriteAllText(args[0], "closed");
+        Thread.Sleep(60000);
+        return 0;
+    }
+}
+"#;
+
+    /// How long Windows PowerShell may take to compile [`CLOSES_ITS_OUTPUT`]. The compile is not the
+    /// command under test: a machine whose PowerShell and compiler start slowly takes from this
+    /// wait, and not from the wait of the command.
     #[cfg(windows)]
-    #[test]
-    fn a_command_that_runs_on_after_its_output_ended_is_killed_within_the_wait() {
-        let wait = Duration::from_secs(10);
-        let scratch = crate::fake::args::live::Scratch::new();
-        let closed = scratch.path().join("closed");
-        let script = CLOSES_ITS_OUTPUT.replace(
-            "{closed}",
-            &closed.display().to_string().replace('\'', "''"),
+    const COMPILE_WAIT: Duration = Duration::from_secs(120);
+
+    /// Compiles [`CLOSES_ITS_OUTPUT`] into a program in `folder` with the compiler that Windows
+    /// PowerShell brings, and gives the program's path. A compile that fails says what PowerShell
+    /// said.
+    #[cfg(windows)]
+    fn closes_its_output(folder: &Path) -> PathBuf {
+        let source = folder.join("closes-its-output.cs");
+        let program = folder.join("closes-its-output.exe");
+        std::fs::write(&source, CLOSES_ITS_OUTPUT).unwrap_or_else(|error| {
+            panic!(
+                "the source of the program was not written to {}: {error}",
+                source.display()
+            )
+        });
+        let quoted = |path: &Path| path.display().to_string().replace('\'', "''");
+        // PowerShell writes an error to its standard error, which the answer of a command leaves
+        // out, so the script says it on its standard output.
+        let script = format!(
+            "try {{ Add-Type -Path '{}' -OutputAssembly '{}' -OutputType ConsoleApplication -ErrorAction Stop }} catch {{ Write-Output $_.Exception.Message; exit 1 }}",
+            quoted(&source),
+            quoted(&program)
         );
         let argv = [
             "powershell.exe",
@@ -484,10 +519,36 @@ Start-Sleep -Seconds 60"#;
             script.as_str(),
         ]
         .map(str::to_owned);
+        let compiled = command(&argv, b"", COMPILE_WAIT);
+        assert!(
+            program.is_file(),
+            "Windows PowerShell did not compile the program of this test within {COMPILE_WAIT:?}, and said {}: look whether PowerShell may compile a type on this machine (Add-Type)",
+            match &compiled {
+                Ok(Some(said)) => String::from_utf8_lossy(said).trim().to_owned(),
+                other => format!("{other:?}"),
+            }
+        );
+        program
+    }
+
+    /// The same on Windows, where no shell closes its standard output and runs on: a program that
+    /// the test compiles first does it ([`CLOSES_ITS_OUTPUT`]). The compile comes before the
+    /// command, so that the wait of the command holds that program alone. On one image of the
+    /// runners of CI, the start of PowerShell and the compile of a type took more than the whole
+    /// wait. The file that the program writes once its output ended tells that the command was
+    /// killed by the bound of its end, and not by the wait for its answer.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_that_runs_on_after_its_output_ended_is_killed_within_the_wait() {
+        let wait = Duration::from_secs(10);
+        let scratch = crate::fake::args::live::Scratch::new();
+        let program = closes_its_output(scratch.path());
+        let closed = scratch.path().join("closed");
+        let argv = [program.display().to_string(), closed.display().to_string()];
         let given = command(&argv, b"", wait);
         assert!(
             closed.is_file(),
-            "PowerShell did not close its standard output within the wait of {wait:?}, and the command gave {given:?}: look whether PowerShell may add a type on this machine (Add-Type)"
+            "the program did not close its standard output within the wait of {wait:?}, and the command gave {given:?}: look at CLOSES_ITS_OUTPUT in crates/hive-testkit/src/fake/carry.rs"
         );
         assert!(
             matches!(given, Ok(None)),
