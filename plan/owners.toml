@@ -268,7 +268,7 @@ B13 = [
   "crates/hive/src/import/**",
 ]
 
-B14 = ["crates/hive-api/src/server/**", "crates/hive/src/daemon/**"]
+B14 = ["crates/hive-api/src/server/**", "crates/hive/build.rs", "crates/hive/src/daemon/**"]
 
 # The commands of the binary are under crates/hive/src/cli/. A command that a task of a block names is
 # a folder there, named after the command, and it belongs to that block. Where one block writes a
