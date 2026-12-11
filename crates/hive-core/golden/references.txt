@@ -2,8 +2,8 @@
 # each place of the data of each kind that holds an id: the kind, the path of the place, and the
 # type of the id. A list item is # in the path, and a variant of an enum is named by its kind in
 # parentheses. One line as well for each place that names something by no id, by a name, an
-# external id, a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point or
-# a path in a workspace, which says after its type what the place names:
+# external id, a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point,
+# a path in a workspace or a folder of a node, which says after its type what the place names:
 # a join to the place of each event that it pairs with, the definition of which it names, or a
 # label that joins nothing. The file is derived from the types and from NAMED in
 # crates/hive-core/src/event/tests/places.rs: the tests write it anew with HIVE_GOLDEN=add, under
@@ -289,3 +289,9 @@ artifact.produced /kind(pull_request)/workspace WorkspaceId
 artifact.produced /kind(reported)/at ExternalId label
 artifact.produced /kind(reported)/name ArtifactKindName label
 artifact.produced /tasks/# TaskId
+workspace.recorded /checkout Folder label
+workspace.recorded /folder Folder label
+workspace.recorded /repository Folder join workspace.recorded /repository
+workspace.recorded /resolved Folder label
+workspace.recorded /source Folder join workspace.recorded /source
+workspace.recorded /workspace WorkspaceId

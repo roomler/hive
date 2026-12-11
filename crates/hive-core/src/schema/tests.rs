@@ -19,6 +19,7 @@ use crate::event::model_request::{Attempt, Status};
 use crate::event::schedule::OutputName;
 use crate::event::template::Point;
 use crate::event::tool::ToolClass;
+use crate::event::workspace::Folder;
 use crate::finding::{FindingId, ProposalId};
 use crate::handle::{Handle, PatternName};
 use crate::id::{
@@ -34,8 +35,8 @@ use crate::placement::{AccountRef, DialSetting};
 use crate::plan::{ConnectorName, InputName};
 use crate::spine::Generation;
 use crate::strategy::{
-    account_ref, body_ref, config, dial, event_id, external_id, handle, id, name, reported_name,
-    reported_text, runner_of, source, timestamp, tool_class,
+    account_ref, body_ref, config, dial, event_id, external_id, folder, handle, id, name,
+    reported_name, reported_text, runner_of, source, timestamp, tool_class,
 };
 use crate::task::{ChecklistItemId, TaskId};
 use crate::time::Duration;
@@ -674,6 +675,22 @@ fn leaves() -> Vec<Leaf> {
             ],
         )
         .and([times('a', 1024), times('é', 1024)]),
+        leaf::<Folder>(
+            folder().prop_map(String::from),
+            &[
+                "a",
+                "/",
+                "C:\\",
+                " ",
+                "\n",
+                "\u{1}",
+                "\u{10ffff}",
+                "",
+                "\u{0}",
+                "a\u{0}",
+            ],
+        )
+        .and([times('a', Folder::MOST), times('🦀', Folder::MOST)]),
         leaf::<Source>(
             source().prop_map(String::from),
             &["a", "z", "a9_", "0a", "_a"],

@@ -58,6 +58,7 @@ mod plan;
 mod secret;
 mod spine;
 mod task;
+mod workspace;
 
 pub use account::*;
 pub use body::*;
@@ -69,6 +70,7 @@ pub use plan::*;
 pub use secret::*;
 pub use spine::*;
 pub use task::*;
+pub use workspace::*;
 mod event;
 pub use event::*;
 

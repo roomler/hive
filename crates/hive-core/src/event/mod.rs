@@ -74,6 +74,7 @@ pub mod task;
 pub mod template;
 pub mod tool;
 pub mod turn;
+pub mod workspace;
 
 pub use id::{EventId, EventKey, ReportKey};
 pub use kind::{Depth, Keying, Kind, KindName, Version, Who};
@@ -359,6 +360,8 @@ kinds! {
     AgentMessageSent(agent::MessageSent),
     /// `artifact.produced`
     ArtifactProduced(artifact::Produced),
+    /// `workspace.recorded`
+    WorkspaceRecorded(workspace::Recorded),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -802,6 +805,10 @@ pub enum EventError {
     /// An artifact that says neither where it is nor what it holds, or that names its tasks out of
     /// order or twice.
     Artifact,
+    /// A record of a workspace from a source other than Hive, with a checkout and a repository
+    /// apart, or with a source of a mount on a system other than Linux or without a resolved
+    /// folder.
+    Workspace,
 }
 
 impl fmt::Display for EventError {
@@ -826,6 +833,9 @@ impl fmt::Display for EventError {
             Self::Spine(error) => fmt::Display::fmt(error, f),
             Self::Artifact => f.write_str(
                 "an artifact says where it is or holds a body, and names each task once, in order",
+            ),
+            Self::Workspace => f.write_str(
+                "only Hive records a workspace, with its checkout and its repository together or neither, and a source of a mount only on Linux beside a resolved folder",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(
