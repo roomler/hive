@@ -11,9 +11,11 @@
 //! other crate makes them. Its clock gives the time of day as the system gives it. Its source gives
 //! bytes from the system's source of randomness, the one that the operating system gives each
 //! process: never a count, and never a generator from a seed, since two nodes of one seed make one
-//! id and a store keeps two events under one id as one event. The binary holds its source to
-//! `check_entropy`, which every source has to pass, so that the seam "ids are unique everywhere"
-//! of `docs/later.md` is held where the bytes come from.
+//! id and a store keeps two events under one id as one event. A source that draws from a seed
+//! keeps the rule where the system's source of randomness drew that seed for one input alone: that
+//! input taken twice makes the same ids, and no other input draws from its seed. The binary holds
+//! its source to `check_entropy`, which every source has to pass, so that the seam "ids are unique
+//! everywhere" of `docs/later.md` is held where the bytes come from.
 //!
 //! For tests there are a clock that moves only when it is told, `SimulatedClock`, and a source that
 //! draws one sequence from one seed, `SeededEntropy`. Both and the check exist only under
