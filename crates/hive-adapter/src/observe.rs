@@ -3,8 +3,9 @@
 use core::fmt;
 
 use hive_core::clock::{Clock, Entropy};
+use hive_core::event::workspace::Folder;
 use hive_core::event::{Event, Source};
-use hive_core::id::{AgentId, ExternalId, NodeId, ReportedName, RunId, SessionId};
+use hive_core::id::{AgentId, ExternalId, NodeId, ReportedName, RunId, SessionId, WorkspaceId};
 use hive_core::name::HarnessName;
 use hive_core::spine::EndCause;
 use hive_rules::contract::{Answer, Ask, Point};
@@ -247,6 +248,50 @@ pub struct Observed {
     pub skipped: Vec<Skipped>,
     /// What the person should know of the input.
     pub warnings: Vec<Warning>,
+    /// The sessions that the input came from, each once, each with the folder that the input said
+    /// it works in ([`Seen`]), so that the folder of a session reaches the ingest without an event
+    /// of its own. An observation made as before, from `Observed::default`, names none, and
+    /// [`Observed::with_seen`] names them.
+    pub seen: Vec<Seen>,
+}
+
+impl Observed {
+    /// This observation, with the sessions that its input came from.
+    #[must_use]
+    pub fn with_seen(mut self, seen: Vec<Seen>) -> Self {
+        self.seen = seen;
+        self
+    }
+}
+
+/// A session that an input came from, as its adapter read the input ([`Observed::seen`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct Seen {
+    /// The session, as the adapter named it in the events of the input ([`Tree`]).
+    pub session: SessionId,
+    /// The harness's own id of the session.
+    pub harness_id: ExternalId,
+    /// The folder that the input said the session works in, as it said it, byte for byte, with the
+    /// workspace that the adapter derived from that text on the node of the input
+    /// ([`Folder::workspace`]). `None` where the input said no folder.
+    pub folder: Option<(Folder, WorkspaceId)>,
+}
+
+impl Seen {
+    /// A session that an input came from, with the harness's own id of it and, where the input said
+    /// one, its folder with the workspace derived from it.
+    pub fn new(
+        session: SessionId,
+        harness_id: ExternalId,
+        folder: Option<(Folder, WorkspaceId)>,
+    ) -> Self {
+        Self {
+            session,
+            harness_id,
+            folder,
+        }
+    }
 }
 
 /// Where an import goes on from: opaque to everyone but the adapter that gave it.
@@ -399,6 +444,45 @@ mod tests {
         assert_eq!(
             on(IdScope::Everywhere, node).session,
             SessionId::derived(&harness, None, &id)
+        );
+    }
+
+    /// An observation made as before, from `Observed::default` with its fields set, as every
+    /// adapter makes one, names no session that its input came from. `Observed::with_seen` names
+    /// them, each with its folder and the workspace of that folder where the input said one, and
+    /// changes nothing else.
+    #[test]
+    fn an_observation_names_the_sessions_it_saw_only_where_its_adapter_sets_them() {
+        let mut made = Observed::default();
+        made.skipped.push(Skipped::Unreadable { what: "a hook" });
+        made.warnings.push(Warning::NoVersion);
+        assert_eq!(
+            made.seen,
+            Vec::new(),
+            "an observation made as before names no session: look at Observed::seen in crates/hive-adapter/src/observe.rs"
+        );
+        let harness: HarnessName = "some-harness"
+            .parse()
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let node = NodeId::new(hive_core::time::Timestamp::MIN, [1; 10]);
+        let first = ExternalId::from_reported("s-1").unwrap_or_else(|error| panic!("{error:?}"));
+        let second = ExternalId::from_reported("s-2").unwrap_or_else(|error| panic!("{error:?}"));
+        let session = |id: &ExternalId| Tree::by_hand(&harness, IdScope::Node, node, id).session;
+        let folder = Folder::new("/srv/alder/birch").unwrap_or_else(|error| panic!("{error}"));
+        let workspace = folder.workspace(node);
+        let seen = vec![
+            Seen::new(session(&first), first, Some((folder, workspace))),
+            Seen::new(session(&second), second, None),
+        ];
+        let observed = made.clone().with_seen(seen.clone());
+        assert_eq!(observed.seen, seen);
+        assert_eq!(
+            Observed {
+                seen: Vec::new(),
+                ..observed
+            },
+            made,
+            "with_seen changes nothing but the sessions: look at Observed::with_seen in crates/hive-adapter/src/observe.rs"
         );
     }
 
