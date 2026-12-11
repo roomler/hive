@@ -37,5 +37,5 @@ pub use declare::{
     VersionRange, Writers,
 };
 pub use observe::{
-    Adapter, Cx, Input, Known, ObserveError, Observed, Resume, Skipped, Tree, Warning,
+    Adapter, Cx, Input, Known, ObserveError, Observed, Resume, Seen, Skipped, Tree, Warning,
 };
