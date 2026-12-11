@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::needs::needs_kinds;
 use super::plan::plan_kinds;
 use super::secret::secret_kinds;
+use super::workspace::workspace_kinds;
 use super::{
     account_ref, actor, agent_started, any_billing_fields, any_proposed_change_fields, body_ref,
     checker, count, dial, every, evidence, exit_status, external_id, finding, id, item, limit,
@@ -691,6 +692,7 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(analysis_kinds());
     kinds.extend(loop_kinds());
     kinds.extend(last_kinds());
+    kinds.extend(workspace_kinds());
     kinds
 }
 
@@ -701,8 +703,9 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
 /// say: the one place that names them. Such a kind has no key, and its events name the source
-/// `hive`. This is no check on a source when an event is made, since a source is an open name.
-pub const ONLY_HIVE: [&str; 26] = [
+/// `hive`. This is no check on a source when an event is made, since a source is an open name: the
+/// record of a workspace alone holds its source in its own check.
+pub const ONLY_HIVE: [&str; 27] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -729,6 +732,7 @@ pub const ONLY_HIVE: [&str; 26] = [
     "template.ran",
     "agent.message_sent",
     "artifact.produced",
+    "workspace.recorded",
 ];
 
 /// The named sources of a harness: every named source but Hive.

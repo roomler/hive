@@ -1,6 +1,7 @@
 //! The seams of `docs/later.md` that the domain types can hold, as tests: an actor on every
 //! command and every answer, a word on who the actor is for every kind that admits one, no counter
-//! as an id, and no machine path in a brief.
+//! as an id, and no machine path in a brief, with the folders of a machine in the record of a
+//! workspace alone.
 //!
 //! Each seam is cheap to keep now and expensive to add later, and each is easy to break with a
 //! change that looks harmless. So each is held by a test that fails where a new kind, a new id
@@ -674,9 +675,11 @@ fn texts_beside_bodies(schema: &Value, defs: &Value, path: &str, breaches: &mut 
 
 /// No machine path in a brief. A brief, the brief of an agent and the lines of the brief of a
 /// plan, holds its words as bodies and nothing else: every text in it is a reference to a body or
-/// a word of a list, so a brief has no field that a machine path could go into. The one path that
-/// an event carries is a path inside a workspace, which names its workspace by id and refuses
-/// every form of a path on a machine, as its exported schema does.
+/// a word of a list, so a brief has no field that a machine path could go into. The path of a file
+/// that an event carries is a path inside a workspace, which names its workspace by id and refuses
+/// every form of a path on a machine, as its exported schema does. The folders of a machine are
+/// carried by the record of a workspace alone, which is no brief, as
+/// [`a_folder_of_a_node_is_carried_by_the_record_of_a_workspace_alone`] holds.
 ///
 /// The test holds the fields that a brief has, not the words of a body: a path written into the
 /// text of a body is not seen here.
@@ -711,4 +714,49 @@ fn no_machine_path_in_a_brief() {
         }
     }
     assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// Whether a schema reaches a type of `$defs` by its name, through every reference below it. A
+/// type that the walk has met already is not followed again.
+fn reaches(schema: &Value, defs: &Value, target: &str, seen: &mut BTreeSet<String>) -> bool {
+    match schema {
+        Value::Object(fields) => {
+            fields.iter().any(
+                |(keyword, value)| match (keyword.as_str(), value.as_str()) {
+                    ("$ref", Some(reference)) => {
+                        let name = reference.trim_start_matches("#/$defs/");
+                        name == target
+                            || (seen.insert(name.to_owned())
+                                && reaches(&defs[name], defs, target, seen))
+                    }
+                    _ => reaches(value, defs, target, seen),
+                },
+            )
+        }
+        Value::Array(items) => items.iter().any(|item| reaches(item, defs, target, seen)),
+        _ => false,
+    }
+}
+
+/// A folder of a node in one kind alone. A folder is a place of a machine, spelled as its system
+/// spells it, and takes any character but the zero byte. The record of a workspace carries it, so
+/// that the tree places a workspace from the log alone, and no other kind does: no brief, no body
+/// and no resume. The test follows the data of every kind of the exported schema through every type
+/// that it refers to, and names every kind beside the record of a workspace that reaches the type
+/// of a folder.
+#[test]
+fn a_folder_of_a_node_is_carried_by_the_record_of_a_workspace_alone() {
+    let schema = crate::schema::event().to_value();
+    let defs = &schema["$defs"];
+    assert!(defs["Folder"].is_object(), "the schema defines no Folder");
+    let carriers: Vec<&str> = Data::KINDS
+        .iter()
+        .copied()
+        .filter(|kind| reaches(&defs[*kind], defs, "Folder", &mut BTreeSet::new()))
+        .collect();
+    assert_eq!(
+        carriers,
+        ["workspace.recorded"],
+        "the kinds that carry a folder of a node. A folder goes into the record of a workspace alone: a file is named by a path inside a workspace, and words go into a body"
+    );
 }

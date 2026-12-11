@@ -1058,6 +1058,14 @@ pub(crate) const TABLE: &[Row] = &[
         Keying::Unkeyed,
         &[By::Nobody, By::Person, By::Schedule, By::Rule],
     ),
+    (
+        "workspace.recorded",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
 ];
 
 /// A case where a field of a kind's data narrows its actor: the kind, the field, the values it
@@ -1742,10 +1750,14 @@ proptest! {
     }
 
     /// No kind has a field for prose. Every text in the data of an event is one of the bounded
-    /// types (a checked name, an id, a label, a reported name or a reference to a body), and a
-    /// body is the only door for words. This holds it by putting a sentence of two lines in the
-    /// place of each text, which every one of those types refuses. A single line of words does fit
-    /// into a reported name, so it does not hold that no words get in: the bound of every text by a
+    /// types (a checked name, an id, a label, a reported name, a reference to a body or a folder
+    /// of a node), and a body is the only door for words. This holds it by putting a sentence of
+    /// two lines in the place of each text, which every one of those types refuses but a folder. A
+    /// folder is the text of a machine, which takes any character but the zero byte, so the fields
+    /// that hold one are passed over here ([`folder_fields`]): the record of a workspace alone has
+    /// such fields, and `a_folder_of_a_node_is_carried_by_the_record_of_a_workspace_alone` in
+    /// `src/seams.rs` holds that no other kind carries one. A single line of words does fit into a
+    /// reported name, so it does not hold that no words get in: the bound of every text by a
     /// length, a pattern or a list is held from the schema.
     #[test]
     fn no_kind_has_a_field_for_prose(data in data()) {
@@ -1753,6 +1765,11 @@ proptest! {
         let mut texts = Vec::new();
         texts_of(&value, &mut Vec::new(), &mut texts);
         for path in texts {
+            if let [Step::Field(field)] = path.as_slice()
+                && folder_fields().contains(&(data.name(), field.clone()))
+            {
+                continue;
+            }
             let mut said = value.clone();
             *place(&mut said, &path) = Value::from(SENTENCE);
             let read = Data::read(data.name(), data.version(), &raw(&said.to_string()));
@@ -1763,6 +1780,32 @@ proptest! {
 
 /// What an agent or a person might write, which no field of an event may hold.
 const SENTENCE: &str = "Please review the change to the parser.\nIt fixes the bug we saw.";
+
+/// The fields of the data of the kinds that hold a folder of a node, by the stored name of the kind
+/// and the name of the field, as the exported schema gives them: a field of the type `Folder`, or
+/// of `Folder` or null. A folder deeper in the data of a kind is not found here, so a sentence put
+/// in its place fails the test of prose.
+fn folder_fields() -> &'static BTreeSet<(&'static str, String)> {
+    static FIELDS: std::sync::LazyLock<BTreeSet<(&'static str, String)>> =
+        std::sync::LazyLock::new(|| {
+            let schema = crate::schema::event().to_value();
+            let folder = Value::from("#/$defs/Folder");
+            let mut fields = BTreeSet::new();
+            for kind in Data::KINDS {
+                let properties = schema["$defs"][*kind]["properties"].as_object();
+                for (field, place) in properties.into_iter().flatten() {
+                    let branches = place["anyOf"]
+                        .as_array()
+                        .map_or_else(|| vec![place.clone()], |branches| branches.clone());
+                    if branches.iter().any(|branch| branch["$ref"] == folder) {
+                        fields.insert((*kind, field.clone()));
+                    }
+                }
+            }
+            fields
+        });
+    &FIELDS
+}
 
 /// One step into a value of JSON: a field of an object or a place in an array.
 #[derive(Clone, Debug)]

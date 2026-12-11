@@ -1780,6 +1780,39 @@
         "data",
         "run"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/workspace.recorded"
+        },
+        "kind": {
+          "const": "workspace.recorded"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -3535,6 +3568,13 @@
           "const": "missed"
         }
       ]
+    },
+    "Folder": {
+      "description": "A folder of a node, as text: the folder that a harness reported, or a folder that the node's\nfile system resolved, spelled as the system of the node spells it.\n\nIt holds any text of 1 to [`Folder::MOST`] characters, as the exported schema counts them,\nwithout a zero byte, so the long paths of Windows and folders in any script fit. It is a place\nof a machine, so it goes into one kind of event alone, the record of a workspace, and never into\na brief, a body or a resume. Serialised as the text.",
+      "type": "string",
+      "maxLength": 32768,
+      "minLength": 1,
+      "pattern": "^[^\\u{0}]+$"
     },
     "Handle": {
       "description": "A reference to a secret that a text carries in place of the value, such as\n`vault:client/reports-db`. It names the secret and never holds it. A leaf type.\n\n`vault:` and one or more names joined by `/`, each name as the name types spell them, 256\ncharacters at most in all. Serialised as the text.",
@@ -5662,6 +5702,26 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "System": {
+      "description": "The system whose rules of paths spell a folder: the system of the node that reported it.\nSerialised as `\"windows\"`, `\"macos\"` or `\"linux\"`.",
+      "oneOf": [
+        {
+          "description": "Windows: drives, UNC paths, and paths without case.",
+          "type": "string",
+          "const": "windows"
+        },
+        {
+          "description": "macOS: a file system without case by default, and `/private`.",
+          "type": "string",
+          "const": "macos"
+        },
+        {
+          "description": "Linux, WSL among it: paths with case.",
+          "type": "string",
+          "const": "linux"
+        }
+      ]
     },
     "Target": {
       "description": "What a proposal changes: the levels of `analyser.md`, A step, or the whole workflow, and what\nevery session carries, the optimizer's. A leaf type.\n\nSerialised with its kind: `{\"kind\":\"step\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`,\n`{\"kind\":\"workflow\",\"workflow\":\"<name>\"}`, `{\"kind\":\"swarm\",\"swarm\":\"<name>\"}`,\n`{\"kind\":\"beyond\"}` (beyond one definition) or `{\"kind\":\"carried\"}`. The file a diff changes\nis named in the diff.",
@@ -8409,6 +8469,74 @@
         "kind",
         "visit",
         "item"
+      ]
+    },
+    "workspace.recorded": {
+      "description": "`workspace.recorded`: Hive recorded where a workspace is on its node, from the folder that a\nharness reported for it.\n\nThe workspace is named by the id that its adapter derives from the node and the folder as\nreported, and the folder is carried as reported, byte for byte. Beside it stands what the\nnode's file system made of the folder: the folder it resolved to, through every link, junction\nand short name, on Linux the source of the mount that holds it, and where it is in a checkout of\na git repository, the top of the checkout and the common folder of the repository. A folder\nthat did not resolve is recorded with nothing resolved. The system says by whose rules every\nfolder of the record is spelled. The envelope's node is the node of the workspace, whose file\nsystem resolved the folder.\n\nThe ingest records a workspace once, when it first meets its folder, so that the tree places it\nfrom the log alone. Nobody causes a record, and its events name no actor. Only Hive writes the\nkind, from the source `hive`, which its check holds, and the kind has no key: each record has a\nmade id. Serialised as\n`{\"workspace\":\"<id>\",\"system\":\"linux\",\"folder\":\"/srv/work/shopfront\",\"resolved\":\"/srv/work/shopfront\",\"source\":\"259:3 /work/shopfront\",\"checkout\":\"/srv/work/shopfront\",\"repository\":\"/srv/work/shopfront/.git\"}`.",
+      "type": "object",
+      "properties": {
+        "checkout": {
+          "description": "Where the resolved folder is in a checkout of a git repository, the top of that checkout,\nwith the repository beside it, or `None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Folder"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "folder": {
+          "description": "The folder as the harness reported it, byte for byte.",
+          "$ref": "#/$defs/Folder"
+        },
+        "repository": {
+          "description": "Where the resolved folder is in a checkout of a git repository, the common folder of that\nrepository, which every checkout of it on the node shares, with the checkout beside it, or\n`None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Folder"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolved": {
+          "description": "The folder that the node's file system resolved it to, or `None` where it did not resolve,\nas a folder that is gone does not.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Folder"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "description": "On Linux, the source of the mount that holds the resolved folder: its device as\n`major:minor`, a space, and the folder on that device, so that one folder reached through\ntwo bind mounts has one source. `None` on Windows and macOS, and where the folder did not\nresolve.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Folder"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "system": {
+          "description": "The system whose rules of paths spell every folder of the record: the system of the node.",
+          "$ref": "#/$defs/System"
+        },
+        "workspace": {
+          "description": "The workspace, by the id that its adapter derives from the node and the folder as reported.",
+          "$ref": "#/$defs/WorkspaceId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "workspace",
+        "system",
+        "folder"
       ]
     }
   }

@@ -1,9 +1,9 @@
 //! What each place of the data of the kinds names where its type is no id: a name, an external id,
 //! a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point of the
-//! interceptor or a path in a workspace. An id of a UUID type joins one thing of the record by its
-//! type alone, and the file of the references names it so. A place of one of these types may join
-//! an event as well, name a definition, or only label, and its type does not say which, so
-//! [`NAMED`] says it for each place once. The file of the references,
+//! interceptor, a path in a workspace or a folder of a node. An id of a UUID type joins one thing
+//! of the record by its type alone, and the file of the references names it so. A place of one of
+//! these types may join an event as well, name a definition, or only label, and its type does not
+//! say which, so [`NAMED`] says it for each place once. The file of the references,
 //! `crates/hive-core/golden/references.txt`, writes it beside the place, and
 //! `every_place_that_names_by_no_id_says_what_it_names` in `src/event/golden.rs` holds the table
 //! to the exported schema both ways.
@@ -25,8 +25,8 @@ pub(in crate::event) enum What {
 
 /// Whether a type of the exported schema names something by no id: a name, an external id, a
 /// fingerprint, a handle, a body, a class of tools with the connector it may name, the setting of
-/// a dial, a point of the interceptor or a path in a workspace. Every other text type of the
-/// schema stands in [`LEFT_OUT`] with the reason why it names nothing.
+/// a dial, a point of the interceptor, a path in a workspace or a folder of a node. Every other
+/// text type of the schema stands in [`LEFT_OUT`] with the reason why it names nothing.
 pub(in crate::event) fn names_by_no_id(name: &str) -> bool {
     name.ends_with("Name")
         || [
@@ -38,6 +38,7 @@ pub(in crate::event) fn names_by_no_id(name: &str) -> bool {
             "DialSetting",
             "Point",
             "WorkspacePath",
+            "Folder",
         ]
         .contains(&name)
 }
@@ -560,6 +561,21 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("model_request.reported", "/on(failed)/asked", Label),
     ("template.ran", "/at(point)/point", POINT),
     ("artifact.produced", "/kind(file)/path", Label),
+    // The folders of a record of a workspace are its node's own, and label it. The records of one
+    // source of a mount, or of one repository, pair by it.
+    ("workspace.recorded", "/folder", Label),
+    ("workspace.recorded", "/resolved", Label),
+    (
+        "workspace.recorded",
+        "/source",
+        Join(&[("workspace.recorded", "/source")]),
+    ),
+    ("workspace.recorded", "/checkout", Label),
+    (
+        "workspace.recorded",
+        "/repository",
+        Join(&[("workspace.recorded", "/repository")]),
+    ),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

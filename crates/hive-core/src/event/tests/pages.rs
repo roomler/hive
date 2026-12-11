@@ -951,6 +951,20 @@ const LISTS: &[List] = &[
         values: values::<crate::handle::SecretRef>,
     },
     List {
+        page: "docs/concepts/event.md",
+        place: "the row of workspace, column Carries",
+        form: Form::Text(
+            "the `system` whose rules spell its folders: `windows`, `macos` or `linux`",
+        ),
+        words: &[
+            ("`windows`", "windows"),
+            ("`macos`", "macos"),
+            ("`linux`", "linux"),
+        ],
+        of: "System",
+        values: values::<crate::event::workspace::System>,
+    },
+    List {
         page: "docs/concepts/router.md",
         place: "what a session's record holds, under Three levels of control",
         form: Form::Text(
