@@ -1376,17 +1376,47 @@ mod tests {
         #[cfg(windows)]
         {
             if std::os::windows::fs::symlink_dir(target, link).is_err() {
-                let made = std::process::Command::new("cmd")
-                    .arg("/C")
-                    .arg("mklink")
-                    .arg("/J")
-                    .arg(link)
-                    .arg(target)
-                    .output()
-                    .expect("cmd runs");
-                assert!(made.status.success(), "a junction is made: {made:?}");
+                junction(target, link);
             }
         }
+    }
+
+    /// Makes a junction, which needs no right. `mklink` reads a `/` as the start of a switch, so
+    /// each path is written again from its parts, with the separator of the system alone.
+    #[cfg(windows)]
+    fn junction(target: &Path, link: &Path) {
+        let link: PathBuf = link.components().collect();
+        let target: PathBuf = target.components().collect();
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .expect("cmd runs");
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+
+    /// The fallback of `link` is held on every Windows node, and not only where the person may
+    /// not make a link of the system: the walk meets a junction as a link.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_made_of_paths_with_either_separator_and_the_walk_meets_it_as_a_link() {
+        let scratch = Scratch::new("junction");
+        let root = scratch.0.join("checkout");
+        let pointed = scratch.0.join("elsewhere");
+        fs::create_dir_all(&pointed).expect("a folder outside the checkout is made");
+        fs::create_dir_all(root.join("crates/kit/fixtures")).expect("a folder is made");
+        junction(&pointed, &root.join("crates/kit/fixtures/linked"));
+
+        let links: Vec<PathBuf> = check_all(&root)
+            .expect("the checkout reads")
+            .into_iter()
+            .filter(|finding| finding.rule == "link")
+            .map(|finding| finding.file)
+            .collect();
+        assert_eq!(links, [PathBuf::from("crates/kit/fixtures/linked")]);
     }
 
     #[test]
