@@ -308,6 +308,8 @@ B17 = [
   "ui/*",
   "ui/public/**",
   "crates/hive/src/cli/open/**",
+  "ui/tests/api/**",
+  "ui/tests/kit/**",
 ]
 
 B18 = ["ui/src/tabs/graph/**", "ui/tests/graph/**"]
