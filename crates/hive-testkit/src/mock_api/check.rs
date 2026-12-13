@@ -616,7 +616,8 @@ struct Whole {
     items: Vec<EventItem>,
     /// The text of each item as it came, in the order of the items.
     texts: Vec<String>,
-    /// The position in the seed log of each item: the last place of its id.
+    /// The position in the seed log of each item: the last place of its id among the lines that a
+    /// store takes.
     positions: Vec<usize>,
     /// The seed log.
     seed: GoldenLog,
@@ -745,17 +746,35 @@ fn stated(text: &str) -> Option<Stated> {
     Stated::of(&raw).ok()
 }
 
-/// The positions of the seed log, from 1, that the whole log gives: the last place of each id.
-fn last_places(texts: &[String]) -> Vec<usize> {
-    let ids: Vec<Option<String>> = texts
+/// What each line of a log states, where a store takes the line, and `None` where a store keeps it
+/// out: the check reads the seed log as the format says, by the rule of the store
+/// ([`taken`](super::golden::taken)).
+fn stated_taken(texts: &[String]) -> Vec<Option<Stated>> {
+    texts
         .iter()
-        .map(|text| stated(text).map(|stated| stated.id.to_string()))
-        .collect();
+        .zip(super::golden::taken(texts))
+        .map(|(text, taken)| if taken { stated(text) } else { None })
+        .collect()
+}
+
+/// The id of each line of a log that a store takes, and `None` for a line that it keeps out.
+fn ids_taken(texts: &[String]) -> Vec<Option<String>> {
+    stated_taken(texts)
+        .iter()
+        .map(|stated| stated.as_ref().map(|stated| stated.id.to_string()))
+        .collect()
+}
+
+/// The positions of the seed log, from 1, that the whole log gives: the last place of each id,
+/// among the lines that a store takes.
+fn last_places(texts: &[String]) -> Vec<usize> {
+    let ids = ids_taken(texts);
     (1..=ids.len())
         .filter(|&position| {
-            ids[position..]
-                .iter()
-                .all(|later| *later != ids[position - 1])
+            ids[position - 1].is_some()
+                && ids[position..]
+                    .iter()
+                    .all(|later| *later != ids[position - 1])
         })
         .collect()
 }
@@ -1892,22 +1911,17 @@ impl Check {
         }
     }
 
-    /// An id at two places of the log comes once, at its last place, and says `again` after a
-    /// cursor that lies after its first place.
+    /// An id at two places of the log that a store takes comes once, at its last place, and says
+    /// `again` after a cursor that lies after its first place.
     fn again(&mut self, whole: &Whole) {
-        let ids: Vec<Option<String>> = whole
-            .seed
-            .texts
-            .iter()
-            .map(|text| stated(text).map(|stated| stated.id.to_string()))
-            .collect();
-        let twice = (1..=ids.len()).find(|&first| {
-            ids[first..]
-                .iter()
-                .any(|later| ids[first - 1].is_some() && *later == ids[first - 1])
-        });
+        let ids = ids_taken(&whole.seed.texts);
+        let twice = (1..=ids.len())
+            .find(|&first| ids[first - 1].is_some() && ids[first..].contains(&ids[first - 1]));
         let Some(first) = twice else {
-            self.fail("again", "the seed log holds no id at two places");
+            self.fail(
+                "again",
+                "the seed log holds no id at two places that a store takes",
+            );
             return;
         };
         let place = "again, an id that comes at a second place".to_owned();
@@ -2556,11 +2570,7 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
     let again = seed_log()
         .ok()
         .and_then(|log| {
-            let ids: Vec<String> = log
-                .texts
-                .iter()
-                .filter_map(|text| stated(text).map(|stated| stated.id.to_string()))
-                .collect();
+            let ids: Vec<String> = ids_taken(&log.texts).into_iter().flatten().collect();
             ids.iter()
                 .enumerate()
                 .find(|(at, id)| ids[at + 1..].contains(id))

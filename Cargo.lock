@@ -391,6 +391,7 @@ dependencies = [
  "hive-api",
  "hive-core",
  "hive-rules",
+ "hive-store",
  "proptest",
  "regex",
  "serde",

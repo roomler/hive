@@ -546,10 +546,15 @@ struct Shared {
     log: GoldenLog,
     /// What each line of the log states, by its position less one.
     stated: Vec<Stated>,
-    /// The positions of the lines that state each id, ascending, built once from
-    /// [`Shared::stated`], so that a read finds the texts of an id by a lookup ([`Shared::read`]).
-    /// The key is the UUID that a line states: two are equal exactly where they are written alike.
+    /// The positions of the lines that a store takes under each id, ascending, built once from
+    /// [`Shared::stated`] and [`Shared::taken`], so that a read finds the texts of an id by a
+    /// lookup ([`Shared::read`]). The key is the UUID that a line states: two are equal exactly
+    /// where they are written alike.
     positions: BTreeMap<AnyUuid, Vec<u32>>,
+    /// Whether a store takes the line at each position, by its position less one
+    /// ([`taken`](super::golden::taken)). A line that a store keeps out is no change, and no read
+    /// gives it.
+    taken: Vec<bool>,
     /// The name of the store in a cursor, which tells this log apart from another.
     store: String,
     door: Mutex<Door>,
@@ -706,8 +711,13 @@ impl Shared {
                     .expect("a golden log that reads states each of its events")
             })
             .collect();
+        let taken = super::golden::taken(&log.texts);
         let mut positions: BTreeMap<AnyUuid, Vec<u32>> = BTreeMap::new();
-        for (position, line) in (1..=log.len()).zip(&stated) {
+        for ((position, line), _) in (1..=log.len())
+            .zip(&stated)
+            .zip(&taken)
+            .filter(|(_, taken)| **taken)
+        {
             positions
                 .entry(AnyUuid(line.id))
                 .or_default()
@@ -721,6 +731,7 @@ impl Shared {
         Self {
             stated,
             positions,
+            taken,
             store: format!("m1-{:016x}", fnv(joined.as_bytes())),
             door: Mutex::new(Door::new(port, token, actor, options.origins.clone())),
             proof: ProofKey::from_bytes(options.proof),
@@ -1256,15 +1267,10 @@ impl Shared {
                 )
             }
             "events.get" => {
-                let id: hive_api::contract::cursor::AnyUuid =
-                    path_value(&ask.params, "event").map_err(|why| why.problem())?;
+                let id: AnyUuid = path_value(&ask.params, "event").map_err(|why| why.problem())?;
                 ask.query::<NoQuery>()?;
                 ask.no_body()?;
-                let id = id.0.to_string();
-                let position = (1..=released)
-                    .rev()
-                    .find(|position| self.id(*position) == id)
-                    .ok_or_else(|| not_found("event"))?;
+                let position = self.held(id, released).ok_or_else(|| not_found("event"))?;
                 let item = self.item(position, false)?.0;
                 json(
                     200,
@@ -1314,11 +1320,6 @@ impl Shared {
         }
     }
 
-    /// The id of the event at a position, as its text states it.
-    fn id(&self, position: u32) -> String {
-        self.stated[position as usize - 1].id.to_string()
-    }
-
     /// The item of the event at a position, with what its text states.
     fn item(&self, position: u32, again: bool) -> Result<(EventItem, &Stated), Problem> {
         let text = RawValue::from_string(self.log.texts[position as usize - 1].clone())
@@ -1348,13 +1349,24 @@ impl Shared {
         )
     }
 
+    /// The position of the text that an id holds where the first `released` lines are released:
+    /// its last line up to there that a store takes, or `None` where no line up to there states
+    /// the id.
+    fn held(&self, id: AnyUuid, released: u32) -> Option<u32> {
+        let texts = self.positions.get(&id)?;
+        texts[..texts.partition_point(|at| *at <= released)]
+            .last()
+            .copied()
+    }
+
     /// The items after `after` up to `upto`, each id once, at its last change up to `upto`, at
-    /// most `limit` of them; and the last position read. An id whose text there `narrowing` admits
-    /// is its event, with the flag `again` where it held a place at or before `after`. An id whose
-    /// text there it does not admit, and one of whose texts at or before `after` it admitted, is a
-    /// `left` ([`EventItem::left`], the module doc of `live.rs`). The log holds every text that an
-    /// id held at its position, so each is judged as it stood. A read from the beginning, `after`
-    /// 0, and a read that is not narrowed give no `left`.
+    /// most `limit` of them; and the last position read. A change is a line that a store takes
+    /// ([`Shared::taken`]), and a line that it keeps out gives nothing. An id whose text there
+    /// `narrowing` admits is its event, with the flag `again` where it held a place at or before
+    /// `after`. An id whose text there it does not admit, and one of whose texts at or before
+    /// `after` it admitted, is a `left` ([`EventItem::left`], the module doc of `live.rs`). The log
+    /// holds every text that an id held at its position, so each is judged as it stood. A read
+    /// from the beginning, `after` 0, and a read that is not narrowed give no `left`.
     ///
     /// The texts of an id come from [`Shared::positions`]: a read looks the id of each position up
     /// once, and compares no id with that of another position.
@@ -1372,6 +1384,9 @@ impl Shared {
                 break;
             }
             read = position;
+            if !self.taken[position as usize - 1] {
+                continue;
+            }
             let id = AnyUuid(self.stated[position as usize - 1].id);
             let texts = &self.positions[&id];
             // The next text of the id takes the place of this one where it is read as well.
@@ -1945,11 +1960,18 @@ impl Shared {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use core::num::NonZeroUsize;
     use std::ops::Deref;
 
     use serde::de::DeserializeOwned;
 
     use hive_api::contract::views::{RunPage, RunView};
+    use hive_core::clock::Draw;
+    use hive_core::id::RANDOM_BYTES;
+    use hive_core::time::Timestamp;
+    use hive_store::contract::{
+        Appended, Entry, MemoryStore, Position, Reader, Scope, Store, StoreId, Writer,
+    };
 
     use super::super::golden::{GoldenViews, Views};
     use super::super::{client, seed};
@@ -2780,9 +2802,10 @@ Authorization: Bearer {}
 
     /// Writes into `folder` the seed log with `more` copies of one of its events after it, and
     /// gives a run of the seed log that neither the copied event nor any text of its id states: a
-    /// stream narrowed to that run is given nothing of the copies, not even a `left`. A later line
-    /// under the id of an earlier one is a line of the format (`golden.rs`), and a checkpoint at the
-    /// end of the copies, a copy of the last one, reflects the whole log.
+    /// stream narrowed to that run is given nothing of the copies, not even a `left`. Each copy is
+    /// the text that its id holds already, which a store keeps out as the format says
+    /// (`golden.rs`), and a checkpoint at the end of the copies, a copy of the last one, reflects
+    /// the whole log.
     fn padded(folder: &std::path::Path, more: u32) -> RunId {
         let events = seed::events();
         let stated: Vec<Stated> = events
@@ -3081,16 +3104,21 @@ Authorization: Bearer {}
         );
     }
 
-    /// The read by comparison: [`Shared::read`] without [`Shared::positions`], with the id of each
-    /// position compared with that of every other one, as text. It is quadratic in the length of
-    /// the log, and it is kept for the tests alone, as the measure that [`Shared::read`] is held to.
+    /// The read by comparison: [`Shared::read`] without [`Shared::positions`] and
+    /// [`Shared::taken`], with the id of each position compared with that of every other one, as
+    /// text, among the lines that a store takes by `taken`, as the format says. It is quadratic in
+    /// the length of the log, and it is kept for the tests alone, as the measure that
+    /// [`Shared::read`] is held to.
     fn read_by_comparison(
         shared: &Shared,
+        taken: &[bool],
         after: u32,
         upto: u32,
         narrowing: &Narrowing,
         limit: usize,
     ) -> Result<(Vec<EventItem>, u32), Problem> {
+        let id = |position: u32| shared.stated[position as usize - 1].id.to_string();
+        let taken = |position: u32| taken[position as usize - 1];
         let mut items = Vec::new();
         let mut read = after;
         for position in after + 1..=upto {
@@ -3098,13 +3126,16 @@ Authorization: Bearer {}
                 break;
             }
             read = position;
-            let id = shared.id(position);
-            let last = (position + 1..=upto).all(|later| shared.id(later) != id);
+            if !taken(position) {
+                continue;
+            }
+            let last =
+                (position + 1..=upto).all(|later| !taken(later) || id(later) != id(position));
             if !last {
                 continue;
             }
             let held: Vec<u32> = (1..=after)
-                .filter(|earlier| shared.id(*earlier) == id)
+                .filter(|earlier| taken(*earlier) && id(*earlier) == id(position))
                 .collect();
             if shared.admits(narrowing, position) {
                 items.push(shared.item(position, !held.is_empty())?.0);
@@ -3186,6 +3217,7 @@ Authorization: Bearer {}
     /// views, at most one item, two items and any number. Gives what the reads gave.
     fn reads_as_by_comparison(shared: &Shared, name: &str) -> Gave {
         let last = shared.log.checkpoint(shared.log.len());
+        let taken = super::super::golden::taken(&shared.log.texts);
         let mut gave = Gave::default();
         for narrowing in narrowings(&last.views) {
             for after in 0..=shared.log.len() {
@@ -3194,8 +3226,8 @@ Authorization: Bearer {}
                         let read = shared.read(after, upto, &narrowing, limit);
                         assert_eq!(
                             read,
-                            read_by_comparison(shared, after, upto, &narrowing, limit),
-                            "the read of {name} after {after} up to {upto}, narrowed by {narrowing:?}, of {most}, answers otherwise than the read by comparison: Shared::read in mock_api/serve.rs gives each id once, at its last text up to upto, with again where a text of it lies at or before after, and finds those texts in Shared::positions",
+                            read_by_comparison(shared, &taken, after, upto, &narrowing, limit),
+                            "the read of {name} after {after} up to {upto}, narrowed by {narrowing:?}, of {most}, answers otherwise than the read by comparison: Shared::read in mock_api/serve.rs gives each id once, at its last text up to upto that a store takes, with again where a text of it that a store takes lies at or before after, gives nothing of a line that a store keeps out, and finds those texts in Shared::positions",
                             most = if limit == usize::MAX {
                                 "any number of items".to_owned()
                             } else {
@@ -3230,9 +3262,10 @@ Authorization: Bearer {}
 
     /// The seed log with copies of texts of the run that its middle checkpoint does not know, put
     /// in before that checkpoint: the first text of each id of the run that the seed log holds at
-    /// several positions, and of the first id of the run, after its start, that it holds once. Each
-    /// of those ids then holds several positions, the first an event of the run before its start,
-    /// which a checkpoint that does not know the run judges. Gives the log and the run.
+    /// several positions, and of the first id of the run, after its start, that it holds once. A
+    /// store takes each copy as the first text of its id, an event of the run before its start,
+    /// which a checkpoint that does not know the run judges, and keeps out the text that it copies,
+    /// as the same text again. Gives the log and the run.
     fn with_events_before_their_run() -> (GoldenLog, RunId) {
         let texts = seed::events();
         let stated: Vec<Stated> = texts
@@ -3333,6 +3366,231 @@ Authorization: Bearer {}
             "the reads of the seed log with events before their run gave {} lefts and {} events again",
             gave.lefts,
             gave.again
+        );
+    }
+
+    /// The logs that the mock serves in its tests: the seed log, every log of the kit, and the seed
+    /// log with events before their run, each with its name.
+    fn every_log() -> Vec<(String, GoldenLog)> {
+        let mut folders: Vec<PathBuf> = std::fs::read_dir(crate::golden::logs())
+            .expect("the folder of the logs of the kit reads")
+            .map(|entry| entry.expect("an entry of the folder of the logs").path())
+            .filter(|path| path.is_dir())
+            .collect();
+        folders.sort();
+        let read = |folder: &std::path::Path| {
+            GoldenLog::read(folder).unwrap_or_else(|why| panic!("the log reads: {why}"))
+        };
+        let mut logs = vec![("the seed log".to_owned(), read(&seed::folder()))];
+        for folder in &folders {
+            let name = folder.file_name().map(|name| name.to_string_lossy());
+            let name = format!("the log {}", name.unwrap_or_default());
+            logs.push((name, read(folder)));
+        }
+        logs.push((
+            "the seed log with events before their run".to_owned(),
+            with_events_before_their_run().0,
+        ));
+        logs
+    }
+
+    /// The most lines of a log that the mock is held to the store at every line of, and through
+    /// the reads of each session. A longer log is held at its checkpoints, through the reads of
+    /// every event and of each run: the longer logs, `export-214` and `ep-7`, are samples of the
+    /// cockpit whose ids, where one comes twice, differ in their source alone, and the shorter logs
+    /// hold every way in which the lines of an id come and leave a read.
+    const EVERY_CUT_MOST: u32 = 200;
+
+    /// What a reader of a store gets, as an item of the mock on the same log: each position of the
+    /// store named by the line of the log that took it, so that an item of the mock and one of the
+    /// store are equal exactly where they say the same at the same line.
+    fn as_item(shared: &Shared, line_of: &BTreeMap<u64, u32>, entry: Entry) -> EventItem {
+        let line = |position: Position| {
+            let change = position.change().get();
+            line_of
+                .get(&change)
+                .copied()
+                .unwrap_or_else(|| panic!("the change {change} of the store took a line"))
+        };
+        match entry {
+            Entry::Event(stored) => {
+                let stored = *stored;
+                let cursor = shared.cursor(line(stored.position));
+                EventItem::of(cursor, stored.text, stored.again)
+                    .expect("a text that a store holds is an event")
+                    .0
+            }
+            Entry::Left { id, position } => {
+                EventItem::left(shared.cursor(line(position)), AnyUuid(id))
+            }
+        }
+    }
+
+    /// Holds every read of `log` by the mock to the read of the store in memory of the store's
+    /// contract, which takes the lines of the log in their order, one by one. A cut is each line
+    /// where the log has at most [`EVERY_CUT_MOST`], and each checkpoint otherwise. With the log
+    /// released up to each cut: the read from the beginning, the read after the cut before, which
+    /// is what a stream gives at a release, and with the whole log released, the read after every
+    /// cut, which is the backlog of a stream from there; each of every event, of each run, and of
+    /// each session where every line is a cut, at most one item, two items and any number; and the
+    /// event that each id holds, at each cut where every line is one and at the end otherwise.
+    /// Gives how many events came again and how many `left`s came.
+    fn reads_as_the_store(name: &str, log: GoldenLog) -> Gave {
+        let len = log.len();
+        let cuts: Vec<u32> = if len <= EVERY_CUT_MOST {
+            (0..=len).collect()
+        } else {
+            log.views
+                .checkpoints
+                .iter()
+                .map(|checkpoint| checkpoint.after)
+                .collect()
+        };
+        let shared = shared_on(log);
+        let none = Narrowing::default;
+        let mut scopes = vec![(Scope::All, none())];
+        let runs: BTreeSet<RunId> = shared.stated.iter().filter_map(|line| line.run).collect();
+        for run in runs {
+            scopes.push((
+                Scope::Run(run),
+                Narrowing {
+                    run: Some(run),
+                    ..none()
+                },
+            ));
+        }
+        let sessions: BTreeSet<SessionId> = if len <= EVERY_CUT_MOST {
+            shared
+                .stated
+                .iter()
+                .filter_map(|line| line.session)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        for session in sessions {
+            scopes.push((
+                Scope::Session(session),
+                Narrowing {
+                    session: Some(session),
+                    ..none()
+                },
+            ));
+        }
+        let mut store =
+            MemoryStore::new(StoreId::new(Draw::given(Timestamp::MIN, [1; RANDOM_BYTES])));
+        let reader = store.reader();
+        // The line that took each change of the store, and the newest position of the store
+        // after each count of lines.
+        let mut line_of: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut newest: Vec<Option<Position>> = vec![None];
+        let mut gave = Gave::default();
+        for upto in 0..=len {
+            if upto > 0 {
+                let text = shared.log.texts[upto as usize - 1].clone();
+                let appended = store.append(vec![text]).expect("the store appends");
+                let position = match appended.as_slice() {
+                    [Appended::New(position) | Appended::Replaced { position, .. }] => {
+                        line_of.insert(position.change().get(), upto);
+                        Some(*position)
+                    }
+                    [Appended::Kept { .. }] => newest[upto as usize - 1],
+                    other => panic!("line {upto} of {name} is refused by the store: {other:?}"),
+                };
+                newest.push(position);
+            }
+            let Some(at) = cuts.iter().position(|cut| *cut == upto) else {
+                continue;
+            };
+            let mut afters = vec![0, cuts[at.saturating_sub(1)]];
+            if upto == len {
+                afters.extend(&cuts);
+            }
+            afters.sort_unstable();
+            afters.dedup();
+            for after in afters {
+                for (scope, narrowing) in &scopes {
+                    for limit in [1, 2, usize::MAX] {
+                        let (items, read) = shared
+                            .read(after, upto, narrowing, limit)
+                            .expect("the mock reads");
+                        let most = NonZeroUsize::new(limit).expect("a limit from 1");
+                        let of = if limit == usize::MAX {
+                            "any number of items".to_owned()
+                        } else {
+                            format!("at most {limit} items")
+                        };
+                        let page = reader
+                            .read(scope, newest[after as usize].as_ref(), most)
+                            .expect("the store reads");
+                        let until = page.until;
+                        let more = page.more;
+                        let held: Vec<EventItem> = page
+                            .entries
+                            .into_iter()
+                            .map(|entry| as_item(&shared, &line_of, entry))
+                            .collect();
+                        assert_eq!(
+                            items, held,
+                            "the read of {name} after line {after} with {upto} lines released, of {scope:?}, of {of}, is not the read of the store in memory that took those lines: a line that a store keeps out gives nothing, and each id comes once, at the last line that a store took, again where a line of it that a store took lies at or before the cursor (Shared::read in mock_api/serve.rs, and the format in golden.rs)"
+                        );
+                        if more {
+                            let until =
+                                until.expect("a store that holds more names where it read up to");
+                            assert_eq!(
+                                Some(read),
+                                line_of.get(&until.change().get()).copied(),
+                                "the read of {name} after line {after} with {upto} lines released, of {scope:?}, of {of}, ends at another line than the read of the store, which holds more"
+                            );
+                        }
+                        for item in &items {
+                            match item {
+                                EventItem::Left { .. } => gave.lefts += 1,
+                                _ if item.again() => gave.again += 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            if len > EVERY_CUT_MOST && upto < len {
+                continue;
+            }
+            let ids: BTreeSet<AnyUuid> = shared.stated[..upto as usize]
+                .iter()
+                .map(|line| AnyUuid(line.id))
+                .collect();
+            for id in ids {
+                let mock = shared
+                    .held(id, upto)
+                    .map(|position| shared.item(position, false).expect("the mock reads").0);
+                let store = reader
+                    .get(id.0)
+                    .expect("the store reads")
+                    .map(|stored| as_item(&shared, &line_of, Entry::Event(Box::new(stored))));
+                assert_eq!(
+                    mock, store,
+                    "the event that {} holds in {name} with {upto} lines released is not the event that the store in memory holds: GET /v1/events/{{event}} gives the last line of the id up to there that a store takes (Shared::held in mock_api/serve.rs)",
+                    id.0
+                );
+            }
+        }
+        gave
+    }
+
+    #[test]
+    fn every_read_of_every_log_is_the_read_of_the_store_in_memory() {
+        let mut gave = Gave::default();
+        for (name, log) in every_log() {
+            let one = reads_as_the_store(&name, log);
+            gave.again += one.again;
+            gave.lefts += one.lefts;
+        }
+        assert!(
+            gave.again > 0 && gave.lefts > 0,
+            "the reads of every log gave {} events again and {} lefts, where the ids of leaving() in seed.rs come again and leave the reads of a run and of a session",
+            gave.again,
+            gave.lefts
         );
     }
 

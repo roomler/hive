@@ -6,8 +6,8 @@
 //!   list pages at each of [`LIMITS`] and by the backlog of the stream, takes every item in place
 //!   of what it keeps of its id and drops the id of every `left`, and ends with what a new reader
 //!   of the narrowing gets. What the follower held at the cut is what the check makes of the seed
-//!   log by itself: each id at its last text up to the cut, where the narrowing admitted that text
-//!   as it stood there.
+//!   log by itself: each id at its last text up to the cut that a store takes, where the narrowing
+//!   admitted that text as it stood there.
 //! - **The bounds.** No `left` in a read from the beginning or in one that is not narrowed. The id
 //!   of a `left` is not in what a new reader of the narrowing gets; it comes with `again` in the
 //!   read after the same cursor that is not narrowed; and its cursor is the cursor of the id's last
@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hive_api::contract::live::{EventItem, EventPage, Frame};
 
 use super::narrowing::{self, Asked};
-use super::{Check, Whole, backlog_cursors, cursors_of, stated};
+use super::{Check, Whole, backlog_cursors, cursors_of};
 
 /// The limits of the pages that a follower reads after a cut by: pages of one item, which cut the
 /// read at every item, and one page of the whole read. A limit between them cuts the read at fewer
@@ -38,7 +38,8 @@ type Kept = BTreeMap<String, String>;
 
 /// What the check knows of the whole log by id and by cursor.
 struct Index {
-    /// The id of the text at each position of the seed log, from 1, by its place less one.
+    /// The id of the text at each position of the seed log, from 1, by its place less one, and
+    /// `None` for a line that a store keeps out.
     ids: Vec<Option<String>>,
     /// The position of each cursor of the whole log.
     position: BTreeMap<String, usize>,
@@ -50,14 +51,8 @@ struct Index {
 
 impl Index {
     fn of(whole: &Whole) -> Self {
-        let ids: Vec<Option<String>> = whole
-            .seed
-            .texts
-            .iter()
-            .map(|text| stated(text).map(|stated| stated.id.to_string()))
-            .collect();
         let mut index = Self {
-            ids,
+            ids: super::ids_taken(&whole.seed.texts),
             position: BTreeMap::new(),
             cursor: BTreeMap::new(),
             last: BTreeMap::new(),
@@ -74,7 +69,7 @@ impl Index {
     }
 
     /// What a reader of the log up to the position `cut` kept: each id at its last text up to the
-    /// cut, where the narrowing admitted that text as it stood there.
+    /// cut that a store takes, where the narrowing admitted that text as it stood there.
     fn held(&self, whole: &Whole, asked: &Asked, cut: usize) -> Kept {
         let mut last: BTreeMap<&String, usize> = BTreeMap::new();
         for (at, id) in self.ids.iter().enumerate().take(cut) {
