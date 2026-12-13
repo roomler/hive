@@ -255,6 +255,8 @@ B12 = [
   "crates/hive-claude/src/setup/**",
   "crates/hive-claude/src/versions/**",
   "crates/hive-claude/fixtures/hooks/**",
+  "crates/hive-claude/tests/fixtures.rs",
+  "crates/hive-claude/tests/keys.rs",
   "crates/hive/src/cli/hook/**",
   "crates/hive/src/cli/statusline/**",
   "crates/hive/src/setup/claude/**",
