@@ -16,6 +16,7 @@ hive-adapter = { path = "../hive-adapter", features = ["suite"] }
 hive-api = { path = "../hive-api" }
 hive-core = { path = "../hive-core" }
 hive-rules = { path = "../hive-rules" }
+hive-store = { path = "../hive-store" }
 proptest.workspace = true
 regex.workspace = true
 serde.workspace = true

@@ -30,7 +30,9 @@
 //!   later stays.
 //!
 //! An event whose text equals the last text under its id is not written again, and one that
-//! differs is a new line, which replaces the earlier position. After the first event the bench
+//! differs is a new line: a store takes it in the place of the text that its id holds where it
+//! comes first by the rule of the store, and keeps it out otherwise, as the format of a golden log
+//! says ([`crate::mock_api::golden`]). After the first event the bench
 //! writes an event of the kind `later.thing`, which no build knows, and on the last event that
 //! reads the field `region`, which no build knows, as the seed log of the mock writes them: so
 //! that whatever plays the log is held to keeping both.

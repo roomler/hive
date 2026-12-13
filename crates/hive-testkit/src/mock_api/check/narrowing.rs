@@ -371,15 +371,14 @@ pub(super) fn cases(whole: &Whole) -> Result<Vec<Case>, &'static str> {
     Ok(cases)
 }
 
-/// The kinds that an id of the seed log left: each kind that a text states where a later text
-/// under its id states another, so that a case narrowed by it sees the id leave.
+/// The kinds that an id of the seed log left: each kind that a text that a store takes states
+/// where a later such text under its id states another, so that a case narrowed by it sees the id
+/// leave.
 fn left_kinds(whole: &Whole) -> Vec<String> {
-    let said: Vec<(String, Option<String>)> = whole
-        .seed
-        .texts
-        .iter()
-        .filter_map(|text| {
-            let stated = stated(text)?;
+    let said: Vec<(String, Option<String>)> = super::stated_taken(&whole.seed.texts)
+        .into_iter()
+        .filter_map(|stated| {
+            let stated = stated?;
             Some((
                 stated.id.to_string(),
                 stated.kind.map(|kind| kind.as_str().to_owned()),

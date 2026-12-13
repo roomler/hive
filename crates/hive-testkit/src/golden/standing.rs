@@ -15,8 +15,11 @@
 //!
 //! A text is read with `ReadEvent::from_text`. A text that is no event stops the standing at its
 //! position. An event that this build keeps unread, of a kind that no build knows, changes no view,
-//! and nor does a second text under an id already taken: the first text of an id stands. An event
-//! may come before the start of what it names, and counts from the moment that start is taken.
+//! and nor does a second text under an id already taken: the first text of an id stands. A golden
+//! log reflects the text of each id that a store holds (`mock_api/golden.rs`), and on every log of
+//! the kit the first text gives the views of that text at every checkpoint, which a test holds. An
+//! event may come before the start of what it names, and counts from the moment that start is
+//! taken.
 //!
 //! # Where the contract leaves a choice
 //!
@@ -1672,7 +1675,7 @@ mod tests {
     use hive_core::event::{EventFields, KindName, ReportKey};
 
     use super::*;
-    use crate::golden::format::GoldenLog;
+    use crate::golden::format::{Checkpoint, GoldenLog};
     use crate::mock_api::seed;
 
     /// The two models of the seed log that a price covers, as the seed log names them.
@@ -1849,6 +1852,125 @@ mod tests {
             );
             assert_eq!(views.uses, held.uses, "the uses after {after}");
         }
+    }
+
+    /// The world of a log of the kit at a checkpoint, as its views state it and the bench states
+    /// it ([`crate::runner::bench`]): the projects of the checkpoint, the accounts and the nodes of
+    /// the first checkpoint, the kit's prices and windows, and an hour online.
+    fn kit_world(log: &GoldenLog, checkpoint: &Checkpoint) -> Stated {
+        use crate::runner::bench::{MODELS, prices};
+        let first = &log.views.checkpoints[0];
+        Stated {
+            zone: log.views.installation.zone.clone(),
+            projects: checkpoint
+                .views
+                .projects
+                .iter()
+                .map(|view| view.project.clone())
+                .collect(),
+            accounts: first
+                .views
+                .accounts
+                .iter()
+                .filter_map(|view| view.account.clone())
+                .collect(),
+            nodes: first
+                .views
+                .nodes
+                .iter()
+                .map(|view| (view.node, view.name.clone()))
+                .collect(),
+            prices: prices(Timestamp::MIN),
+            windows: MODELS
+                .iter()
+                .map(|model| (dial(model.name), count(model.window)))
+                .collect(),
+            online_for: hour(),
+        }
+    }
+
+    /// The lines of a log up to `after`, the reports of the test among them on the seed log, as
+    /// the reading takes them, and as a store holds them: of each id, the text that the store in
+    /// memory of the store's contract holds after it took those lines in their order, at the place
+    /// of the first line of the id.
+    fn as_read_and_as_held(lines: &[String]) -> (Vec<String>, Vec<String>) {
+        use hive_core::clock::Draw;
+        use hive_core::id::RANDOM_BYTES;
+        use hive_store::contract::{MemoryStore, Reader, Store, StoreId, Writer};
+        let mut store =
+            MemoryStore::new(StoreId::new(Draw::given(Timestamp::MIN, [3; RANDOM_BYTES])));
+        store.append(lines.to_vec()).expect("the store appends");
+        let reader = store.reader();
+        let mut ids = BTreeSet::new();
+        let held = lines
+            .iter()
+            .filter_map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a line is JSON");
+                let id = hive_core::event::Stated::of(&raw)
+                    .expect("a line states its id")
+                    .id;
+                ids.insert(id).then(|| {
+                    let stored = reader.get(id).expect("the store reads");
+                    let stored = stored.expect("the store holds each id of its lines");
+                    stored.text.get().to_owned()
+                })
+            })
+            .collect();
+        (lines.to_vec(), held)
+    }
+
+    /// The reading that writes the views of a golden log takes the first text of each id. Where it
+    /// took the text that a store holds of each id in its place, it would give the same views, at
+    /// every checkpoint of every log of the kit and of the seed log of the mock, and these are the
+    /// views of the log. So the views of the format, which reflect the text that a store holds,
+    /// cannot part from the views that the bench writes without this test failing.
+    #[test]
+    fn the_first_text_of_each_id_gives_the_views_of_the_text_that_a_store_holds() {
+        let mut logs: Vec<(String, GoldenLog)> = vec![("the seed log".to_owned(), seed_log())];
+        let mut folders: Vec<std::path::PathBuf> = std::fs::read_dir(crate::golden::logs())
+            .expect("the folder of the logs of the kit reads")
+            .map(|entry| entry.expect("an entry of the folder of the logs").path())
+            .filter(|path| path.is_dir())
+            .collect();
+        folders.sort();
+        for folder in folders {
+            let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+            logs.push((format!("the log {}", folder.display()), log));
+        }
+        let mut apart = 0;
+        for (name, log) in &logs {
+            let seed = name == "the seed log";
+            let reports = if seed { reports(log) } else { BTreeMap::new() };
+            for checkpoint in &log.views.checkpoints {
+                let after = checkpoint.after as usize;
+                let mut lines = Vec::new();
+                for (at, text) in log.texts.iter().take(after).enumerate() {
+                    lines.push(text.clone());
+                    lines.extend(reports.get(&(at + 1)).cloned());
+                }
+                let world = if seed {
+                    seed_world(log)
+                } else {
+                    kit_world(log, checkpoint)
+                };
+                let (read, held) = as_read_and_as_held(&lines);
+                apart += read.iter().filter(|text| !held.contains(text)).count();
+                let first = standing_of(&world, &read).views(checkpoint.at);
+                let stored = standing_of(&world, &held).views(checkpoint.at);
+                assert!(
+                    first == stored,
+                    "the views of {name} after {after} by the first text of each id are not the views by the text that a store holds of it: the reading in golden/standing.rs and the format in mock_api/golden.rs part"
+                );
+                assert!(
+                    stored == checkpoint.views,
+                    "the views of {name} after {after} by the text that a store holds of each id are not the views of the log"
+                );
+            }
+        }
+        assert!(
+            apart > 0,
+            "no log holds a line that a store does not hold, where the seed log and the logs of export-214, cache, permission and project-moved hold such lines"
+        );
     }
 
     /// The texts of the seed log with the reports of the test after the start of each session.

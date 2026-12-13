@@ -5,13 +5,18 @@
 //!
 //! - **[`EVENTS`], `events.jsonl`:** the log, one stored text of an event per line, each line
 //!   ending with one line feed, in the order of the log. The first line is position 1. A line is
-//!   kept as it is, byte for byte: an event that this build cannot read in full stays in the log,
-//!   and a later line under the id of an earlier one takes its place in the store, at its own
-//!   position, as when two sources report one occurrence.
+//!   kept as it is, byte for byte: an event that this build cannot read in full stays in the log.
+//!   Each line is a text given to a store in the order of the file, and the rule of the store
+//!   decides which text of an id stands (`held_first` and the doc of `Writer::append` in
+//!   `hive_store::contract`), whatever the order in which the texts came. A line under an id that
+//!   comes first before the text that the id holds takes its place, at its own position. Any other
+//!   line under an id that the store holds is kept out: it is no change, and no read gives it
+//!   ([`taken`]). So two sources that report one occurrence leave the text of the better source.
 //! - **[`VIEWS`], `views.json`:** [`GoldenViews`], the views of phase 1 that the builder of the
 //!   log intends, at named positions of the log. The builder writes them from the facts that it
 //!   means the log to hold, never by a projection, so that the projections (B09, B10) are held
-//!   against them by replay and the mock server serves them as they are.
+//!   against them by replay and the mock server serves them as they are. Of the texts of an id,
+//!   they reflect the one that a store holds.
 //!
 //! The views are written at checkpoints. A checkpoint names how many events of the log it reflects
 //! (`after`), the time at which its answers are made (`at`), the day of that time in the zone of
@@ -39,9 +44,11 @@ use hive_api::contract::query::Day;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, ProjectView, RunView, SessionView, Uses,
 };
+use hive_core::clock::Draw;
 use hive_core::event::Stated;
-use hive_core::id::{AgentId, NodeId, PersonId};
+use hive_core::id::{AgentId, NodeId, PersonId, RANDOM_BYTES};
 use hive_core::time::Timestamp;
+use hive_store::contract::{Appended, MemoryStore, StoreId, Writer};
 
 /// The file of the log in the folder of a golden log.
 pub const EVENTS: &str = "events.jsonl";
@@ -228,6 +235,21 @@ impl GoldenLog {
     pub fn is_empty(&self) -> bool {
         self.texts.is_empty()
     }
+}
+
+/// Whether a store takes each line of a log, by its position less one: the lines given in the order
+/// of the file to the store in memory of the store's contract, which says of each what became of
+/// it ([`Writer::append`]). A line is taken where it is new or comes first before the text that
+/// its id holds, and kept out otherwise, the same text again among them. The format reads no rule
+/// of its own here: the rule of every store decides it.
+pub fn taken(texts: &[String]) -> Vec<bool> {
+    let mut store = MemoryStore::new(StoreId::new(Draw::given(Timestamp::MIN, [0; RANDOM_BYTES])));
+    store
+        .append(texts.to_vec())
+        .expect("the store in memory fails only after a panic in the middle of a change")
+        .iter()
+        .map(|appended| matches!(appended, Appended::New(_) | Appended::Replaced { .. }))
+        .collect()
 }
 
 fn events_error(place: String, what: impl Into<String>) -> LogError {

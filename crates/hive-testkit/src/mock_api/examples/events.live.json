@@ -14,8 +14,36 @@
       },
       {
         "data": {
-          "again": true,
+          "again": false,
           "cursor": "$cursor:25",
+          "event": {
+            "actor": null,
+            "agent": "01a24a95-c8e0-7007-8001-000000000000",
+            "at": "2026-12-06T09:45:00.000Z",
+            "data": {
+              "cause": {
+                "kind": "finished"
+              }
+            },
+            "id": "01a24abe-1160-700e-8018-000000000000",
+            "kind": "turn.ended",
+            "node": "01a1b016-1680-7002-8001-000000000000",
+            "run": "01a24a94-de80-7006-8001-000000000000",
+            "session": "01a24a96-b340-7008-8001-000000000000",
+            "source": "launch_stream",
+            "turn": "01a24a97-9da0-7009-8001-000000000000",
+            "version": 1
+          },
+          "state": "read",
+          "stored_version": 1
+        },
+        "event": "event",
+        "id": "$cursor:25"
+      },
+      {
+        "data": {
+          "again": true,
+          "cursor": "$cursor:26",
           "state": "unread",
           "unread": {
             "agent": "01a24a9e-0640-7007-8002-000000000000",
@@ -27,53 +55,11 @@
             "run": "01a24a94-de80-7006-8001-000000000000",
             "session": "01a24a9f-db00-7008-8002-000000000000",
             "source": "hook",
-            "text": "{\"id\":\"01a24ab3-ff40-700f-8001-000000000000\",\"at\":\"2026-12-06T09:46:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":\"01a24a94-de80-7006-8001-000000000000\",\"agent\":\"01a24a9e-0640-7007-8002-000000000000\",\"session\":\"01a24a9f-db00-7008-8002-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":1,\"data\":{\"step\":2}}",
+            "text": "{\"id\":\"01a24ab3-ff40-700f-8001-000000000000\",\"at\":\"2026-12-06T09:46:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":\"01a24a94-de80-7006-8001-000000000000\",\"agent\":\"01a24a9e-0640-7007-8002-000000000000\",\"session\":\"01a24a9f-db00-7008-8002-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":2,\"data\":{\"step\":2}}",
             "turn": null,
-            "version": 1,
+            "version": 2,
             "why": "kind"
           }
-        },
-        "event": "event",
-        "id": "$cursor:25"
-      },
-      {
-        "data": {
-          "again": true,
-          "cursor": "$cursor:26",
-          "event": {
-            "actor": null,
-            "agent": "01a24a9e-0640-7007-8002-000000000000",
-            "at": "2026-12-06T09:50:00.000Z",
-            "data": {
-              "billing": {
-                "conditions": [],
-                "uses": []
-              },
-              "harness_id": "req-2",
-              "model": "claude-sonnet-4-5",
-              "tokens": {
-                "cache_read": 0,
-                "cache_write": [
-                  {
-                    "lifetime": 3600000,
-                    "tokens": 6000
-                  }
-                ],
-                "input": 900,
-                "output": 400
-              }
-            },
-            "id": "a601965a-c417-8ea9-bbc4-3ea178ceeec3",
-            "kind": "model_request.completed",
-            "node": "01a1b016-1680-7002-8001-000000000000",
-            "run": "01a24a94-de80-7006-8001-000000000000",
-            "session": "01a24a9f-db00-7008-8002-000000000000",
-            "source": "transcript_import",
-            "turn": "01a24aa0-c560-7009-8002-000000000000",
-            "version": 1
-          },
-          "state": "read",
-          "stored_version": 1
         },
         "event": "event",
         "id": "$cursor:26"
@@ -93,9 +79,9 @@
             "run": "01a24ab0-55c0-7006-8002-000000000000",
             "session": "01a24ab2-2a80-7008-8003-000000000000",
             "source": "hook",
-            "text": "{\"id\":\"01a24ab5-d400-700f-8002-000000000000\",\"at\":\"2026-12-06T09:51:00.000Z\",\"node\":\"01a1b016-1680-7002-8002-000000000000\",\"source\":\"hook\",\"run\":\"01a24ab0-55c0-7006-8002-000000000000\",\"agent\":\"01a24ab1-4020-7007-8003-000000000000\",\"session\":\"01a24ab2-2a80-7008-8003-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":1,\"data\":{\"step\":3}}",
+            "text": "{\"id\":\"01a24ab5-d400-700f-8002-000000000000\",\"at\":\"2026-12-06T09:51:00.000Z\",\"node\":\"01a1b016-1680-7002-8002-000000000000\",\"source\":\"hook\",\"run\":\"01a24ab0-55c0-7006-8002-000000000000\",\"agent\":\"01a24ab1-4020-7007-8003-000000000000\",\"session\":\"01a24ab2-2a80-7008-8003-000000000000\",\"turn\":null,\"actor\":null,\"kind\":\"later.mark\",\"version\":3,\"data\":{\"step\":3}}",
             "turn": null,
-            "version": 1,
+            "version": 3,
             "why": "kind"
           }
         },
@@ -141,9 +127,9 @@
             "run": null,
             "session": null,
             "source": "hook",
-            "text": "{\"id\":\"01a24ab6-be60-700f-8003-000000000000\",\"at\":\"2026-12-06T09:53:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":null,\"agent\":null,\"session\":null,\"turn\":null,\"actor\":null,\"kind\":\"later.note\",\"version\":1,\"data\":{\"step\":3}}",
+            "text": "{\"id\":\"01a24ab6-be60-700f-8003-000000000000\",\"at\":\"2026-12-06T09:53:00.000Z\",\"node\":\"01a1b016-1680-7002-8001-000000000000\",\"source\":\"hook\",\"run\":null,\"agent\":null,\"session\":null,\"turn\":null,\"actor\":null,\"kind\":\"later.note\",\"version\":3,\"data\":{\"step\":3}}",
             "turn": null,
-            "version": 1,
+            "version": 3,
             "why": "kind"
           }
         },

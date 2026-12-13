@@ -4,7 +4,7 @@
 //!
 //! | Sample | Shows | Size |
 //! |---|---|---|
-//! | `export-214` | a feature run three hours in: a coordinator in its second generation, two developers in workspaces of their own on the laptop, the second through three generations for its context and for the limit of its account, a researcher inside the coordinator's session, and a reviewer on a second harness that waits for the person, with one item in the inbox. The coordinator says each step on four surfaces, so later texts replace earlier positions | about 4,300 events, 2.3 MB |
+//! | `export-214` | a feature run three hours in: a coordinator in its second generation, two developers in workspaces of their own on the laptop, the second through three generations for its context and for the limit of its account, a researcher inside the coordinator's session, and a reviewer on a second harness that waits for the person, with one item in the inbox. The coordinator says each step on four surfaces, so a store holds one text of each step, that of the source that comes first by its rule | about 4,300 events, 2.3 MB |
 //! | `ep-7` | twelve hours and 25 minutes of content production: a coordinator and 34 worker sessions of 15 agents, one of them through ten generations, each session on its HTTP hook alone, and seven of its eight tasks done | about 10,800 events, 5.6 MB |
 //! | `nightly-import` | a run that a schedule started, planned by code and done by one agent in four minutes | about 130 events |
 //! | `ep-8-plan` | the plan of a run that waits for the answer to one question, with no session | six events |
@@ -841,7 +841,8 @@ mod tests {
     /// lines with what they cost.
     fn cache_rows(log: &GoldenLog) -> Vec<String> {
         let texts = values(log);
-        // A request that two sources say is one request, and the first text of its id stands.
+        // A request that two sources say is one request, and the text that a store holds of its id
+        // stands, which in this log is the first.
         let mut ids = BTreeSet::new();
         let requests: Vec<Timestamp> = texts
             .iter()
@@ -1087,9 +1088,16 @@ mod tests {
                 "the cost of {} by agent, as the mock sums its cost lines, is the cost and the requests of each agent",
                 sample.name()
             );
-            // Each id once, at its last change, in the order of the log, page after page.
+            // Each id once, at its last change, in the order of the log, page after page: a change
+            // is a line that a store takes, as the format says.
+            let taken = crate::mock_api::golden::taken(&log.texts);
             let mut last: BTreeMap<String, u32> = BTreeMap::new();
-            for (at, text) in values(&log).iter().enumerate() {
+            for ((at, text), _) in values(&log)
+                .iter()
+                .enumerate()
+                .zip(&taken)
+                .filter(|(_, taken)| **taken)
+            {
                 let place = u32::try_from(at + 1).expect("a short log");
                 last.insert(text["id"].to_string(), place);
             }
@@ -1104,7 +1112,7 @@ mod tests {
             }
             assert!(
                 given.iter().copied().eq(expected.iter().copied()),
-                "the mock gives each event of {} once, at the last change of its id: {} items where the log has {} ids",
+                "the mock gives each event of {} once, at the last change of its id, the last line of it that a store takes: {} items where the log has {} ids",
                 sample.name(),
                 given.len(),
                 expected.len()

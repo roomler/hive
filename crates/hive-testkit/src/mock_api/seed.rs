@@ -12,12 +12,14 @@
 //! - a placement that the router decided at the level `shadow`, and two readings of the limits
 //!   of an account;
 //! - model requests priced and one that no price covers, and one request that a second source
-//!   reported again under the same id, later in the log;
+//!   reported again under the same id, later in the log, which a store keeps out, since the
+//!   source of the first text comes first;
 //! - one event of a kind that no build knows, and one event with a field in its envelope that no
 //!   build knows, both written here as text, since `hive-core` makes neither;
-//! - three ids whose later texts take the place of earlier ones and leave a narrowed read: by
-//!   run, by project, by agent and by session, by kind, and to the installation; one of them
-//!   comes back with a third text, and one changes again after it left (`leaving`).
+//! - three ids whose later texts, each of a later version of its kind, take the place of earlier
+//!   ones in a store and leave a narrowed read: by run, by project, by agent and by session, by
+//!   kind, and to the installation; one of them comes back with a third text, and one changes
+//!   again after it left (`leaving`).
 //!
 //! Its views are written at three checkpoints: before the first event, after the first fifteen,
 //! and after the whole log. Its tree is the same at all three, so it shows no project that moves
@@ -646,6 +648,7 @@ pub fn events() -> Vec<String> {
             52,
             &at_laptop(Source::Hook).run(ids.ep7),
             "later.signal",
+            1,
             r#"{"strength":3}"#,
         ),
     ));
@@ -664,12 +667,12 @@ pub fn events() -> Vec<String> {
     events.into_iter().map(|(_, text)| text).collect()
 }
 
-/// The text of an event of a kind that no build knows, such as `later.signal`, at `minute`, where
-/// `place` says, with `data` as its data. `hive-core` makes no event of an unknown kind, so its
-/// text is written here from the values of its envelope.
-fn later(id: EventId, minute: i64, place: &Place, kind: &str, data: &str) -> String {
+/// The text of an event of a kind that no build knows, such as `later.signal`, in `version` of that
+/// kind, at `minute`, where `place` says, with `data` as its data. `hive-core` makes no event of an
+/// unknown kind, so its text is written here from the values of its envelope.
+fn later(id: EventId, minute: i64, place: &Place, kind: &str, version: u32, data: &str) -> String {
     format!(
-        r#"{{"id":{},"at":{},"node":{},"source":{},"run":{},"agent":{},"session":{},"turn":{},"actor":null,"kind":"{kind}","version":1,"data":{data}}}"#,
+        r#"{{"id":{},"at":{},"node":{},"source":{},"run":{},"agent":{},"session":{},"turn":{},"actor":null,"kind":"{kind}","version":{version},"data":{data}}}"#,
         json(&id),
         json(&at(minute)),
         json(&place.node),
@@ -683,8 +686,11 @@ fn later(id: EventId, minute: i64, place: &Place, kind: &str, data: &str) -> Str
 
 /// The texts of the ids that leave a narrowed read, each a later text under an id that takes the
 /// place of an earlier one and says otherwise: a breach of "two events with one id say the same",
-/// which a store records and still decides by its one order. Their kinds are of a later build, so
-/// that a build keeps them unread and no view of the seed changes with them.
+/// which a store records and still decides by its one order. Each later text states a later version
+/// of its kind than the text before it, so that a store holds it in that text's place, as it holds
+/// the text of a later build (`held_first` of `hive_store::contract`): the source and the time of
+/// each stay those of its step. Their kinds are of a later build, so that a build keeps them unread
+/// and no view of the seed changes with them.
 ///
 /// - **Moved:** of `trailer-2`, `cutter` and its session, then of `ep-7`, `editor-1` and its
 ///   session: it leaves a read narrowed to `clips`, to `trailer-2`, to `cutter` or to its session.
@@ -707,17 +713,19 @@ fn leaving(ids: &Ids) -> Vec<(Timestamp, String)> {
     let (moved, back, twice) = (id(1, 34), id(2, 36), id(3, 37));
     let mark = "later.mark";
     [
-        (34, moved, &trailer, mark, r#"{"step":1}"#),
-        (46, moved, &episode, mark, r#"{"step":2}"#),
-        (36, back, &trailer, mark, r#"{"step":1}"#),
-        (47, back, &episode, mark, r#"{"step":2}"#),
-        (51, back, &trailer, mark, r#"{"step":3}"#),
-        (37, twice, &trailer, mark, r#"{"step":1}"#),
-        (48, twice, &episode, mark, r#"{"step":2}"#),
-        (53, twice, &installation, "later.note", r#"{"step":3}"#),
+        (34, moved, &trailer, mark, 1, r#"{"step":1}"#),
+        (46, moved, &episode, mark, 2, r#"{"step":2}"#),
+        (36, back, &trailer, mark, 1, r#"{"step":1}"#),
+        (47, back, &episode, mark, 2, r#"{"step":2}"#),
+        (51, back, &trailer, mark, 3, r#"{"step":3}"#),
+        (37, twice, &trailer, mark, 1, r#"{"step":1}"#),
+        (48, twice, &episode, mark, 2, r#"{"step":2}"#),
+        (53, twice, &installation, "later.note", 3, r#"{"step":3}"#),
     ]
     .into_iter()
-    .map(|(minute, id, place, kind, data)| (at(minute), later(id, minute, place, kind, data)))
+    .map(|(minute, id, place, kind, version, data)| {
+        (at(minute), later(id, minute, place, kind, version, data))
+    })
     .collect()
 }
 
@@ -1422,7 +1430,7 @@ fn uses(ids: &Ids, stage: Stage) -> Vec<AgentUses> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
 
     use hive_core::event::{ReadEvent, Why};
@@ -1622,6 +1630,85 @@ mod tests {
                 "the seed log has no {kind}"
             );
         }
+    }
+
+    /// A store that takes the seed log in its order holds the later text of each id of `leaving`,
+    /// since each states a later version of its kind than the text before it, from the same source
+    /// and later: three ids that come again by five texts. It keeps out one text: the request that
+    /// a second source reported again, whose first text came from a source that comes first. Every
+    /// other line is new. A text of a later version reads as the one before it does, unread for its
+    /// kind, so that the views of the seed do not change with it.
+    #[test]
+    fn a_store_takes_the_later_versions_and_keeps_out_the_report_of_a_later_source() {
+        use hive_core::clock::Draw;
+        use hive_core::event::Stated;
+        use hive_store::contract::{Appended, MemoryStore, StoreId, Writer};
+        use serde_json::value::RawValue;
+
+        let texts = events();
+        let stated: Vec<Stated> = texts
+            .iter()
+            .map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a line of the seed log");
+                Stated::of(&raw).expect("a line of the seed log states its event")
+            })
+            .collect();
+        let mut store = MemoryStore::new(StoreId::new(Draw::given(at(0), [4; RANDOM_BYTES])));
+        let appended = store.append(texts.clone()).expect("the store appends");
+        let (mut replaced, mut kept) = (Vec::new(), Vec::new());
+        for (at, appended) in appended.iter().enumerate() {
+            match appended {
+                Appended::New(_) => {}
+                Appended::Replaced { .. } => replaced.push(at),
+                Appended::Kept { .. } => kept.push(at),
+                Appended::Refused(why) => panic!("line {} is refused: {why:?}", at + 1),
+            }
+        }
+        let before = |at: usize| {
+            (0..at)
+                .rev()
+                .find(|earlier| stated[*earlier].id == stated[at].id)
+                .unwrap_or_else(|| panic!("line {} comes again under an earlier id", at + 1))
+        };
+        let ids: BTreeSet<_> = replaced.iter().map(|at| stated[*at].id).collect();
+        assert_eq!(
+            (replaced.len(), ids.len()),
+            (5, 3),
+            "a store takes {} lines of the seed log in the place of an earlier text, of {} ids, where it takes five, of the three ids of leaving() in seed.rs: each later text of those ids states a later version of its kind",
+            replaced.len(),
+            ids.len()
+        );
+        for at in replaced {
+            let (line, earlier) = (&stated[at], &stated[before(at)]);
+            assert!(
+                line.version > earlier.version
+                    && line.source == earlier.source
+                    && line.at > earlier.at,
+                "line {} of the seed log takes the place of an earlier text otherwise than by a later version of its kind, from the same source and later",
+                at + 1
+            );
+            assert!(
+                matches!(
+                    texts[at].parse::<ReadEvent>(),
+                    Ok(ReadEvent::Unread(unread)) if unread.why() == Why::Kind
+                ),
+                "line {} of the seed log, of a later version of its kind, is not kept unread for its kind, as an event of a kind that no build knows is in every version",
+                at + 1
+            );
+        }
+        let [at] = kept[..] else {
+            panic!(
+                "a store keeps out the lines {kept:?} of the seed log, from 0, where it keeps out one: the request that a second source reported again"
+            );
+        };
+        let (line, earlier) = (&stated[at], &stated[before(at)]);
+        assert!(
+            line.kind.as_ref().map(|kind| kind.as_str()) == Some("model_request.completed")
+                && line.version == earlier.version
+                && earlier.source == Some(Source::Telemetry)
+                && line.source == Some(Source::TranscriptImport),
+            "the line of the seed log that a store keeps out is not the request that the import reported again after the telemetry"
+        );
     }
 
     #[test]

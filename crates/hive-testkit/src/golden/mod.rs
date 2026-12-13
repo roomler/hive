@@ -8,7 +8,10 @@
 //!
 //! - `events.jsonl` holds one stored text of an event on each line, in the order of the log. A
 //!   line ends with one line feed, the file holds no carriage return, and the first line is the
-//!   position 1. A later line under the id of an earlier one replaces it at its own position.
+//!   position 1. Each line is a text given to a store in the order of the file, and the rule of the
+//!   store decides which text of an id stands: a line that comes first before the text that its id
+//!   holds takes its place at its own position, and any other line under that id is kept out, as
+//!   the format in `mock_api/golden.rs` says.
 //! - `views.json` holds the number of the format, the facts of the installation and the
 //!   checkpoints: after how many events, at which time, and what every view shows there.
 //!
