@@ -44,13 +44,16 @@ const PAGE = /(^|\/)[^/]+\.md$/;
 
 // What a path needs. The table is read from the top and the first line that fits decides. A path
 // that no line fits needs everything, so a new kind of file is checked in full until a line names it.
-// A page that a test of a crate reads needs that crate as well, whatever its line says.
+// A page that a test of a crate reads needs that crate as well, whatever its line says. A third word
+// on a line says what the path needs beside: "deps", the advisories, or "ui", the web UI.
 //   crate   the crate of that folder, and the crates that depend on it
 //   all     the whole workspace and the web UI
 //   ui      the web UI
 //   light   no heavy check
 const TABLE = [
   [/^crates\/([^/]+)\/Cargo\.toml$/, "crate", "deps"],
+  // The types of the web UI are made from the document of the API, at every `just ui`.
+  [/^crates\/(hive-api)\/openapi\.json$/, "crate", "ui"],
   [/^crates\/([^/]+)\/.+/, "crate"],
   [/^(Cargo\.lock|\.config\/deny\.toml)$/, "all", "deps"],
   [/^Cargo\.toml$/, "all", "deps"],
@@ -195,6 +198,7 @@ export function scopeOf(paths, reads = []) {
     const line = TABLE.find(([pattern]) => pattern.test(path));
     const [pattern, kind, also] = line || [null, "all", null];
     if (also === "deps") deps = true;
+    if (also === "ui") ui = true;
     if (kind === "crate") crates.add(path.match(pattern)[1]);
     else if (kind === "ui") ui = true;
     else if (kind === "all") all = true;
