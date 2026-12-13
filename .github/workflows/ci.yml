@@ -349,7 +349,7 @@ jobs:
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just@1.59.0
-      - name: The web UI, installed from its lock file, type checked and built
+      - name: The web UI, installed from its lock file, its types made, type checked, tested and built
         run: just ui
 
   # The one check that the merge queue requires of this workflow. It runs whatever became of the

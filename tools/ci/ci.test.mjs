@@ -81,6 +81,55 @@ test("`just tools` runs every test of a script under tools/, at any depth, and n
   assert.deepEqual([...r.stdout.matchAll(/^ok \d+ - (\S+)$/gm)].map((m) => m[1]).sort(), ["deep", "top"]);
 });
 
+/** The files that git tracks under a folder of the checkout, outside node_modules, that a pattern of
+ * `node --test` matches from that folder. */
+const trackedTests = (folder, pattern) =>
+  execFileSync("git", ["ls-files", "-z", "--", folder], { cwd: root, encoding: "utf8" })
+    .split("\0")
+    .filter(Boolean)
+    .map((file) => path.posix.relative(folder, file))
+    .filter((file) => !file.split("/").includes("node_modules") && path.posix.matchesGlob(file, pattern));
+
+/** The folder and the pattern of the one run of the tests of the web UI in the recipe `ui` of the
+ * text of a justfile. A line of the recipe that names `--test` is a run of node itself, `node` or
+ * `@node` after its indentation: a comment, a line that gives the words to another program, and a
+ * line with the mark `-`, which lets a failure pass, run no test, and the recipe fails with them. */
+const uiTestRun = (justfile) => {
+  const recipe = justfile.match(/^((?:\[.*\]\r?\n)*)ui:.*\r?\n((?:[ \t]+\S.*(?:\r?\n|$))+)/m);
+  assert.ok(recipe, "the justfile has a recipe `ui`");
+  const folder = /^\[working-directory\("([^"]+)"\)\]\r?$/m.exec(recipe[1])?.[1] ?? ".";
+  const runs = recipe[2].split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("--test"));
+  for (const run of runs) assert.match(run, /^@?node\s/, `the recipe ui names --test on a line that is no run of node itself: ${run}`);
+  assert.ok(runs.length === 1, `the recipe ui runs the tests once: ${recipe[2]}`);
+  const pattern = /\s--test\s+"([^"]+)"$/.exec(runs[0])?.[1];
+  assert.ok(pattern, `the recipe ui names the tests by one quoted pattern: ${runs[0]}`);
+  return { folder, pattern };
+};
+
+// Node ends a run of tests with success where its pattern matches no file, so the step of the tests
+// of the web UI would stay green with none run if they moved. The pattern of the recipe, read from
+// the folder that the recipe runs in, matches a test that git tracks.
+test("`just ui` runs the tests of the web UI by a pattern that matches a file that git tracks", () => {
+  const { folder, pattern } = uiTestRun(fs.readFileSync(path.join(root, "justfile"), "utf8"));
+  assert.notDeepEqual(trackedTests(folder, pattern), [], `the pattern ${pattern} of the recipe ui matches no file that git tracks under ${folder}/`);
+  // A pattern of a folder that is not there matches nothing, which is what the test holds against.
+  assert.deepEqual(trackedTests(folder, "nothere/**/*.test.ts"), []);
+});
+
+test("a line of the recipe ui that names the tests counts only where it runs node itself", () => {
+  const run = 'node --import ./tests/kit/setup.ts --test "tests/**/*.test.ts"';
+  const recipeOf = (...lines) => ['[working-directory("ui")]', "ui:", "    node src/api/generate/main.ts", ...lines.map((line) => `    ${line}`), "    node node_modules/vite/bin/vite.js build", ""].join("\n");
+  assert.deepEqual(uiTestRun(recipeOf(run)), { folder: "ui", pattern: "tests/**/*.test.ts" });
+  assert.deepEqual(uiTestRun(recipeOf(`@${run}`)), { folder: "ui", pattern: "tests/**/*.test.ts" });
+  assert.deepEqual(uiTestRun(recipeOf(run).replace(/\n/g, "\r\n")), { folder: "ui", pattern: "tests/**/*.test.ts" });
+  for (const line of [`# ${run}`, `echo ${run}`, `-${run}`, `-@${run}`, `@-${run}`, `just-node ${run}`]) {
+    assert.throws(() => uiTestRun(recipeOf(line)), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, line);
+    assert.throws(() => uiTestRun(recipeOf(line, run)), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, `${line} beside the run`);
+  }
+  assert.throws(() => uiTestRun(recipeOf()), { message: `the recipe ui runs the tests once: ${recipeOf().split("ui:\n")[1]}` });
+  assert.throws(() => uiTestRun(recipeOf(run, run)), { message: `the recipe ui runs the tests once: ${recipeOf(run, run).split("ui:\n")[1]}` });
+});
+
 // ---- scope
 
 test("a change to a crate needs that crate, and a change to its manifest has the advisories read", () => {
@@ -95,6 +144,15 @@ test("a light change needs no heavy check, and the web UI is built for its own p
   for (const path of light) assert.deepEqual(scopeOf([path]), { rust: [], ui: false, deps: false }, path);
   assert.deepEqual(outputOf(scopeOf(light)), { rust: "none", ui: "false", deps: "false", heavy: "false" });
   assert.deepEqual(outputOf(scopeOf(["ui/src/App.vue", "docs/plan.md"])), { rust: "none", ui: "true", deps: "false", heavy: "true" });
+});
+
+test("a change to the document of the API needs its crate and the web UI, whose types are made from it", () => {
+  assert.deepEqual(scopeOf(["crates/hive-api/openapi.json"]), { rust: ["hive-api"], ui: true, deps: false });
+  assert.deepEqual(outputOf(decide("pull_request", ["crates/hive-api/openapi.json"])), { rust: "hive-api", ui: "true", deps: "false", heavy: "true", macos: "false" });
+  // Another file of the crate, and a file of that name in another crate, need the crate alone.
+  for (const path of ["crates/hive-api/src/contract/mod.rs", "crates/hive-api/openapi.json.bak", "crates/hive-core/openapi.json", "crates/hive-api/fixtures/openapi.json"]) {
+    assert.equal(scopeOf([path]).ui, false, path);
+  }
 });
 
 test("what the checks themselves are made of needs everything, and so does a path that no line names", () => {

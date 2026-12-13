@@ -58,16 +58,26 @@ plan: docs-check
     node --test plan/*.test.mjs
     node plan/owners.mjs lint
 
-# The web UI: a clean install from the lock file, the type check and the build. The install runs no
-# script: none of ui/package.json, which is shared among blocks, and none of a package. The two tools
-# are called by their files in that install. npm is not asked to find them: it looks for a program of
-# that name in ui/package.json first, and runs what a block wrote there. The packages come from that
-# install alone: the ownership check refuses every path under the name node_modules.
-[doc("The web UI: a clean install from the lock file that runs no script, the type check and the build.")]
+# The web UI: a clean install from the lock file, the types of the API, the type check, the tests and
+# the build. The install runs no script: none of ui/package.json, which is shared among blocks, and
+# none of a package. The two tools are called by their files in that install. npm is not asked to
+# find them: it looks for a program of that name in ui/package.json first, and runs what a block
+# wrote there. The packages come from that install alone: the ownership check refuses every path
+# under the name node_modules.
+#
+# The generator writes ui/src/api/generated.ts from crates/hive-api/openapi.json, a file that git
+# ignores, so it runs before the type check: the page is checked against the document as the change
+# holds it. The second type check, of tsconfig.node.json, is of what runs under Node: the generator,
+# the configuration of Vite and the tests. Node runs the generator and the tests from the checkout
+# by their files, and expands the pattern of the tests itself.
+[doc("The web UI: a clean install from the lock file that runs no script, the types of the API from its document, the type check of the page and of what runs under Node, the tests and the build.")]
 [working-directory("ui")]
 ui:
     npm ci --ignore-scripts --no-audit --no-fund
+    node src/api/generate/main.ts
     node node_modules/vue-tsc/bin/vue-tsc.js --noEmit
+    node node_modules/vue-tsc/bin/vue-tsc.js --noEmit -p tsconfig.node.json
+    node --import ./tests/kit/setup.ts --test "tests/**/*.test.ts"
     node node_modules/vite/bin/vite.js build
 
 # Node expands the pattern itself, at any depth, and passes over every folder named node_modules.
