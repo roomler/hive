@@ -587,7 +587,7 @@ mod tests {
             .collect();
         assert_eq!(
             afters,
-            [0, 17, 39],
+            [0, 17, 51],
             "the checkpoints of the seed log moved: write the positions of this test anew from views.json"
         );
         let written = [
@@ -595,10 +595,10 @@ mod tests {
             (2, 17),
             (16, 17),
             (17, 17),
-            (18, 39),
-            (19, 39),
-            (38, 39),
-            (39, 39),
+            (18, 51),
+            (19, 51),
+            (50, 51),
+            (51, 51),
         ];
         for (position, after) in written {
             assert_eq!(

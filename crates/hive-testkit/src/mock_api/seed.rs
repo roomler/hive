@@ -5,11 +5,21 @@
 //! It holds what every route needs to show something, on 2026-12-06 in the zone `UTC`:
 //!
 //! - the project `media` with its child `clips`, and the project `books` beside them;
-//! - two runs: `ep-7` of `media`, with the coordinator `coordinator` and its worker `editor-1`,
-//!   and `trailer-2` of `clips`, with the agent `cutter`, which ran and ended;
-//! - three sessions in several states: one idle and waiting for the person, one waiting for a
-//!   permission, and one ended, each with a `session.reported` of the source of its start right
-//!   after the start, which states the model and the account that its views show;
+//! - four runs: `ep-7` of `media`, which goes on, with the coordinator `coordinator` and its
+//!   worker `editor-1`; and three of `clips`, which end: `trailer-2`, with the agent
+//!   `cutter`, which ran and ended; `teaser-1`, which the person started before `trailer-2` and
+//!   stopped after `trailer-2` ended, before any agent of it started; and `promo-3`, which the
+//!   person started after `cutter` finished and which ended last, with an agent named
+//!   `coordinator` as well, since a name is one in each run, whose two sessions ran on the laptop
+//!   one after the other. So three runs have ended, and neither the order of their ends, newest
+//!   first or oldest first, is the order of their starts. And the lists of runs, of agents and of
+//!   sessions, narrowed by most of their parameters, hold items on a later page that are not the
+//!   tail of the whole list, which the module doc of `check/narrowing.rs` names;
+//! - five sessions in several states: one idle and waiting for the person, one waiting for a
+//!   permission, and three ended, two of which are the two generations of the agent of `promo-3`,
+//!   the second continuing the first under an id of its own, which no rotation started; each with
+//!   a `session.reported` of the source of its start right after the start, which states the
+//!   model and the account that its views show;
 //! - a placement that the router decided at the level `shadow`, and two readings of the limits
 //!   of an account;
 //! - model requests priced and one that no price covers, and one request that a second source
@@ -111,14 +121,20 @@ struct Ids {
     w1: WorkspaceId,
     w2: WorkspaceId,
     w3: WorkspaceId,
+    w4: WorkspaceId,
     ep7: RunId,
     trailer2: RunId,
+    teaser1: RunId,
+    promo3: RunId,
     coordinator: AgentId,
     editor: AgentId,
     cutter: AgentId,
+    lead: AgentId,
     s1: SessionId,
     s2: SessionId,
     s3: SessionId,
+    s4: SessionId,
+    s5: SessionId,
     t1: TurnId,
     t2: TurnId,
     t3: TurnId,
@@ -139,14 +155,20 @@ impl Ids {
             w1: WorkspaceId::new(before, random(5, 1)),
             w2: WorkspaceId::new(before, random(5, 2)),
             w3: WorkspaceId::new(before, random(5, 3)),
+            w4: WorkspaceId::new(before, random(5, 4)),
             ep7: RunId::new(at(0), random(6, 1)),
             trailer2: RunId::new(at(30), random(6, 2)),
+            teaser1: RunId::new(at(26), random(6, 3)),
+            promo3: RunId::new(at(42), random(6, 4)),
             coordinator: AgentId::new(at(1), random(7, 1)),
             editor: AgentId::new(at(10), random(7, 2)),
             cutter: AgentId::new(at(31), random(7, 3)),
+            lead: AgentId::new(at(43), random(7, 4)),
             s1: SessionId::new(at(2), random(8, 1)),
             s2: SessionId::new(at(12), random(8, 2)),
             s3: SessionId::new(at(32), random(8, 3)),
+            s4: SessionId::new(at(44), random(8, 4)),
+            s5: SessionId::new(at(47), random(8, 5)),
             t1: TurnId::new(at(3), random(9, 1)),
             t2: TurnId::new(at(13), random(9, 2)),
             t3: TurnId::new(at(33), random(9, 3)),
@@ -331,7 +353,7 @@ fn made(id: EventId, minute: i64, place: Place, data: impl Into<Data>) -> Event 
 /// report of the source of its start states right after the start ([`report_of`]), and what the
 /// placement in its views shows ([`sessions`]).
 fn runs_with(ids: &Ids, session: SessionId) -> (&'static str, AccountId) {
-    if session == ids.s1 {
+    if session == ids.s1 || session == ids.s4 || session == ids.s5 {
         (OPUS, ids.account_a)
     } else if session == ids.s2 {
         (SONNET, ids.account_a)
@@ -726,6 +748,131 @@ pub fn events() -> Vec<String> {
     );
     events.push((at(55), with_unknown_field(&text(&compacted))));
     events.extend(leaving(&ids));
+    // The run teaser-1 of clips, which the person started before trailer-2 and stopped after
+    // trailer-2 ended, before any agent of it started. Its ids are drawn after every other, so
+    // that no id of another event moves.
+    let teaser = hive.clone().run(ids.teaser1).by(person.clone());
+    for event in [
+        made(
+            next(26),
+            26,
+            teaser.clone(),
+            run::Started {
+                project: ids.clips,
+                name: name("teaser-1"),
+                trigger: Trigger::Person,
+                parent: None,
+                step: None,
+                r#loop: None,
+                shape: Some(Shape::OneAgent {}),
+                ticket: None,
+                owner: ids.person,
+            },
+        ),
+        made(
+            next(44),
+            44,
+            teaser,
+            run::Ended {
+                outcome: RunOutcome::Stopped,
+            },
+        ),
+    ] {
+        events.push((event.at, text(&event)));
+    }
+    // The run promo-3 of clips, which the person started after cutter finished and which met its
+    // goal last: its agent, named coordinator as well, ran two sessions on the laptop one after
+    // the other, the second continuing the first under an id of its own, which no rotation
+    // started. Its ids are drawn after every other, so that no id of another event moves, and
+    // each of its events comes after every other of its minute and none before the end of cutter,
+    // so that every position up to that end stays.
+    let promo = hive.clone().run(ids.promo3);
+    let lead = at_laptop(Source::LaunchStream)
+        .run(ids.promo3)
+        .agent(ids.lead);
+    let mut promo_events = vec![
+        made(
+            next(42),
+            42,
+            promo.clone().by(person.clone()),
+            run::Started {
+                project: ids.clips,
+                name: name("promo-3"),
+                trigger: Trigger::Person,
+                parent: None,
+                step: None,
+                r#loop: None,
+                shape: Some(Shape::OneAgent {}),
+                ticket: None,
+                owner: ids.person,
+            },
+        ),
+        made(
+            next(43),
+            43,
+            promo.clone().agent(ids.lead).by(person.clone()),
+            agent::Started {
+                parent: None,
+                step: None,
+                name: name("coordinator"),
+                role: Some(AgentRole::Role {
+                    role: name("coordinator"),
+                }),
+                hosting: Hosting::OwnSession,
+                template: None,
+                brief: None,
+                worker: None,
+            },
+        ),
+    ];
+    for (session, start, end) in [(ids.s4, 44, 46), (ids.s5, 47, 49)] {
+        let started = made(
+            next(start),
+            start,
+            lead.clone().session(session),
+            session::Started {
+                harness: name(HARNESS),
+                workspace: ids.w4,
+                harness_id: None,
+            },
+        );
+        let report = report_of(&ids, &started);
+        promo_events.extend([
+            started,
+            report,
+            made(
+                next(end),
+                end,
+                lead.clone().session(session),
+                session::Ended {
+                    cause: EndCause::Closed {},
+                    harness_id: None,
+                },
+            ),
+        ]);
+    }
+    promo_events.extend([
+        made(
+            next(50),
+            50,
+            lead,
+            agent::Finished {
+                outcome: AgentOutcome::Done,
+                worker: None,
+            },
+        ),
+        made(
+            next(54),
+            54,
+            promo,
+            run::Ended {
+                outcome: RunOutcome::Met,
+            },
+        ),
+    ]);
+    for event in promo_events {
+        events.push((event.at, text(&event)));
+    }
     events.sort_by_key(|(at, _)| *at);
     events.into_iter().map(|(_, text)| text).collect()
 }
@@ -875,7 +1022,8 @@ enum Stage {
     Empty,
     /// The first [`MIDDLE`] events: `ep-7` runs, `coordinator` in a turn, `editor-1` waiting.
     Middle,
-    /// The whole log: `trailer-2` ended, `coordinator` idle for the person after a compaction.
+    /// The whole log: `trailer-2` ended, `teaser-1` stopped, `promo-3` ended after two
+    /// sessions, `coordinator` of `ep-7` idle for the person after a compaction.
     End,
 }
 
@@ -980,6 +1128,54 @@ fn trailer2(ids: &Ids) -> Run {
     .expect("the run trailer-2")
 }
 
+/// The run that the person started before `trailer-2` and stopped after it ended, before any agent
+/// of it started.
+fn teaser1(ids: &Ids) -> Run {
+    Run::new(RunFields {
+        id: ids.teaser1,
+        project: ids.clips,
+        name: name("teaser-1"),
+        trigger: Trigger::Person,
+        parent: None,
+        started_by: Actor::Person { person: ids.person },
+        owner: ids.person,
+        step: None,
+        r#loop: None,
+        shape: Some(Shape::OneAgent {}),
+        ticket: None,
+        started_at: at(26),
+        end: Some(RunEnd {
+            at: at(44),
+            outcome: RunOutcome::Stopped,
+        }),
+    })
+    .expect("the run teaser-1")
+}
+
+/// The run that the person started after `cutter` finished, and that met its goal after every
+/// other run of the seed ended.
+fn promo3(ids: &Ids) -> Run {
+    Run::new(RunFields {
+        id: ids.promo3,
+        project: ids.clips,
+        name: name("promo-3"),
+        trigger: Trigger::Person,
+        parent: None,
+        started_by: Actor::Person { person: ids.person },
+        owner: ids.person,
+        step: None,
+        r#loop: None,
+        shape: Some(Shape::OneAgent {}),
+        ticket: None,
+        started_at: at(42),
+        end: Some(RunEnd {
+            at: at(54),
+            outcome: RunOutcome::Met,
+        }),
+    })
+    .expect("the run promo-3")
+}
+
 fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
     let ep7 = |duration, agent_time, needs_you| RunView {
         run: ep7(ids),
@@ -997,6 +1193,17 @@ fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
         Stage::Middle => vec![ep7(25, 23 + 13, 1)],
         Stage::End => vec![
             RunView {
+                run: promo3(ids),
+                project_path: "media/clips".to_owned(),
+                duration: minutes(12),
+                agent_time: minutes(6),
+                cost: priced(0),
+                requests: Count::ZERO,
+                agents: 1,
+                needs_you: 0,
+                tasks: None,
+            },
+            RunView {
                 run: trailer2(ids),
                 project_path: "media/clips".to_owned(),
                 duration: minutes(13),
@@ -1004,6 +1211,17 @@ fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
                 cost: unpriced(1),
                 requests: count(1),
                 agents: 1,
+                needs_you: 0,
+                tasks: None,
+            },
+            RunView {
+                run: teaser1(ids),
+                project_path: "media/clips".to_owned(),
+                duration: minutes(18),
+                agent_time: Duration::ZERO,
+                cost: priced(0),
+                requests: Count::ZERO,
+                agents: 0,
                 needs_you: 0,
                 tasks: None,
             },
@@ -1022,6 +1240,8 @@ fn agent_record(
 ) -> Agent {
     let run = if id == ids.cutter {
         ids.trailer2
+    } else if id == ids.lead {
+        ids.promo3
     } else {
         ids.ep7
     };
@@ -1117,6 +1337,28 @@ fn agents(ids: &Ids, stage: Stage) -> Vec<AgentView> {
             tokens: q3(),
             tasks: None,
         });
+        agents.push(AgentView {
+            agent: agent_record(
+                ids,
+                ids.lead,
+                None,
+                "coordinator",
+                "coordinator",
+                Some(AgentEnd {
+                    at: at(50),
+                    outcome: AgentOutcome::Done,
+                }),
+            ),
+            project: ids.clips,
+            started_at: Some(at(44)),
+            current: Some(ids.s5),
+            generations: 2,
+            time: agent_time(6, 0, 0),
+            cost: priced(0),
+            requests: Count::ZERO,
+            tokens: TokenCounts::ZERO,
+            tasks: None,
+        });
     }
     agents
 }
@@ -1146,10 +1388,22 @@ fn session_record(
     started_at: Timestamp,
     end: Option<SessionEnd>,
 ) -> Session {
+    generation_record(id, agent, Generation::FIRST, placement, started_at, end)
+}
+
+/// The record of a session of `generation`, which no rotation started.
+fn generation_record(
+    id: SessionId,
+    agent: AgentId,
+    generation: Generation,
+    placement: Placement,
+    started_at: Timestamp,
+    end: Option<SessionEnd>,
+) -> Session {
     Session::new(SessionFields {
         id,
         agent,
-        generation: Generation::FIRST,
+        generation,
         rotation: None,
         placement,
         harness_id: None,
@@ -1276,7 +1530,36 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         requests: count(1),
         tokens: q3(),
     };
-    vec![s3, s2, s1]
+    // The two generations of the agent of promo-3, one after the other on the laptop, each closed
+    // with no request.
+    let lead = |id, generation, start, end| SessionView {
+        session: generation_record(
+            id,
+            ids.lead,
+            Generation::new(generation).expect("a generation"),
+            {
+                let (model_name, account) = runs_with(ids, id);
+                observed(ids.laptop, ids.w4, model_name, account)
+            },
+            at(start),
+            Some(SessionEnd {
+                at: at(end),
+                cause: EndCause::Closed {},
+            }),
+        ),
+        run: ids.promo3,
+        project: ids.clips,
+        state: SessionState::Ended,
+        since: at(end),
+        idle_for: None,
+        cache: None,
+        context: None,
+        compactions: Count::ZERO,
+        cost: priced(0),
+        requests: Count::ZERO,
+        tokens: TokenCounts::ZERO,
+    };
+    vec![lead(ids.s5, 2, 47, 49), lead(ids.s4, 1, 44, 46), s3, s2, s1]
 }
 
 fn placements(ids: &Ids, stage: Stage) -> Vec<PlacementView> {
@@ -1621,8 +1904,8 @@ mod tests {
         let texts = events();
         let read = read();
         assert!(
-            (25..=40).contains(&texts.len()),
-            "the seed log holds {} events, where the design asks for about 30, and the ids that leave a narrowed read add some",
+            (25..=55).contains(&texts.len()),
+            "the seed log holds {} events, where the design asks for about 30, and the ids that leave a narrowed read, the reports of the sessions and the runs that end after the first add some",
             texts.len()
         );
         let unread: Vec<(usize, Why, Option<String>)> = read
