@@ -3,7 +3,7 @@
   "log": "seed",
   "request": {
     "method": "GET",
-    "target": "/v1/runs?limit=1",
+    "target": "/v1/runs?ended_since=2026-12-06T00:00:00.000Z",
     "body": null
   },
   "answer": {
@@ -50,7 +50,7 @@
         }
       ],
       "narrowed": null,
-      "next": "$next"
+      "next": null
     }
   }
 }

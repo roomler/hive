@@ -1064,6 +1064,9 @@ impl Shared {
                             && query
                                 .ended
                                 .is_none_or(|ended| view.run.end.is_some() == ended)
+                            && query.ended_since.is_none_or(|since| {
+                                view.run.end.as_ref().is_some_and(|end| end.at >= since)
+                            })
                             && query
                                 .name
                                 .as_ref()
