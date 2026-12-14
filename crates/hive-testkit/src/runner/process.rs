@@ -399,23 +399,28 @@ pub(crate) fn accept_error_passes(error: &io::Error) -> bool {
 /// a count meant for 60 s lasts three minutes there. A deadline makes a bound of 60 s one of 60 s
 /// on every system, so that a failure that names it is true. Nothing that a test plays reads it: it
 /// bounds a wait of the kit, or a time that a test holds, as the minute within which the bench
-/// plays the twelve hours of `ep-7`, and nothing that the kit writes.
+/// plays the twelve hours of `ep-7`, and nothing that the kit writes. A test of another crate that
+/// holds a time on the real clock by its nature, as the load test of the daemon holds the budget
+/// of its answers, reads it for the same, and no clock of its own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Deadline(Option<Instant>);
+pub struct Deadline(Option<Instant>);
 
 impl Deadline {
     /// The deadline `wait` from now. A wait too long for the clock to say never passes.
-    pub(crate) fn after(wait: Duration) -> Self {
+    #[must_use]
+    pub fn after(wait: Duration) -> Self {
         Deadline(now().checked_add(wait))
     }
 
     /// Whether the deadline has passed.
-    pub(crate) fn passed(self) -> bool {
+    #[must_use]
+    pub fn passed(self) -> bool {
         self.0.is_some_and(|end| now() >= end)
     }
 
     /// What is left of the wait: nothing once the deadline has passed.
-    pub(crate) fn left(self) -> Duration {
+    #[must_use]
+    pub fn left(self) -> Duration {
         self.0
             .map_or(Duration::MAX, |end| end.saturating_duration_since(now()))
     }
