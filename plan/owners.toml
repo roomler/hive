@@ -237,7 +237,18 @@ B07 = [
 
 B08 = ["crates/hive-store/src/sqlite/**", "crates/hive-store/src/log/**", "crates/hive-store/src/blobs/**", "crates/hive-store/migrations/**", "crates/hive/src/cli/db/**"]
 
-B09 = ["crates/hive-store/src/ingest/**", "crates/hive-store/src/projections/tree/**", "crates/hive-core/src/place/**"]
+B09 = [
+  "crates/hive-store/src/ingest/**",
+  "crates/hive-store/src/projections/tree/**",
+  "crates/hive-core/src/place/**",
+  "crates/hive-store/tests/places.rs",
+  "crates/hive-store/fixtures/places/**",
+  "crates/hive-store/tests/replay.rs",
+  "crates/hive-store/tests/lineage.rs",
+  "crates/hive-store/tests/ingest.rs",
+  "crates/hive-store/tests/sources.rs",
+  "crates/hive-store/tests/gaps.rs",
+]
 
 B10 = [
   "crates/hive-store/src/projections/cost/**",
