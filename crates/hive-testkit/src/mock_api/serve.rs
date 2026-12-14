@@ -85,9 +85,10 @@ use hive_api::contract::live::{
 use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
     self, AgentsQuery, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, Paging,
-    PlacementsQuery, ProjectSet, ProjectsQuery, RunsQuery, SessionsQuery,
+    PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery,
 };
 use hive_api::contract::resource::Resource;
+use hive_api::contract::router::{RouterDecision, RouterSessionView};
 use hive_api::contract::routes::{Method, Route, path_value};
 use hive_api::contract::views::{
     ActorView, AgentView, ApiVersion, Installation, One, Page, RunTree, SessionView, Uses,
@@ -154,6 +155,11 @@ pub struct Options {
     /// How it writes what the contract leaves to each server: a test of the check sets it, so that
     /// the check is seen to read every right server.
     pub wire: Wire,
+    /// The resources that it does not serve, as a server that is not built that far: it leaves
+    /// them out of `serves` of `GET /v1/installation` and answers each of their routes
+    /// `501 not_built` after the door, before its query and its body. None, unless a test of the
+    /// check names some.
+    pub without: Vec<Resource>,
 }
 
 /// How the mock writes what the contract leaves to each server. Each way is right, and a client
@@ -196,6 +202,7 @@ impl Options {
             request: Wait::from_millis(REQUEST_MOST_MS),
             chunked: false,
             wire: Wire::default(),
+            without: Vec::new(),
         }
     }
 }
@@ -214,6 +221,7 @@ impl fmt::Debug for Options {
             .field("request", &self.request)
             .field("chunked", &self.chunked)
             .field("wire", &self.wire)
+            .field("without", &self.without)
             .finish()
     }
 }
@@ -573,6 +581,8 @@ struct Shared {
     /// The most bytes of a chunk where it sends in chunks, or `None` where it sends by length.
     chunks: Option<usize>,
     wire: Wire,
+    /// The resources that it does not serve ([`Options::without`]).
+    without: Vec<Resource>,
 }
 
 /// What changes while a server runs.
@@ -757,6 +767,7 @@ impl Shared {
             request: options.request,
             chunks: options.chunked.then_some(options.wire.chunk_most),
             wire: options.wire,
+            without: options.without.clone(),
         }
     }
 
@@ -985,6 +996,15 @@ impl Shared {
         let cursor = self.cursor(checkpoint.after);
         let now = checkpoint.at;
         let views = &checkpoint.views;
+        if self.without.contains(&ask.route.resource) {
+            return Err(Problem::new(
+                ErrorCode::NotBuilt,
+                format!(
+                    "This server does not serve the resource {} yet: GET /v1/installation names those that it serves.",
+                    ask.route.resource.name()
+                ),
+            ));
+        }
         match ask.route.id {
             "installation.get" => {
                 ask.query::<NoQuery>()?;
@@ -1003,7 +1023,9 @@ impl Shared {
                         zone: facts.zone.clone(),
                         serves: Resource::ALL
                             .into_iter()
-                            .filter(|resource| !resource.reserved())
+                            .filter(|resource| {
+                                !resource.reserved() && !self.without.contains(resource)
+                            })
                             .collect(),
                         reserved: Resource::ALL
                             .into_iter()
@@ -1241,6 +1263,24 @@ impl Shared {
                         total,
                     },
                 )
+            }
+            "router.sessions" => {
+                let query: RouterSessionsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<_> = views
+                    .sessions
+                    .iter()
+                    .filter(|view| {
+                        within(set.as_ref(), view.project)
+                            && query.run.is_none_or(|run| run == view.run)
+                    })
+                    .map(|view| router_session(view, views))
+                    .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::newest_first(view.started_at, view.session)
+                })?;
+                json(200, &page)
             }
             "events.list" => {
                 let query: EventsQuery = ask.query()?;
@@ -1833,6 +1873,44 @@ impl Place {
         } else {
             mine > theirs
         }
+    }
+}
+
+/// A session as the router sees it, as far as a golden log says it: the session, its agent's role
+/// and its counts from the views, and the decision from the placements of the views, the first of
+/// the session where it has more than one: the earliest by `at`, and of those at the same `at` the
+/// one with the least event id, as the contract says. A golden log holds the views that its
+/// builder intends and no request of a session one by one, so the mock prices nothing again and
+/// judges no model: `prediction` and `drift` are `null`, as the contract says of a server that does
+/// not hold the requests. A refusal is no fact of a log, and the mock holds no policy, so no
+/// session reads as refused.
+fn router_session(view: &SessionView, views: &super::golden::Views) -> RouterSessionView {
+    let agent = views
+        .agents
+        .iter()
+        .find(|agent| agent.agent.id == view.session.agent);
+    let first = views
+        .placements
+        .iter()
+        .filter(|placement| placement.session == view.session.id)
+        .min_by_key(|placement| (placement.at, placement.event));
+    RouterSessionView {
+        session: view.session.id,
+        agent: view.session.agent,
+        run: view.run,
+        project: view.project,
+        role: agent.and_then(|agent| agent.agent.role.clone()),
+        started_at: view.session.started_at,
+        decision: first.map_or(RouterDecision::Undecided, |placement| {
+            RouterDecision::Decided {
+                event: placement.event,
+                decided: Box::new(placement.decided.clone()),
+            }
+        }),
+        requests: view.requests,
+        measured: view.cost,
+        prediction: None,
+        drift: None,
     }
 }
 
@@ -2926,6 +3004,152 @@ Authorization: Bearer {}
             came.is_some() && given == [len + 1],
             "settle did not return within the tries of the test, or returned before the stream noted the release of a copy that its narrowing admits nothing of: the stream has given {given:?} of {} released. Shared::stream in mock_api/serve.rs notes what it has given within its wait, also where a release gave it nothing, and settle waits for that note",
             len + 1
+        );
+    }
+
+    #[test]
+    fn the_router_sees_each_session_of_the_log_with_its_first_decision_and_no_prediction() {
+        let api = start(false);
+        let sessions: Page<SessionView> = body(&get(&api, "/v1/sessions"));
+        let placements: Page<hive_api::contract::views::PlacementView> =
+            body(&get(&api, "/v1/placements"));
+        let page: Page<RouterSessionView> = body(&get(&api, "/v1/router/sessions"));
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|view| view.session)
+                .collect::<Vec<_>>(),
+            sessions
+                .items
+                .iter()
+                .map(|view| view.session.id)
+                .collect::<Vec<_>>(),
+            "the list of the router holds every session, in the order of sessions.list"
+        );
+        assert!(
+            !placements.items.is_empty(),
+            "the seed log holds a decision of the router"
+        );
+        for (view, session) in page.items.iter().zip(&sessions.items) {
+            let decided = placements
+                .items
+                .iter()
+                .find(|placement| placement.session == view.session);
+            let want = decided.map_or(RouterDecision::Undecided, |placement| {
+                RouterDecision::Decided {
+                    event: placement.event,
+                    decided: Box::new(placement.decided.clone()),
+                }
+            });
+            assert_eq!(
+                view.decision, want,
+                "a session reads as decided where placements.list holds a decision for it, and as undecided where it holds none"
+            );
+            assert_eq!(
+                (view.requests, view.measured),
+                (session.requests, session.cost),
+                "the requests and the measured cost are those of the session"
+            );
+            assert_eq!(
+                (view.prediction, view.drift),
+                (None, None),
+                "a golden log holds no request one by one, so the mock predicts nothing and judges no model"
+            );
+        }
+        let run = sessions.items[0].run;
+        let of_run: Page<RouterSessionView> =
+            body(&get(&api, &format!("/v1/router/sessions?run={run}")));
+        assert!(
+            !of_run.items.is_empty()
+                && of_run.items.len() < page.items.len()
+                && of_run.items.iter().all(|view| view.run == run),
+            "the list narrows to the sessions of one run"
+        );
+    }
+
+    /// The views of the last checkpoint of the seed log, with the session that the router decided
+    /// for decided three times: at the time of the seed's decision with the least event id, and
+    /// twice a minute before it, the one with the greater event id first in the list. Gives the
+    /// views, the session and its first decision: of the two a minute before, the one with the
+    /// less id, which neither the least id alone, nor the latest, nor the earliest by `at` alone
+    /// in the order of the list names.
+    pub(crate) fn decided_thrice() -> (Views, SessionId, RouterDecision) {
+        let mut views = seed::views()
+            .checkpoints
+            .pop()
+            .expect("the seed log has a checkpoint")
+            .views;
+        let decided = views
+            .placements
+            .first()
+            .cloned()
+            .expect("the seed log holds a decision of the router");
+        let id = |last: &str| -> hive_core::event::EventId {
+            format!("01a24a9e-f0a0-700e-8009-0000000000{last}")
+                .parse()
+                .expect("an id of the test reads as an event id")
+        };
+        let earlier =
+            hive_core::time::Timestamp::from_unix_millis(decided.at.unix_millis() - 60_000)
+                .expect("a time of the test");
+        let made = |event, at| hive_api::contract::views::PlacementView {
+            event,
+            at,
+            ..decided.clone()
+        };
+        views
+            .placements
+            .retain(|placement| placement.session != decided.session);
+        views.placements.extend([
+            made(id("a0"), decided.at),
+            made(id("c0"), earlier),
+            made(id("b0"), earlier),
+        ]);
+        let first = RouterDecision::Decided {
+            event: id("b0"),
+            decided: Box::new(decided.decided.clone()),
+        };
+        (views, decided.session, first)
+    }
+
+    #[test]
+    fn the_first_decision_of_a_session_is_the_earliest_and_of_those_at_one_time_the_least_id() {
+        let (views, session, first) = decided_thrice();
+        let view = views
+            .sessions
+            .iter()
+            .find(|view| view.session.id == session)
+            .expect("the session decided three times is a session of the views");
+        assert_eq!(
+            router_session(view, &views).decision,
+            first,
+            "of the decisions of a session, the router's list names the first: the earliest by at, and of those at the same at the one with the least event id (RouterDecision::Decided in contract/router.rs, router_session() in mock_api/serve.rs)"
+        );
+    }
+
+    #[test]
+    fn a_resource_that_the_mock_is_started_without_is_not_served() {
+        let api = start_with(|options| options.without = vec![Resource::Router]);
+        let installation: Installation = body(&get(&api, "/v1/installation"));
+        assert!(
+            !installation.serves.contains(&Resource::Router)
+                && installation.serves.contains(&Resource::Placements),
+            "the installation names every resource but the one that the mock was started without: {:?}",
+            installation.serves
+        );
+        for target in ["/v1/router/sessions", "/v1/router/sessions?nothing=1"] {
+            let answer = get(&api, target);
+            let problem: Problem = body(&answer);
+            assert_eq!(
+                (answer.status, problem.error),
+                (501, ErrorCode::NotBuilt),
+                "GET {target} of a resource that the mock does not serve is 501 not_built, before its query is read"
+            );
+        }
+        assert_eq!(
+            get(&api, "/v1/placements").status,
+            200,
+            "a resource that it serves is answered"
         );
     }
 

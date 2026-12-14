@@ -37,6 +37,7 @@ const LISTS: &[(&str, &str)] = &[
     ("agents.list", "/v1/agents"),
     ("sessions.list", "/v1/sessions"),
     ("placements.list", "/v1/placements"),
+    ("router.sessions", "/v1/router/sessions"),
     ("events.list", "/v1/events"),
     ("events.live", "/v1/events/live"),
     ("accounts.list", "/v1/accounts"),
@@ -98,6 +99,10 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("placements.list", "session", Rule::Is),
     ("placements.list", "limit", Rule::Walked),
     ("placements.list", "next", Rule::Walked),
+    ("router.sessions", "project", Rule::Projects),
+    ("router.sessions", "run", Rule::Is),
+    ("router.sessions", "limit", Rule::Walked),
+    ("router.sessions", "next", Rule::Walked),
     ("events.list", "project", Rule::Projects),
     ("events.list", "installation", Rule::Installation),
     ("events.list", "run", Rule::Is),
@@ -408,6 +413,11 @@ impl Check {
                 }
             };
         for case in cases {
+            // A route of a resource that the server does not serve is held to `501 not_built` by
+            // the refusals, and has no list to narrow.
+            if !self.serves(case.route) {
+                continue;
+            }
             self.narrowed_by.insert((case.route, case.param));
             self.narrow(whole, views, &tree, case.route, case.path, &case.pairs);
         }
@@ -475,6 +485,7 @@ impl Check {
                 "agents.list" => "/agent/id",
                 "sessions.list" => "/session/id",
                 "placements.list" => "/event",
+                "router.sessions" => "/session",
                 "accounts.list" => "/reference",
                 _ => "/node",
             };
@@ -747,6 +758,14 @@ fn rows<'a>(route: &str, views: &'a Views, tree: &'a [Project]) -> Vec<(String, 
                     ("session", view.session.to_string()),
                 ];
                 (view.event.to_string(), row(Some(view.project), fields))
+            })
+            .collect(),
+        "router.sessions" => views
+            .sessions
+            .iter()
+            .map(|view| {
+                let fields = vec![("run", view.run.to_string())];
+                (view.session.id.to_string(), row(Some(view.project), fields))
             })
             .collect(),
         "accounts.list" => views

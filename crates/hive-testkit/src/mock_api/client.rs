@@ -32,6 +32,10 @@
 //!
 //! # Every wait is bounded
 //!
+//! A connect waits at most the wait of its request, and one whose wait ran out is an error of the
+//! kind `TimedOut` that says that the connection did not come within it ([`connect_within`]), as
+//! a read says what did not come. So a request whose wait runs out says the same whether the
+//! connect or a read used it up, as a busy machine decides.
 //! A read waits at most the wait of its request, by the timeout of its socket, which is set before
 //! the request is sent. The whole of a connection that [`ask_within`] or [`open`] makes, from the
 //! moment its request is sent, is held to that wait as well, by the watch ([`watch`]): a thread
@@ -168,19 +172,24 @@ pub(crate) fn send(
     send_within(address, method, target, headers, body, CLIENT_WAIT)
 }
 
-/// Connects to `address` within `wait`, trying each address that it names in turn. A server whose
-/// listener takes no more connections is a wait like any other: Linux drops the request of a
-/// connection that the full queue of a listener has no room for, and tries it again for minutes
-/// where nothing bounds the connect, while Windows refuses it at once.
+/// Connects to `address` within `wait`, a millisecond at the least, trying each address that it
+/// names in turn. A connect whose wait ran out says that the connection did not come within it
+/// ([`waited`]), as a read whose wait ran out says what did not come. A server whose listener
+/// takes no more connections is a wait like any other: Linux drops the request of a connection
+/// that the full queue of a listener has no room for, and tries it again for minutes where nothing
+/// bounds the connect. On Windows a connect to such a listener and one to a closed port both run
+/// longer than a wait of 300 ms, as measured, where Linux refuses the second at once. A busy
+/// machine may take longer than a millisecond for any connect.
 fn connect_within(address: &str, wait: Wait) -> io::Result<TcpStream> {
+    let wait = wait.max(Wait::from_millis(1));
     let mut failed = io::Error::new(
         io::ErrorKind::InvalidInput,
         format!("{address} names no address to connect to"),
     );
     for each in std::net::ToSocketAddrs::to_socket_addrs(address)? {
-        match TcpStream::connect_timeout(&each, wait.max(Wait::from_millis(1))) {
+        match TcpStream::connect_timeout(&each, wait) {
             Ok(stream) => return Ok(stream),
-            Err(error) => failed = error,
+            Err(error) => failed = waited(error, wait, "the connection"),
         }
     }
     Err(failed)
@@ -1114,9 +1123,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_listener_that_takes_no_more_connections_holds_a_request_no_longer_than_its_wait() {
-        const WAIT: Wait = Wait::from_millis(300);
+    /// A listener of the loopback whose queue is full, with the connections that fill it, each
+    /// tried within `wait` up to the first that fails: it takes none of them. Its address is the
+    /// second.
+    fn full_queue(wait: Wait) -> (socket2::Socket, std::net::SocketAddr, Vec<TcpStream>) {
         let listener = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
             .expect("a socket of the test");
         listener
@@ -1128,15 +1138,20 @@ mod tests {
             .expect("the address of the socket of the test")
             .as_socket()
             .expect("an address of IP");
-        // Connections that fill the queue of the listener, which takes none of them: the first
-        // that finds no room waits on Linux and is refused on Windows.
         let mut queued = Vec::new();
         for _ in 0..16 {
-            match TcpStream::connect_timeout(&address, WAIT) {
+            match TcpStream::connect_timeout(&address, wait) {
                 Ok(connection) => queued.push(connection),
                 Err(_) => break,
             }
         }
+        (listener, address, queued)
+    }
+
+    #[test]
+    fn a_listener_that_takes_no_more_connections_holds_a_request_no_longer_than_its_wait() {
+        const WAIT: Wait = Wait::from_millis(300);
+        let (_listener, address, queued) = full_queue(WAIT);
         let (sent, ended) = mpsc::channel();
         std::thread::spawn(move || {
             let result = send_within(&address.to_string(), "GET", "/", &[], b"", WAIT);
@@ -1149,6 +1164,45 @@ mod tests {
             WAIT * 20
         );
         drop(queued);
+    }
+
+    #[test]
+    fn a_connect_whose_wait_ran_out_says_that_the_connection_did_not_come_within_it() {
+        const WAIT: Wait = Wait::from_millis(300);
+        // A closed port of the loopback: on Windows the connect runs longer than the wait, and
+        // Linux refuses it at once.
+        let closed = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a port of the test, closed when its listener drops");
+        // A listener whose queue is full: Linux drops the connection that finds no room, and on
+        // Windows the connect runs longer than the wait as well.
+        let (_listener, full, queued) = full_queue(WAIT);
+        let mut ran_out_at = Vec::new();
+        for (address, what) in [
+            (closed, "a closed port of the loopback"),
+            (full, "a listener whose queue is full"),
+        ] {
+            let Err(error) = send_within(&address.to_string(), "GET", "/", &[], b"", WAIT) else {
+                panic!("a request to {what} is sent, where no server takes it");
+            };
+            if ran_out(&error) {
+                let said = error.to_string();
+                assert!(
+                    said.contains(&format!("the connection did not come within {WAIT:?}")),
+                    "the connect to {what} ran out, and its error says {said:?}: connect_within in client.rs says a connection that did not come within its wait as such, as a read says what did not come (the module doc of client.rs, Every wait is bounded)"
+                );
+                ran_out_at.push(what);
+            }
+        }
+        drop(queued);
+        // Measured: both run out on Windows, and the full queue on Linux. macOS is held wherever
+        // its connect runs out.
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(
+                !ran_out_at.is_empty(),
+                "no connect of the test ran out, so the test holds nothing on this system: a closed port and a full queue run out on Windows, and a full queue on Linux"
+            );
+        }
     }
 
     #[test]

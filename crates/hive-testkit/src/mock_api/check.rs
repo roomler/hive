@@ -47,6 +47,9 @@
 //!   cursor on. The check places each item by its cursor in the whole log, whose items it holds to
 //!   the seed log (`Check::rising`), so a `left` stands at the position of its id's last change
 //!   among the events.
+//! - **The items of the router.** The list of the router at the last checkpoint, each item held to
+//!   what the seed log says of its session, its decision the first that the log holds, and every
+//!   item to the rules of its prediction and its drift (`check/router.rs`).
 //! - **The examples.** Every example of [`examples`], asked as it says, and its answer held to it.
 //! - **The stream and the log.** The backlog and then `caught_up` with the id of its cursor; a
 //!   reconnect with the last id that repeats nothing and misses nothing; an unknown cursor and a
@@ -66,6 +69,28 @@
 //!   holds no later one to it, so that a server that does not prove its answers fails once and not
 //!   at each of thousands of requests. A nonce in upper case is proven as well, and a nonce of
 //!   another form, or two, gets no proof and no refusal (`Check::nonces`).
+//!
+//! # A resource that the server does not serve yet
+//!
+//! The check asks `GET /v1/installation` first. A route of a resource that the answer does not
+//! name under `serves` is held to `501 not_built`, as it is asked and with a query that its reader
+//! would refuse, since a server answers such a route as soon as it has found it (the module doc of
+//! `routes.rs`, step 1). The cases of the door, of the paths and of the methods hold on it as on
+//! any route. Its lists and its pages are not asked, and its example, asked as it says, is held
+//! to `501 not_built` as well. The example of `installation.get` names every resource that the
+//! mock serves, and holds a server to those of them that it names, in their order.
+//!
+//! So a server is checked from the day it serves the resources that the check reads it by,
+//! `installation`, `events`, `codes` and `open`, and each other resource joins the check when the
+//! server names it. The mock serves every resource that is not reserved, and leaves out those of
+//! `Options::without`, by which a test of this module shows the check a server that is not built
+//! that far.
+//!
+//! A server that leaves a resource out passes the check, so the check alone does not hold that a
+//! server serves what it is built to serve. It says what it left out: [`Asked::unserved`] names
+//! each resource that the server did not name, and the test that runs the check against a server
+//! holds that list to the resources that the server is not built for yet. The test of the mock
+//! holds it empty.
 //!
 //! # What it cannot hold on a still log
 //!
@@ -114,7 +139,12 @@
 //! no ephemeral port of its machine waiting, however many it opens (the module doc of
 //! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
-//! Against the mock it opens 5,403, of which 955 are streams.
+//! Against the mock it opens 5,514, of which 965 are streams.
+//!
+//! The bound stands a route above that count: a list that pages and narrows opens about 100 more,
+//! as the route of the router opens 100. So the check can gain one such route before the test of
+//! the mock meets the bound, and the change that gives the check a route raises the bound by what
+//! that route opens, so that it keeps its margin.
 //!
 //! # The place of an ended stream
 //!
@@ -176,6 +206,8 @@ use hive_api::contract::live::{
     ResetReason, STREAMS_MOST,
 };
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
+use hive_api::contract::resource::Resource;
+use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
 use hive_api::contract::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
@@ -195,8 +227,9 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract, besides those that ask for a stream again (the module doc, "The
-/// connections of a run").
-pub const RUN_CONNECTIONS_MOST: u64 = 5_550;
+/// connections of a run"). It stands a route above what a run opens against the mock, and each
+/// route that the check gains raises it by what that route opens.
+pub const RUN_CONNECTIONS_MOST: u64 = 5_650;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -223,6 +256,7 @@ pub const LISTEN_COMMENTS: usize = 5;
 mod follow;
 mod narrowing;
 mod refusals;
+mod router;
 
 pub use narrowing::SEED_CANNOT_SHOW;
 pub use refusals::UNPROVOKABLE;
@@ -314,7 +348,7 @@ pub fn run(address: &str, token: &str, proof: &str) -> Vec<Failure> {
 
 /// What a run of the check asked: the codes that its cases provoked, the parameters that it
 /// narrowed by, each by its route, the parameters of `events.list` by which a read gave a `left`,
-/// and how often it asked for a stream again.
+/// how often it asked for a stream again, and the resources that it left out.
 #[derive(Debug, Default)]
 pub struct Asked {
     /// The names of the codes.
@@ -327,6 +361,12 @@ pub struct Asked {
     /// [`STREAMS_MOST`] streams itself (the module doc, "The place of an ended stream"). Each is a
     /// connection beyond [`RUN_CONNECTIONS_MOST`].
     pub again: u64,
+    /// The resources that the server does not name under `serves` of `GET /v1/installation`, by
+    /// their names, as `"router"`: the check held each of their routes to `501 not_built` and asked
+    /// none of their lists (the module doc, "A resource that the server does not serve yet"). A
+    /// server passes the check without a resource, so the caller holds this list to the resources
+    /// that its server is not built for yet, and a server that leaves out more fails there.
+    pub unserved: BTreeSet<&'static str>,
 }
 
 /// Runs the whole check as [`run`] does, and gives what it asked beside its failures.
@@ -358,7 +398,20 @@ pub fn run_bounded(
     wait: Wait,
     most: Wait,
 ) -> Vec<Failure> {
-    run_within(address, token, proof, wait.max(Wait::from_millis(1)), most).0
+    run_bounded_asking(address, token, proof, wait, most).0
+}
+
+/// Runs the whole check under two bounds of its caller as [`run_bounded`] does, and gives what it
+/// asked beside its failures, as [`run_asking`] does: among it the resources that it left out
+/// ([`Asked::unserved`]).
+pub fn run_bounded_asking(
+    address: &str,
+    token: &str,
+    proof: &str,
+    wait: Wait,
+    most: Wait,
+) -> (Vec<Failure>, Asked) {
+    run_within(address, token, proof, wait.max(Wait::from_millis(1)), most)
 }
 
 /// Runs the whole check as [`run_asking`] does, each connection held to `wait` and the whole run
@@ -412,6 +465,7 @@ fn run_within(
         params: check.narrowed_by,
         lefts: check.lefts,
         again: check.again,
+        unserved: check.left_out,
     };
     (failures, asked)
 }
@@ -489,6 +543,12 @@ struct Check {
     nonces: u128,
     /// Whether an answer failed its proof, after which it holds no answer to it.
     proof_failed: bool,
+    /// The routes of the resources that the server does not name under `serves`, by their ids:
+    /// each is held to `501 not_built` (the module doc, "A resource that the server does not serve
+    /// yet").
+    unserved: BTreeSet<&'static str>,
+    /// Those resources, by their names ([`Asked::unserved`]).
+    left_out: BTreeSet<&'static str>,
 }
 
 impl Check {
@@ -508,7 +568,16 @@ impl Check {
             proof: None,
             nonces: 0,
             proof_failed: false,
+            unserved: BTreeSet::new(),
+            left_out: BTreeSet::new(),
         }
+    }
+
+    /// Whether the server serves the resource of a route, by the id of the route. A name that is
+    /// no id of a route, as the name of a reserved resource in a case of the refusals, counts as
+    /// served.
+    fn serves(&self, route: &str) -> bool {
+        !self.unserved.contains(route)
     }
 
     /// A nonce that no request of the check carried before.
@@ -1232,6 +1301,9 @@ impl Check {
             );
             return;
         }
+        if !self.resources() {
+            return;
+        }
         self.door();
         self.nonces();
         self.paths();
@@ -1240,6 +1312,7 @@ impl Check {
             return;
         };
         self.examples(&whole);
+        self.router(&whole);
         self.stored_texts(&whole);
         self.again(&whole);
         self.cursors(&whole);
@@ -1247,6 +1320,43 @@ impl Check {
         self.narrowing(&whole);
         self.follow(&whole);
         self.stream(&whole);
+    }
+
+    /// Reads what the server serves, `GET /v1/installation`, and keeps the routes of the resources
+    /// that it does not name under `serves` (the module doc, "A resource that the server does not
+    /// serve yet"). Gives whether the check can go on: it cannot where the installation does not
+    /// read, or where the server does not serve a resource that the check reads it by.
+    fn resources(&mut self) -> bool {
+        let place = "what the server serves, GET /v1/installation";
+        let Some((installation, _)) = self.get::<Installation>(place, "/v1/installation") else {
+            return false;
+        };
+        let unserved: Vec<&Route> = ROUTES
+            .iter()
+            .filter(|route| !installation.serves.contains(&route.resource))
+            .collect();
+        self.unserved = unserved.iter().map(|route| route.id).collect();
+        self.left_out = unserved.iter().map(|route| route.resource.name()).collect();
+        let missing: Vec<&str> = [
+            Resource::Installation,
+            Resource::Events,
+            Resource::Codes,
+            Resource::Open,
+        ]
+        .into_iter()
+        .filter(|resource| !installation.serves.contains(resource))
+        .map(Resource::name)
+        .collect();
+        if missing.is_empty() {
+            return true;
+        }
+        self.fail(
+            place,
+            format!(
+                "the server does not name {missing:?} under serves, and the check reads a server by installation, events, codes and open: it checks a server from the day that it serves them (the module doc of check.rs, A resource that the server does not serve yet)"
+            ),
+        );
+        false
     }
 
     /// Listens on a stream after its `caught_up` for [`LISTEN_MS`] with no frame, or for
@@ -1690,20 +1800,30 @@ impl Check {
         }
     }
 
+    /// Walks every list that pages, each of a resource that the server serves.
     fn pages(&mut self) {
         for route in [
             "runs.list",
             "agents.list",
             "sessions.list",
             "placements.list",
+            "router.sessions",
         ] {
+            if !self.serves(route) {
+                continue;
+            }
             self.narrowed_by.insert((route, "limit"));
             self.narrowed_by.insert((route, "next"));
+            match route {
+                "runs.list" => self.walk::<RunView>("/v1/runs"),
+                "agents.list" => self.walk::<AgentView>("/v1/agents"),
+                "sessions.list" => self.walk::<SessionView>("/v1/sessions"),
+                "placements.list" => {
+                    self.walk::<hive_api::contract::views::PlacementView>("/v1/placements");
+                }
+                _ => self.walk::<RouterSessionView>("/v1/router/sessions"),
+            }
         }
-        self.walk::<RunView>("/v1/runs");
-        self.walk::<AgentView>("/v1/agents");
-        self.walk::<SessionView>("/v1/sessions");
-        self.walk::<hive_api::contract::views::PlacementView>("/v1/placements");
     }
 
     /// The whole log, and its items held to the seed log by their order.
@@ -1759,6 +1879,10 @@ impl Check {
             if example.log != seed::NAME {
                 continue;
             }
+            if !self.serves(&example.route) {
+                self.example_unserved(whole, &place, &example);
+                continue;
+            }
             match self.answer_of(whole, &example.request, &example.route) {
                 Err(why) => self.fail(&place, why),
                 Ok((status, body)) => {
@@ -1771,7 +1895,15 @@ impl Check {
                             ),
                         );
                     }
-                    if let Err(why) = same(&example.answer.body, &body, whole, "") {
+                    // The example names every resource that the mock serves. A server names those
+                    // that it serves, in the order of the example. A prediction and a drift are
+                    // what a server makes of the requests, which no golden log holds.
+                    let want = match example.route.as_str() {
+                        "installation.get" => serving(&example.answer.body, &body),
+                        "router.sessions" => router::made(&example.answer.body, &body),
+                        _ => example.answer.body.clone(),
+                    };
+                    if let Err(why) = same(&want, &body, whole, "") {
                         self.fail(
                             &place,
                             format!("{why}. The example holds the answer of the mock: if the contract changed, make the examples again as the module doc of mock_api says"),
@@ -1779,6 +1911,30 @@ impl Check {
                     }
                 }
             }
+        }
+    }
+
+    /// The example of a route of a resource that the server does not serve: asked as it says, it
+    /// is `501 not_built`.
+    fn example_unserved(&mut self, whole: &Whole, place: &str, example: &Example) {
+        let target = whole.target(&example.request.target);
+        let passing = self.passing();
+        let Some(answer) = self.ask(place, &example.request.method, &target, &passing, b"") else {
+            return;
+        };
+        let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+        let code = ErrorCode::NotBuilt;
+        if answer.status != code.status() || problem.map(|problem| problem.error) != Some(code) {
+            self.fail(
+                place,
+                format!(
+                    "the answer is {} {}, where it is {} {code}: the server does not name the resource of {} under serves, and a route of a resource that a server does not serve is answered so as soon as it is found (the module doc of routes.rs)",
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body),
+                    code.status(),
+                    example.route
+                ),
+            );
         }
     }
 
@@ -2417,6 +2573,23 @@ fn same(want: &Value, got: &Value, whole: &Whole, at: &str) -> Result<(), String
     }
 }
 
+/// The answer of the example of `installation.get` as a server gives it that serves what `got`
+/// names: the example's, its `serves` without the resources that the server does not name. The
+/// example holds every resource that the mock serves, and a server that is not built that far
+/// names fewer (the module doc, "A resource that the server does not serve yet"). What it names
+/// is still held to the example: each in its order, and none that the example has not.
+fn serving(example: &Value, got: &Value) -> Value {
+    let named: Vec<&Value> = got["serves"]
+        .as_array()
+        .map(|serves| serves.iter().collect())
+        .unwrap_or_default();
+    let mut want = example.clone();
+    if let Some(serves) = want.get_mut("serves").and_then(Value::as_array_mut) {
+        serves.retain(|resource| named.contains(&resource));
+    }
+    want
+}
+
 /// Reads every example of a folder, by its file, in the order of the files.
 pub fn read_examples(folder: &Path) -> Result<Vec<(PathBuf, Example)>, String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(folder)
@@ -2483,6 +2656,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "events.list" => through::<EventPage>(&body),
         "events.get" => through::<One<EventItem>>(&body),
         "placements.list" => through::<PlacementPage>(&body),
+        "router.sessions" => through::<RouterSessionPage>(&body),
         "accounts.list" => through::<AccountPage>(&body),
         "nodes.list" => through::<NodePage>(&body),
         "cost.get" => through::<CostTable>(&body),
@@ -2652,6 +2826,13 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             get(format!("/v1/nodes?project={}", project("clips"))),
         ),
         ("cost.get", get("/v1/cost?by=project,model".to_owned())),
+        // The run whose sessions the router decided for and did not: the facts of both. What a
+        // server makes of their requests, the prediction and the drift, the check takes from
+        // the server (router::made in check/router.rs).
+        (
+            "router.sessions",
+            get(format!("/v1/router/sessions?run={}", run("ep-7"))),
+        ),
         ("codes.make", post("/v1/codes", None)),
         (
             "open.redeem",
@@ -2798,6 +2979,7 @@ mod tests {
             folder.join("check").join("follow.rs"),
             folder.join("check").join("narrowing.rs"),
             folder.join("check").join("refusals.rs"),
+            folder.join("check").join("router.rs"),
         ];
         for source in sources {
             let text = std::fs::read_to_string(&source)
@@ -2872,6 +3054,11 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("\n")
+        );
+        assert!(
+            asked.unserved.is_empty(),
+            "the check left out {:?}, which the mock does not name under serves: the mock serves every resource that is not reserved, and leaves one out only where a test starts it with Options::without (mock_api/serve.rs)",
+            asked.unserved
         );
         every_code_that_a_client_can_provoke_is_asked_by_a_case(&asked);
         every_parameter_of_every_route_is_asked_by_a_case(&asked);
@@ -2961,6 +3148,167 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_check_passes_a_server_that_does_not_serve_a_resource_yet_and_asks_none_of_its_lists() {
+        let api = super::super::serve::tests::start_with(|options| {
+            options.without = vec![Resource::Router]
+        });
+        let (failures, asked) = run_asking(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
+        assert!(
+            failures.is_empty(),
+            "the check fails a server that leaves the resource router out of serves and answers its route 501 not_built, which the contract lets a server do until it is built that far (the module doc of check.rs, A resource that the server does not serve yet):\n{}",
+            listed(&failures)
+        );
+        let asked_of: Vec<_> = asked
+            .params
+            .iter()
+            .filter(|(route, _)| *route == "router.sessions")
+            .collect();
+        assert!(
+            asked_of.is_empty(),
+            "the check narrows or walks the list of a resource that the server does not serve, by {asked_of:?}"
+        );
+        assert_eq!(
+            asked.unserved,
+            BTreeSet::from(["router"]),
+            "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
+        );
+    }
+
+    #[test]
+    fn the_check_names_every_resource_that_a_server_leaves_out_where_it_passes_it() {
+        let read_by = [
+            Resource::Installation,
+            Resource::Events,
+            Resource::Codes,
+            Resource::Open,
+        ];
+        let without: Vec<Resource> = Resource::ALL
+            .into_iter()
+            .filter(|resource| !resource.reserved() && !read_by.contains(resource))
+            .collect();
+        let api =
+            super::super::serve::tests::start_with(|options| options.without = without.clone());
+        let (failures, asked) = run_asking(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
+        assert!(
+            failures.is_empty(),
+            "the check fails a server that serves only the resources that it reads a server by:\n{}",
+            listed(&failures)
+        );
+        assert_eq!(
+            asked.unserved,
+            without.iter().map(|resource| resource.name()).collect(),
+            "a server that serves only installation, events, codes and open passes the check, and the check names every resource that it left out, so that the test of the server fails it there (Asked::unserved)"
+        );
+    }
+
+    #[test]
+    fn the_check_fails_a_server_that_answers_a_route_of_a_resource_that_it_does_not_name() {
+        let api = checked();
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let whole = check
+            .whole()
+            .unwrap_or_else(|| panic!("the mock gives its whole log: {:?}", check.failures));
+        // The mock serves the resource. The check is told that the server did not name it, as
+        // the installation of such a server would have told it.
+        check.unserved.insert("router.sessions");
+        check.examples(&whole);
+        let said: Vec<&Failure> = check
+            .failures
+            .iter()
+            .filter(|failure| failure.place.contains("router.sessions.json"))
+            .collect();
+        assert!(
+            said.len() == 1 && said[0].what.contains("501 not_built"),
+            "a server that answers the route of a resource that it does not name under serves fails the example of that route, once, with what the contract asks:\n{}",
+            listed(&check.failures)
+        );
+        assert_eq!(
+            check.failures.len(),
+            said.len(),
+            "and no example of a resource that it serves fails:\n{}",
+            listed(&check.failures)
+        );
+    }
+
+    #[test]
+    fn the_check_fails_a_list_of_the_router_that_is_not_what_the_seed_log_says() {
+        let api = checked();
+        let mut check = Check::new(&api.address().to_string(), api.token().as_str());
+        let mut whole = check
+            .whole()
+            .unwrap_or_else(|| panic!("the mock gives its whole log: {:?}", check.failures));
+        // The mock answers from the seed log. The check is told that the log decided for the
+        // session three times, the first of them another than the one that the mock names.
+        let (views, _, _) = super::super::serve::tests::decided_thrice();
+        whole
+            .seed
+            .views
+            .checkpoints
+            .last_mut()
+            .expect("the seed log has a checkpoint")
+            .views = views;
+        check.router(&whole);
+        assert!(
+            check.failures.len() == 1 && check.failures[0].what.contains("the decision is"),
+            "a server whose list of the router names another decision than the first that the log holds fails the check there, once (check/router.rs):\n{}",
+            listed(&check.failures)
+        );
+    }
+
+    #[test]
+    fn the_example_of_the_installation_holds_what_a_server_names_and_lets_it_name_fewer() {
+        let example =
+            serde_json::json!({ "zone": "UTC", "serves": ["installation", "runs", "router"] });
+        let fewer = serde_json::json!({ "zone": "UTC", "serves": ["installation", "runs"] });
+        assert_eq!(
+            serving(&example, &fewer),
+            fewer,
+            "a server that names fewer resources than the mock is held to the example without them"
+        );
+        for (wrong, why) in [
+            (
+                serde_json::json!({ "zone": "UTC", "serves": ["runs", "installation"] }),
+                "in another order",
+            ),
+            (
+                serde_json::json!({ "zone": "UTC", "serves": ["installation", "timelines"] }),
+                "with a resource that the example has not",
+            ),
+        ] {
+            assert_ne!(
+                serving(&example, &wrong),
+                wrong,
+                "a server that names its resources {why} is not what the example holds"
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_stops_at_a_server_that_does_not_serve_what_the_check_reads_it_by() {
+        let api = super::super::serve::tests::start_with(|options| {
+            options.without = vec![Resource::Events]
+        });
+        let failures = run(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
+        assert!(
+            failures.len() == 1 && failures[0].what.contains("[\"events\"]"),
+            "a server that does not serve events yet fails the check once, with the resources that the check needs:\n{}",
+            listed(&failures)
+        );
     }
 
     #[test]

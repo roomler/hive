@@ -8,6 +8,8 @@
 //! of a route's query, the case expects what that reader gives: its code and the parameter that it
 //! names.
 
+use std::collections::BTreeSet;
+
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::door::{BODY_MOST, Code};
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -40,6 +42,10 @@ const UNREADABLE: &str = "~";
 pub(super) enum Class {
     /// Every reserved resource, at its path and at a path below it: `501 not_built`.
     Reserved,
+    /// Every route of a resource that the server does not name under `serves`: `501 not_built`,
+    /// as it is asked and with a query that its reader would refuse, since such a route is
+    /// answered before its query is read.
+    Unserved,
     /// Every route with an id in its path: an id that names nothing, `404 not_found`.
     WithId,
     /// The path of every route under each method of the contract that the path does not take:
@@ -491,12 +497,58 @@ fn body_cases(cases: &mut Vec<Refusal>, route: &Route) {
     }
 }
 
+/// The cases of the routes of `routes` whose ids `unserved` names, the routes of a resource that
+/// the server does not serve: each as it is asked, and with a name that it does not take, which
+/// its reader would refuse. Both are `501 not_built`, since the server answers such a route as
+/// soon as it has found it (the module doc of `routes.rs`, step 1).
+pub(super) fn unserved(routes: &[Route], unserved: &BTreeSet<&'static str>) -> Vec<Refusal> {
+    let mut cases = Vec::new();
+    for route in routes.iter().filter(|route| unserved.contains(route.id)) {
+        for (name, target) in [
+            (
+                format!("{}, of a resource that the server does not serve", route.id),
+                route.example_path(),
+            ),
+            (
+                format!(
+                    "{}, of a resource that the server does not serve, with a name that it does not take",
+                    route.id
+                ),
+                with_query(route, "nothing=1"),
+            ),
+        ] {
+            cases.push(Refusal {
+                stream: false,
+                ..Refusal::on(
+                    Class::Unserved,
+                    route,
+                    name,
+                    target,
+                    Expect::refused(ErrorCode::NotBuilt),
+                )
+            });
+        }
+    }
+    cases
+}
+
 impl Check {
     /// Every refusal that a client can provoke, on every route of its class, beside those of the
     /// door and of the cursors, which their own parts ask.
     pub(super) fn refusals(&mut self, whole: &Whole) {
         let ahead = ahead_of(&whole.newest);
         for case in cases(ROUTES, ahead.as_deref()) {
+            // A route of a resource that the server does not serve keeps the cases of finding
+            // the route, and has its own in place of every other.
+            let found_first = matches!(
+                case.class,
+                Class::Reserved | Class::OtherMethod | Class::MethodCase
+            );
+            if found_first || self.serves(case.on) {
+                self.refuse(&case, whole);
+            }
+        }
+        for case in unserved(ROUTES, &self.unserved) {
             self.refuse(&case, whole);
         }
         for route in ROUTES.iter().filter(|route| route.takes == Takes::Code) {
@@ -766,6 +818,31 @@ mod tests {
                 like.id
             );
         }
+    }
+
+    #[test]
+    fn a_route_of_a_resource_not_served_is_asked_as_it_is_and_with_a_query_that_does_not_read() {
+        let named: BTreeSet<&'static str> = ["router.sessions"].into();
+        let cases = unserved(ROUTES, &named);
+        let targets: Vec<&str> = cases.iter().map(|case| case.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            ["/v1/router/sessions", "/v1/router/sessions?nothing=1"],
+            "unserved() in check/refusals.rs asks each route that the server does not serve twice"
+        );
+        assert!(
+            cases.iter().all(|case| {
+                case.class == Class::Unserved
+                    && case.on == "router.sessions"
+                    && case.method == "GET"
+                    && case.expect == Expect::refused(ErrorCode::NotBuilt)
+            }),
+            "each case of a route that the server does not serve expects 501 not_built: {cases:?}"
+        );
+        assert!(
+            unserved(ROUTES, &BTreeSet::new()).is_empty(),
+            "a server that serves every resource is asked no such case"
+        );
     }
 
     #[test]

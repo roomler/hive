@@ -230,7 +230,7 @@ All surfaces read and write the same API.
 | **CLI** | scripts, quick looks, other agents | `hive status` · `hive inbox` · `hive answer 2 yes` · `hive tree <run>` · `hive cost --by tier` · `hive plan "<goal>"` · `hive run "<goal>" --swarm feature-delivery` · `hive rotate <agent> --account B` · `hive accounts` · `hive nodes` · `hive secrets` · `hive templates` · `hive search "<question>"` |
 | **Terminal UI** | a pane beside the editor's terminal | the [cockpit](concepts/cockpit.md): inbox, runs as trees, limits, today's spend |
 | **Web UI** | the full picture | the cockpit, the interactive execution graph, the landscape, the knowledge graph with the secrets view, templates, history, cost reports, configuration views |
-| **API** | everything above, and integrations | resources for runs, agents, sessions, events, inbox, placements, accounts, nodes, schedules; one live stream of events |
+| **API** | everything above, and integrations | resources for runs, agents, sessions, events, inbox, placements, the router, accounts, nodes, schedules; one live stream of events |
 | **Toolbelt** | agents, in any harness | [tools over MCP](concepts/tool.md): tasks, messages, questions, search, handles, delegation |
 
 Every surface can be narrowed to one or more projects: `--project a,b` on the command line, a filter that holds across the tabs of the web UI. See [Cockpit](concepts/cockpit.md#narrowing-to-projects).
