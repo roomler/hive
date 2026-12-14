@@ -1,12 +1,22 @@
-//! The dialect of Claude Code, as far as its hooks go: the four points that the adapter of
-//! `hive-claude` reads, with the fields of a recorded session of release 2.1.332, and invented
-//! values. The doc of `hive_claude::hooks::HookInput` lists those fields beside the ones that the
-//! page "Hooks reference" of the documentation of Claude Code gives
+//! The dialect of Claude Code, as far as its hooks and its status line go.
+//!
+//! It speaks Claude Code in two ways. A script of the kit, which every dialect plays, says its
+//! start, the start and the end of a worker, and its end on the four points that the adapter of
+//! `hive-claude` read first, through the surfaces of the kit (this file). A case says what one
+//! process of Claude Code sends to its hooks and to its status line, from its start to its end:
+//! the points that the adapter reads, beside those that it does not, with their keys in the order
+//! of release 2.1.346 of the harness, in the orders of arrival that the harness gives
+//! ([`case`]). The program plays a case through the hooks and the status line of its own settings
+//! file, as the harness runs them ([`play`], [`hooks`], [`settings`]), with no network and no
+//! model. The doc of `hive_claude::hooks::HookInput` lists the fields that the adapter reads
+//! beside the ones that the page "Hooks reference" of the documentation of Claude Code gives
 //! (<https://code.claude.com/docs/en/hooks>).
 //!
-//! Block B07 writes it from the page and from the fields of that recording, while no recording is
-//! in the repository. Block B12 holds it and the adapter to the recorded fixtures, and adds the
-//! points that it reads then.
+//! Block B07 wrote the four points of a script from that page and from the fields of a recorded
+//! session of release 2.1.332, and the cases from the recording of release 2.1.346 and the design
+//! of block B12, which holds the adapter to them.
+//!
+//! # The points of a script
 //!
 //! | Step | Point | Said by |
 //! |---|---|---|
@@ -15,12 +25,12 @@
 //! | the end of a turn of a session with a parent | `SubagentStop`, in the same way | the worker |
 //! | the end of the process of a session without a parent | `SessionEnd`, `reason` `prompt_input_exit`, as a person ends a session that they started | the session |
 //!
-//! Every other step says nothing, and so does every surface that is no hook: Claude Code states
-//! its status line, its transcript, its stream and its telemetry in forms of their own, which the
-//! blocks that read them add here. A session with a parent plays a sub-agent, which Claude Code
-//! hosts in the session of its parent. In a live play it runs as a process of its own, and speaks
-//! as the sub-agent of that session: under its parent's id. A sub-agent of Claude Code ends its
-//! work once, so a script of a worker ends one turn.
+//! Every other step of a script says nothing, and so does every surface that is no hook: Claude
+//! Code states its status line, its transcript, its stream and its telemetry in forms of their
+//! own, which a case or the blocks that read them add. A session with a parent plays a sub-agent,
+//! which Claude Code hosts in the session of its parent. In a live play it runs as a process of its
+//! own, and speaks as the sub-agent of that session: under its parent's id. A sub-agent of Claude
+//! Code ends its work once, so a script of a worker ends one turn.
 //!
 //! The id of a sub-agent is the id of its script, since every id of the kit is a name of its
 //! scenario, where Claude Code gives `a` and 16 hexadecimal digits, and its type is that id too.
@@ -34,9 +44,20 @@
 //! # Flags and standard input
 //!
 //! It takes the flags of Claude Code that a start of a session needs: `--version`, `--session-id`,
-//! `--resume`, `--fork-session` and `--model`, each at most once, and `--fork-session` only with
-//! `--resume`. A line on its standard input is a line of the kit's own form ([`super::native`]),
-//! which a runner writes to every session whatever its dialect.
+//! `--resume`, `--fork-session`, `--model` and `-p` (or `--print`), each at most once,
+//! `--fork-session` only with `--resume`, and one word that is no flag, the prompt. `-p` makes a
+//! case headless, and a script plays alike with it and without it. A line on the standard input of
+//! a script is a line of the kit's own form ([`super::native`]), which a runner writes to every
+//! session whatever its dialect. A case reads its standard input for the answer to its question
+//! of trust alone.
+
+pub mod case;
+pub mod hooks;
+mod json;
+pub mod play;
+#[cfg(test)]
+mod played;
+pub mod settings;
 
 use serde_json::{Map, Value, json};
 
@@ -183,13 +204,20 @@ impl Dialect for Claude {
                     started.fork = true;
                     continue;
                 }
+                // Headless, which a case plays (`play.rs`) and a script does not tell apart.
+                "-p" | "--print" => continue,
+                word if !word.starts_with('-') && started.prompt.is_none() => {
+                    started.prompt = Some(word.to_owned());
+                    continue;
+                }
                 "--session-id" => &mut started.session,
                 "--resume" => &mut started.resume,
                 "--model" => &mut started.model,
                 other => {
                     return Err(format!(
                         "`{other}` is no flag that the dialect of Claude Code takes: it takes \
-                         --version, --session-id, --resume, --fork-session and --model"
+                         --version, --session-id, --resume, --fork-session, --model, -p and a \
+                         prompt"
                     ));
                 }
             };
@@ -452,11 +480,22 @@ mod tests {
                 .started(&args(&["--version"]))
                 .is_ok_and(|started| started.version_only)
         );
+        let headless = Claude
+            .started(&args(&["-p", "--session-id", "s1", "Say hello."]))
+            .unwrap_or_else(|why| panic!("a headless start with its prompt is taken: {why}"));
+        assert_eq!(headless.prompt.as_deref(), Some("Say hello."));
+        assert!(
+            Claude
+                .started(&args(&["--print", "--session-id", "s1"]))
+                .is_ok()
+        );
         for refused in [
             &["--prompt", "x"][..],
             &["--session-id", "a", "--session-id", "b"],
             &["--fork-session", "--session-id", "s2"],
             &["--model"],
+            &["-p", "-p", "--session-id", "s1"],
+            &["--session-id", "s1", "one", "two"],
         ] {
             assert!(
                 Claude.started(&args(refused)).is_err(),

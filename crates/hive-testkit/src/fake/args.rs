@@ -4,7 +4,15 @@
 //! hive-fake-harness [the flags of its dialect]        one session of the harness
 //! hive-fake-harness shim hook --to <address>          a command hook that asks a server
 //! hive-fake-harness shim status-line --to <address>   a status-line command that asks a server
+//! hive-fake-harness shim env --to <address> [<word>...]  a command that reports its environment
 //! ```
+//!
+//! The shim `env` sends its input to the server under `/env`, with the names of all its variables,
+//! the values of those that the harness sets and of the two homes ([`REPORTED`]), and the words
+//! that it got after its address, so that a test holds what a process of a harness gets and how a
+//! shell split its line. It reports no other value, since a session of a harness that runs the
+//! tests may hold a token in its own, and prints the names alone, in one line:
+//! `names: <name> <name> ...`.
 //!
 //! A session takes everything else from its environment, as a harness takes its settings, so that
 //! its command line is the command line of its harness and nothing more:
@@ -19,13 +27,17 @@
 //! | `HIVE_FAKE_TRANSCRIPT` | the transcript file |
 //! | `HIVE_FAKE_HOOK_WAIT_MS` | how long a hook is waited for, in milliseconds, 60000 where it is not set |
 //! | `HIVE_FAKE_END_WAIT_MS` | how long the end of a session that its conductor ended waits for its standard output and to say why it ends, in milliseconds, 1000 where it is not set |
+//! | `HIVE_FAKE_CASE` | a case of Claude Code that the session plays in the place of a script, by its name (`claude/case.rs`) |
+//! | `HIVE_FAKE_ORDER` | the order in which the points of a case that the harness fires side by side arrive: `harness`, where it is not set, or `reversed` |
 //!
 //! A session has each surface whose variable is set, and the stream on its standard output
 //! always. It shows the line that its status-line command printed on its standard error, as
 //! `status-line: <line>`.
 //!
 //! The dialect of a real harness finds these where that harness finds them, in its settings file,
-//! and the variables are then not set.
+//! and the variables are then not set. A case of Claude Code does: it reads its hooks and its
+//! status line from `settings.json` of the folder that `CLAUDE_CONFIG_DIR` names, the variable of
+//! Claude Code's own, and refuses the variables of the surfaces beside it (`claude/play.rs`).
 //!
 //! # The exit codes of a session
 //!
@@ -44,6 +56,9 @@
 //! - 3 where the installed harness has no script for the session.
 //! - 4 where the conductor is gone: it is not there as the session starts, the connection to it
 //!   ended, or it said a line longer than any grant.
+//!
+//! A session that plays a case ends with the codes of `claude/play.rs`, and with 2 where its
+//! environment or its settings file does not read.
 
 use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
@@ -81,6 +96,11 @@ pub const TRANSCRIPT: &str = "HIVE_FAKE_TRANSCRIPT";
 pub const HOOK_WAIT_MS: &str = "HIVE_FAKE_HOOK_WAIT_MS";
 /// The variable of the wait of the end of a session for its standard output, in milliseconds.
 pub const END_WAIT_MS: &str = "HIVE_FAKE_END_WAIT_MS";
+/// The variable of the case of Claude Code that a session plays.
+pub const CASE: &str = "HIVE_FAKE_CASE";
+/// The variable of the order of arrival of the points of a case that the harness fires side by
+/// side.
+pub const ORDER: &str = "HIVE_FAKE_ORDER";
 
 /// Every variable that a session reads, for a runner that starts one with none that it inherited.
 pub const VARIABLES: &[&str] = &[
@@ -94,6 +114,8 @@ pub const VARIABLES: &[&str] = &[
     TRANSCRIPT,
     HOOK_WAIT_MS,
     END_WAIT_MS,
+    CASE,
+    ORDER,
 ];
 
 /// The wait for a hook where its variable is not set, in milliseconds.
@@ -108,16 +130,36 @@ pub enum Role {
     ShimHook(String),
     /// A status-line command that asks the server at this address and prints its line.
     ShimStatusLine(String),
+    /// A command that reports its input, its environment and the words after the address to the
+    /// server at this address.
+    ShimEnv(String, Vec<String>),
 }
+
+/// The variables whose values the shim `env` reports: those that a harness sets for a process that
+/// it runs, and the home folder and the home of Hive, which a test gives a hook through the
+/// settings file of the harness in the place of the person's.
+pub const REPORTED: &[&str] = &[
+    "CLAUDECODE",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_PID",
+    "CLAUDE_PROJECT_DIR",
+    "COLUMNS",
+    "LINES",
+    "HOME",
+    "HIVE_HOME",
+];
 
 /// Reads the command line, without the name of the program.
 pub fn role(args: &[String]) -> Result<Role, String> {
     match args {
+        [shim, env, to, address, words @ ..] if shim == "shim" && env == "env" && to == "--to" => {
+            Ok(Role::ShimEnv(address.clone(), words.to_vec()))
+        }
         [shim, what, to, address] if shim == "shim" && to == "--to" => match what.as_str() {
             "hook" => Ok(Role::ShimHook(address.clone())),
             "status-line" => Ok(Role::ShimStatusLine(address.clone())),
             other => Err(format!(
-                "`shim {other}` is no shim: `hook` and `status-line` are"
+                "`shim {other}` is no shim: `hook`, `status-line` and `env` are"
             )),
         },
         other => Ok(Role::Session(other.to_vec())),
@@ -468,6 +510,13 @@ pub(crate) mod live {
             Self::started(args, vars, Stdio::piped())
         }
 
+        /// Starts the program as [`Process::start`] does, in the folder `folder`.
+        pub(crate) fn start_in(args: &[&str], vars: &[(&str, OsString)], folder: &Path) -> Self {
+            let (mut process, output) = Self::spawned_in(args, vars, Stdio::piped(), Some(folder));
+            process.out = read_lines(output);
+            process
+        }
+
         /// Starts the program as [`Process::start`] does, with a standard error whose reader is
         /// gone before the program starts, as the reader of a session's standard error is once
         /// the test that read it died: each write of the program there fails.
@@ -507,7 +556,20 @@ pub(crate) mod live {
             vars: &[(&str, OsString)],
             errors: Stdio,
         ) -> (Self, Option<ChildStdout>) {
+            Self::spawned_in(args, vars, errors, None)
+        }
+
+        /// Starts the program as [`Process::spawned`] does, in `folder` where one is named.
+        fn spawned_in(
+            args: &[&str],
+            vars: &[(&str, OsString)],
+            errors: Stdio,
+            folder: Option<&Path>,
+        ) -> (Self, Option<ChildStdout>) {
             let mut command = Command::new(the_program());
+            if let Some(folder) = folder {
+                command.current_dir(folder);
+            }
             command
                 .args(args)
                 .stdin(Stdio::piped())
@@ -534,6 +596,11 @@ pub(crate) mod live {
                 shown,
             };
             (process, output)
+        }
+
+        /// The id of its process.
+        pub(crate) fn id(&self) -> u32 {
+            self.child.id()
         }
 
         /// Writes one line on its standard input.
