@@ -2,8 +2,8 @@
 
 use proptest::prelude::*;
 
-use crate::account::{AccountFields, Limit, LimitWindow, Share};
-use crate::id::{AccountFingerprint, AccountId};
+use crate::account::{AccountFields, Limit, LimitReading, LimitWindow, Share};
+use crate::id::{AccountFingerprint, AccountId, ProfileKey};
 
 use super::{account_ref, every, external_id, id, name, timestamp};
 
@@ -48,4 +48,21 @@ pub fn limit() -> impl Strategy<Value = Limit> {
             used,
             resets_at,
         })
+}
+
+/// Any reading of a limit that names no account, as a status of a session gives one.
+pub fn limit_reading() -> impl Strategy<Value = LimitReading> {
+    let used = (0..=1_000_000_u32).prop_map(|parts| Share::per_million(parts).unwrap());
+    (limit_window(), used, proptest::option::of(timestamp())).prop_map(
+        |(window, used, resets_at)| LimitReading {
+            window,
+            used,
+            resets_at,
+        },
+    )
+}
+
+/// Any key of a profile.
+pub fn profile_key() -> impl Strategy<Value = ProfileKey> {
+    "[0-9a-f]{16}".prop_map(|text| ProfileKey::try_from(text).unwrap())
 }

@@ -14,6 +14,8 @@ Three terms keep this area straight:
 
 Hive identifies an account by a short fingerprint derived from its provider and its organisation id: the first 8 bytes of a SHA-256 over both, as 16 hexadecimal digits. Every adapter derives it with the one function in hive-core. It never needs the token to tell accounts apart. An event names an account as one of the person's own list, or by its fingerprint alone where that is all that is known of it, as of one that the person has not listed. The list of accounts says which listed account has that fingerprint, once the list holds it.
 
+A source that sees a session and not its account, as a status line does, cannot say whose limits it reads. Its reading is recorded with the session and with the profile that the session ran under, and it is read as the limits of the account of that session or of that profile. An event names a profile by a key and never by where it lies: the first 8 bytes of a SHA-256 over the node, the harness and the configuration directory as the file system of the node resolves it, as 16 hexadecimal digits. Every adapter derives it with the one function in hive-core, and so does the reader of the list of accounts for each profile that the list names, which says which account a key stands for.
+
 ## What Hive does with accounts
 
 - **Knows which account every session runs on.** The cockpit shows it on every agent card.

@@ -17,7 +17,7 @@ pub fn money() -> impl Strategy<Value = Money> {
 }
 
 /// The lifetimes the cache is written with: five minutes, an hour, and one a provider may add.
-fn lifetime() -> impl Strategy<Value = CacheLifetime> {
+pub(super) fn lifetime() -> impl Strategy<Value = CacheLifetime> {
     prop_oneof![Just(300_000_u64), Just(3_600_000), 1..86_400_000_u64]
         .prop_map(|millis| CacheLifetime::new(Duration::from_millis(millis).unwrap()).unwrap())
 }

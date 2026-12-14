@@ -369,6 +369,19 @@ const TABLE: &[Row] = &[
         status_line: NONE,
         transcript: NONE,
     },
+    // The key of a load is the key of the call that loaded the skill, and the recording holds no
+    // call of the tool `Skill`, so no surface gives one. The person named a skill in a prompt
+    // once. UserPromptExpansion shows that load with its prompt and no call, and the transcript
+    // shows it on the two lines of that prompt whose origin is of the kind `plugin`: the prompt,
+    // and the body that the harness put in for it. So one source writes such a load, with a made
+    // id (`writers.unidentified` of the declaration). The status line shows no load.
+    Row {
+        kind: "skill.loaded",
+        of: Some("tool.called"),
+        hooks: Key::Without(Lines::Point("UserPromptExpansion")),
+        status_line: NONE,
+        transcript: Key::Without(Lines::Origin("plugin")),
+    },
 ];
 
 /// The values at a path inside a value (the doc of [`Place`]).

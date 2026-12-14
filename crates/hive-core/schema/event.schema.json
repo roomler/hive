@@ -1813,6 +1813,79 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.status_read"
+        },
+        "kind": {
+          "const": "session.status_read"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/skill.loaded"
+        },
+        "kind": {
+          "const": "skill.loaded"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "$ref": "#/$defs/TurnId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session",
+        "turn"
+      ]
     }
   ],
   "required": [
@@ -2413,6 +2486,61 @@
       "type": "integer",
       "maximum": 253402300799999,
       "minimum": 1
+    },
+    "CacheReading": {
+      "description": "The state of the prompt cache of a session, as a reading of its status says it\n(`docs/concepts/cache.md`): warm, with when it expires and how long an entry lives, or cold.\n\nThe flag alone would hold only at the moment of the reading, so a warm cache says when it goes\ncold, and a reader counts down from that. Serialised with its kind:\n`{\"kind\":\"warm\",\"expires_at\":\"...\",\"lifetime\":3600000}` or `{\"kind\":\"cold\"}`. A kind without\nfields is an empty struct variant, so that it refuses an unknown field as the other does.",
+      "oneOf": [
+        {
+          "description": "The cache holds the context of the session, and the next request in time reads it.",
+          "type": "object",
+          "properties": {
+            "expires_at": {
+              "description": "When the cache goes cold where no request renews it before, or `None` where the harness\ndoes not say.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "type": "string",
+              "const": "warm"
+            },
+            "lifetime": {
+              "description": "How long an entry of the cache lives after its last use, by which a write to it is\npriced, or `None` where the harness does not say.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CacheLifetime"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The cache holds nothing of the session that a request could read: the next request writes\nthe whole context again.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "cold"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
     },
     "CacheWrite": {
       "description": "The tokens written to the cache with one lifetime.",
@@ -3835,6 +3963,36 @@
         }
       ]
     },
+    "LimitReading": {
+      "description": "One reading of a limit by a source that does not say whose it is: how much of a window was\nused, and when the window resets. A [`Limit`] without its account.\n\nA status line reports the windows of the account that its session runs on and never names\nthat account, so its readings sit in the reading of the status of that session\n(`session.status_read`), which names the session and the profile. A reader that knows the\naccount of the session, from a report on its start or from the profile, makes the reading a\nlimit of that account with [`LimitReading::of`]. The window and the share are those of a\nlimit, so a reading past the whole is the whole ([`Share::at_most_whole`]).\n\nSerialised as `{\"window\":{\"kind\":\"weekly\"},\"used\":300000,\"resets_at\":\"...\"}`.",
+      "type": "object",
+      "properties": {
+        "resets_at": {
+          "description": "When the window resets, or `None` where the harness reported no reset, as for a window that\nhas not started.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "used": {
+          "description": "The share of the window used.",
+          "$ref": "#/$defs/Share"
+        },
+        "window": {
+          "description": "The window.",
+          "$ref": "#/$defs/LimitWindow"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "window",
+        "used"
+      ]
+    },
     "LimitWindow": {
       "description": "A usage window that a provider imposes on an account.\n\nHive knows two by name, the five-hour window and the weekly one. Any other is kept as the\nharness reported it, such as the weekly window of one model class with a meter of its own, so\nthat a window Hive does not know is still stored. Its name is the key the harness reports,\nsuch as `seven_day_opus`, and as strict as an [`ExternalId`]: printable text without spaces,\nand never a sentence. Serialised with its kind:\n`{\"kind\":\"five_hour\"}`, `{\"kind\":\"weekly\"}` or `{\"kind\":\"reported\",\"name\":\"seven_day_opus\"}`.\nA kind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
       "oneOf": [
@@ -5020,6 +5178,13 @@
           ]
         }
       ]
+    },
+    "ProfileKey": {
+      "description": "The short key by which an event names a profile whose account it does not know: the\nconfiguration directory of a harness on a node, under which a session ran\n(`docs/concepts/account.md`).\n\nA profile is one account as it is signed in on one node for one harness, and the three name it\nwhere the account is known. A source that sees a session and not its account, as a status line\ndoes, names the profile by where it lies instead. That directory is a folder of a node, which\noften holds the name of a person, so it is hashed and never stored: the key is derived from\nthe node, the harness and the folder in the one function of this crate that does,\n[`ProfileKey::derive`], so that every adapter and every reader of the person's accounts file\nderives one key for one profile. The key stands for the folder, whichever account is signed in\nthere at the time, and says nothing of the folder to a reader that does not guess it. It is\nexactly 16 lowercase hexadecimal digits, the first 8 bytes of a SHA-256, which is the one form\nthat function gives, so a text of any other length is no key. Serialised as that text.",
+      "type": "string",
+      "maxLength": 16,
+      "minLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
     },
     "ProjectId": {
       "description": "The id of a project: a named body of work that Hive manages. It stays when the project is\nrenamed or moved in the project tree.",
@@ -7853,7 +8018,7 @@
       "additionalProperties": false
     },
     "session.ended": {
-      "description": "`session.ended`: a session ended, and why.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `rotated` or\n`stopped`, the actor is a person, an agent, a schedule or a rule: an end that Hive caused names\nwho caused it, and a budget that stopped it is named as a rule. A session that was rotated names\nwho asked for the rotation, the actor of the `session.launched` of the next generation, since\none command writes both. Where its `cause` is `closed`, `crashed`, `killed` or `lost`, the actor\nis none. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever\na watcher of the process saw. A terminal that the person closed ends the session as `closed`\nwhere the harness shut down in order, and as `killed` where its process was killed. The end is\nwhat the record says until a session of the agent goes on.\n\nThe kind is keyed by its occurrence, which is the session: an end that a harness reported names\nthe harness's own id of the session (`harness_id`), and its id is derived from the session, the\nkind and that id, so that every source that sees the end writes one event, and a hook sent\nagain writes nothing new. Hive writes an end that it caused with no id of the harness and a\nmade id. A session that is resumed after its end and ends again reports the same key, so the\nstore holds the first end and keeps out the later one, or counts a difference: block B12, which\nreads the resume, decides the key of such a later end. Serialised as\n`{\"cause\":{\"kind\":\"rotated\"},\"harness_id\":null}`.",
+      "description": "`session.ended`: a session ended, and why.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `cause` is `rotated` or\n`stopped`, the actor is a person, an agent, a schedule or a rule: an end that Hive caused names\nwho caused it, and a budget that stopped it is named as a rule. A session that was rotated names\nwho asked for the rotation, the actor of the `session.launched` of the next generation, since\none command writes both. Where its `cause` is `closed`, `crashed`, `killed` or `lost`, the actor\nis none. An end that Hive caused is written as what Hive meant, `rotated` or `stopped`, whatever\na watcher of the process saw. A terminal that the person closed ends the session as `closed`\nwhere the harness shut down in order, and as `killed` where its process was killed. The end is\nwhat the record says until a session of the agent goes on.\n\nThe kind is keyed by its occurrence, which is one end of the session. A session that had ended\nmay go on under the same id of the harness and end again, and each of its ends is an event of\nits own. So an end that a harness reported at a prompt names the harness's own id of that\nprompt (`harness_id`), which no other end of the session bears, and the id of the event is\nderived from the session, the kind and that id, so that every source that names the end alike\nwrites one event, and a hook sent again writes nothing new. A source that cannot name the\nprompt that another source of its harness names would write a second event of one end, so\nsuch a source writes no end. Two ends that name one prompt are one event: the store holds the\nfirst and keeps out the later one, or counts a difference.\n\nAn end that the harness reported at no prompt names no id of the harness and has a made id,\nas of a session that took no input since it started or since it was taken up again, and of a\nharness that gives its prompts no id. One source of the harness writes it, the one that the\ndeclaration of its adapter names for this kind (`Writers::unidentified`). The harness's own id\nof the session is no key of an end: every end of the session bears it, so the store would hold\nthe first end and keep out every later one, and a session that was taken up and closed again\nwould read as going on. [`Ended::reported`] gives the id of an end, the one way for every\nadapter. Hive writes an end that it caused with no id of the harness and a made id.\n\nThe form of the data is the same for every end, and so is its version. What an end names as\nits id is a rule for its writer alone: the id of an event is what its writer gave it, and a\nreader derives none, so a reader takes an end that names an id as it takes one that names\nnone. Serialised as `{\"cause\":{\"kind\":\"rotated\"},\"harness_id\":null}`.",
       "type": "object",
       "properties": {
         "cause": {
@@ -7861,7 +8026,7 @@
           "$ref": "#/$defs/EndCause"
         },
         "harness_id": {
-          "description": "The harness's own id of the session, the key of an end that the harness reported, or `None`\nfor an end that Hive caused.",
+          "description": "The id of the harness that keys an end that the harness reported: its own id of the prompt\nat which the session ended, or `None` for an end that Hive caused, or that the harness\nreported at no prompt. It tells the end from the other ends of the session and joins\nnothing, since the session of an end is the envelope's.",
           "anyOf": [
             {
               "$ref": "#/$defs/ExternalId"
@@ -7993,6 +8158,136 @@
       "required": [
         "harness",
         "workspace"
+      ]
+    },
+    "session.status_read": {
+      "description": "`session.status_read`: how a session stood at one moment, as its harness reported it.\n\nA harness shows the person how a session stands, as on its status line, and a reading is what\na source took from that at one moment: the version of the harness, the model and the effort\nthat the session is set to, what the harness itself counts as the cost of the session, how\nfull its context is, the limits of the account that it runs on, the state of its prompt cache,\nand the profile that it runs under. Every fact is the harness's own word at the envelope's\ntime. Every fact is optional and stands by itself: an absent fact means that this reading does\nnot say, and never that the fact is gone, so a reader that wants the latest word on a fact\ntakes it from the latest reading that states it.\n\nA reading is neither of the two that stand beside it. The report on the start of a session,\n`session.reported`, says what a source saw the session start with, once for each source. A\nrequest of a model, `model_request.completed`, says which model answered and what it used. A\nreading says how the dials and the meters of the session stood when it was taken, and a\nsession has as many readings as its harness drew.\n\nA reading takes no end back. It says how the session stood, and nothing that the session did,\nand a harness may report it a moment after the session ended. So a reading after an end does\nnot say that the session went on: a session that goes on after its end says so through\n`session.resumed`.\n\nA reading is an observation and names no actor. The kind has no key: a reading is a sample, not\nan occurrence that two sources share, so one source writes it, the one that the declaration of\nits adapter names, each reading with a made id. A harness draws its status again and again, and\nthat source may leave out a reading that says what the one before it said. So the time between\ntwo readings says nothing, and a reading that was lost is stood in for by the next.\nSerialised as\n`{\"harness_version\":\"2.1.332\",\"model\":\"claude-opus-4-5\",\"effort\":\"medium\",\"harness_cost\":416248,\"context\":51383,\"context_window\":1000000,\"limits\":[{\"window\":{\"kind\":\"weekly\"},\"used\":300000,\"resets_at\":\"...\"}],\"cache\":{\"kind\":\"warm\",\"expires_at\":\"...\",\"lifetime\":3600000},\"profile\":\"44729f2ac1c0c193\"}`.",
+      "type": "object",
+      "properties": {
+        "cache": {
+          "description": "The state of the prompt cache of the session, as the harness reported it, or `None` where\nthe reading does not say.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CacheReading"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context": {
+          "description": "The tokens in the context of the session at the reading, as the harness reported them, from\n0 to 2^53 - 1. `None` where the reading does not say, as before the first answer of a\nmodel.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Count"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "context_window": {
+          "description": "The size of the context window of the session in tokens, as the harness reported it, from\n1 to 2^53 - 1. The share of the window that is used is `context` over this, which a reader\nworks out. A percentage of the harness's own is not kept, since a harness may count it\nagainst another whole, such as the point at which it compacts. `None` where the reading\ndoes not say.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CountFrom1"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effort": {
+          "description": "The effort that the session was set to at the reading. `None` where the reading does not\nsay, as for a model that has no such dial.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DialSetting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness_cost": {
+          "description": "The harness's own figure for the cost of the session so far, by its own prices and its own\ncount of what belongs to the session: a claim of the harness, and never what Hive works\nout, which is priced from the requests and stands in no event. It is a running total. A\nreader takes the latest reading, and adds neither two readings nor this figure to the\n`harness_cost` of the requests of the session, which it holds already. A figure below the\none before it is the harness counting anew, as one may where it takes a session up again.\n`None` where the reading does not say.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Money"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "harness_version": {
+          "description": "The version of the harness that ran the session at the reading, as the harness reports it,\nsuch as `2.1.332`. A session that is resumed may go on under a later version than it\nstarted under. `None` where the reading does not say.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limits": {
+          "description": "The readings of the limits that the status named, each window once, in any order. A window\nthat Hive knows by name, the five-hour or the weekly one, is written as that window, such as\n`{\"kind\":\"weekly\"}`, and never as one that the harness reported under that name, such as\n`{\"kind\":\"reported\",\"name\":\"weekly\"}`, which would name it a second way. The readings are\nof the account that the session runs on, which a status does not name: a reader that knows\nthat account, from a report on the start of the session or from the profile, takes each as\na limit of it ([`LimitReading::of`]). A reading of a status has this one home, and no\n`account.limit_observed` is written from it. A window that is not named was not read, which\nsays nothing of it. A harness learns the limits from the answers that this session got, so\na reading may be as old as the last of them, and a session that waits may report an old\nshare at a new time. Until its window resets a share only grows, so of two readings of one\nwindow and one reset time the larger share is the later state, whichever event is later.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LimitReading"
+          }
+        },
+        "model": {
+          "description": "The model that the session was set to at the reading: the dial as it stood, which the\nperson may have turned since the start. `None` where the reading does not say.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DialSetting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "profile": {
+          "description": "The profile that the session ran under, by its key: the configuration directory of the\nharness on the envelope's node, hashed and never stored. By it a reader finds the account\nthat the limits of the reading are of, where no report on the session names that account.\n`None` where the source does not know it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProfileKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "limits"
+      ]
+    },
+    "skill.loaded": {
+      "description": "`skill.loaded`: a skill was loaded into the context of a session, in one of its turns.\n\nThe event says that the load happened: a call for a skill that the harness refused, or that\nfailed, loaded nothing, and its adapter writes no load for it.\n\nThe kind is keyed by its occurrence, which is the call that loaded the skill: where the agent\nloaded it by a call of a tool and the harness gives its own id of that call, the event names\nthe id (`harness_id`), and its id is derived from the session, the kind and that id, so that\nevery source of the call writes one event and a hook sent again writes nothing new. It is the\nid that the call of the tool bears (`tool.called`), which joins the two. A load that no call\nmade, as where the person named the skill in a prompt, names no id and has a made id, and one\nsource writes it.\n\nIt holds the skill by its name and nothing else, which every source of a load reports alike. A\nversion is in no load: no harness says one of a skill that it loads, so a load that named one\nwould have it from somewhere else, and what only some sources know of a load belongs to a\nreport of this family. Serialised as `{\"harness_id\":\"toolu_01\",\"skill\":\"review\"}`.",
+      "type": "object",
+      "properties": {
+        "harness_id": {
+          "description": "The harness's own id of the call that loaded the skill, or `None` where no call loaded it\nor the harness gives the call no id.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skill": {
+          "description": "The skill, by the name under which the harness knows it, whole: the name alone, as\n`review`, or with what the harness puts before it to tell two skills of one name apart, as\nthe plugin of `shop-tools:review` and the folder inside a project of `apps/web:deploy`. It\nis the name by which the skill is found among the skills that the session was offered. It\nis never a folder of a node: where a harness names a skill by where its files lie, the\nadapter gives the name that the skill gives itself, or the name of its own folder alone.",
+          "$ref": "#/$defs/ExternalId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "skill"
       ]
     },
     "task.check_failed": {

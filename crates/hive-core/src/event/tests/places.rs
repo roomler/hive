@@ -1,10 +1,10 @@
 //! What each place of the data of the kinds names where its type is no id: a name, an external id,
-//! a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point of the
-//! interceptor, a path in a workspace or a folder of a node. An id of a UUID type joins one thing
-//! of the record by its type alone, and the file of the references names it so. A place of one of
-//! these types may join an event as well, name a definition, or only label, and its type does not
-//! say which, so [`NAMED`] says it for each place once. The file of the references,
-//! `crates/hive-core/golden/references.txt`, writes it beside the place, and
+//! a fingerprint, the key of a profile, a handle, a body, a class of tools, the setting of a dial,
+//! a point of the interceptor, a path in a workspace or a folder of a node. An id of a UUID type
+//! joins one thing of the record by its type alone, and the file of the references names it so. A
+//! place of one of these types may join an event as well, name a definition, or only label, and
+//! its type does not say which, so [`NAMED`] says it for each place once. The file of the
+//! references, `crates/hive-core/golden/references.txt`, writes it beside the place, and
 //! `every_place_that_names_by_no_id_says_what_it_names` in `src/event/golden.rs` holds the table
 //! to the exported schema both ways.
 
@@ -24,14 +24,16 @@ pub(in crate::event) enum What {
 }
 
 /// Whether a type of the exported schema names something by no id: a name, an external id, a
-/// fingerprint, a handle, a body, a class of tools with the connector it may name, the setting of
-/// a dial, a point of the interceptor, a path in a workspace or a folder of a node. Every other
-/// text type of the schema stands in [`LEFT_OUT`] with the reason why it names nothing.
+/// fingerprint, the key of a profile, a handle, a body, a class of tools with the connector it may
+/// name, the setting of a dial, a point of the interceptor, a path in a workspace or a folder of a
+/// node. Every other text type of the schema stands in [`LEFT_OUT`] with the reason why it names
+/// nothing.
 pub(in crate::event) fn names_by_no_id(name: &str) -> bool {
     name.ends_with("Name")
         || [
             "ExternalId",
             "AccountFingerprint",
+            "ProfileKey",
             "Handle",
             "BodyRef",
             "ToolClass",
@@ -73,6 +75,7 @@ const SECRET: What = Definition("a secret of the vault");
 const PATTERN: What = Definition("a pattern of the sanitizer");
 const TOOL_CLASS: What = Definition("a class of tools of Hive's own, or the tools of a connector");
 const POINT: What = Definition("a point of the interceptor");
+const SKILL: What = Definition("a skill, by the name under which its harness knows it");
 
 /// Every place of the data of every kind whose type names something by no id
 /// ([`names_by_no_id`]), by the kind's stored name and the path of the place as the file of the
@@ -107,10 +110,7 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     (
         "session.started",
         "/harness_id",
-        Join(&[
-            ("session.reported", "/on(started)/derived_from/#/session"),
-            ("session.ended", "/harness_id"),
-        ]),
+        Join(&[("session.reported", "/on(started)/derived_from/#/session")]),
     ),
     ("session.launched", "/carry/body", Label),
     (
@@ -123,11 +123,10 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/on(started)/derived_from/#/session",
         Join(&[("session.started", "/harness_id")]),
     ),
-    (
-        "session.ended",
-        "/harness_id",
-        Join(&[("session.started", "/harness_id")]),
-    ),
+    // The id that an end names tells it from the other ends of its session: the harness's id of
+    // the prompt at which the session ended. An end at no prompt names none and has a made id.
+    // The session of an end is the envelope's, so a reader pairs nothing by it.
+    ("session.ended", "/harness_id", Label),
     (
         "session.resumed",
         "/placement(chosen)/account(fingerprint)/fingerprint",
@@ -576,6 +575,23 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/repository",
         Join(&[("workspace.recorded", "/repository")]),
     ),
+    // What a reading of a status holds is the harness's own word, and labels it. The readings of
+    // one profile pair by its key: they are of the limits of the account that is signed in to it.
+    ("session.status_read", "/effort", Label),
+    ("session.status_read", "/harness_version", Label),
+    (
+        "session.status_read",
+        "/limits/#/window(reported)/name",
+        Label,
+    ),
+    ("session.status_read", "/model", Label),
+    (
+        "session.status_read",
+        "/profile",
+        Join(&[("session.status_read", "/profile")]),
+    ),
+    ("skill.loaded", "/harness_id", CALL),
+    ("skill.loaded", "/skill", SKILL),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

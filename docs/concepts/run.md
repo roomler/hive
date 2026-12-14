@@ -96,7 +96,7 @@ A card opens into two things: the timeline of its sessions, and what the agent w
 
 "Given" and "used" are kept apart on purpose. A server whose thirty tool definitions travel with every request and whose tools were never called is a cost with no return, and the [optimizer](optimizer.md) reads exactly this list.
 
-What was used is in the record today, as the calls of tools, each with the tool and its class. What a session was given, its tools, its MCP servers, the skills offered and the layers of its opening block with their versions, is recorded by an event of a kind that the block of an adapter adds, and so are a skill that was loaded and a hook script that the harness ran. See [what no kind holds yet](event.md#what-no-kind-holds-yet).
+What was used is in the record today, as the calls of tools, each with the tool and its class, and as the skills that were loaded, each by its name and the call that loaded it. What a session was given, its tools, its MCP servers, the skills offered and the layers of its opening block with their versions, is recorded by an event of a kind that the block of an adapter adds, and so is a hook script that the harness ran. See [what no kind holds yet](event.md#what-no-kind-holds-yet).
 
 Everything a preview shows has passed the [sanitizer](sanitizer.md). Output a tool printed is kept on the node where it ran, up to a size limit.
 

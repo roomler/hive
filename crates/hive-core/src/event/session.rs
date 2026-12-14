@@ -1,5 +1,5 @@
-//! The session family: a session started, was launched, ended, was compacted, was resumed, and
-//! what a source reports of its start.
+//! The session family: a session started, was launched, ended, was compacted, was resumed, what a
+//! source reports of its start, and how it stood at one moment as its harness reported it.
 //!
 //! The envelope's session is the session the event is about, and the envelope's agent is the agent
 //! it belongs to. The time is the envelope's time.
@@ -20,17 +20,24 @@
 //! the cause `cache` and a pack (`docs/concepts/rotation.md`). A harness that continues a
 //! conversation under a new id of its own gives a new session, linked to the one it continues by
 //! the lineage of the sources that see both ids.
+//!
+//! A reading of the status of a session, `session.status_read`, is a sample and no occurrence: what
+//! the harness itself showed of the session at one moment, as its status line does. It stands
+//! beside the report on the start, which says what the session started with, and beside the
+//! requests of a model, which say what each request used.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
+use crate::account::{LimitReading, LimitWindow};
 use crate::body::BodyRef;
-use crate::cost::Count;
-use crate::id::{ExternalId, SessionId, WorkspaceId};
+use crate::cost::{CacheLifetime, Count, Money};
+use crate::id::{ExternalId, ProfileKey, SessionId, WorkspaceId};
 use crate::name::HarnessName;
 use crate::placement::{AccountRef, DialSetting, Placement};
 use crate::spine::{EndCause, RotationCause};
+use crate::time::Timestamp;
 
 /// `session.started`: a session of an agent began.
 ///
@@ -287,22 +294,53 @@ pub enum DerivedHow {
 /// where the harness shut down in order, and as `killed` where its process was killed. The end is
 /// what the record says until a session of the agent goes on.
 ///
-/// The kind is keyed by its occurrence, which is the session: an end that a harness reported names
-/// the harness's own id of the session (`harness_id`), and its id is derived from the session, the
-/// kind and that id, so that every source that sees the end writes one event, and a hook sent
-/// again writes nothing new. Hive writes an end that it caused with no id of the harness and a
-/// made id. A session that is resumed after its end and ends again reports the same key, so the
-/// store holds the first end and keeps out the later one, or counts a difference: block B12, which
-/// reads the resume, decides the key of such a later end. Serialised as
-/// `{"cause":{"kind":"rotated"},"harness_id":null}`.
+/// The kind is keyed by its occurrence, which is one end of the session. A session that had ended
+/// may go on under the same id of the harness and end again, and each of its ends is an event of
+/// its own. So an end that a harness reported at a prompt names the harness's own id of that
+/// prompt (`harness_id`), which no other end of the session bears, and the id of the event is
+/// derived from the session, the kind and that id, so that every source that names the end alike
+/// writes one event, and a hook sent again writes nothing new. A source that cannot name the
+/// prompt that another source of its harness names would write a second event of one end, so
+/// such a source writes no end. Two ends that name one prompt are one event: the store holds the
+/// first and keeps out the later one, or counts a difference.
+///
+/// An end that the harness reported at no prompt names no id of the harness and has a made id,
+/// as of a session that took no input since it started or since it was taken up again, and of a
+/// harness that gives its prompts no id. One source of the harness writes it, the one that the
+/// declaration of its adapter names for this kind (`Writers::unidentified`). The harness's own id
+/// of the session is no key of an end: every end of the session bears it, so the store would hold
+/// the first end and keep out every later one, and a session that was taken up and closed again
+/// would read as going on. [`Ended::reported`] gives the id of an end, the one way for every
+/// adapter. Hive writes an end that it caused with no id of the harness and a made id.
+///
+/// The form of the data is the same for every end, and so is its version. What an end names as
+/// its id is a rule for its writer alone: the id of an event is what its writer gave it, and a
+/// reader derives none, so a reader takes an end that names an id as it takes one that names
+/// none. Serialised as `{"cause":{"kind":"rotated"},"harness_id":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ended {
     /// Why the session ended.
     pub cause: EndCause,
-    /// The harness's own id of the session, the key of an end that the harness reported, or `None`
-    /// for an end that Hive caused.
+    /// The id of the harness that keys an end that the harness reported: its own id of the prompt
+    /// at which the session ended, or `None` for an end that Hive caused, or that the harness
+    /// reported at no prompt. It tells the end from the other ends of the session and joins
+    /// nothing, since the session of an end is the envelope's.
     pub harness_id: Option<ExternalId>,
+}
+
+impl Ended {
+    /// An end that a harness reported, keyed the one way for every adapter: by the harness's own
+    /// id of the prompt at which the session ended, where the harness reports one, and by no id
+    /// where it reports none, so that the end has a made id. The harness's own id of the session,
+    /// `_session`, keys no end, since every end of the session bears it. An adapter makes the end
+    /// with this and with nothing else, so that two adapters cannot key one end in two ways.
+    pub fn reported(cause: EndCause, _session: &ExternalId, prompt: Option<&ExternalId>) -> Self {
+        Self {
+            cause,
+            harness_id: prompt.cloned(),
+        }
+    }
 }
 
 impl Kind for Ended {
@@ -388,12 +426,155 @@ impl Kind for Resumed {
     const KEYING: Keying = Keying::Unkeyed;
 }
 
+/// The state of the prompt cache of a session, as a reading of its status says it
+/// (`docs/concepts/cache.md`): warm, with when it expires and how long an entry lives, or cold.
+///
+/// The flag alone would hold only at the moment of the reading, so a warm cache says when it goes
+/// cold, and a reader counts down from that. Serialised with its kind:
+/// `{"kind":"warm","expires_at":"...","lifetime":3600000}` or `{"kind":"cold"}`. A kind without
+/// fields is an empty struct variant, so that it refuses an unknown field as the other does.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CacheReading {
+    /// The cache holds the context of the session, and the next request in time reads it.
+    Warm {
+        /// When the cache goes cold where no request renews it before, or `None` where the harness
+        /// does not say.
+        expires_at: Option<Timestamp>,
+        /// How long an entry of the cache lives after its last use, by which a write to it is
+        /// priced, or `None` where the harness does not say.
+        lifetime: Option<CacheLifetime>,
+    },
+    /// The cache holds nothing of the session that a request could read: the next request writes
+    /// the whole context again.
+    Cold {},
+}
+
+/// `session.status_read`: how a session stood at one moment, as its harness reported it.
+///
+/// A harness shows the person how a session stands, as on its status line, and a reading is what
+/// a source took from that at one moment: the version of the harness, the model and the effort
+/// that the session is set to, what the harness itself counts as the cost of the session, how
+/// full its context is, the limits of the account that it runs on, the state of its prompt cache,
+/// and the profile that it runs under. Every fact is the harness's own word at the envelope's
+/// time. Every fact is optional and stands by itself: an absent fact means that this reading does
+/// not say, and never that the fact is gone, so a reader that wants the latest word on a fact
+/// takes it from the latest reading that states it.
+///
+/// A reading is neither of the two that stand beside it. The report on the start of a session,
+/// `session.reported`, says what a source saw the session start with, once for each source. A
+/// request of a model, `model_request.completed`, says which model answered and what it used. A
+/// reading says how the dials and the meters of the session stood when it was taken, and a
+/// session has as many readings as its harness drew.
+///
+/// A reading takes no end back. It says how the session stood, and nothing that the session did,
+/// and a harness may report it a moment after the session ended. So a reading after an end does
+/// not say that the session went on: a session that goes on after its end says so through
+/// `session.resumed`.
+///
+/// A reading is an observation and names no actor. The kind has no key: a reading is a sample, not
+/// an occurrence that two sources share, so one source writes it, the one that the declaration of
+/// its adapter names, each reading with a made id. A harness draws its status again and again, and
+/// that source may leave out a reading that says what the one before it said. So the time between
+/// two readings says nothing, and a reading that was lost is stood in for by the next.
+/// Serialised as
+/// `{"harness_version":"2.1.332","model":"claude-opus-4-5","effort":"medium","harness_cost":416248,"context":51383,"context_window":1000000,"limits":[{"window":{"kind":"weekly"},"used":300000,"resets_at":"..."}],"cache":{"kind":"warm","expires_at":"...","lifetime":3600000},"profile":"44729f2ac1c0c193"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StatusRead {
+    /// The version of the harness that ran the session at the reading, as the harness reports it,
+    /// such as `2.1.332`. A session that is resumed may go on under a later version than it
+    /// started under. `None` where the reading does not say.
+    pub harness_version: Option<ExternalId>,
+    /// The model that the session was set to at the reading: the dial as it stood, which the
+    /// person may have turned since the start. `None` where the reading does not say.
+    pub model: Option<DialSetting>,
+    /// The effort that the session was set to at the reading. `None` where the reading does not
+    /// say, as for a model that has no such dial.
+    pub effort: Option<DialSetting>,
+    /// The harness's own figure for the cost of the session so far, by its own prices and its own
+    /// count of what belongs to the session: a claim of the harness, and never what Hive works
+    /// out, which is priced from the requests and stands in no event. It is a running total. A
+    /// reader takes the latest reading, and adds neither two readings nor this figure to the
+    /// `harness_cost` of the requests of the session, which it holds already. A figure below the
+    /// one before it is the harness counting anew, as one may where it takes a session up again.
+    /// `None` where the reading does not say.
+    pub harness_cost: Option<Money>,
+    /// The tokens in the context of the session at the reading, as the harness reported them, from
+    /// 0 to 2^53 - 1. `None` where the reading does not say, as before the first answer of a
+    /// model.
+    pub context: Option<Count>,
+    /// The size of the context window of the session in tokens, as the harness reported it, from
+    /// 1 to 2^53 - 1. The share of the window that is used is `context` over this, which a reader
+    /// works out. A percentage of the harness's own is not kept, since a harness may count it
+    /// against another whole, such as the point at which it compacts. `None` where the reading
+    /// does not say.
+    pub context_window: Option<Count<1>>,
+    /// The readings of the limits that the status named, each window once, in any order. A window
+    /// that Hive knows by name, the five-hour or the weekly one, is written as that window, such as
+    /// `{"kind":"weekly"}`, and never as one that the harness reported under that name, such as
+    /// `{"kind":"reported","name":"weekly"}`, which would name it a second way. The readings are
+    /// of the account that the session runs on, which a status does not name: a reader that knows
+    /// that account, from a report on the start of the session or from the profile, takes each as
+    /// a limit of it ([`LimitReading::of`]). A reading of a status has this one home, and no
+    /// `account.limit_observed` is written from it. A window that is not named was not read, which
+    /// says nothing of it. A harness learns the limits from the answers that this session got, so
+    /// a reading may be as old as the last of them, and a session that waits may report an old
+    /// share at a new time. Until its window resets a share only grows, so of two readings of one
+    /// window and one reset time the larger share is the later state, whichever event is later.
+    pub limits: Vec<LimitReading>,
+    /// The state of the prompt cache of the session, as the harness reported it, or `None` where
+    /// the reading does not say.
+    pub cache: Option<CacheReading>,
+    /// The profile that the session ran under, by its key: the configuration directory of the
+    /// harness on the envelope's node, hashed and never stored. By it a reader finds the account
+    /// that the limits of the reading are of, where no report on the session names that account.
+    /// `None` where the source does not know it.
+    pub profile: Option<ProfileKey>,
+}
+
+impl Kind for StatusRead {
+    const NAME: &'static str = "session.status_read";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The reading names no window twice: no two windows of one name, and no window that Hive
+    /// knows by name as one that the harness reported under that name.
+    fn check(&self, _event: &EventFields) -> Result<(), EventError> {
+        let mut windows: Vec<&LimitWindow> = self.limits.iter().map(|read| &read.window).collect();
+        windows.sort();
+        let twice = windows.windows(2).any(|pair| pair[0] == pair[1]);
+        if twice || windows.into_iter().any(StatusRead::names_a_known_window) {
+            return Err(EventError::Duplicate);
+        }
+        Ok(())
+    }
+}
+
+/// The names of the windows of a limit that Hive knows, each the kind of a [`LimitWindow`] of its
+/// own.
+const KNOWN_WINDOWS: [&str; 2] = ["five_hour", "weekly"];
+
+impl StatusRead {
+    /// Whether a window is one that the harness reported under the name of a window that Hive
+    /// knows, which names that window a second way, and which no reading of a status holds.
+    pub(crate) fn names_a_known_window(window: &LimitWindow) -> bool {
+        matches!(window, LimitWindow::Reported { name } if KNOWN_WINDOWS.contains(&name.as_str()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::tests::{EVENT, NODE, PERSON, SESSION, made, read, round_trip, text};
-    use crate::event::{EventKey, KindName, ReportKey, Source};
+    use std::collections::BTreeMap;
+
+    use crate::clock::{SeededEntropy, SimulatedClock, draw};
+    use crate::event::{Data, Event, EventKey, KindName, ReportKey, Source};
     use crate::id::NodeId;
+    use crate::strategy::kinds_without_fields;
 
     const OBSERVED: &str = r#"{"kind":"observed","harness":"claude-code","node":"019af463-8f9b-7005-8203-040506070809","workspace":"019af463-8f9b-7006-8203-040506070809","model":null,"effort":null,"account":null}"#;
     const HANDOFF: &str = r#"{"how":"handoff","body":"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}"#;
@@ -674,16 +855,16 @@ mod tests {
         assert_eq!(made(&made_id).unwrap_err(), EventError::Id);
     }
 
-    /// An end that a harness reported is keyed by its session: its id is derived from the session,
-    /// the kind and the harness's id of the session, so that the end sent twice is one event. An
+    /// An end that a harness reported is keyed by the id of the harness that it names: its id is
+    /// derived from the session, the kind and that id, so that the end sent twice is one event. An
     /// end that Hive caused names no id of the harness and has a made id.
     #[test]
-    fn an_end_that_the_harness_reported_is_keyed_by_its_session() {
-        let data = r#"{"cause":{"kind":"closed"},"harness_id":"sess-9f86d081"}"#;
+    fn an_end_that_the_harness_reported_is_keyed_by_the_id_that_it_names() {
+        let data = r#"{"cause":{"kind":"closed"},"harness_id":"prompt-01"}"#;
         let id = EventId::derived(&EventKey {
             session: SESSION.parse().unwrap(),
             kind: KindName::known("session.ended"),
-            harness_id: ExternalId::try_from("sess-9f86d081".to_owned()).unwrap(),
+            harness_id: ExternalId::try_from("prompt-01".to_owned()).unwrap(),
         });
         let event = text(
             &id.to_string(),
@@ -703,6 +884,100 @@ mod tests {
         assert!(made(&by_hive).is_ok());
     }
 
+    /// A session that ends, goes on and ends again has two ends: each names the prompt at which
+    /// the session ended, so the two have two ids and the store keeps both, and the same end made
+    /// twice is one event. An end at no prompt names no id of the harness, and never the id of
+    /// its session.
+    #[test]
+    fn two_ends_of_one_session_at_two_prompts_are_two_events() {
+        let external = |text: &str| ExternalId::from_reported(text).unwrap();
+        let (session, first, second) = (
+            external("sess-9f86d081"),
+            external("prompt-01"),
+            external("prompt-02"),
+        );
+        let id_of = |end: &Ended| {
+            EventId::derived(&EventKey {
+                session: SESSION.parse().unwrap(),
+                kind: KindName::known("session.ended"),
+                harness_id: end.harness_id.clone().expect("an end at a prompt names it"),
+            })
+        };
+        let at =
+            |prompt: Option<&ExternalId>| Ended::reported(EndCause::Closed {}, &session, prompt);
+        let (one, two) = (at(Some(&first)), at(Some(&second)));
+        assert_eq!(one.harness_id.as_ref(), Some(&first));
+        assert_eq!(two.harness_id.as_ref(), Some(&second));
+        assert_eq!(at(None).harness_id, None, "an end at no prompt");
+        let ids = [id_of(&one), id_of(&two)];
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(id_of(&at(Some(&first))), ids[0], "one end made twice");
+        // Each is made and read as an end of the one version of the kind.
+        for (end, id) in [one, two].iter().zip(ids) {
+            let data = serde_json::to_string(end).unwrap();
+            let event = text(
+                &id.to_string(),
+                "session.ended",
+                &data,
+                "null",
+                Depth::Session,
+            );
+            assert!(made(&event).is_ok(), "{data}");
+            let read_back = round_trip(&event);
+            assert_eq!(read_back.id, id);
+            assert_eq!(read_back.data, Data::SessionEnded(end.clone()));
+        }
+        assert_eq!(Ended::VERSION, Version::FIRST);
+    }
+
+    /// A session that is taken up and closed twice before any input ends twice at no prompt. Each
+    /// end names no id of the harness and has a made id, so the two ends are two events under two
+    /// ids, and a store, which holds one event for each id, holds both. Under the id derived from
+    /// the harness's id of the session, which both ends bear, they would be one event and the
+    /// store would keep the second out: an end that names no id is refused under that id.
+    #[test]
+    fn two_ends_of_one_session_before_any_input_are_two_events() {
+        let session = ExternalId::from_reported("sess-9f86d081").unwrap();
+        let clock = SimulatedClock::new("2026-12-06T15:25:00.000Z".parse().unwrap());
+        let entropy = SeededEntropy::new(7);
+        let mut held: BTreeMap<EventId, Event> = BTreeMap::new();
+        for end in 0..2 {
+            let ended = Ended::reported(EndCause::Closed {}, &session, None);
+            assert_eq!(ended.harness_id, None, "end {end}");
+            let data = serde_json::to_string(&ended).unwrap();
+            assert_eq!(data, r#"{"cause":{"kind":"closed"},"harness_id":null}"#);
+            let id = draw(&clock, &entropy).unwrap().id(EventId::new);
+            let event = text(
+                &id.to_string(),
+                "session.ended",
+                &data,
+                "null",
+                Depth::Session,
+            );
+            let made = made(&event).unwrap_or_else(|why| panic!("end {end}: {why:?}"));
+            assert_eq!(made.data.key(), None, "end {end}");
+            assert!(
+                held.insert(made.id, made).is_none(),
+                "end {end}: its id is held"
+            );
+        }
+        assert_eq!(held.len(), 2, "both ends are held");
+        let by_session = EventId::derived(&EventKey {
+            session: SESSION.parse().unwrap(),
+            kind: KindName::known("session.ended"),
+            harness_id: session.clone(),
+        });
+        let data = serde_json::to_string(&Ended::reported(EndCause::Closed {}, &session, None));
+        let keyed = text(
+            &by_session.to_string(),
+            "session.ended",
+            &data.unwrap(),
+            "null",
+            Depth::Session,
+        );
+        assert_eq!(made(&keyed).unwrap_err(), EventError::Id);
+    }
+
     #[test]
     fn an_end_that_hive_caused_names_who_and_any_other_end_names_nobody() {
         let ended = |cause: &str, actor| {
@@ -718,6 +993,230 @@ mod tests {
         for cause in ["closed", "crashed", "killed", "lost"] {
             assert_eq!(ended(cause, "null"), Ok(()), "{cause}");
             assert_eq!(ended(cause, PERSON), Err(EventError::Actor), "{cause}");
+        }
+    }
+
+    /// The data of a reading of a status with these limits, as text.
+    fn reading(limits: &str) -> String {
+        format!(
+            r#"{{"harness_version":"2.1.332","model":"claude-opus-4-5","effort":"medium","harness_cost":416248,"context":51383,"context_window":1000000,"limits":{limits},"cache":{{"kind":"warm","expires_at":"2030-01-08T03:00:01.000Z","lifetime":3600000}},"profile":"44729f2ac1c0c193"}}"#
+        )
+    }
+
+    const WEEKLY: &str =
+        r#"{"window":{"kind":"weekly"},"used":300000,"resets_at":"2030-01-11T09:27:35.000Z"}"#;
+    const FIVE_HOUR: &str = r#"{"window":{"kind":"five_hour"},"used":1000000,"resets_at":null}"#;
+
+    /// A reading sits in its session and no deeper, names no actor and has a made id: it is a
+    /// sample of its source, and no key makes two readings one.
+    #[test]
+    fn a_reading_of_a_status_is_a_sample_of_its_session_that_nobody_caused() {
+        let data = reading(&format!("[{FIVE_HOUR},{WEEKLY}]"));
+        let event = text(EVENT, "session.status_read", &data, "null", Depth::Session);
+        let read_back = round_trip(&event);
+        assert!(made(&event).is_ok());
+        let Data::SessionStatusRead(status) = &read_back.data else {
+            panic!("a reading of a status: {read_back:?}");
+        };
+        assert_eq!(status.harness_version.as_ref().unwrap().as_str(), "2.1.332");
+        assert_eq!(
+            status.harness_cost,
+            Some(Money::from_dollars("0.4162476000000001").unwrap())
+        );
+        assert_eq!(status.context.map(Count::get), Some(51_383));
+        assert_eq!(status.context_window.map(Count::get), Some(1_000_000));
+        assert_eq!(status.limits.len(), 2);
+        assert_eq!(
+            status.profile.as_ref().unwrap().as_str(),
+            "44729f2ac1c0c193"
+        );
+        assert_eq!(read_back.data.key(), None);
+        let in_turn = text(EVENT, "session.status_read", &data, "null", Depth::Turn);
+        assert_eq!(read(&in_turn).unwrap_err(), EventError::TooDeep);
+        let in_agent = text(EVENT, "session.status_read", &data, "null", Depth::Agent);
+        assert_eq!(read(&in_agent).unwrap_err(), EventError::TooShallow);
+        let by_person = text(EVENT, "session.status_read", &data, PERSON, Depth::Session);
+        assert_eq!(read(&by_person).unwrap_err(), EventError::Actor);
+        let derived = EventId::derived(&EventKey {
+            session: SESSION.parse().unwrap(),
+            kind: KindName::known("session.status_read"),
+            harness_id: ExternalId::try_from("sess-9f86d081".to_owned()).unwrap(),
+        });
+        let keyed = text(
+            &derived.to_string(),
+            "session.status_read",
+            &data,
+            "null",
+            Depth::Session,
+        );
+        assert_eq!(made(&keyed).unwrap_err(), EventError::Id);
+    }
+
+    /// Every fact of a reading is optional and stands by itself: a reading that states nothing
+    /// but that the status was drawn is read, and so is one that states a single fact. The list of
+    /// the limits is always written, and an empty one says that the reading named no window.
+    #[test]
+    fn every_fact_of_a_reading_stands_by_itself() {
+        let empty = r#"{"harness_version":null,"model":null,"effort":null,"harness_cost":null,"context":null,"context_window":null,"limits":[],"cache":null,"profile":null}"#;
+        let event = text(EVENT, "session.status_read", empty, "null", Depth::Session);
+        let read_back = round_trip(&event);
+        let Data::SessionStatusRead(nothing) = &read_back.data else {
+            panic!("a reading of a status: {read_back:?}");
+        };
+        let facts = [
+            ("harness_version", r#""2.1.332""#),
+            ("model", r#""claude-opus-4-5""#),
+            ("effort", r#""medium""#),
+            ("harness_cost", "0"),
+            ("context", "0"),
+            ("context_window", "1"),
+            ("cache", r#"{"kind":"cold"}"#),
+            (
+                "cache",
+                r#"{"kind":"warm","expires_at":null,"lifetime":null}"#,
+            ),
+            ("profile", r#""44729f2ac1c0c193""#),
+        ];
+        for (fact, value) in facts {
+            let one = empty.replace(
+                &format!(r#""{fact}":null"#),
+                &format!(r#""{fact}":{value}"#),
+            );
+            assert_ne!(one, empty, "{fact}");
+            let event = text(EVENT, "session.status_read", &one, "null", Depth::Session);
+            let read_back = round_trip(&event);
+            assert_ne!(
+                read_back.data,
+                Data::SessionStatusRead(nothing.clone()),
+                "{fact}"
+            );
+        }
+        let refused = [
+            ("context_window", "0"),
+            ("harness_cost", "-1"),
+            ("harness_cost", "0.5"),
+            ("harness_version", r#""2.1 beta""#),
+            ("profile", r#""/home/dev/.claude""#),
+            ("cache", r#"{"kind":"lukewarm"}"#),
+            ("cache", r#"{"kind":"cold","expires_at":null}"#),
+            ("cache", r#"{"kind":"warm","expires_at":null,"lifetime":0}"#),
+            ("cache", "true"),
+        ];
+        for (fact, value) in refused {
+            let one = empty.replace(
+                &format!(r#""{fact}":null"#),
+                &format!(r#""{fact}":{value}"#),
+            );
+            let event = text(EVENT, "session.status_read", &one, "null", Depth::Session);
+            assert!(
+                matches!(
+                    read(&event),
+                    Err(EventError::Data {
+                        kind: "session.status_read",
+                        ..
+                    })
+                ),
+                "{fact} {value}"
+            );
+        }
+        let without = empty.replace(r#""limits":[],"#, "");
+        let event = text(
+            EVENT,
+            "session.status_read",
+            &without,
+            "null",
+            Depth::Session,
+        );
+        assert!(matches!(read(&event), Err(EventError::Data { .. })));
+    }
+
+    /// Whether a reading of a status with these limits reads.
+    fn status(limits: &str) -> Result<(), EventError> {
+        let data = reading(limits);
+        read(&text(
+            EVENT,
+            "session.status_read",
+            &data,
+            "null",
+            Depth::Session,
+        ))
+        .map(|_| ())
+    }
+
+    /// Refusal: a reading that names one window twice. Two windows are read in either order, and
+    /// a share past the whole is no share.
+    #[test]
+    fn a_reading_that_names_a_window_twice_is_refused() {
+        let opus =
+            r#"{"window":{"kind":"reported","name":"seven_day_opus"},"used":0,"resets_at":null}"#;
+        let spend =
+            r#"{"window":{"kind":"reported","name":"spend_limit"},"used":628000,"resets_at":null}"#;
+        assert_eq!(status(&format!("[{WEEKLY},{FIVE_HOUR}]")), Ok(()));
+        assert_eq!(
+            status(&format!("[{FIVE_HOUR},{opus},{WEEKLY},{spend}]")),
+            Ok(())
+        );
+        assert_eq!(status("[]"), Ok(()));
+        for twice in [
+            format!("[{WEEKLY},{WEEKLY}]"),
+            format!(
+                "[{WEEKLY},{FIVE_HOUR},{}]",
+                WEEKLY.replace("300000", "310000")
+            ),
+            format!("[{opus},{spend},{opus}]"),
+        ] {
+            assert_eq!(status(&twice), Err(EventError::Duplicate), "{twice}");
+        }
+        let past = WEEKLY.replace("300000", "1000001");
+        assert!(matches!(
+            status(&format!("[{past}]")),
+            Err(EventError::Data { .. })
+        ));
+        let with_account = WEEKLY.replacen('{', r#"{"account":null,"#, 1);
+        assert!(matches!(
+            status(&format!("[{with_account}]")),
+            Err(EventError::Data { .. })
+        ));
+    }
+
+    /// Refusal: a reading that names a window that Hive knows by name as one that the harness
+    /// reported under that name, alone or beside that window, since it names the window a second
+    /// way. The names are those of the windows of the core that read by their kind alone. A
+    /// reported name that differs from them in any letter is a window of its own.
+    #[test]
+    fn a_reading_that_names_a_known_window_as_reported_is_refused() {
+        assert_eq!(
+            kinds_without_fields::<LimitWindow>(),
+            KNOWN_WINDOWS.into(),
+            "a window that Hive knows by name is refused as reported"
+        );
+        let window =
+            |window: &str| format!(r#"{{"window":{window},"used":300000,"resets_at":null}}"#);
+        for known in KNOWN_WINDOWS {
+            let by_kind = window(&format!(r#"{{"kind":"{known}"}}"#));
+            let as_reported = window(&format!(r#"{{"kind":"reported","name":"{known}"}}"#));
+            assert_eq!(status(&format!("[{by_kind}]")), Ok(()), "{known}");
+            for named in [
+                format!("[{as_reported}]"),
+                format!("[{by_kind},{as_reported}]"),
+                format!("[{as_reported},{by_kind}]"),
+            ] {
+                assert_eq!(status(&named), Err(EventError::Duplicate), "{named}");
+            }
+        }
+        for other in [
+            "seven_day",
+            "Weekly",
+            "five-hour",
+            "weekly_opus",
+            "reported",
+        ] {
+            let reported = window(&format!(r#"{{"kind":"reported","name":"{other}"}}"#));
+            assert_eq!(
+                status(&format!("[{WEEKLY},{FIVE_HOUR},{reported}]")),
+                Ok(()),
+                "{other}"
+            );
         }
     }
 }

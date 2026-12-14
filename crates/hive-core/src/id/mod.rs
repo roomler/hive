@@ -23,7 +23,8 @@
 //!
 //! Beside them are the ids and names that come from outside, which Hive keeps as it was given
 //! them: an [`ExternalId`], such as a harness's own id of a session, a [`ReportedName`], such as
-//! the kind a harness gave a worker, and an [`AccountFingerprint`].
+//! the kind a harness gave a worker, and an [`AccountFingerprint`]. A [`ProfileKey`] stands beside
+//! the fingerprint: the key of a profile whose account an event does not know.
 
 use core::cmp::Ordering;
 use core::fmt;
@@ -689,6 +690,64 @@ fn fingerprint_schema(_: &mut SchemaGenerator) -> Schema {
     crate::schema::text("^[0-9a-f]{16}$", 16, 16)
 }
 
+/// The short key by which an event names a profile whose account it does not know: the
+/// configuration directory of a harness on a node, under which a session ran
+/// (`docs/concepts/account.md`).
+///
+/// A profile is one account as it is signed in on one node for one harness, and the three name it
+/// where the account is known. A source that sees a session and not its account, as a status line
+/// does, names the profile by where it lies instead. That directory is a folder of a node, which
+/// often holds the name of a person, so it is hashed and never stored: the key is derived from
+/// the node, the harness and the folder in the one function of this crate that does,
+/// [`ProfileKey::derive`], so that every adapter and every reader of the person's accounts file
+/// derives one key for one profile. The key stands for the folder, whichever account is signed in
+/// there at the time, and says nothing of the folder to a reader that does not guess it. It is
+/// exactly 16 lowercase hexadecimal digits, the first 8 bytes of a SHA-256, which is the one form
+/// that function gives, so a text of any other length is no key. Serialised as that text.
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(try_from = "String", into = "String")]
+#[schemars(schema_with = "profile_key_schema")]
+pub struct ProfileKey(String);
+
+impl ProfileKey {
+    /// The number of hexadecimal digits of every key.
+    pub const DIGITS: usize = 16;
+
+    /// The key as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ProfileKey {
+    type Error = IdError;
+
+    fn try_from(text: String) -> Result<Self, IdError> {
+        let fits = text.len() == Self::DIGITS
+            && text
+                .chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
+        if fits {
+            Ok(Self(text))
+        } else {
+            Err(IdError::NotProfileKey)
+        }
+    }
+}
+
+impl From<ProfileKey> for String {
+    fn from(key: ProfileKey) -> Self {
+        key.0
+    }
+}
+
+/// The schema of the key of a profile: exactly 16 lowercase hexadecimal digits.
+fn profile_key_schema(_: &mut SchemaGenerator) -> Schema {
+    crate::schema::text("^[0-9a-f]{16}$", 16, 16)
+}
+
 /// Why a text is not an id.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IdError {
@@ -703,6 +762,8 @@ pub enum IdError {
     NotExternal,
     /// The text is not exactly 16 lowercase hexadecimal digits.
     NotFingerprint,
+    /// The text of the key of a profile is not exactly 16 lowercase hexadecimal digits.
+    NotProfileKey,
 }
 
 impl fmt::Display for IdError {
@@ -715,6 +776,9 @@ impl fmt::Display for IdError {
             Self::NotCanonical => "an id is written lowercase, with hyphens",
             Self::NotExternal => "an external id is 1 to 256 printable ASCII characters, ! to ~",
             Self::NotFingerprint => "a fingerprint is exactly 16 lowercase hexadecimal digits",
+            Self::NotProfileKey => {
+                "the key of a profile is exactly 16 lowercase hexadecimal digits"
+            }
         })
     }
 }
@@ -1104,6 +1168,46 @@ mod tests {
                 && def["minLength"].as_u64() <= Some(length as u64)
                 && Some(length as u64) <= def["maxLength"].as_u64();
             assert_eq!(read, length == AccountFingerprint::DIGITS, "{length}");
+            assert_eq!(schema_reads, read, "the schema at {length}");
+        }
+    }
+
+    #[test]
+    fn the_key_of_a_profile_is_exactly_sixteen_lowercase_hex_digits() {
+        let key = ProfileKey::try_from("9c41d07be2a6f358".to_owned()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&key).unwrap(),
+            r#""9c41d07be2a6f358""#
+        );
+        for text in ["0123456789abcdef", &"f".repeat(16)] {
+            let key = ProfileKey::try_from(text.to_owned()).unwrap();
+            assert_eq!(key.as_str(), text);
+            assert_eq!(String::from(key), text);
+        }
+        for text in ["9C41D07BE2A6F358", "9c41d07be2a6f35g", "9c41d07b 2a6f358"] {
+            assert_eq!(
+                ProfileKey::try_from(text.to_owned()),
+                Err(IdError::NotProfileKey),
+                "{text}"
+            );
+        }
+        assert!(serde_json::from_str::<ProfileKey>(r#""~/.claude""#).is_err());
+        assert_eq!(
+            IdError::NotProfileKey.to_string(),
+            "the key of a profile is exactly 16 lowercase hexadecimal digits"
+        );
+        // Every length but the one that the derivation gives is refused, by the type and by the
+        // exported schema alike.
+        let schema = crate::schema::event().to_value();
+        let def = &schema["$defs"]["ProfileKey"];
+        let pattern = regex::Regex::new(def["pattern"].as_str().unwrap()).unwrap();
+        for length in 0..=80 {
+            let text = "a".repeat(length);
+            let read = ProfileKey::try_from(text.clone()).is_ok();
+            let schema_reads = pattern.is_match(&text)
+                && def["minLength"].as_u64() <= Some(length as u64)
+                && Some(length as u64) <= def["maxLength"].as_u64();
+            assert_eq!(read, length == ProfileKey::DIGITS, "{length}");
             assert_eq!(schema_reads, read, "the schema at {length}");
         }
     }
