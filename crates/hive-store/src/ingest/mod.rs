@@ -14,14 +14,11 @@
 //!    claims first; the agent as the root of the run, in a session of its own, with no role. An
 //!    adapter writes neither, since it knows no project, person or name of a run, and so a session
 //!    that only an importer saw has its run as well.
-//! 2. **It keeps one agent to an address.** The name of an agent is its address within its run,
-//!    so no two agents of a run hold one name (`hive_core::spine::check_agents`). A harness that
-//!    names a worker by its type names two workers of one type alike, so an `agent.started` whose
-//!    name another agent of its run holds, in the tree or earlier in the batch, takes the first
-//!    free name of the form `<name>-<n>` from 2 on, as the spine's `developer-2`: the second
-//!    `explore` is `explore-2`. A name that the agent itself holds is free for it, so a start
-//!    that comes again takes the name that it took the first time. Where `<name>-<n>` would pass
-//!    the longest name, the name is cut to make room for `-<n>`.
+//! 2. **It keeps the name of an agent as the harness reported it.** A harness that names a worker
+//!    by its type names two workers of one type alike, and the address of each, `<name>-<n>`, is
+//!    the tree's to give, by the time of their starts and not by the order in which they arrive
+//!    (`crate::projections::tree`, the address of an agent). So a start is one text, whichever
+//!    source gives it and whenever it comes.
 //! 3. **It appends.** Each event is written as `hive-core` serialises it, and the batch is
 //!    appended whole or not at all: where an event that the ingest composes cannot be made, it
 //!    appends nothing.
@@ -29,20 +26,169 @@
 //! The ingest writes each start once: it asks the tree, which is rebuilt from the log, and the
 //! batch it is composing. So a second start of the same session, from another source or after a
 //! restart, opens nothing.
+//!
+//! # What block B09 adds
+//!
+//! [`Ingest::take_given`] takes what an observation gives ([`Given`]): its events and the sessions
+//! that its inputs came from ([`Seen`]), with the folder of each. [`Ingest::take`] stays, as
+//! `take_given` with no session seen. Over the walking skeleton it does four things more, in this
+//! order for each event of the batch:
+//!
+//! 4. **It opens the run of a session started by hand at its first event.** An event opens a run
+//!    where it names a run that neither the tree nor the batch starts, and that run is the one
+//!    derived from a session that the event names, in its envelope or as the session of its key
+//!    (`Data::key_session`), that a [`Seen`] of the batch names, or that a `session.started` of
+//!    the batch names (`RunId::derived`). The ingest writes the start of the run and of its root
+//!    agent, `AgentId::derived` of that session, before the event: so the start of a run comes
+//!    before every other event of it, as the contract of the API rests on (K9), and a session whose
+//!    start Hive missed has its run all the same. The run starts at the time of the session's start
+//!    where the batch holds it, and of the event otherwise; the tree shows a run that the ingest
+//!    opened as started no later than the first session of its root agent. Its name comes from the
+//!    harness's id of the session, from the start or from what was seen, as the walking skeleton
+//!    names it, and from the run's own id where neither gives it: `session-` and its first eight
+//!    hexadecimal digits.
+//! 5. **It files the run.** The project of the run is the project of the nearest folder at or
+//!    above the folder of the session that declares one ([`attribute`]): the folder as its node
+//!    resolved it, or as it was reported where it did not resolve. Where no folder declares one, or
+//!    no input said the folder, the run is filed under the project that the home keeps,
+//!    `unfiled`. A run is filed by the node of the event that opens it: the home asks its own file
+//!    system and its own declarations about a folder of its own node alone, so a run of another
+//!    node is filed under `unfiled`. A session is never kept out for its project.
+//! 6. **It records each workspace.** The first time that it meets a workspace of a [`Seen`] that
+//!    the tree holds no record of, it resolves its folder on the node ([`places`]) and writes the
+//!    record of the workspace before the event: the folder as reported, the folder as resolved, its
+//!    source on a Linux node, the top of its checkout and the common folder of its repository. The
+//!    kind of that record, `workspace.recorded`, is a contract change in the name of B03. The
+//!    record goes before the first event of the batch that names the session of the [`Seen`], in
+//!    its envelope or as the session of its key, at the time of that event, and where no event
+//!    names it, at the end of the batch, at the time of the clock. It comes from the source `hive`,
+//!    with a made id, outside any run and with no actor. A daemon resolves the folders of its own
+//!    node alone, so a workspace that is not the one derived from its folder and the node of the
+//!    home is not recorded.
+//! 7. **It checks each text at the door `stored`** ([`door`]) before it appends it, and appends
+//!    what the door gives, with what the door adds after it: the sanitizer of block B30 stands
+//!    there. Until B30 the door is open. A name is claimed as the stored text holds it: the text of
+//!    the start of a run that the ingest opens passes the door first, and the ingest claims the
+//!    name of the run in the text that the door gave back, so that the claim, the stored start and
+//!    the name that the run holds agree.
+//!
+//! It writes two ends that no harness reports ([`ends`]): the close of a run that it opened, and
+//! the loss of a session whose process is gone.
+//!
+//! # Repeats
+//!
+//! An input that comes again, as a hook that the spool of the shim sends a second time, changes
+//! nothing where it gives the events of the first time under the same ids: the store keeps one
+//! event of an id, and the ingest writes each of its own events once, as it asks the tree and the
+//! batch. The source of the input makes it so, and the ingest tells no repeat apart by what an
+//! event says. An id that the harness gives derives the id of its event. An event that needs a
+//! made id takes it, and its time where the input states none, from the stamp that the input got
+//! where it was first seen: the shim stamps each hook with the time that it ran and a seed (block
+//! B12), and the daemon observes the input with a clock of that time and an entropy of that seed
+//! (block B14). An adapter reads time and randomness only through its context, so it makes the
+//! same events again (`hive_adapter::suite`, `one_input_observed_twice_gives_the_same_events`).
+
+pub mod attribute;
+pub mod door;
+pub mod ends;
+pub mod places;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
-use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source, agent, run};
-use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId};
-use hive_core::name::{AgentName, MAX_LEN, RunName};
+use hive_core::event::{
+    Data, Event, EventError, EventFields, EventId, ReadEvent, Source, agent, run,
+};
+use hive_core::id::{
+    AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
+};
+use hive_core::name::{AgentName, RunName};
+use hive_core::place::Folder;
 use hive_core::spine::{Hosting, Shape, Trigger};
+use hive_core::time::Timestamp;
 
+use self::attribute::{Declarations, NoDeclarations};
+use self::door::{Door, Open, Passed};
+pub use self::ends::CLOSE_AFTER_MS;
+use self::places::{Resolve, Unresolved};
 use crate::contract::{Appended, Claim, StoreError, Writer};
 use crate::projections::tree::Tree;
 
-/// The name of the root agent of a run that the ingest opens.
+/// What one observation hands the ingest.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Given {
+    /// The events, in the order they happened. The progress of an import is one of them, as the
+    /// event of the kind that block B13 adds, so that the two are appended in one batch.
+    pub events: Vec<Event>,
+    /// The sessions that the inputs came from, each once.
+    pub seen: Vec<Seen>,
+}
+
+impl From<Vec<Event>> for Given {
+    fn from(events: Vec<Event>) -> Self {
+        Self {
+            events,
+            seen: Vec::new(),
+        }
+    }
+}
+
+/// A session that an input came from, as its adapter read the input: the adapter's list of them
+/// is `Observed::seen`, a contract change in the name of B04, and the daemon hands it on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Seen {
+    /// The session, as the adapter derived it.
+    pub session: SessionId,
+    /// The harness's own id of the session.
+    pub harness_id: ExternalId,
+    /// The folder that the input said the session works in, as it said it, with the workspace that
+    /// the adapter derived from that text. `None` where the input said no folder.
+    pub folder: Option<(Folder, WorkspaceId)>,
+}
+
+impl Seen {
+    /// The folder that the input said, where it is a folder of this node: where the workspace that
+    /// the adapter derived from it is the one derived from the folder and the node. The filing of a
+    /// run and the record of a workspace both ask it, so that a daemon resolves, spells and records
+    /// the folders of its own node alone.
+    pub(crate) fn folder_on(&self, node: NodeId) -> Option<(&Folder, WorkspaceId)> {
+        let (folder, workspace) = self.folder.as_ref()?;
+        (*workspace == folder.workspace(node)).then_some((folder, *workspace))
+    }
+}
+
+/// What the ingest reads from outside the log: the clock and the entropy of made ids, the door
+/// that each text passes, the file system of the node, and the folders that declare a project.
+#[derive(Clone, Copy)]
+pub struct Around<'a> {
+    /// The clock: the time of each made id, and of the loss of a session.
+    pub clock: &'a dyn Clock,
+    /// The entropy of each made id.
+    pub entropy: &'a dyn Entropy,
+    /// The door `stored`.
+    pub door: &'a dyn Door,
+    /// The file system of the node, which resolves a folder.
+    pub places: &'a dyn Resolve,
+    /// The folders that declare a project.
+    pub declarations: &'a dyn Declarations,
+}
+
+impl<'a> Around<'a> {
+    /// The clock and the entropy, with the door open, no file system and no folder that declares a
+    /// project: what the walking skeleton read.
+    pub fn bare(clock: &'a dyn Clock, entropy: &'a dyn Entropy) -> Self {
+        Self {
+            clock,
+            entropy,
+            door: &Open,
+            places: &Unresolved,
+            declarations: &NoDeclarations,
+        }
+    }
+}
+
+// The name of the root agent of a run that the ingest opens.
 pub const ROOT: &str = "coordinator";
 
 /// What the home states of itself, which no event of a harness says.
@@ -86,11 +232,10 @@ impl Ingest {
         self.home
     }
 
-    /// Takes the events of one observation: opens a run around each session started by hand that
-    /// neither the tree nor the batch starts, gives each agent that starts a name that no other
-    /// agent of its run holds, and appends everything as one batch. It gives what became of each
-    /// text, in the order of the batch: the starts that it opened come right before the start of
-    /// their session.
+    /// Takes the events of one observation that says no session that its inputs came from:
+    /// [`Ingest::take_given`] with the door open, no file system and no folder that declares a
+    /// project ([`Around::bare`]). It gives what became of each text, in the order of the batch:
+    /// the starts that it opened come right before the first event of their run.
     pub fn take<W: Writer>(
         &self,
         events: Vec<Event>,
@@ -99,59 +244,116 @@ impl Ingest {
         clock: &dyn Clock,
         entropy: &dyn Entropy,
     ) -> Result<Vec<Appended>, NotTaken> {
-        // The runs that the batch starts itself, and then the runs that it opens.
-        let mut started: BTreeSet<RunId> = events
-            .iter()
-            .filter(|event| matches!(event.data, Data::RunStarted(_)))
-            .filter_map(|event| event.run)
-            .collect();
-        let mut names = Names::new(tree);
-        let mut batch = Vec::with_capacity(events.len() + 2);
-        for event in events {
-            if let (Data::SessionStarted(start), Some(run)) = (&event.data, event.run)
-                && let Some(harness_id) = &start.harness_id
-                && tree.run(run).is_none()
-                && started.insert(run)
-            {
-                for opened in self.open(&event, run, harness_id, writer, clock, entropy)? {
-                    batch.push(text_of(&names.give(opened)?));
-                }
-            }
-            batch.push(text_of(&names.give(event)?));
-        }
-        writer.append(batch).map_err(NotTaken::Store)
+        self.take_given(events.into(), tree, writer, &Around::bare(clock, entropy))
     }
 
-    /// The start of the run and of its root agent around a session started by hand.
+    /// Takes what one observation gives, as the points of the module doc say, and appends it as
+    /// one batch: for each event in its order, the start of its run and of the run's root agent
+    /// where it opens one, the record of each workspace that the batch meets first, and the event
+    /// itself, each text as the door gave it, with what the door adds after it. The tree is the
+    /// one that the daemon keeps beside the store and catches up after each batch. Where an event
+    /// that the ingest composes cannot be made, it appends nothing.
+    pub fn take_given<W: Writer>(
+        &self,
+        given: Given,
+        tree: &Tree,
+        writer: &mut W,
+        around: &Around<'_>,
+    ) -> Result<Vec<Appended>, NotTaken> {
+        // The batch resolves each folder once: the filing of a run and the record of a workspace
+        // read the same resolution.
+        let places = attribute::Remembered::new(around.places);
+        let around = &Around {
+            places: &places,
+            ..*around
+        };
+        let Given { events, seen } = given;
+        let mut batch = Batch::new(&events, seen);
+        for event in events {
+            if let Some(opened) = batch.opens(&event, tree) {
+                let seen = batch.seen.get(&opened.session);
+                let project = attribute::filed(seen, opened.node, around, self.home);
+                let (run_start, agent_start) = self.open(&opened, project, writer, around)?;
+                batch.keep(run_start);
+                batch.pass(around.door, &agent_start);
+            }
+            let met = batch.met(&event, tree, self.home.node);
+            for record in self.records(&met, event.at, around)? {
+                batch.pass(around.door, &record);
+            }
+            batch.pass(around.door, &event);
+        }
+        let unmet = batch.unmet(tree, self.home.node);
+        for record in self.records(&unmet, around.clock.now(), around)? {
+            batch.pass(around.door, &record);
+        }
+        writer.append(batch.texts).map_err(NotTaken::Store)
+    }
+
+    /// The records of the workspaces of these sessions, at this time: the folder of each as its
+    /// input said it, with what the file system of this node says of it ([`places::recorded`]),
+    /// from the source `hive`, with a made id, outside any run and with no actor.
+    fn records(
+        &self,
+        seen: &[Seen],
+        at: Timestamp,
+        around: &Around<'_>,
+    ) -> Result<Vec<Event>, NotTaken> {
+        seen.iter()
+            .filter_map(|seen| places::recorded(seen, around.places))
+            .map(|recorded| {
+                let id = draw(around.clock, around.entropy)
+                    .map_err(NotTaken::NoEntropy)?
+                    .id(EventId::new);
+                Event::new(EventFields {
+                    id,
+                    at,
+                    node: self.home.node,
+                    source: Source::Hive,
+                    run: None,
+                    agent: None,
+                    session: None,
+                    turn: None,
+                    actor: None,
+                    data: recorded.into(),
+                })
+                .map_err(NotTaken::Event)
+            })
+            .collect()
+    }
+
+    /// The start of the run, as the door passed it, and of its root agent around a session started
+    /// by hand, in the project given, under a name that it claims there: for each name that the
+    /// run may take ([`Ingest::names`]), the start of the run under that name passes the door, and
+    /// the ingest claims the name that the text the door gave back holds, the name given where that
+    /// text holds no start of a run. The first name that the run holds stands.
     fn open<W: Writer>(
         &self,
-        session: &EventFields,
-        run: RunId,
-        harness_id: &ExternalId,
+        opened: &Opened,
+        project: ProjectId,
         writer: &mut W,
-        clock: &dyn Clock,
-        entropy: &dyn Entropy,
-    ) -> Result<[Event; 2], NotTaken> {
-        let name = self.name(run, harness_id, writer)?;
+        around: &Around<'_>,
+    ) -> Result<(Passed, Event), NotTaken> {
         let id = || -> Result<EventId, NotTaken> {
-            Ok(draw(clock, entropy)
+            Ok(draw(around.clock, around.entropy)
                 .map_err(NotTaken::NoEntropy)?
                 .id(EventId::new))
         };
+        let (run_id, agent_id) = (id()?, id()?);
         let envelope = |id: EventId, data: Data| EventFields {
             id,
-            at: session.at,
+            at: opened.at,
             node: self.home.node,
             source: Source::Hive,
-            run: Some(run),
+            run: Some(opened.run),
             agent: None,
             session: None,
             turn: None,
             actor: None,
             data,
         };
-        let run_started = run::Started {
-            project: self.home.unfiled,
+        let run_started = |name: RunName| run::Started {
+            project,
             name,
             trigger: Trigger::Person,
             parent: None,
@@ -172,118 +374,218 @@ impl Ingest {
             brief: None,
             worker: None,
         };
-        let run_event = Event::new(EventFields {
-            actor: Some(Actor::Person {
-                person: self.home.person,
-            }),
-            ..envelope(id()?, run_started.into())
-        })
-        .map_err(NotTaken::Event)?;
         let agent_event = Event::new(EventFields {
-            agent: session.agent,
-            ..envelope(id()?, agent_started.into())
+            agent: Some(AgentId::derived(opened.session)),
+            ..envelope(agent_id, agent_started.into())
         })
         .map_err(NotTaken::Event)?;
-        Ok([run_event, agent_event])
+        for name in Self::names(opened) {
+            let run_event = Event::new(EventFields {
+                actor: Some(Actor::Person {
+                    person: self.home.person,
+                }),
+                ..envelope(run_id, run_started(name.clone()).into())
+            })
+            .map_err(NotTaken::Event)?;
+            let passed = around.door.stored(text_of(&run_event));
+            let stored = match passed.text.parse::<ReadEvent>() {
+                Ok(ReadEvent::Read(read)) => match &read.data {
+                    Data::RunStarted(started) => Some(started.name.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let claimed = stored.unwrap_or(name);
+            let claim = writer
+                .claim(project, &claimed, opened.run)
+                .map_err(NotTaken::Store)?;
+            if claim == Claim::Held {
+                return Ok((passed, agent_event));
+            }
+        }
+        Err(NotTaken::NoName(opened.run))
     }
 
-    /// The name of a run that the ingest opens, claimed for it: `session-` and the first eight
-    /// letters and digits of the id that the harness gave the session, in lower case, or where
-    /// another run of the project holds that name, the same with `-` and the first eight digits of
-    /// the run's own id.
-    fn name<W: Writer>(
-        &self,
-        run: RunId,
-        harness_id: &ExternalId,
-        writer: &mut W,
-    ) -> Result<RunName, NotTaken> {
-        let short: String = harness_id
-            .as_str()
-            .chars()
+    /// The names that a run that the ingest opens may take, in the order in which it tries them:
+    /// `session-` and the first eight letters and digits of the id that the harness gave the
+    /// session, in lower case, and then the same with `-` and the first eight hexadecimal digits of
+    /// the run's own id. Where the batch gives no id of the harness, or one with no letter or digit,
+    /// it is `session-` and those eight digits of the run's id alone.
+    fn names(opened: &Opened) -> Vec<RunName> {
+        let short: String = opened
+            .harness_id
+            .iter()
+            .flat_map(|harness_id| harness_id.as_str().chars())
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_lowercase())
             .take(8)
             .collect();
-        let own: String = run
+        let own: String = opened
+            .run
             .to_string()
             .chars()
             .filter(char::is_ascii_hexdigit)
             .take(8)
             .collect();
-        for text in [format!("session-{short}"), format!("session-{short}-{own}")] {
-            let Ok(name) = text.parse::<RunName>() else {
-                continue;
-            };
-            let claim = writer
-                .claim(self.home.unfiled, &name, run)
-                .map_err(NotTaken::Store)?;
-            if claim == Claim::Held {
-                return Ok(name);
+        let texts = if short.is_empty() {
+            vec![format!("session-{own}")]
+        } else {
+            vec![format!("session-{short}"), format!("session-{short}-{own}")]
+        };
+        texts
+            .iter()
+            .filter_map(|text| text.parse::<RunName>().ok())
+            .collect()
+    }
+}
+
+/// What one batch says of the sessions whose runs it may open, and the texts that it composes.
+struct Batch {
+    /// What the inputs said of each session that they came from: the first [`Seen`] of it.
+    seen: BTreeMap<SessionId, Seen>,
+    /// Each session that a `session.started` of the batch starts: the time of its earliest start
+    /// in the batch, and the harness's id of the session where a start of it states one.
+    starts: BTreeMap<SessionId, (Timestamp, Option<ExternalId>)>,
+    /// The sessions that the batch names as seen or started, by the run derived from each.
+    derived: BTreeMap<RunId, SessionId>,
+    /// The runs that the batch starts itself, and then the runs that it opens.
+    started: BTreeSet<RunId>,
+    /// The texts to append, each as the door gave it, with what the door adds after it.
+    texts: Vec<String>,
+    /// The workspaces that the batch records.
+    recorded: BTreeSet<WorkspaceId>,
+}
+
+/// A run that an event opens around a session started by hand, and what its start says.
+struct Opened {
+    /// The run: `RunId::derived` of the session.
+    run: RunId,
+    /// The session.
+    session: SessionId,
+    /// The time of the start of the run and of its root agent.
+    at: Timestamp,
+    /// The harness's id of the session, from a start of it in the batch or from what was seen.
+    harness_id: Option<ExternalId>,
+    /// The node of the event that opens the run, by which the run is filed.
+    node: NodeId,
+}
+
+impl Batch {
+    fn new(events: &[Event], seen: Vec<Seen>) -> Self {
+        let mut starts: BTreeMap<SessionId, (Timestamp, Option<ExternalId>)> = BTreeMap::new();
+        for event in events {
+            if let (Data::SessionStarted(start), Some(session)) = (&event.data, event.session) {
+                let (at, harness_id) = starts.entry(session).or_insert((event.at, None));
+                *at = (*at).min(event.at);
+                if harness_id.is_none() {
+                    harness_id.clone_from(&start.harness_id);
+                }
             }
         }
-        Err(NotTaken::NoName(run))
-    }
-}
-
-/// The names that the agents of each run hold: those of the tree, and those that the batch gives.
-struct Names<'t> {
-    tree: &'t Tree,
-    /// The holder of each name of each run that the batch has asked about, the tree's first.
-    held: BTreeMap<RunId, BTreeMap<AgentName, AgentId>>,
-}
-
-impl<'t> Names<'t> {
-    fn new(tree: &'t Tree) -> Self {
+        let mut by_session = BTreeMap::new();
+        for seen in seen {
+            by_session.entry(seen.session).or_insert(seen);
+        }
+        let derived = by_session
+            .keys()
+            .chain(starts.keys())
+            .map(|session| (RunId::derived(*session), *session))
+            .collect();
+        let started = events
+            .iter()
+            .filter(|event| matches!(event.data, Data::RunStarted(_)))
+            .filter_map(|event| event.run)
+            .collect();
         Self {
-            tree,
-            held: BTreeMap::new(),
+            seen: by_session,
+            starts,
+            derived,
+            started,
+            texts: Vec::with_capacity(events.len() + 2),
+            recorded: BTreeSet::new(),
         }
     }
 
-    /// The event with a name that no other agent of its run holds, where it starts an agent, and
-    /// as it came otherwise.
-    fn give(&mut self, event: Event) -> Result<Event, NotTaken> {
-        let (Data::AgentStarted(data), Some(run), Some(agent)) =
-            (&event.data, event.run, event.agent)
-        else {
-            return Ok(event);
-        };
-        let tree = self.tree;
-        let held = self.held.entry(run).or_insert_with(|| {
-            tree.agents(run)
-                .iter()
-                .map(|node| (node.agent.name.clone(), node.agent.id))
-                .collect()
-        });
-        let free = |name: &AgentName| held.get(name).is_none_or(|holder| *holder == agent);
-        if free(&data.name) {
-            held.insert(data.name.clone(), agent);
-            return Ok(event);
+    /// The run that an event opens, where it opens one, and keeps it as opened: the run that the
+    /// event names, where neither the tree nor the batch starts it, and it is the run derived from
+    /// a session that the event names, in its envelope or as the session of its key, or that the
+    /// batch names as seen or started. The tree holds a run that a session it joins is absorbed
+    /// into as started, since its lookups follow the joins.
+    fn opens(&mut self, event: &Event, tree: &Tree) -> Option<Opened> {
+        let run = event.run?;
+        if self.started.contains(&run) || tree.run(run).is_some() {
+            return None;
         }
-        // Of `held.len() + 1` names, one is free: the run holds `held.len()` names.
-        let name = (2..held.len() + 3)
-            .filter_map(|n| numbered(&data.name, n))
-            .find(free)
-            .unwrap_or_else(|| unreachable!("one of more names than the run holds is free"));
-        held.insert(name.clone(), agent);
-        let data = agent::Started {
-            name,
-            ..data.clone()
-        };
-        Event::new(EventFields {
-            data: data.into(),
-            ..event.into_fields()
+        let session = [event.session, event.data.key_session()]
+            .into_iter()
+            .flatten()
+            .find(|session| RunId::derived(*session) == run)
+            .or_else(|| self.derived.get(&run).copied())?;
+        self.started.insert(run);
+        let start = self.starts.get(&session);
+        let harness_id = start
+            .and_then(|(_, harness_id)| harness_id.clone())
+            .or_else(|| self.seen.get(&session).map(|seen| seen.harness_id.clone()));
+        Some(Opened {
+            run,
+            session,
+            at: start.map_or(event.at, |(at, _)| *at),
+            harness_id,
+            node: event.node,
         })
-        .map_err(NotTaken::Event)
     }
-}
 
-/// `<name>-<n>`, with the name cut where the whole would pass the longest name.
-fn numbered(name: &AgentName, n: usize) -> Option<AgentName> {
-    let suffix = format!("-{n}");
-    let keep = MAX_LEN.checked_sub(suffix.len())?;
-    let base: String = name.as_str().chars().take(keep).collect();
-    format!("{base}{suffix}").parse().ok()
+    /// Passes the text of an event through the door, and keeps the text that the door gives, with
+    /// the texts of the events that the door adds right after it.
+    fn pass(&mut self, door: &dyn Door, event: &Event) {
+        self.keep(door.stored(text_of(event)));
+    }
+
+    /// Keeps the text that the door gave, with the texts of the events that the door adds right
+    /// after it.
+    fn keep(&mut self, passed: Passed) {
+        self.texts.push(passed.text);
+        self.texts.extend(passed.also.iter().map(text_of));
+    }
+
+    /// What was seen of each session that an event names, in its envelope or as the session of its
+    /// key, whose workspace the batch records right before the event ([`Batch::unrecorded`]).
+    fn met(&mut self, event: &Event, tree: &Tree, node: NodeId) -> Vec<Seen> {
+        let named = [event.session, event.data.key_session()];
+        self.unrecorded(named.into_iter().flatten(), tree, node)
+    }
+
+    /// What was seen of each session whose workspace the batch records at its end: every session
+    /// seen whose workspace no event of the batch had it record before.
+    fn unmet(&mut self, tree: &Tree, node: NodeId) -> Vec<Seen> {
+        let seen: Vec<SessionId> = self.seen.keys().copied().collect();
+        self.unrecorded(seen, tree, node)
+    }
+
+    /// What was seen of each of these sessions that said a folder, where its workspace is one of
+    /// this node, the one derived from that folder and the node, and neither the tree nor the batch
+    /// has recorded it. The batch keeps each as recorded. A daemon resolves the folders of its own
+    /// node alone.
+    fn unrecorded(
+        &mut self,
+        sessions: impl IntoIterator<Item = SessionId>,
+        tree: &Tree,
+        node: NodeId,
+    ) -> Vec<Seen> {
+        let mut unrecorded = Vec::new();
+        for session in sessions {
+            let Some(seen) = self.seen.get(&session) else {
+                continue;
+            };
+            let Some((_, workspace)) = seen.folder_on(node) else {
+                continue;
+            };
+            if !tree.recorded(workspace) && self.recorded.insert(workspace) {
+                unrecorded.push(seen.clone());
+            }
+        }
+        unrecorded
+    }
 }
 
 /// The name of the root agent, [`ROOT`].
@@ -633,9 +935,9 @@ mod tests {
         );
     }
 
-    /// The start of a worker of the session `harness_id`, named `name`, as an adapter writes it:
-    /// keyed by the session and the harness's id of the worker.
-    fn worker(daemon: &Daemon, harness_id: &str, worker: &str, name: &str) -> Event {
+    /// The start of a worker of the session `harness_id`, named `name`, at a second of the test,
+    /// as an adapter writes it: keyed by the session and the harness's id of the worker.
+    fn worker(daemon: &Daemon, harness_id: &str, worker: &str, name: &str, second: u64) -> Event {
         let session = daemon.started(harness_id, 0);
         let host = session.session.expect("a session");
         let worker = ExternalId::from_reported(worker).expect("an id");
@@ -646,7 +948,7 @@ mod tests {
         });
         Event::new(EventFields {
             id,
-            at: time(1),
+            at: time(second),
             node: daemon.home.node,
             source: Source::Hook,
             run: session.run,
@@ -683,36 +985,55 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The ingest appends the start of an agent with the name as the harness reported it, and the
+    /// tree gives the agent its address: the agents of the run that share a name stand by the
+    /// time of their starts, the first keeps the name, and each after it takes the first free
+    /// `<name>-<n>` from 2 on.
     #[test]
-    fn a_name_that_another_agent_of_the_run_holds_takes_the_first_free_number() {
+    fn a_start_keeps_its_name_and_the_tree_gives_the_address() {
         let mut daemon = Daemon::new();
         let start = daemon.started("coordinator", 0);
         // In the batch of the start, a worker and a worker named as the root agent that the
-        // ingest opens there; in a later batch, a worker named as one of the tree, and one named
-        // as one of the tree and as one that the batch gave before it.
+        // ingest opens there; in a later batch, two workers named as one of the tree.
         daemon.take(vec![
             start,
-            worker(&daemon, "coordinator", "a1", "explore"),
-            worker(&daemon, "coordinator", "a2", ROOT),
+            worker(&daemon, "coordinator", "a1", "explore", 1),
+            worker(&daemon, "coordinator", "a2", ROOT, 2),
         ]);
         daemon.take(vec![
-            worker(&daemon, "coordinator", "a3", "explore"),
-            worker(&daemon, "coordinator", "a4", "explore"),
+            worker(&daemon, "coordinator", "a3", "explore", 3),
+            worker(&daemon, "coordinator", "a4", "explore", 4),
         ]);
         assert_eq!(
             ["a1", "a2", "a3", "a4"].map(|worker| name_of(&daemon, worker)),
             ["explore", "coordinator-2", "explore-2", "explore-3"],
-            "an agent.started whose name another agent of the run holds takes <name>-<n>: {INGEST}"
+            "the tree gives an agent whose name another agent of the run holds <name>-<n>: Tree::address in crates/hive-store/src/projections/tree/mod.rs"
+        );
+        let stored: Vec<String> = daemon
+            .held()
+            .iter()
+            .filter_map(|stored| match &event(stored).data {
+                Data::AgentStarted(started) => Some(started.name.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            [ROOT, "explore", ROOT, "explore", "explore"],
+            "the log keeps each start with the name that the harness reported: {INGEST}"
         );
         // A name at the longest is cut to make room for its number.
-        let longest = "w".repeat(MAX_LEN);
+        let longest = "w".repeat(hive_core::name::MAX_LEN);
         daemon.take(vec![
-            worker(&daemon, "coordinator", "a5", &longest),
-            worker(&daemon, "coordinator", "a6", &longest),
+            worker(&daemon, "coordinator", "a5", &longest, 5),
+            worker(&daemon, "coordinator", "a6", &longest, 6),
         ]);
         assert_eq!(
             ["a5", "a6"].map(|worker| name_of(&daemon, worker)),
-            [longest.clone(), format!("{}-2", "w".repeat(MAX_LEN - 2))]
+            [
+                longest.clone(),
+                format!("{}-2", "w".repeat(hive_core::name::MAX_LEN - 2))
+            ]
         );
     }
 
