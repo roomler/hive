@@ -13,7 +13,7 @@
       "cursor": "$cursor:newest",
       "item": {
         "again": false,
-        "cursor": "$cursor:12",
+        "cursor": "$cursor:14",
         "event": {
           "actor": null,
           "agent": "01a24a9e-0640-7007-8002-000000000000",

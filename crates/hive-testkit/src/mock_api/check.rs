@@ -144,12 +144,13 @@
 //! no ephemeral port of its machine waiting, however many it opens (the module doc of
 //! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
-//! Against the mock it opens 5,532, of which 955 are streams.
+//! Against the mock it opens 5,803, of which 1,045 are streams.
 //!
 //! The bound stands a route above that count: a list that pages and narrows opens about 100 more,
 //! as the route of the router opens 100. So the check can gain one such route before the test of
 //! the mock meets the bound, and the change that gives the check a route raises the bound by what
-//! that route opens, so that it keeps its margin.
+//! that route opens, so that it keeps its margin. A change that makes the seed log longer raises
+//! it in the same way, by what the follower and the walks of the check open more on the longer log.
 //!
 //! # The place of an ended stream
 //!
@@ -234,7 +235,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// keeps the contract, besides those that ask for a stream again (the module doc, "The
 /// connections of a run"). It stands a route above what a run opens against the mock, and each
 /// route that the check gains raises it by what that route opens.
-pub const RUN_CONNECTIONS_MOST: u64 = 5_650;
+pub const RUN_CONNECTIONS_MOST: u64 = 5_921;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -2821,13 +2822,13 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         (
             "events.list",
             get(format!(
-                "/v1/events?after=$cursor:25&run={}&limit=2",
+                "/v1/events?after=$cursor:28&run={}&limit=2",
                 run("trailer-2")
             )),
         ),
         (
             "events.live",
-            get("/v1/events/live?after=$cursor:24".to_owned()),
+            get("/v1/events/live?after=$cursor:27".to_owned()),
         ),
         ("events.get", get(format!("/v1/events/{again}"))),
         ("placements.list", get("/v1/placements".to_owned())),
