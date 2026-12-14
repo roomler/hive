@@ -157,8 +157,11 @@
 //!   ([`places`]).
 //! - **The places of the workspaces** ([`places`]), from `workspace.recorded`.
 //! - **The states of the sessions**, with the projection [`activity::Activity`] beside the tree.
+//! - **Every decision of a placement**, whatever its level, with the projection
+//!   [`decisions::Decisions`] beside the tree: the tree takes those at the level `enforce` alone.
 
 pub mod activity;
+pub mod decisions;
 pub mod places;
 
 use std::collections::{BTreeMap, BTreeSet};
