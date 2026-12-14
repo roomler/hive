@@ -3,7 +3,7 @@
   "log": "seed",
   "request": {
     "method": "GET",
-    "target": "/v1/events/live?after=$cursor:24",
+    "target": "/v1/events/live?after=$cursor:27",
     "body": null
   },
   "answer": {
@@ -15,7 +15,7 @@
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:25",
+          "cursor": "$cursor:28",
           "event": {
             "actor": null,
             "agent": "01a24a95-c8e0-7007-8001-000000000000",
@@ -38,12 +38,12 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:25"
+        "id": "$cursor:28"
       },
       {
         "data": {
           "again": true,
-          "cursor": "$cursor:26",
+          "cursor": "$cursor:29",
           "state": "unread",
           "unread": {
             "agent": "01a24a9e-0640-7007-8002-000000000000",
@@ -62,12 +62,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:26"
+        "id": "$cursor:29"
       },
       {
         "data": {
           "again": true,
-          "cursor": "$cursor:27",
+          "cursor": "$cursor:30",
           "state": "unread",
           "unread": {
             "agent": "01a24ab1-4020-7007-8003-000000000000",
@@ -86,12 +86,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:27"
+        "id": "$cursor:30"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:28",
+          "cursor": "$cursor:31",
           "state": "unread",
           "unread": {
             "agent": null,
@@ -110,12 +110,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:28"
+        "id": "$cursor:31"
       },
       {
         "data": {
           "again": true,
-          "cursor": "$cursor:29",
+          "cursor": "$cursor:32",
           "state": "unread",
           "unread": {
             "agent": null,
@@ -134,12 +134,12 @@
           }
         },
         "event": "event",
-        "id": "$cursor:29"
+        "id": "$cursor:32"
       },
       {
         "data": {
           "again": false,
-          "cursor": "$cursor:30",
+          "cursor": "$cursor:33",
           "event": {
             "actor": null,
             "agent": "01a24a95-c8e0-7007-8001-000000000000",
@@ -162,7 +162,7 @@
           "stored_version": 1
         },
         "event": "event",
-        "id": "$cursor:30"
+        "id": "$cursor:33"
       },
       {
         "data": {
@@ -170,7 +170,7 @@
           "narrowed": null
         },
         "event": "caught_up",
-        "id": "$cursor:30"
+        "id": "$cursor:33"
       }
     ]
   }

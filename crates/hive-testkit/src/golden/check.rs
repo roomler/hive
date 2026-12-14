@@ -648,7 +648,7 @@ mod tests {
         assert!(
             findings[0].contains("the project books/clips")
                 && findings[0].contains("at media/clips and at books/clips")
-                && findings[0].contains("after 15 and after 36"),
+                && findings[0].contains("after 17 and after 39"),
             "{findings:#?}"
         );
         let mut log = seed_log();
@@ -714,7 +714,7 @@ mod tests {
             let findings = checked(&log);
             assert_eq!(findings.len(), 1, "{what}: {findings:#?}");
             assert!(
-                findings[0].starts_with("the checkpoint after 15: ") && findings[0].contains(what),
+                findings[0].starts_with("the checkpoint after 17: ") && findings[0].contains(what),
                 "{what}: {findings:#?}"
             );
         }

@@ -8,7 +8,8 @@
 //! - two runs: `ep-7` of `media`, with the coordinator `coordinator` and its worker `editor-1`,
 //!   and `trailer-2` of `clips`, with the agent `cutter`, which ran and ended;
 //! - three sessions in several states: one idle and waiting for the person, one waiting for a
-//!   permission, and one ended;
+//!   permission, and one ended, each with a `session.reported` of the source of its start right
+//!   after the start, which states the model and the account that its views show;
 //! - a placement that the router decided at the level `shadow`, and two readings of the limits
 //!   of an account;
 //! - model requests priced and one that no price covers, and one request that a second source
@@ -21,7 +22,7 @@
 //!   kind, and to the installation; one of them comes back with a third text, and one changes
 //!   again after it left (`leaving`).
 //!
-//! Its views are written at three checkpoints: before the first event, after the first fifteen,
+//! Its views are written at three checkpoints: before the first event, after the first seventeen,
 //! and after the whole log. Its tree is the same at all three, so it shows no project that moves
 //! under another parent; the module doc of [`super::check`] says what that leaves unheld.
 //!
@@ -46,8 +47,8 @@ use hive_core::cost::{
 use hive_core::event::placement::{Chosen, Decided, Level};
 use hive_core::event::tool::{ToolClass, ToolOutcome};
 use hive_core::event::{
-    Data, Event, EventFields, EventId, EventKey, KindName, Source, agent, model_request,
-    permission, run, session, tool, turn,
+    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
+    model_request, permission, run, session, tool, turn,
 };
 use hive_core::id::{
     AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId,
@@ -81,9 +82,9 @@ pub fn folder() -> PathBuf {
 /// 2026-12-06T09:00:00.000Z, the time of the first event of the seed log.
 const BASE: i64 = 1_796_547_600_000;
 
-/// How many events the second checkpoint reflects: the run `ep-7` with its two sessions and the
-/// readings of the limits.
-pub const MIDDLE: u32 = 15;
+/// How many events the second checkpoint reflects: the run `ep-7` with its two sessions, the report
+/// of each, and the readings of the limits.
+pub const MIDDLE: u32 = 17;
 
 /// The time `minutes` after the first event.
 fn at(minutes: i64) -> Timestamp {
@@ -323,6 +324,60 @@ fn made(id: EventId, minute: i64, place: Place, data: impl Into<Data>) -> Event 
         panic!(
             "the event {kind} at minute {minute} of the seed log breaks a rule of hive-core: {why}"
         )
+    })
+}
+
+/// The model and the account that each session of the seed runs with, by the session: what a
+/// report of the source of its start states right after the start ([`report_of`]), and what the
+/// placement in its views shows ([`sessions`]).
+fn runs_with(ids: &Ids, session: SessionId) -> (&'static str, AccountId) {
+    if session == ids.s1 {
+        (OPUS, ids.account_a)
+    } else if session == ids.s2 {
+        (SONNET, ids.account_a)
+    } else {
+        (LOCAL, ids.account_b)
+    }
+}
+
+/// The report that follows the start of a session, `start`: the source of the start reports, at
+/// the time of the start, the model and the account that the session runs with ([`runs_with`]),
+/// and no effort and no lineage. Its id is derived from what it is about, as the id of every
+/// report is.
+fn report_of(ids: &Ids, start: &Event) -> Event {
+    let session = start
+        .session
+        .expect("the start of a session names its session");
+    let (model_name, account) = runs_with(ids, session);
+    let kind =
+        KindName::try_from(session::Reported::NAME.to_owned()).expect("the stored name of a kind");
+    Event::new(EventFields {
+        id: EventId::reported(&ReportKey {
+            about: start.id,
+            kind,
+            source: start.source.clone(),
+        }),
+        at: start.at,
+        node: start.node,
+        source: start.source.clone(),
+        run: start.run,
+        agent: start.agent,
+        session: start.session,
+        turn: None,
+        actor: None,
+        data: session::Reported {
+            about: start.id,
+            on: session::ReportOn::Started {
+                model: Some(model(model_name)),
+                effort: None,
+                account: Some(AccountRef::Listed { account }),
+                derived_from: None,
+            },
+        }
+        .into(),
+    })
+    .unwrap_or_else(|why| {
+        panic!("the report of the session {session} breaks a rule of hive-core: {why}")
     })
 }
 
@@ -639,6 +694,14 @@ pub fn events() -> Vec<String> {
             request(Some("req-2"), SONNET, q2()),
         ),
     ];
+    let events: Vec<Event> = events
+        .into_iter()
+        .flat_map(|event| {
+            let report =
+                matches!(event.data, Data::SessionStarted(_)).then(|| report_of(&ids, &event));
+            std::iter::once(event).chain(report)
+        })
+        .collect();
     let mut events: Vec<(Timestamp, String)> =
         events.iter().map(|event| (event.at, text(event))).collect();
     events.push((
@@ -1113,7 +1176,10 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         session: session_record(
             ids.s1,
             ids.coordinator,
-            observed(ids.laptop, ids.w1, OPUS, ids.account_a),
+            {
+                let (model_name, account) = runs_with(ids, ids.s1);
+                observed(ids.laptop, ids.w1, model_name, account)
+            },
             at(2),
             None,
         ),
@@ -1157,7 +1223,10 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         session: session_record(
             ids.s2,
             ids.editor,
-            observed(ids.laptop, ids.w2, SONNET, ids.account_a),
+            {
+                let (model_name, account) = runs_with(ids, ids.s2);
+                observed(ids.laptop, ids.w2, model_name, account)
+            },
             at(12),
             None,
         ),
@@ -1185,7 +1254,10 @@ fn sessions(ids: &Ids, stage: Stage) -> Vec<SessionView> {
         session: session_record(
             ids.s3,
             ids.cutter,
-            observed(ids.spare, ids.w3, LOCAL, ids.account_b),
+            {
+                let (model_name, account) = runs_with(ids, ids.s3);
+                observed(ids.spare, ids.w3, model_name, account)
+            },
             at(32),
             Some(SessionEnd {
                 at: at(41),
@@ -1212,6 +1284,7 @@ fn placements(ids: &Ids, stage: Stage) -> Vec<PlacementView> {
         return Vec::new();
     }
     let id = EventId::new(at(11), random(0x0e, 9));
+    let (model_name, account) = runs_with(ids, ids.s2);
     vec![PlacementView {
         event: id,
         at: at(11),
@@ -1220,7 +1293,7 @@ fn placements(ids: &Ids, stage: Stage) -> Vec<PlacementView> {
         run: ids.ep7,
         project: ids.media,
         decided: decided(ids),
-        runs_with: Some(observed(ids.laptop, ids.w2, SONNET, ids.account_a)),
+        runs_with: Some(observed(ids.laptop, ids.w2, model_name, account)),
     }]
 }
 

@@ -1679,9 +1679,10 @@ const PRICED: [&str; 2] = ["claude-opus-4-5", "claude-sonnet-4-5"];
 /// its views; and how long a node counts as online after it last reported, as on the bench
 /// ([`crate::runner::bench`]).
 ///
-/// The views of each checkpoint of the seed are the standing of its log in this world, once a
-/// report of the model and the account of each session follows the session's start: the views
-/// state both, and the seed log holds no such report. A test of this module holds it so.
+/// The views of each checkpoint of the seed are the standing of its log in this world. The log
+/// states the model and the account of each session in a report of the source of its start right
+/// after the start, as the views show them, so the log alone gives the views. A test of this module
+/// holds it so.
 pub fn seed_world() -> Stated {
     let views = crate::mock_api::seed::views();
     let empty = &views.checkpoints[0];
@@ -1773,77 +1774,61 @@ mod tests {
         DialSetting::from_reported(model).expect("a model of the test")
     }
 
-    /// What the seed's views say of each session and no event of the seed log says: the model and
-    /// the account that it runs with. A source reports them in `session.reported`, so the test
-    /// writes that report right after the start of each session, by its position.
-    fn reports(log: &GoldenLog) -> BTreeMap<usize, String> {
-        let end = &log.views.checkpoints[log.views.checkpoints.len() - 1];
-        let mut reports = BTreeMap::new();
-        for (at, text) in log.texts.iter().enumerate() {
-            let raw = RawValue::from_string(text.clone()).expect("a text of the seed log is JSON");
-            let Ok(ReadEvent::Read(event)) = ReadEvent::from_text(raw) else {
-                continue;
-            };
-            let (Data::SessionStarted(_), Some(session)) = (&event.data, event.session) else {
-                continue;
-            };
-            let view = end
-                .views
-                .sessions
-                .iter()
-                .find(|view| view.session.id == session)
-                .unwrap_or_else(|| panic!("the seed's views show the session {session}"));
-            let (model, account) = model_of(&view.session.placement);
-            let data = session::Reported {
-                about: event.id,
-                on: session::ReportOn::Started {
-                    model: model.cloned(),
-                    effort: None,
-                    account: account.cloned(),
-                    derived_from: None,
-                },
-            };
-            let kind = KindName::try_from("session.reported".to_owned()).expect("a kind");
-            let report = Event::new(EventFields {
-                id: EventId::reported(&ReportKey {
-                    about: event.id,
-                    kind,
-                    source: event.source.clone(),
-                }),
-                at: event.at,
-                node: event.node,
-                source: event.source.clone(),
-                run: event.run,
-                agent: event.agent,
-                session: event.session,
-                turn: None,
-                actor: None,
-                data: data.into(),
+    /// How many starts of a session in the seed log the next text follows with a report of the
+    /// same source about that start, which states a model and an account.
+    fn reported_after_starts(log: &GoldenLog) -> usize {
+        let events: Vec<Option<Event>> = log
+            .texts
+            .iter()
+            .map(|text| {
+                let raw =
+                    RawValue::from_string(text.clone()).expect("a text of the seed log is JSON");
+                match ReadEvent::from_text(raw) {
+                    Ok(ReadEvent::Read(event)) => Some(*event),
+                    _ => None,
+                }
             })
-            .unwrap_or_else(|why| panic!("the report of the test keeps every rule: {why}"));
-            reports.insert(
-                at + 1,
-                serde_json::to_string(&report).expect("an event is written as JSON"),
-            );
-        }
-        reports
+            .collect();
+        events
+            .windows(2)
+            .filter(|pair| {
+                let [Some(start), Some(report)] = pair else {
+                    return false;
+                };
+                let Data::SessionReported(reported) = &report.data else {
+                    return false;
+                };
+                matches!(start.data, Data::SessionStarted(_))
+                    && reported.about == start.id
+                    && report.source == start.source
+                    && matches!(
+                        &reported.on,
+                        session::ReportOn::Started {
+                            model: Some(_),
+                            account: Some(_),
+                            ..
+                        }
+                    )
+            })
+            .count()
     }
 
     #[test]
     fn the_standing_of_the_seed_log_is_its_views_at_every_checkpoint() {
         let log = seed_log();
         let world = seed_world();
-        let reports = reports(&log);
-        assert_eq!(reports.len(), 3, "the seed log starts three sessions");
+        let reported = reported_after_starts(&log);
+        assert_eq!(
+            reported, 3,
+            "the seed log states the model and the account of each of its three sessions in a session.reported right after its start, which mock_api/seed.rs builds"
+        );
         for checkpoint in &log.views.checkpoints {
             let after = checkpoint.after;
             let mut standing = Standing::new(world.clone());
-            for (at, text) in log.texts.iter().take(after as usize).enumerate() {
-                for text in std::iter::once(text).chain(reports.get(&(at + 1))) {
-                    standing
-                        .take(text)
-                        .unwrap_or_else(|why| panic!("after {after}: {why}"));
-                }
+            for text in log.texts.iter().take(after as usize) {
+                standing
+                    .take(text)
+                    .unwrap_or_else(|why| panic!("after {after}: {why}"));
             }
             let views = standing.views(checkpoint.at);
             let held = &checkpoint.views;
@@ -1903,10 +1888,9 @@ mod tests {
         }
     }
 
-    /// The lines of a log up to `after`, the reports of the test among them on the seed log, as
-    /// the reading takes them, and as a store holds them: of each id, the text that the store in
-    /// memory of the store's contract holds after it took those lines in their order, at the place
-    /// of the first line of the id.
+    /// The lines of a log, as the reading takes them, and as a store holds them: of each id, the
+    /// text that the store in memory of the store's contract holds after it took those lines in
+    /// their order, at the place of the first line of the id.
     fn as_read_and_as_held(lines: &[String]) -> (Vec<String>, Vec<String>) {
         use hive_core::clock::Draw;
         use hive_core::id::RANDOM_BYTES;
@@ -1954,14 +1938,9 @@ mod tests {
         let mut apart = 0;
         for (name, log) in &logs {
             let seed = name == "the seed log";
-            let reports = if seed { reports(log) } else { BTreeMap::new() };
             for checkpoint in &log.views.checkpoints {
                 let after = checkpoint.after as usize;
-                let mut lines = Vec::new();
-                for (at, text) in log.texts.iter().take(after).enumerate() {
-                    lines.push(text.clone());
-                    lines.extend(reports.get(&(at + 1)).cloned());
-                }
+                let lines: Vec<String> = log.texts.iter().take(after).cloned().collect();
                 let world = if seed {
                     seed_world()
                 } else {
@@ -1985,17 +1964,6 @@ mod tests {
             apart > 0,
             "no log holds a line that a store does not hold, where the seed log and the logs of export-214, cache, permission and project-moved hold such lines"
         );
-    }
-
-    /// The texts of the seed log with the reports of the test after the start of each session.
-    fn with_reports(log: &GoldenLog) -> Vec<String> {
-        let reports = reports(log);
-        let mut texts = Vec::new();
-        for (at, text) in log.texts.iter().enumerate() {
-            texts.push(text.clone());
-            texts.extend(reports.get(&(at + 1)).cloned());
-        }
-        texts
     }
 
     /// The standing after `texts`.
@@ -2140,13 +2108,35 @@ mod tests {
                 .collect(),
             ..world.clone()
         };
-        for (world, position, what) in [
-            (without_a, 9, "is not an account of the world"),
-            (without_clips, 16, "is not a project of the world"),
+        // Without the reports of the sessions, the first text that names the account a is the
+        // decision of the router, whose placement names it.
+        let unreported: Vec<String> = log
+            .texts
+            .iter()
+            .filter(|text| !text.contains(r#""kind":"session.reported""#))
+            .cloned()
+            .collect();
+        assert!(
+            unreported[8].contains(r#""kind":"placement.decided""#),
+            "the ninth text of the seed log without its reports is the decision of the router"
+        );
+        for (world, texts, position, what) in [
+            (
+                without_a.clone(),
+                &log.texts,
+                4,
+                "is not an account of the world",
+            ),
+            (without_a, &unreported, 9, "is not an account of the world"),
+            (
+                without_clips,
+                &log.texts,
+                18,
+                "is not a project of the world",
+            ),
         ] {
             let mut standing = Standing::new(world);
-            let refused = log
-                .texts
+            let refused = texts
                 .iter()
                 .find_map(|text| standing.take(text).err())
                 .unwrap_or_else(|| panic!("a world without what the log names: {what}"));
@@ -2159,7 +2149,7 @@ mod tests {
     fn an_unread_text_and_a_second_text_under_one_id_change_nothing() {
         let log = seed_log();
         let world = seed_world();
-        let texts = with_reports(&log);
+        let texts = log.texts.clone();
         let end = minute(&log, 60);
         let all = standing_of(&world, &texts).views(end);
         let mut ids = BTreeSet::new();
@@ -2186,7 +2176,7 @@ mod tests {
     fn a_session_waits_runs_ends_comes_back_and_is_lost_as_its_events_and_its_node_say() {
         let log = seed_log();
         let world = seed_world();
-        let mut texts = with_reports(&log);
+        let mut texts = log.texts.clone();
         let asked = event_with(&log, r#""kind":"permission.requested""#);
         let person = log.views.installation.person;
         let item = hive_core::needs::RaisedItem::new(hive_core::needs::RaisedItemFields {
@@ -2347,7 +2337,7 @@ mod tests {
         let finished = event_with(&log, r#""kind":"tool.finished""#);
         let request = event_with(&log, r#""kind":"model_request.completed""#);
         let tool = ExternalId::from_reported("Bash").expect("a tool");
-        let mut texts = with_reports(&log);
+        let mut texts = log.texts.clone();
         texts.extend([
             like(
                 &called,
@@ -2434,7 +2424,9 @@ mod tests {
     fn a_decision_at_the_level_enforce_is_the_placement_of_its_session() {
         let log = seed_log();
         let world = seed_world();
-        let texts: Vec<String> = with_reports(&log)
+        let texts: Vec<String> = log
+            .texts
+            .clone()
             .into_iter()
             .map(|text| text.replace(r#""level":"shadow""#, r#""level":"enforce""#))
             .collect();
@@ -2461,7 +2453,7 @@ mod tests {
         let Data::ModelRequestCompleted(first) = &request.data else {
             panic!("the first request of the seed log");
         };
-        let mut texts = with_reports(&log);
+        let mut texts = log.texts.clone();
         for (n, at) in [(1, 50), (2, 115)] {
             texts.push(like(
                 &request,
@@ -2524,7 +2516,7 @@ mod tests {
                 context.tokens.get(),
             )
         };
-        let texts = with_reports(&log);
+        let texts = log.texts.clone();
         assert_eq!(
             cold_start_and_context(&texts),
             (61_475, 0, 2_500),
@@ -2604,7 +2596,9 @@ mod tests {
         });
         world.prices = PriceTable::new(prices).expect("the prices of the test");
         let billed = r#""billing":{"conditions":[{"name":"speed","setting":"fast"}],"uses":[{"unit":"web_search_requests","count":2}]}"#;
-        let texts: Vec<String> = with_reports(&log)
+        let texts: Vec<String> = log
+            .texts
+            .clone()
             .into_iter()
             .map(|line| {
                 if line.contains(&request.id.to_string()) {
@@ -2648,7 +2642,7 @@ mod tests {
         let Data::PlacementDecided(decided) = &decision.data else {
             panic!("the decision of the seed log");
         };
-        let texts = with_reports(&log);
+        let texts = log.texts.clone();
         let lines = |views: &Views| -> Vec<CostLine> {
             views
                 .cost_lines
@@ -2754,7 +2748,7 @@ mod tests {
                 .expect("the run of the worker is in the views")
                 .needs_you
         };
-        let texts = with_reports(&log);
+        let texts = log.texts.clone();
         let before = standing_of(&world, &texts).views(minute(&log, 60));
         let mut finished = texts.clone();
         finished.push(like(
@@ -2808,7 +2802,7 @@ mod tests {
         let person = log.views.installation.person;
         let by = Some(hive_core::actor::Actor::Person { person });
         let title = body('b');
-        let mut texts = with_reports(&log);
+        let mut texts = log.texts.clone();
         let mut ids = Vec::new();
         for n in 1..=3 {
             let at = minute(&log, 50 + i64::from(n));
@@ -2884,7 +2878,7 @@ mod tests {
         let Data::AccountLimitObserved(limit) = &reading.data else {
             panic!("a reading of a limit");
         };
-        let mut texts = with_reports(&log);
+        let mut texts = log.texts.clone();
         for (n, organisation) in [(1, "org-b"), (2, "org-x")] {
             texts.push(like(
                 &reading,
