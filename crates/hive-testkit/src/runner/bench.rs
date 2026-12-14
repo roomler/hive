@@ -192,8 +192,9 @@ pub const MODELS: &[Model] = &[
 /// How long a write to the cache lives, as the native adapter states it.
 const CACHE_MS: u64 = 300_000;
 
-/// How long a node counts as online after it last reported.
-const ONLINE_MS: u64 = 3_600_000;
+/// How long a node counts as online after it last reported, in every world of the kit: the worlds
+/// of the plans and the world of the seed log (`golden::standing::seed_world`).
+pub(crate) const ONLINE_MS: u64 = 3_600_000;
 
 /// The provider of every account of a world.
 const PROVIDER: &str = "hive-fake";

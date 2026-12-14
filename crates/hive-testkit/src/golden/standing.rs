@@ -9,7 +9,8 @@
 //!
 //! What a scenario states and no event says comes in as [`Stated`]: the zone, the projects, the
 //! accounts and the nodes of its world, the prices, the context windows of the models, and how long
-//! a node counts as online after it last reported.
+//! a node counts as online after it last reported. The world of the seed log of the mock is
+//! [`seed_world`].
 //!
 //! # How a text is taken
 //!
@@ -63,8 +64,8 @@ use hive_api::contract::views::{
 };
 use hive_core::account::{Account, Limit, LimitWindow, Share};
 use hive_core::cost::{
-    Billing, BillingFields, CacheLifetime, CacheWrite, Count, PriceTable, TokenCountFields,
-    TokenCounts,
+    Billing, BillingFields, CacheLifetime, CacheWrite, Count, Money, PriceTable, PriceTableFields,
+    TokenClass, TokenCountFields, TokenCounts, TokenRow,
 };
 use hive_core::event::placement::{Decided, Level};
 use hive_core::event::tool::{ToolClass, ToolOutcome};
@@ -1669,17 +1670,99 @@ impl<'a> Reading<'a> {
     }
 }
 
+/// The two models of the seed log that a price covers, as the seed log names them.
+const PRICED: [&str; 2] = ["claude-opus-4-5", "claude-sonnet-4-5"];
+
+/// The world of the seed log of the mock (`mock_api::seed`), in which its views were made: its
+/// zone; the projects, the accounts and the nodes that its views state before its first event,
+/// which no event says; the prices and the context windows that give the money and the contexts of
+/// its views; and how long a node counts as online after it last reported, as on the bench
+/// ([`crate::runner::bench`]).
+///
+/// The views of each checkpoint of the seed are the standing of its log in this world, once a
+/// report of the model and the account of each session follows the session's start: the views
+/// state both, and the seed log holds no such report. A test of this module holds it so.
+pub fn seed_world() -> Stated {
+    let views = crate::mock_api::seed::views();
+    let empty = &views.checkpoints[0];
+    assert_eq!(
+        empty.after, 0,
+        "the first checkpoint of the seed log is before its events"
+    );
+    Stated {
+        zone: views.installation.zone.clone(),
+        projects: empty
+            .views
+            .projects
+            .iter()
+            .map(|view| view.project.clone())
+            .collect(),
+        accounts: empty
+            .views
+            .accounts
+            .iter()
+            .filter_map(|view| view.account.clone())
+            .collect(),
+        nodes: empty
+            .views
+            .nodes
+            .iter()
+            .map(|view| (view.node, view.name.clone()))
+            .collect(),
+        prices: seed_prices(empty.at),
+        windows: PRICED
+            .iter()
+            .map(|model| (priced(model), count(200_000)))
+            .collect(),
+        online_for: Duration::from_millis(crate::runner::bench::ONLINE_MS)
+            .expect("the time that a node counts as online is a duration"),
+    }
+}
+
+/// A model of [`PRICED`] as a setting of the dial.
+fn priced(model: &str) -> DialSetting {
+    DialSetting::from_reported(model).expect("a model of the seed log is a setting of the dial")
+}
+
+/// The prices that give the money of the seed log's views. Its views state the cost of each
+/// request and of each cold start, chosen by hand: no price list gives both with round prices, so
+/// the rows are fitted to them, each a whole number of micro-dollars per million tokens. A write to
+/// the cache of the seed log lives an hour.
+fn seed_prices(from: Timestamp) -> PriceTable {
+    let hour = Duration::from_millis(3_600_000).expect("an hour is a duration");
+    let lifetime = CacheLifetime::new(hour).expect("an hour is a lifetime of a cache");
+    let row = |model: &str, class: TokenClass, per_million: u64| TokenRow {
+        model: priced(model),
+        class,
+        conditions: Vec::new(),
+        prompt_above: None,
+        from,
+        per_million: Money::from_micros(per_million).expect("a price of the seed log"),
+    };
+    let [opus, sonnet] = PRICED;
+    PriceTable::new(PriceTableFields {
+        as_of: from,
+        neutral: Vec::new(),
+        tokens: vec![
+            row(opus, TokenClass::Input {}, 15_000_000),
+            row(opus, TokenClass::Output {}, 164_385_245),
+            row(opus, TokenClass::CacheWrite { lifetime }, 24_590_164),
+            row(sonnet, TokenClass::Input {}, 3_000_000),
+            row(sonnet, TokenClass::Output {}, 87_815_220),
+            row(sonnet, TokenClass::CacheWrite { lifetime }, 8_695_652),
+        ],
+        uses: Vec::new(),
+    })
+    .expect("the prices of the seed log")
+}
+
 #[cfg(test)]
 mod tests {
-    use hive_core::cost::{Money, PriceTableFields, TokenClass, TokenRow};
     use hive_core::event::{EventFields, KindName, ReportKey};
 
     use super::*;
     use crate::golden::format::{Checkpoint, GoldenLog};
     use crate::mock_api::seed;
-
-    /// The two models of the seed log that a price covers, as the seed log names them.
-    const PRICED: [&str; 2] = ["claude-opus-4-5", "claude-sonnet-4-5"];
 
     fn seed_log() -> GoldenLog {
         GoldenLog::of_texts(&seed::events_text(), &seed::views_text())
@@ -1688,77 +1771,6 @@ mod tests {
 
     fn dial(model: &str) -> DialSetting {
         DialSetting::from_reported(model).expect("a model of the test")
-    }
-
-    fn hour() -> Duration {
-        Duration::from_millis(3_600_000).expect("an hour")
-    }
-
-    /// The prices that give the money of the seed log's views. Its views state the cost of each
-    /// request and of each cold start, chosen by hand: no price list gives both with round prices,
-    /// so the rows are fitted to them, each a whole number of micro-dollars per million tokens.
-    fn seed_prices(from: Timestamp) -> PriceTable {
-        let lifetime = CacheLifetime::new(hour()).expect("a lifetime of a cache");
-        let row = |model: &str, class: TokenClass, per_million: u64| TokenRow {
-            model: dial(model),
-            class,
-            conditions: Vec::new(),
-            prompt_above: None,
-            from,
-            per_million: Money::from_micros(per_million).expect("a price of the test"),
-        };
-        let [opus, sonnet] = PRICED;
-        PriceTable::new(PriceTableFields {
-            as_of: from,
-            neutral: Vec::new(),
-            tokens: vec![
-                row(opus, TokenClass::Input {}, 15_000_000),
-                row(opus, TokenClass::Output {}, 164_385_245),
-                row(opus, TokenClass::CacheWrite { lifetime }, 24_590_164),
-                row(sonnet, TokenClass::Input {}, 3_000_000),
-                row(sonnet, TokenClass::Output {}, 87_815_220),
-                row(sonnet, TokenClass::CacheWrite { lifetime }, 8_695_652),
-            ],
-            uses: Vec::new(),
-        })
-        .expect("the prices of the test")
-    }
-
-    /// The world of the seed log: what its views state before its first event, which no event
-    /// says, with the prices, the windows and the time that a node counts as online.
-    fn seed_world(log: &GoldenLog) -> Stated {
-        let empty = &log.views.checkpoints[0];
-        assert_eq!(
-            empty.after, 0,
-            "the first checkpoint of the seed log is before its events"
-        );
-        Stated {
-            zone: log.views.installation.zone.clone(),
-            projects: empty
-                .views
-                .projects
-                .iter()
-                .map(|view| view.project.clone())
-                .collect(),
-            accounts: empty
-                .views
-                .accounts
-                .iter()
-                .filter_map(|view| view.account.clone())
-                .collect(),
-            nodes: empty
-                .views
-                .nodes
-                .iter()
-                .map(|view| (view.node, view.name.clone()))
-                .collect(),
-            prices: seed_prices(empty.at),
-            windows: PRICED
-                .iter()
-                .map(|model| (dial(model), count(200_000)))
-                .collect(),
-            online_for: hour(),
-        }
     }
 
     /// What the seed's views say of each session and no event of the seed log says: the model and
@@ -1820,7 +1832,7 @@ mod tests {
     #[test]
     fn the_standing_of_the_seed_log_is_its_views_at_every_checkpoint() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let reports = reports(&log);
         assert_eq!(reports.len(), 3, "the seed log starts three sessions");
         for checkpoint in &log.views.checkpoints {
@@ -1856,7 +1868,8 @@ mod tests {
 
     /// The world of a log of the kit at a checkpoint, as its views state it and the bench states
     /// it ([`crate::runner::bench`]): the projects of the checkpoint, the accounts and the nodes of
-    /// the first checkpoint, the kit's prices and windows, and an hour online.
+    /// the first checkpoint, the kit's prices and windows, and the time that the bench counts a node
+    /// as online.
     fn kit_world(log: &GoldenLog, checkpoint: &Checkpoint) -> Stated {
         use crate::runner::bench::{MODELS, prices};
         let first = &log.views.checkpoints[0];
@@ -1885,7 +1898,8 @@ mod tests {
                 .iter()
                 .map(|model| (dial(model.name), count(model.window)))
                 .collect(),
-            online_for: hour(),
+            online_for: Duration::from_millis(crate::runner::bench::ONLINE_MS)
+                .expect("the time that a node counts as online is a duration"),
         }
     }
 
@@ -1949,7 +1963,7 @@ mod tests {
                     lines.extend(reports.get(&(at + 1)).cloned());
                 }
                 let world = if seed {
-                    seed_world(log)
+                    seed_world()
                 } else {
                     kit_world(log, checkpoint)
                 };
@@ -2087,7 +2101,7 @@ mod tests {
     #[test]
     fn a_text_that_is_no_event_or_that_the_world_does_not_hold_stops_the_standing() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let mut standing = standing_of(&world, &log.texts[..3]);
         let refused = standing
             .take("no event")
@@ -2144,7 +2158,7 @@ mod tests {
     #[test]
     fn an_unread_text_and_a_second_text_under_one_id_change_nothing() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let texts = with_reports(&log);
         let end = minute(&log, 60);
         let all = standing_of(&world, &texts).views(end);
@@ -2171,7 +2185,7 @@ mod tests {
     #[test]
     fn a_session_waits_runs_ends_comes_back_and_is_lost_as_its_events_and_its_node_say() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let mut texts = with_reports(&log);
         let asked = event_with(&log, r#""kind":"permission.requested""#);
         let person = log.views.installation.person;
@@ -2328,7 +2342,7 @@ mod tests {
     #[test]
     fn a_failed_call_and_the_durations_that_sources_report_are_counted() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let called = event_with(&log, r#""kind":"tool.called""#);
         let finished = event_with(&log, r#""kind":"tool.finished""#);
         let request = event_with(&log, r#""kind":"model_request.completed""#);
@@ -2419,7 +2433,7 @@ mod tests {
     #[test]
     fn a_decision_at_the_level_enforce_is_the_placement_of_its_session() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let texts: Vec<String> = with_reports(&log)
             .into_iter()
             .map(|text| text.replace(r#""level":"shadow""#, r#""level":"enforce""#))
@@ -2442,7 +2456,7 @@ mod tests {
     #[test]
     fn a_request_that_finds_the_cache_cold_is_a_cold_start() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let request = event_with(&log, r#""kind":"model_request.completed""#);
         let Data::ModelRequestCompleted(first) = &request.data else {
             panic!("the first request of the seed log");
@@ -2486,7 +2500,7 @@ mod tests {
     #[test]
     fn the_cold_start_writes_the_context_of_its_session_again_after_a_compaction_too() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let compaction = event_with(&log, r#""kind":"session.compacted""#);
         let Data::SessionCompacted(compacted) = &compaction.data else {
             panic!("the compaction of the seed log");
@@ -2565,7 +2579,7 @@ mod tests {
     #[test]
     fn the_cold_start_is_priced_under_the_conditions_of_the_last_request_without_its_uses() {
         let log = seed_log();
-        let mut world = seed_world(&log);
+        let mut world = seed_world();
         let request = event_with(&log, r#""kind":"model_request.completed""#);
         let text = |name: &str| ExternalId::from_reported(name).expect("a name of the test");
         // The world prices a write to the cache in fast mode at 40 dollars a million tokens, and
@@ -2625,7 +2639,7 @@ mod tests {
     #[test]
     fn a_request_counts_under_the_placement_that_it_ran_with() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let request = event_with(&log, r#""kind":"model_request.completed""#);
         let Data::ModelRequestCompleted(first) = &request.data else {
             panic!("the first request of the seed log");
@@ -2721,7 +2735,7 @@ mod tests {
     #[test]
     fn a_finished_turn_of_a_worker_waits_for_nothing_known() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let asked = event_with(&log, r#""kind":"permission.requested""#);
         let parent = |views: &Views, agent: AgentId| {
             views
@@ -2786,7 +2800,7 @@ mod tests {
     #[test]
     fn tasks_count_done_of_all_but_the_dropped_ones() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let started = event_with(&log, r#""name":"ep-7""#);
         let editor = event_with(&log, r#""name":"editor-1""#)
             .agent
@@ -2862,7 +2876,7 @@ mod tests {
                 &ExternalId::from_reported(organisation).expect("an organisation"),
             )
         };
-        let mut world = seed_world(&log);
+        let mut world = seed_world();
         let mut fields = world.accounts[1].clone().into_fields();
         fields.fingerprint = Some(fingerprint("org-b"));
         world.accounts[1] = Account::new(fields).expect("an account of the test");
@@ -2915,7 +2929,7 @@ mod tests {
     #[test]
     fn an_agent_in_its_parents_session_counts_from_its_start() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let coordinator = event_with(&log, r#""name":"coordinator""#);
         let parent = coordinator.agent.expect("the start of an agent names it");
         let at = |minutes: i64| {
@@ -2985,7 +2999,7 @@ mod tests {
     #[test]
     fn an_agent_in_its_parents_session_ends_no_later_than_that_session() {
         let log = seed_log();
-        let world = seed_world(&log);
+        let world = seed_world();
         let coordinator = event_with(&log, r#""name":"coordinator""#);
         let session = event_with(&log, r#""kind":"session.started""#);
         assert_eq!(
