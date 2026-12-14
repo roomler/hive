@@ -18,8 +18,10 @@
 //! away. A `done` that panics stops neither the thread nor the answers after it.
 //!
 //! Where the transaction of a group fails, at its beginning, at a savepoint or at its commit, the
-//! whole group is rolled back and every job of it is answered with the error, so that no job is
-//! told that it was written when it was not.
+//! whole group is rolled back in the store as it stands, and every job of it is answered with the
+//! error, so that no job is told that it was written when it may not have been. A commit that
+//! failed may be found done all the same once the store is opened again, since the journal may
+//! hold it (`SqliteStore::commit_group`).
 //!
 //! The queue is bounded: [`Log::try_run`] refuses a job when it is full, so the daemon can answer
 //! that it is busy, and [`Log::run`] waits for room, for a caller on a thread of its own.

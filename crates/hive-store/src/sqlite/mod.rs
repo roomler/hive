@@ -17,10 +17,13 @@
 //! The journal is the journal of write-ahead (`journal_mode=WAL`) with `synchronous=FULL`: a
 //! commit returns once the system says that the journal is on the disk, and on macOS
 //! `fullfsync=ON` asks the drive to say so too. A caller is answered after the commit of its
-//! group returned, never before. The writer takes every job that waits when it starts a group, so
-//! a busy store commits many jobs at once and an idle one commits each at once, and no timer
-//! gathers them. `busy_timeout` is 0: no call of the store waits on another program. The opening
-//! runs `quick_check` where the last writer did not stop cleanly ([`SqliteStore::close`]).
+//! group returned, never before. A commit that fails is answered with its error, and the journal
+//! may hold it all the same: the next opening then recovers it, with the files of its bodies,
+//! which the store keeps until then (`SqliteStore::commit_group`). The writer takes every job
+//! that waits when it starts a group, so a busy store commits many jobs at once and an idle one
+//! commits each at once, and no timer gathers them. `busy_timeout` is 0: no call of the store
+//! waits on another program. The opening runs `quick_check` where the last writer did not stop
+//! cleanly ([`SqliteStore::close`]).
 //!
 //! # One writer for as long as it lives
 //!
@@ -70,6 +73,8 @@ mod read;
 mod soak;
 #[cfg(test)]
 mod suite;
+#[cfg(test)]
+pub(crate) mod unsynced;
 
 use core::fmt;
 use core::num::NonZeroUsize;
@@ -138,6 +143,9 @@ pub struct SqliteStore {
 pub(crate) struct Group {
     /// The jobs that ran in it.
     jobs: u32,
+    /// How many bodies waited on the list of the blob store when the group began: those that the
+    /// group puts or removes come after them ([`Files::leave_to_the_sweep`]).
+    waiting: usize,
 }
 
 /// A reader of a store on SQLite, on a connection of its own: one that a reader of the store let
@@ -530,23 +538,27 @@ impl SqliteStore {
             .map_err(StoreError::new)
     }
 
-    /// Runs `work` as one unit of writing: inside the job of the group that is open, or in a
-    /// group of its own, which commits before this returns. Where `work` fails, its caller keeps
-    /// nothing of it: a unit in a group of its own is rolled back, and one inside a job leaves
-    /// the job to the writer thread, which drops it. The error is the store's, or one that an
-    /// error of the store becomes, such as a roll-up's refusal.
-    fn unit<T, E: From<StoreError>>(
+    /// Runs `work` as one unit of writing, on the connection of the writer and the files of the
+    /// bodies: inside the job of the group that is open, or in a group of its own, which commits
+    /// before this returns. Where `work` fails, its caller keeps nothing of it: a unit in a group
+    /// of its own is rolled back, and one inside a job leaves the job to the writer thread, which
+    /// drops it. Where the commit of a group of its own fails, the store as it stands holds
+    /// nothing of it, and the next opening may find it done ([`SqliteStore::commit_group`]). The
+    /// error is the caller's: an error of the store becomes one by `stored`, such as a roll-up's
+    /// refusal or an error of the blob store.
+    fn unit<T, E>(
         &mut self,
-        work: impl FnOnce(&Connection) -> Result<T, E>,
+        stored: fn(StoreError) -> E,
+        work: impl FnOnce(&Connection, &mut Files) -> Result<T, E>,
     ) -> Result<T, E> {
         if self.group.is_some() {
-            self.group_writes()?;
-            return work(&self.connection);
+            self.group_writes().map_err(stored)?;
+            return work(&self.connection, &mut self.blobs);
         }
-        self.begin_group()?;
-        match work(&self.connection) {
+        self.begin_group().map_err(stored)?;
+        match work(&self.connection, &mut self.blobs) {
             Ok(value) => {
-                self.commit_group()?;
+                self.commit_group().map_err(stored)?;
                 Ok(value)
             }
             Err(error) => {
@@ -578,7 +590,7 @@ impl SqliteStore {
     /// is open or in a group of its own. A roll-up that is refused writes nothing.
     pub fn roll_up(&mut self, roll: RollUp) -> Result<RolledUp, NotRolled> {
         let store = self.id;
-        self.unit(|connection| {
+        self.unit(NotRolled::Store, |connection, _| {
             savepoint(connection, "roll", |connection| {
                 rollup::roll(connection, store, &roll)
             })
@@ -587,19 +599,24 @@ impl SqliteStore {
 
     /// Removes the body of a reference after its time, and gives whether there was one. The
     /// reference stays in the events that name it, and a later `get` of it is
-    /// `BlobError::Removed`. The file goes once the removal is committed: at once outside a
-    /// group, and after the commit of the group inside one. Where the system holds
-    /// the file then, it goes after a later commit, or at a later removal of the same body.
+    /// `BlobError::Removed`. The removal runs in the group that is open, or in a group of its
+    /// own, and the file goes once it is committed: at once outside a group, and after the commit
+    /// of the group inside one. Where the system holds the file then, it goes after a later
+    /// commit, or at a later removal of the same body. Where the commit fails, the file stays
+    /// until the next opening, which knows whether the removal lasted.
     ///
     /// Inside a group whose transaction SQLite rolled back, it is refused, and it marks nothing
     /// and removes no file (`SqliteStore::group_writes`).
     pub fn remove_body(&mut self, body: &BodyRef) -> Result<bool, BlobError> {
-        self.group_writes().map_err(BlobError::Store)?;
-        bodies::remove(&self.connection, &mut self.blobs, body)
+        self.unit(BlobError::Store, |connection, files| {
+            bodies::remove(connection, files, body)
+        })
     }
 
     /// Begins a group of the writer thread: `BEGIN IMMEDIATE`, which takes the lock of the writer
-    /// at once, so that a second writer is refused here and not at a later write.
+    /// at once, so that a second writer is refused here and not at a later write. It notes how
+    /// many bodies wait on the list of the blob store, so that a commit that fails leaves to the
+    /// sweep only those of the group ([`SqliteStore::commit_group`]).
     pub(crate) fn begin_group(&mut self) -> Result<(), StoreError> {
         if self.group.is_some() || !self.connection.is_autocommit() {
             return Err(StoreError::new(
@@ -609,7 +626,10 @@ impl SqliteStore {
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::new)?;
-        self.group = Some(Group::default());
+        self.group = Some(Group {
+            jobs: 0,
+            waiting: self.blobs.waiting(),
+        });
         point!(GroupBegun);
         Ok(())
     }
@@ -647,13 +667,27 @@ impl SqliteStore {
             .map_err(StoreError::new)
     }
 
-    /// Commits the group, and gives once the system says that it is on the disk. Where the commit
-    /// fails, the group is rolled back, so that nothing of it was written and the next group finds
-    /// no transaction open.
+    /// Commits the group, and gives once the system says that it is on the disk.
+    ///
+    /// A group whose transaction SQLite rolled back before the commit wrote nothing: it is
+    /// refused here and rolled back, and the files of its puts go at once. Where the commit itself
+    /// fails, the group is rolled back, so that the store as it stands holds nothing of it and the
+    /// next group finds no transaction open. Its outcome is known only at the next opening, all
+    /// the same: a commit that failed at the sync of the journal, after the journal was written,
+    /// is recovered from the journal by the opening after a stop of the process. So the files of
+    /// the bodies that the group put or removed stay for the life of the store, and the sweep of
+    /// the next opening is owed, which keeps the file of each body whose row came back present and
+    /// removes the others ([`Files::leave_to_the_sweep`]). A body that waited before the group
+    /// began, whose file the system did not let go, is no body of the group: the rollback tries
+    /// its file again, as the end of every group does.
     pub(crate) fn commit_group(&mut self) -> Result<(), StoreError> {
+        if let Err(error) = self.group_open() {
+            self.rollback_group();
+            return Err(error);
+        }
         point!(Committing);
         let committed = self.connection.execute_batch("COMMIT");
-        self.group = None;
+        let waiting = self.group.take().map_or(0, |group| group.waiting);
         match committed {
             Ok(()) => {
                 point!(Committed);
@@ -661,6 +695,7 @@ impl SqliteStore {
                 Ok(())
             }
             Err(error) => {
+                self.blobs.leave_to_the_sweep(waiting);
                 self.rollback_group();
                 Err(StoreError::new(error))
             }
@@ -668,7 +703,8 @@ impl SqliteStore {
     }
 
     /// Rolls the group back, and leaves no transaction open, whatever it finds: a group whose
-    /// transaction SQLite already rolled back, or no group at all.
+    /// transaction SQLite already rolled back, or no group at all. The files of the puts of the
+    /// group whose rows went with it go, but for those that a failed commit left to the sweep.
     pub(crate) fn rollback_group(&mut self) {
         if !self.connection.is_autocommit() {
             // `ROLLBACK` sets the connection back to autocommit even where it gives an error.
@@ -1388,7 +1424,7 @@ impl Writer for SqliteStore {
 
     fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError> {
         let store = self.id;
-        self.unit(|connection| {
+        self.unit(core::convert::identity, |connection, _| {
             let made = savepoint(connection, "batch", |connection| {
                 point!(BatchMarked);
                 append::batch(connection, store, &batch)
@@ -1404,7 +1440,7 @@ impl Writer for SqliteStore {
         name: &RunName,
         run: RunId,
     ) -> Result<Claim, StoreError> {
-        self.unit(|connection| {
+        self.unit(core::convert::identity, |connection, _| {
             let claim = append::claim(connection, project, name, run).map_err(StoreError::new)?;
             point!(ClaimWritten);
             Ok(claim)
@@ -1413,13 +1449,14 @@ impl Writer for SqliteStore {
 }
 
 impl Blobs for SqliteStore {
-    /// Writes the file of the body, and its row of `bodies` after it, in the transaction of the
-    /// writer: a file without a row is a body that a later put of it finds, never a reference
-    /// without a body. Inside a group whose transaction SQLite rolled back, it is refused, and it
-    /// writes neither the file nor the row.
+    /// Writes the file of the body, and its row of `bodies` after it, in the group that is open
+    /// or in a group of its own, which commits before it returns: a file without a row is a body
+    /// that a later put of it finds, never a reference without a body. Inside a group whose
+    /// transaction SQLite rolled back, it is refused, and it writes neither the file nor the row.
     fn put(&mut self, body: Passed) -> Result<BodyRef, BlobError> {
-        self.group_writes().map_err(BlobError::Store)?;
-        bodies::put(&self.connection, &mut self.blobs, &body)
+        self.unit(BlobError::Store, |connection, files| {
+            bodies::put(connection, files, &body)
+        })
     }
 
     /// The body of a reference: its row of `bodies` says whether the store gave it and whether
