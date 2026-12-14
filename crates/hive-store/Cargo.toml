@@ -21,6 +21,7 @@ suite = ["dep:proptest", "hive-core/testing"]
 [dependencies]
 hive-core = { path = "../hive-core" }
 proptest = { workspace = true, optional = true }
+rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
@@ -29,3 +30,6 @@ uuid.workspace = true
 hive-core = { path = "../hive-core", features = ["testing"] }
 hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }

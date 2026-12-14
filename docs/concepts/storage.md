@@ -39,9 +39,12 @@ flowchart LR
 ```
 
 - **Embedded and local.** One file, no server to run. The daemon is its only writer.
+- **On a local disk, in no synced folder.** The database is `hive.db` in the home, and the daemon refuses a home that lies on a file system shared over a network, or in a folder that a sync client copies elsewhere: SQLite keeps its journal whole only where the processes that open it share its memory, and a sync client copies a file that is half written. The folder is judged before the file opens. On Windows, a share is refused, also where a drive letter maps to it. On Linux, the file system of the mount is read, and `nfs`, `cifs`, `9p` and the like are refused, among them a drive of Windows under WSL. On macOS, a file system that the system does not call local is refused. On all three, a folder under a root that the system names for OneDrive, iCloud Drive or a client of the File Provider is refused, and so is one below a mark that Dropbox, Syncthing, Nextcloud or ownCloud keeps in the root of what it syncs. The message names the place and what was found there, and says to set `HIVE_HOME` to a local folder. Nothing overrides the refusal.
 - **Events are the source of truth.** Tables such as "runs" and "cost per day" are projections. They can be dropped and rebuilt from the events.
 - **Nodes forward, they do not replicate.** A node agent queues events locally while it is offline and forwards them when it can. Each event has an id, so forwarding twice is harmless. There is no consensus protocol and no failover. If the home node is off, the other nodes keep working and catch up later.
 - **Content stays near where it was produced.** A node forwards metadata by default. Large bodies are forwarded on demand or by policy. Handoffs and packs are small and are always forwarded, so that an agent can continue on [another node](../later.md#teleport).
+- **A backup is a copy of the database.** `hive db backup <file>` copies `hive.db` beside a running daemon, as it stood at one change. It holds the log and not the bodies under `blobs/`: in a home restored from it alone, a body whose reference the log holds and whose file is not there reads as an error of the store that names the reference. On Linux and macOS the copy is readable and writable by its owner alone from its making, as the home is. On Windows it takes the rights of the folder it is made in.
+- **A migration comes after a copy.** Before an opening migrates `hive.db` to a newer schema, it copies the file beside it as `hive.db.before-<version>-<last change>`, where the version is the one that the file is migrated from. The copy is the log as it was written: the events, with the last change and its check. A copy under that name that holds the same last change and check is kept and not written again, so what the store holds beside the log, such as which bodies it holds, the names it holds claimed and its counts, may be older in a kept copy than in the file.
 
 ## Retention
 
@@ -52,7 +55,37 @@ flowchart LR
 | handoffs, packs, briefs | kept. They are small and they are the knowledge base |
 | artifacts | pointers kept. Bodies follow the project's own rules |
 
+**A roll-up is an event.** The summary of a turn is appended as any event is, and the steps that it stands for are removed in the same transaction. A projection is a fold over the events, so it takes the summary as it took the steps, and a database made again from the events keeps the roll-up, where a table beside them would be a second source for every projection to read. The start of a run is never rolled up, and the record of every difference stays. A reader that took a position among the removed steps before the roll-up is told that the position is stale, and reads again from the start. A position that a read gives after the roll-up reads on, so a read from the start in pages of any size reaches the end, after any number of roll-ups. The store keeps the id of each removed step, and a text of one that comes again, from a queue that a node replays or from an import, is kept out as a repeat is, since the summary stands for it. The store has the roll-up and its tests. The kind of the summary is decided with the policy of when a roll-up runs, and until then nothing is rolled up.
+
 Nothing grows without bound by default. Today's tooling already shows what happens otherwise: registries with over a thousand entries that nothing ever deletes.
+
+## Measured
+
+The database was measured on `ep-7`, the golden log of the twelve hours of content production that the test kit plays: 10,789 events and 5.06 MB of text, 469 bytes an event. The figures come from one machine under Windows, with the store built for release.
+
+| Measure | Value |
+|---|---|
+| The file of `ep-7` after a checkpoint | 8.48 MB, 786 bytes an event. Batches of 1, 64 and 512 events give the same 2,071 pages |
+| Where its bytes are | the table of events 7.34 MB, the index by run 0.34 MB, the index by session 0.33 MB, the index of ids 0.29 MB, the table of changes 0.15 MB, every other table one page |
+| One twelve-hour day of `ep-7` | 8.5 MB, so about 250 MB for thirty such days, and about 490 MB if every hour of a month were as busy |
+| A year of `ep-7` days | 3.9 million events, 3.1 GB of file, about 40 s for one rebuild of every projection |
+| `ep-7` appended in batches of three, as hooks send them, through the writer thread | one batch at a time, so one commit each: 1,700 to 1,850 events a second, about 600 batches. Eight batches in flight, committed in groups: 4,700 to 5,800 events a second. Sixty-four in flight: 16,000 |
+| A read of every event of `ep-7`, in pages of 512 | 120 to 140 ms, 11 to 13 µs an event. A read by run or by session takes as long for each event |
+| A rebuild of every projection over a simulated week, 75,523 events | 0.75 to 0.85 s, through pages and through one state of the store alike |
+| Each event compressed alone | saves 31 % with zstd, 35 % with deflate and 38 % with brotli |
+| The whole log compressed at once | 6 to 8 % of its size |
+| Fine-grained steps | `tool.called`, `tool.finished` and `model_request.completed`: 10,533 of the 10,789 events, 98 % of the bytes |
+
+**Durable when answered.** An append is answered once the commit of its group is on the disk: the journal is synced at every commit (`synchronous=FULL`), and on macOS the drive is asked to flush it as well. One commit for each batch takes about 600 batches a second here, under the target of a thousand hook requests a second. With eight batches in flight, which the writer thread commits in groups, it takes 1,600 to 1,900 a second.
+
+**Event data stays JSON.**
+
+- The store keeps each text byte for byte, so a binary form would be a second copy beside it, not a replacement.
+- Compressing each event alone saves about a third.
+- The growth is in fine-grained steps. Rolled up by turn, a day of `ep-7` keeps about 300 events: the 256 of other kinds, and a summary for each of its 41 turns.
+- Every read measured is quick, and reads an index.
+
+The figures are held by tests, since no code of Hive reads the real clock. On every change, `the_file_of_ep_7_stays_under_its_bound` holds the file of `ep-7` to at most a fifth above the size measured: the pages of a file depend on its texts and their order, not on time. A simulated week, seven days of `ep-7` with every id made anew each day, is three targets of fixed work in `crates/hive-store/src/sqlite/soak.rs`: `a_simulated_week_is_taken`, `the_reads_of_a_simulated_week` and `the_rebuild_of_a_simulated_week`. They are ignored on a change, and kept for the soak of [the testing page](../testing.md), which runs every night and times each from outside.
 
 ## What is deliberately absent
 
