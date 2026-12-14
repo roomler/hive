@@ -5,7 +5,9 @@ use core::fmt;
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::workspace::Folder;
 use hive_core::event::{Event, Source};
-use hive_core::id::{AgentId, ExternalId, NodeId, ReportedName, RunId, SessionId, WorkspaceId};
+use hive_core::id::{
+    AgentId, ExternalId, NodeId, PersonId, ReportedName, RunId, SessionId, TurnId, WorkspaceId,
+};
 use hive_core::name::HarnessName;
 use hive_core::spine::EndCause;
 use hive_rules::contract::{Answer, Ask, Point};
@@ -120,8 +122,9 @@ impl<'a> Input<'a> {
     }
 }
 
-/// What an adapter reads from outside: the node, the clock, the source of randomness, and what
-/// Hive knows of its own sessions. It reads nothing else from outside.
+/// What an adapter reads from outside: the node, the clock, the source of randomness, what Hive
+/// knows of its own sessions, and the person of the home where the daemon knows one. It reads
+/// nothing else from outside.
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct Cx<'a> {
@@ -131,12 +134,20 @@ pub struct Cx<'a> {
     pub clock: &'a dyn Clock,
     /// The source of randomness, for made ids.
     pub entropy: &'a dyn Entropy,
-    /// What Hive knows of the sessions it launched and ended.
+    /// What Hive knows of its sessions: those it launched and ended, those whose start it holds,
+    /// and what stands open in them.
     pub known: &'a dyn Known,
+    /// The person of the home: the person whom the installation serves, as the daemon of the home
+    /// knows them, or `None` where the daemon knows no person. A session that the person started
+    /// by hand runs under no actor that Hive gave it, so this is the person that an adapter names
+    /// for what the person did in such a session, as a prompt that the person typed, where its
+    /// harness tells that act from one of the harness's own. Where it is `None`, an adapter names
+    /// no person, and writes what it would write where its harness does not tell who acted.
+    pub person: Option<PersonId>,
 }
 
 impl<'a> Cx<'a> {
-    /// What an adapter reads, from these.
+    /// What an adapter reads, from these, with no person of the home ([`Cx::with_person`]).
     pub fn new(
         node: NodeId,
         clock: &'a dyn Clock,
@@ -148,18 +159,29 @@ impl<'a> Cx<'a> {
             clock,
             entropy,
             known,
+            person: None,
         }
+    }
+
+    /// The same, with the person of the home where the daemon knows one, and with no person
+    /// where it knows none.
+    #[must_use]
+    pub fn with_person(self, person: Option<PersonId>) -> Self {
+        Self { person, ..self }
     }
 }
 
 impl fmt::Debug for Cx<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Cx").field("node", &self.node).finish()
+        f.debug_struct("Cx")
+            .field("node", &self.node)
+            .field("person", &self.person)
+            .finish()
     }
 }
 
 /// What Hive knows of the sessions on the node of an input, as the daemon tells an adapter: those
-/// that it launched and ended, and those whose start it holds.
+/// that it launched and ended, those whose start it holds, and what stands open in them.
 pub trait Known: Send + Sync {
     /// The tree of a session that Hive launched, by the harness's own id of it, or `None` for a
     /// session that Hive did not launch.
@@ -176,6 +198,108 @@ pub trait Known: Send + Sync {
     /// adapter writes no second `session.started` of a session that started, and a later start
     /// counts as no difference.
     fn started(&self, session: SessionId) -> bool;
+
+    /// What stands open in a session, as Hive holds it before this input: the calls of tools of
+    /// which Hive holds a `tool.called` and no `tool.finished`, and the requests of permissions
+    /// that no decision of the same agent and tool followed ([`Standing`]).
+    ///
+    /// A harness may end a turn, or let the person interrupt it, while calls and requests stand in
+    /// it that no point of the harness ever closes, as a call whose question the person refused.
+    /// An adapter closes them where its harness ends the turn, in kinds of the core: a call with
+    /// `tool.finished` and a request with `permission.decided`, each under the key of what it
+    /// closes. It closes only what this answer names, and what stays open is the reader's, which
+    /// closes it with its session.
+    ///
+    /// It is answered over every input of the session that Hive took before this one, the inputs
+    /// that waited in the spool included, in the order of their times and not of their arrival.
+    /// A call is paired with its end by the harness's id of the call, or by its tool where it
+    /// names none, as `tool.finished` says. A request stands until a decision of the same agent
+    /// and tool follows it.
+    ///
+    /// The default answers that nothing stands, so that every implementor builds unchanged, and an
+    /// adapter told that nothing stands closes nothing.
+    fn standing(&self, _session: SessionId) -> Standing {
+        Standing::default()
+    }
+}
+
+/// What stands open in a session, as Hive holds it ([`Known::standing`]): the calls that no end
+/// followed and the requests that no decision followed, each list in the order of the times of
+/// its events. Nothing stands where both lists are empty, as in [`Standing::default`].
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct Standing {
+    /// The calls of tools of which Hive holds a `tool.called` and no `tool.finished`.
+    pub calls: Vec<OpenCall>,
+    /// The requests of permissions that Hive holds and that no decision of the same agent and tool
+    /// followed.
+    pub requests: Vec<OpenRequest>,
+}
+
+impl Standing {
+    /// What stands, from these calls and requests.
+    pub fn new(calls: Vec<OpenCall>, requests: Vec<OpenRequest>) -> Self {
+        Self { calls, requests }
+    }
+
+    /// Whether nothing stands.
+    pub fn is_empty(&self) -> bool {
+        self.calls.is_empty() && self.requests.is_empty()
+    }
+}
+
+/// A call of a tool that stands open: Hive holds its `tool.called` and no `tool.finished`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct OpenCall {
+    /// The harness's own id of the call, under which an end of it is keyed, or `None` where its
+    /// `tool.called` names none.
+    pub harness_id: Option<ExternalId>,
+    /// The tool, as the harness names it.
+    pub tool: ExternalId,
+    /// The agent that made the call: the session's own agent, or a worker that the harness
+    /// started in the session.
+    pub agent: AgentId,
+    /// The turn in which the call was made.
+    pub turn: TurnId,
+}
+
+impl OpenCall {
+    /// A call that stands open, from what its `tool.called` holds and where it stands.
+    pub fn new(
+        harness_id: Option<ExternalId>,
+        tool: ExternalId,
+        agent: AgentId,
+        turn: TurnId,
+    ) -> Self {
+        Self {
+            harness_id,
+            tool,
+            agent,
+            turn,
+        }
+    }
+}
+
+/// A request of a permission that stands open: Hive holds its `permission.requested`, and no
+/// decision of the same agent and tool followed it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct OpenRequest {
+    /// The tool that the request was for, as the harness names it.
+    pub tool: ExternalId,
+    /// The agent that asked: the session's own agent, or a worker that the harness started in the
+    /// session.
+    pub agent: AgentId,
+    /// The turn in which the agent asked.
+    pub turn: TurnId,
+}
+
+impl OpenRequest {
+    /// A request that stands open, from what its `permission.requested` holds and where it stands.
+    pub fn new(tool: ExternalId, agent: AgentId, turn: TurnId) -> Self {
+        Self { tool, agent, turn }
+    }
 }
 
 /// Where a session stands in the tree: its run, its agent and the session.
@@ -490,23 +614,14 @@ mod tests {
     /// source it does not read says so.
     #[test]
     fn what_an_adapter_is_handed_shows_no_clock() {
-        struct Nothing;
-        impl Known for Nothing {
-            fn session(&self, _: &ExternalId) -> Option<Tree> {
-                None
-            }
-            fn ended(&self, _: SessionId) -> Option<EndCause> {
-                None
-            }
-            fn started(&self, _: SessionId) -> bool {
-                false
-            }
-        }
         let node = NodeId::new(hive_core::time::Timestamp::MIN, [1; 10]);
         let clock = hive_core::clock::SimulatedClock::new(hive_core::time::Timestamp::MIN);
         let entropy = hive_core::clock::SeededEntropy::new(7);
         let cx = Cx::new(node, &clock, &entropy, &Nothing);
-        assert_eq!(format!("{cx:?}"), format!("Cx {{ node: {node:?} }}"));
+        assert_eq!(
+            format!("{cx:?}"),
+            format!("Cx {{ node: {node:?}, person: None }}")
+        );
         let resume = Resume::new(String::from("lines=3")).unwrap_or_else(|| panic!("a resume"));
         let input = Input::resumed(&Source::TranscriptImport, b"{}", &resume);
         assert_eq!(input.resume, Some(&resume));
@@ -515,5 +630,141 @@ mod tests {
             ObserveError::NotMySource.to_string(),
             "the adapter reads nothing of this source"
         );
+    }
+
+    /// What Hive knows of nothing: an implementor of the three questions that every implementor
+    /// answered before [`Known::standing`] came, and no more.
+    struct Nothing;
+
+    impl Known for Nothing {
+        fn session(&self, _: &ExternalId) -> Option<Tree> {
+            None
+        }
+        fn ended(&self, _: SessionId) -> Option<EndCause> {
+            None
+        }
+        fn started(&self, _: SessionId) -> bool {
+            false
+        }
+    }
+
+    /// What Hive holds open in one session: a call of the session's own agent and a request of a
+    /// worker, and nothing in any other session.
+    struct Held {
+        session: SessionId,
+        standing: Standing,
+    }
+
+    impl Known for Held {
+        fn session(&self, _: &ExternalId) -> Option<Tree> {
+            None
+        }
+        fn ended(&self, _: SessionId) -> Option<EndCause> {
+            None
+        }
+        fn started(&self, _: SessionId) -> bool {
+            true
+        }
+        fn standing(&self, session: SessionId) -> Standing {
+            if session == self.session {
+                self.standing.clone()
+            } else {
+                Standing::default()
+            }
+        }
+    }
+
+    /// An id of the harness, from its text.
+    fn external(text: &str) -> ExternalId {
+        ExternalId::from_reported(text).unwrap_or_else(|error| panic!("{error:?}"))
+    }
+
+    /// An implementor that answers only the questions that came before `standing` builds as it
+    /// did, and is taken to hold nothing open: an adapter that asks it closes nothing.
+    #[test]
+    fn nothing_stands_where_an_implementor_does_not_answer() {
+        let node = NodeId::new(hive_core::time::Timestamp::MIN, [1; 10]);
+        let clock = hive_core::clock::SimulatedClock::new(hive_core::time::Timestamp::MIN);
+        let entropy = hive_core::clock::SeededEntropy::new(7);
+        let cx = Cx::new(node, &clock, &entropy, &Nothing);
+        let session = SessionId::new(hive_core::time::Timestamp::MIN, [3; 10]);
+        let standing = cx.known.standing(session);
+        assert!(
+            standing.is_empty(),
+            "the default of Known::standing answers that nothing stands: look at it in crates/hive-adapter/src/observe.rs, {standing:?}"
+        );
+        assert_eq!(standing, Standing::default());
+        assert_eq!(standing, Standing::new(Vec::new(), Vec::new()));
+    }
+
+    /// An implementor that holds what stands open gives it to an adapter through what the adapter
+    /// is handed, for its session alone: each call with its id of the harness or none, its tool,
+    /// its agent and its turn, and each request with its tool, its agent and its turn, in the
+    /// order in which it holds them.
+    #[test]
+    fn what_stands_in_a_session_reaches_an_adapter_as_hive_holds_it() {
+        let at = hive_core::time::Timestamp::MIN;
+        let (session, other) = (SessionId::new(at, [3; 10]), SessionId::new(at, [4; 10]));
+        let (own, worker) = (AgentId::new(at, [5; 10]), AgentId::new(at, [6; 10]));
+        let turn = TurnId::new(at, [7; 10]);
+        let calls = vec![
+            OpenCall::new(Some(external("toolu_01")), external("Bash"), own, turn),
+            OpenCall::new(None, external("Read"), worker, turn),
+        ];
+        let requests = vec![OpenRequest::new(external("Write"), worker, turn)];
+        let held = Held {
+            session,
+            standing: Standing::new(calls.clone(), requests.clone()),
+        };
+        let node = NodeId::new(at, [1; 10]);
+        let clock = hive_core::clock::SimulatedClock::new(at);
+        let entropy = hive_core::clock::SeededEntropy::new(7);
+        let cx = Cx::new(node, &clock, &entropy, &held);
+        let standing = cx.known.standing(session);
+        assert!(!standing.is_empty());
+        assert_eq!(standing.calls, calls);
+        assert_eq!(standing.requests, requests);
+        assert_eq!(standing.calls[0].harness_id, Some(external("toolu_01")));
+        assert_eq!(standing.calls[1].harness_id, None);
+        assert_eq!(
+            (standing.calls[1].tool.as_str(), standing.calls[1].agent),
+            ("Read", worker)
+        );
+        assert_eq!(
+            (
+                standing.requests[0].tool.as_str(),
+                standing.requests[0].turn
+            ),
+            ("Write", turn)
+        );
+        assert!(cx.known.standing(other).is_empty(), "another session");
+        // A request alone, or a call alone, is something that stands.
+        assert!(!Standing::new(Vec::new(), requests).is_empty());
+        assert!(!Standing::new(calls, Vec::new()).is_empty());
+    }
+
+    /// What an adapter is handed names no person of the home until the daemon gives one, and
+    /// giving one changes nothing else. Giving none takes it back.
+    #[test]
+    fn the_person_of_the_home_is_named_only_where_the_daemon_gives_one() {
+        let at = hive_core::time::Timestamp::MIN;
+        let node = NodeId::new(at, [1; 10]);
+        let person = PersonId::new(at, [2; 10]);
+        let clock = hive_core::clock::SimulatedClock::new(at);
+        let entropy = hive_core::clock::SeededEntropy::new(7);
+        let cx = Cx::new(node, &clock, &entropy, &Nothing);
+        assert_eq!(
+            cx.person, None,
+            "Cx::new names no person: look at it in crates/hive-adapter/src/observe.rs"
+        );
+        let with = cx.with_person(Some(person));
+        assert_eq!(with.person, Some(person));
+        assert_eq!(with.node, node);
+        assert_eq!(
+            format!("{with:?}"),
+            format!("Cx {{ node: {node:?}, person: Some({person:?}) }}")
+        );
+        assert_eq!(with.with_person(None).person, None);
+        assert_eq!(format!("{:?}", with.with_person(None)), format!("{cx:?}"));
     }
 }
