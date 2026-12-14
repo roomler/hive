@@ -5,20 +5,30 @@
 //! bodies is the file of a reference whose row is there and not marked removed, once the
 //! transaction that wrote or removed it is over.
 //!
+//! A put and a removal run in the group that is open, and outside one in a group of their own,
+//! which commits before they return, as an append does.
+//!
 //! - **A put** writes the file first and its row after it ([`put`]), and the body waits for the
-//!   end of its transaction: at once outside a group, at the commit or the rollback of the group
-//!   inside one. Where its row did not last, because the put failed, its job was dropped or its
-//!   group rolled back, its file goes then ([`settle`]). A body that was held before keeps its
-//!   file, since its row is there.
+//!   end of its group: its commit, or its rollback. Where its row did not last, because the put
+//!   failed, its job was dropped, or SQLite or the writer rolled its group back before the
+//!   commit, its file goes then ([`settle`]). A body that was held before keeps its file, since
+//!   its row is there.
 //! - **A removal** marks the row first and removes the file once the mark is committed
-//!   ([`remove`]): at once outside a group, at the end of the group inside one, and only where the
-//!   mark is still there then, since a job that was dropped took its mark back. A removal whose
-//!   mark is committed is done, whatever the system does with the file.
+//!   ([`remove`]): at the end of its group, and only where the mark is still there then, since a
+//!   job that was dropped took its mark back. A removal whose mark is committed is done, whatever
+//!   the system does with the file.
+//! - **A commit that fails** may be on the disk all the same: the journal may hold it, and the
+//!   next opening recovers it. Its outcome is known only then, so the files of the bodies that its
+//!   group put or removed stay for the life of the store, whatever a later group does, and the
+//!   sweep of the next opening is owed: it keeps the file of each body whose row came back present
+//!   and removes the others. In the store as it stands, a body that the group put reads as
+//!   unknown, and a put of it again writes its row and its file.
 //! - **The removals that wait.** A file that the system does not let go, of a removal or of a put
 //!   that did not last, and the part of a put that failed, wait on a list of the blob store. The
-//!   store tries the list again where it would write anyway: at the end of every group, after
-//!   every put and removal outside a group, and at its close. Where something is left at the close,
-//!   the close leaves the store marked as not stopped cleanly, so that the next opening sweeps.
+//!   store tries the list again where it would write anyway: at the end of every group, one whose
+//!   commit failed among them, and at its close. A commit that fails leaves to the sweep only the
+//!   bodies of its own group. Where something is left at the close, the close leaves the store
+//!   marked as not stopped cleanly, so that the next opening sweeps.
 //! - **The opening after an unclean stop** sweeps the folder of the bodies once ([`sweep`]): it
 //!   removes what a put that died left beside its place, and every file whose reference has no
 //!   row or a row marked removed, such as the file of a process that died between its move and
@@ -44,8 +54,8 @@ pub const REMOVED: &str = "SELECT removed FROM bodies WHERE reference = ?1";
 /// The mark of a removal.
 pub const REMOVE: &str = "UPDATE bodies SET removed = 1 WHERE reference = ?1";
 
-/// Writes a body that passed, and then its row, and gives its reference. The body waits for the
-/// end of the transaction of its row ([`settle`]).
+/// Writes a body that passed, and then its row, and gives its reference. It runs inside the
+/// transaction of a group, and the body waits for the end of the group ([`settle`]).
 pub(super) fn put(
     connection: &Connection,
     files: &mut Files,
@@ -55,9 +65,6 @@ pub(super) fn put(
     let size = i64::try_from(body.body().len()).unwrap_or(i64::MAX);
     let row = connection.execute(PUT, params![reference.as_str(), size]);
     files.defer(reference.clone());
-    if connection.is_autocommit() {
-        settle(connection, files);
-    }
     row.map(|_| reference).map_err(stored)
 }
 
@@ -83,7 +90,8 @@ pub(super) fn get(
     }
 }
 
-/// Removes a body: marks its row, and removes its file once the mark is committed. It gives
+/// Removes a body: marks its row, and removes its file once the mark is committed. It runs inside
+/// the transaction of a group, and the body waits for the end of the group ([`settle`]). It gives
 /// whether there was a body to remove, and `false` for a reference that the store did not give or
 /// whose body it removed before, whose file it removes again where the file stayed. A file that
 /// the system does not let go waits on the list of the blob store, and the removal is done all the
@@ -102,16 +110,15 @@ pub(super) fn remove(
             .map_err(stored)?;
     }
     files.defer(body.clone());
-    if connection.is_autocommit() {
-        settle(connection, files);
-    }
     Ok(!before)
 }
 
 /// Settles the bodies that wait, once no transaction is open: the file of each whose row is gone
 /// or marked removed goes, and each whose row holds it present stays and leaves the list. A file
 /// that the system does not let go, and a row that cannot be read, stay on the list, and so does
-/// a part of a put that the system did not let go before. It gives whether nothing waits now.
+/// a part of a put that the system did not let go before. The file of a body of a group whose
+/// commit failed stays whatever its row says now, since the next opening may find the row that
+/// the commit wrote ([`Files::leave_to_the_sweep`]). It gives whether nothing waits now.
 pub(super) fn settle(connection: &Connection, files: &mut Files) -> bool {
     let mut waiting = files.take_pending();
     waiting.sort_by(|one, other| one.as_str().cmp(other.as_str()));
@@ -125,7 +132,7 @@ pub(super) fn settle(connection: &Connection, files: &mut Files) -> bool {
                 continue;
             }
         };
-        if !present && files.remove(&body).is_err() {
+        if !present && !files.left_to_the_sweep(&body) && files.remove(&body).is_err() {
             files.defer(body);
         }
     }

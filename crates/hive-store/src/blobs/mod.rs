@@ -33,11 +33,16 @@
 //! A file that a put which died left beside its place, and a file whose reference has no row, are
 //! removed by the opening after that unclean stop (`Files::sweep`). A file that the system does
 //! not let go when it is removed waits on a list of the blob store, which the store tries again
-//! (`sqlite/bodies.rs`).
+//! (`sqlite/bodies.rs`). So does the body of a put whose sync of a folder failed after the move:
+//! its file is on its name and the put writes no row, and the end of its group removes the file
+//! where no row holds the body. The files of a group whose commit failed are left to the sweep of
+//! the next opening, which alone knows whether the commit is on the disk
+//! (`Files::leave_to_the_sweep`).
 
 #[cfg(test)]
 pub(crate) mod clean;
 
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,12 +67,16 @@ const PART: &str = ".part";
 pub(crate) struct Files {
     root: PathBuf,
     /// The bodies that wait for the end of the transaction that put or removed them, and those
-    /// whose file the system did not let go when they were removed (`sqlite/bodies.rs`).
+    /// whose file the system did not let go when they were removed (`sqlite/bodies.rs`). A body
+    /// is added at the end, so those of a group come after those that waited when it began.
     pending: Vec<BodyRef>,
     /// The parts of puts that failed, which the system did not let go when they were removed.
     parts: Vec<PathBuf>,
+    /// The bodies that a group whose commit failed put or removed, whose files stay for the life
+    /// of the store ([`Files::leave_to_the_sweep`]).
+    left: BTreeSet<BodyRef>,
     /// Whether the sweep after an unclean stop is owed, since it could not see everything
-    /// ([`Files::owe_sweep`]).
+    /// ([`Files::owe_sweep`]), or since a commit failed.
     owed: bool,
     /// What a put does between two tries of its move ([`moving::moved`]).
     pause: Pause,
@@ -88,6 +97,7 @@ impl Files {
             root,
             pending: Vec::new(),
             parts: Vec::new(),
+            left: BTreeSet::new(),
             owed: false,
             pause,
             synced,
@@ -108,7 +118,10 @@ impl Files {
     }
 
     /// Writes a body that passed, and gives its reference. This is the one write of a body. A part
-    /// that it wrote and cannot remove waits on the list of parts ([`Files::remove_parts`]).
+    /// that it wrote and cannot remove waits on the list of parts ([`Files::remove_parts`]). Where
+    /// a sync of a folder fails after the move, the file is on its name and its caller writes no
+    /// row: the reference waits on the list of the bodies before the error is given, as the body
+    /// of a put does, so that the end of the group removes the file where no row holds the body.
     pub(crate) fn put(&mut self, body: &Passed) -> Result<BodyRef, BlobError> {
         let bytes = body.body();
         let digest = hex(&Sha256::digest(bytes));
@@ -167,9 +180,15 @@ impl Files {
         crate::sqlite::points::reached(crate::sqlite::points::Point::BodyMoved);
         // The name of the file, and of each folder that this put made, is on the disk.
         if self.synced {
-            synced(folder).map_err(stored)?;
-            for above in made {
-                synced(above.parent().unwrap_or(above)).map_err(stored)?;
+            let names = synced(folder).and_then(|()| {
+                made.into_iter()
+                    .try_for_each(|above| synced(above.parent().unwrap_or(above)))
+            });
+            if let Err(error) = names {
+                // The file is on its name, and the put writes no row: the body waits, as the
+                // body of a put that did not last does.
+                self.pending.push(reference);
+                return Err(stored(error));
             }
         }
         Ok(reference)
@@ -333,6 +352,31 @@ impl Files {
         self.owed = true;
     }
 
+    /// Leaves to the sweep of the next opening the bodies that wait after the first `from` of the
+    /// list, which are those of a group whose commit failed: the group began with `from` bodies
+    /// waiting ([`Files::waiting`]). Whether that commit is on the disk is known only when the
+    /// store is opened again, which recovers the journal where it holds the commit. So no file of
+    /// theirs is removed for the life of the store, and the sweep is owed: the close leaves the
+    /// store marked as not stopped cleanly, and the next opening keeps the file of each body whose
+    /// row came back present and removes the others, as after an unclean stop. The bodies that
+    /// waited before the group stay on the list, so the end of the group tries their files again.
+    pub(crate) fn leave_to_the_sweep(&mut self, from: usize) {
+        let from = from.min(self.pending.len());
+        self.left.extend(self.pending.drain(from..));
+        self.owed = true;
+    }
+
+    /// How many bodies wait on the list now: a group notes it when it begins.
+    pub(crate) fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Whether the file of a body stays for the life of the store, left to the sweep of the next
+    /// opening ([`Files::leave_to_the_sweep`]).
+    pub(crate) fn left_to_the_sweep(&self, body: &BodyRef) -> bool {
+        self.left.contains(body)
+    }
+
     /// Keeps a body that waits: for the end of the transaction that put or removed it, or for the
     /// system to let its file go.
     pub(crate) fn defer(&mut self, body: BodyRef) {
@@ -361,9 +405,12 @@ fn digest_of(body: &BodyRef) -> Option<&str> {
 
 /// Puts the names in a folder on the disk: on Linux and macOS a sync of the folder, which a
 /// rename needs to last through a lost power supply. Windows gives the standard library no handle
-/// of a folder to sync, and its file system logs the rename.
+/// of a folder to sync, and its file system logs the rename. A test build asks the test layer of
+/// files first, which fails the sync where a test asks it to.
 fn synced(folder: &Path) -> std::io::Result<()> {
     if cfg!(unix) {
+        #[cfg(test)]
+        crate::sqlite::unsynced::folder_synced()?;
         std::fs::File::open(folder)?.sync_all()?;
     }
     Ok(())

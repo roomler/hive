@@ -18,14 +18,15 @@
 //! 3. reads the lines of the child on a thread of its own, which sends each on a channel, and
 //!    waits on the channel within [`ROUND_WAIT`] for `parked <point>`, or for the answer that the
 //!    loose round counts to. The child of a loose round goes on appending, so the system ends it
-//!    somewhere in a later append, inside SQLite as often as not;
+//!    somewhere in a later append, inside SQLite as often as not, or once it answered every
+//!    batch, when it keeps its store open and stands still;
 //! 4. opens the store in this process while the child stands still, which is refused as busy,
-//!    since the child's writer holds its lock; has the system end the child with what it started
-//!    (`Group::end` with no wait); and opens the store in this process, which the lock that the
-//!    child held does not refuse, and which checks the file where the child's opening had marked
-//!    it open. A
-//!    child that stood still inside the copy before a migration leaves the copy whole beside its
-//!    name, and the round cuts it to half, as a stop inside `VACUUM INTO` leaves it;
+//!    since the child's store holds its lock until the child ends; has the system end the child
+//!    with what it started (`Group::end` with no wait); and opens the store in this process, which
+//!    the lock that the child held does not refuse, and which checks the file where the child's
+//!    opening had marked it open. A child that stood still inside the copy before a migration
+//!    leaves the copy whole beside its name, and the round cuts it to half, as a stop inside
+//!    `VACUUM INTO` leaves it;
 //! 5. holds the store to the store in memory: every answered batch is there, once, at the
 //!    positions that the store in memory gives; the batch in flight is there whole or not at all;
 //!    the counts are those of the store in memory after the same batches. Of a round of the
@@ -1108,8 +1109,9 @@ fn stand_still() -> ! {
     unreachable!("a message came on a channel that has none")
 }
 
-/// The work of the child of a round.
-fn work(seed: u64, home: &Path) -> Result<(), String> {
+/// The work of the child of a round, and the store that the child keeps open until the system
+/// ends it: the store of an append.
+fn work(seed: u64, home: &Path) -> Result<Option<SqliteStore>, String> {
     let point = std::env::var(PARK_AT).ok().and_then(|at| {
         let named = at
             .split_once(':')
@@ -1123,19 +1125,19 @@ fn work(seed: u64, home: &Path) -> Result<(), String> {
     match Work::of(point) {
         Work::Append => {
             let store = opened(home, schema::MIGRATIONS)?;
-            appended(seed, store)
+            appended(seed, store).map(Some)
         }
         Work::Open => {
             let _ = opened(home, with_one_more())?;
             say("ready");
-            Ok(())
+            Ok(None)
         }
         Work::Put => {
             let mut store = opened(home, schema::MIGRATIONS)?;
             say("ready");
             store
                 .put(clean::passed(&body_of(seed)))
-                .map(|_| ())
+                .map(|_| None)
                 .map_err(|error| format!("the put: {error}"))
         }
         Work::Claim => {
@@ -1144,7 +1146,7 @@ fn work(seed: u64, home: &Path) -> Result<(), String> {
             let (project, name, run) = claimed(seed);
             store
                 .claim(project, &name, run)
-                .map(|_| ())
+                .map(|_| None)
                 .map_err(|error| format!("the claim: {error}"))
         }
         Work::RollUp => {
@@ -1152,18 +1154,19 @@ fn work(seed: u64, home: &Path) -> Result<(), String> {
             say("ready");
             store
                 .roll_up(rolled().1)
-                .map(|_| ())
+                .map(|_| None)
                 .map_err(|error| format!("the roll-up: {error}"))
         }
     }
 }
 
 /// Appends the batches of a round through the writer thread, in waves of one to four jobs in
-/// flight, and says each answer.
-fn appended(seed: u64, store: SqliteStore) -> Result<(), String> {
+/// flight, and says each answer. Once every batch is answered it stops the thread and gives the
+/// store back open, for the child to keep.
+fn appended(seed: u64, store: SqliteStore) -> Result<SqliteStore, String> {
     let batches = batches(seed);
     let queue = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
-    let (log, _running) =
+    let (log, running) =
         Log::start(store, queue).map_err(|error| format!("the writer thread: {error}"))?;
     say("ready");
     let (answers, answered) = mpsc::channel();
@@ -1193,7 +1196,9 @@ fn appended(seed: u64, store: SqliteStore) -> Result<(), String> {
             say(&format!("answered {n}"));
         }
     }
-    Ok(())
+    running
+        .stop()
+        .map_err(|error| format!("the writer thread: {error}"))
 }
 
 /// One parked round for each point of an append, at its third visit, so that the groups before it
@@ -1331,9 +1336,13 @@ fn child() {
         let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
         std::process::exit(LEASHED);
     });
-    if let Err(why) = work(seed, &home) {
-        panic!("the child of the round {seed}: {why}");
-    }
+    // The store of an append stays open until the system ends the child: a child of a loose round
+    // that answered every batch before the round opened the store beside it still holds the lock
+    // of the writer, so that opening is refused while the child lives, as it is in an append.
+    let _kept = match work(seed, &home) {
+        Ok(kept) => kept,
+        Err(why) => panic!("the child of the round {seed}: {why}"),
+    };
     say("done");
     stand_still();
 }
