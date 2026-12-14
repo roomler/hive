@@ -19,6 +19,13 @@ use super::position::Position;
 /// as a sum, is right without keeping anything by the id of an event, and a projection that can
 /// take an event in place of the earlier one saves the rebuild.
 ///
+/// A projection is given the events of the kinds it reads that this build cannot read, kept as
+/// they came. One that sums the cost that the events of a kind carry counts such an event of that
+/// kind as one of unknown cost: apart from the sum, and never as a cost of nothing. So the
+/// projection of cost counts a model request whose text this build cannot read as a request of
+/// unknown cost, with no tokens and no model. A projection that sums another amount says in its
+/// own doc what it makes of such an event.
+///
 /// In phase 1 a projection holds its state in memory and is rebuilt when the daemon starts. It
 /// reads no clock and does no I/O.
 pub trait Projection {

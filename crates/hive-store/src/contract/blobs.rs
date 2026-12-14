@@ -133,6 +133,12 @@ impl Sanitizer for NoSanitizer {
 /// it once.
 pub trait Blobs: Send {
     /// Stores a body that passed, and gives its reference.
+    ///
+    /// A put whose [group](super::Store::reader) does not last is not kept: where no put of the
+    /// body was kept before, its reference is unknown in the store as it stands, and its file goes
+    /// by the next opening of the store, or by the first opening after it at which the system lets
+    /// the store remove it. A put after a removal
+    /// ([`BlobError::Removed`]) holds the body again.
     fn put(&mut self, body: Passed) -> Result<BodyRef, BlobError>;
 
     /// The body of a reference.

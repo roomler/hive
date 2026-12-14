@@ -21,12 +21,29 @@ pub trait Store: Writer + Blobs {
     /// The readers of this store.
     type Reader: Reader + 'static;
 
-    /// A reader of the store. It sees every append that returned before each of its calls began.
+    /// A reader of the store. It sees every append that the store committed before each of its
+    /// calls began.
+    ///
+    /// Outside a group, a call that writes commits before it returns. A group is one that only a
+    /// store's own writer opens, outside this contract, as a writer thread of the store gathers
+    /// the calls that wait into one, and a caller of the contract never sees one. Inside a group,
+    /// a store may commit appends together after they returned, and until then only the writer
+    /// sees them; where that commit fails, none of them took effect in the store as it stands
+    /// ([`StoreError`]). The store in memory opens no group, and commits each append as it
+    /// returns.
     fn reader(&self) -> Self::Reader;
 }
 
-/// The one writer of a store. A store has exactly one, which the daemon gives to a thread of its
-/// own; every append goes through it, one batch at a time.
+/// The one writer of a store, which the daemon gives to a thread of its own; every append goes
+/// through it, one batch at a time.
+///
+/// A store has one writer for as long as that writer lives: a second opening of the same store,
+/// while the first writer is alive, idle or inside a group, is refused at once and changes
+/// nothing.
+///
+/// After an error by which the storage rolled a group back, nothing of the group is kept in the
+/// store as it stands ([`StoreError`]), and the writer refuses the rest of it until the group ends; the writer is usable for the next group.
+/// Where a failed call leaves the group open, only that call is undone and the group goes on.
 pub trait Writer: Send + 'static {
     /// The store written to.
     fn store(&self) -> StoreId;
@@ -50,6 +67,10 @@ pub trait Writer: Send + 'static {
     /// So appending a text twice is appending it once, and the event an id holds depends neither
     /// on the order in which its events came nor on what this build reads of them.
     ///
+    /// An id whose event a compaction removed stays known to the store: a later text of that id is
+    /// kept out, as a repeat is, whatever its body, with no difference recorded, and is counted
+    /// with the kept out, since the summary of the compaction stands for it.
+    ///
     /// Every event is taken: `append` refuses nothing for a run's name, and which events the store
     /// holds does not depend on the order in which the texts came. Every start of a run that this
     /// build reads claims its name where no run of its project holds it, as [`Writer::claim`]
@@ -67,9 +88,10 @@ pub trait Writer: Send + 'static {
     ///
     /// A batch is appended whole or not at all, though each of its events that is new or replaces
     /// another is a change of its own, at a position of its own: where the store fails, nothing of
-    /// the batch is appended and the error says so. An error means the store cannot be written; a
-    /// refused text is no error. The store in memory never fails in the middle of a batch, so the
-    /// suite cannot show this: a store that can fail there holds it with tests of its own.
+    /// the batch is appended in the store as it stands, and the error says so ([`StoreError`]).
+    /// An error means the store cannot be written; a refused text is no error. The store in memory
+    /// never fails in the middle of a batch, so the suite cannot show this: a store that can fail
+    /// there holds it with tests of its own.
     fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError>;
 
     /// Claims a name of a project for a run, and says whether the run holds it now or which
@@ -84,7 +106,8 @@ pub trait Writer: Send + 'static {
     /// store could come apart from the claim: two runs named at once would each pass a check made
     /// before the other was written.
     ///
-    /// Where the store fails, nothing is claimed and the error says so.
+    /// Where the store fails, nothing is claimed in the store as it stands, and the error says so
+    /// ([`StoreError`]).
     fn claim(
         &mut self,
         project: ProjectId,
@@ -118,8 +141,8 @@ pub enum Appended {
         /// Whether the two differ in more than their source and their time.
         differs: bool,
     },
-    /// The id holds an event that comes first, or this very text, so this one is kept out. It is
-    /// no change, and takes no position.
+    /// The id holds an event that comes first, or this very text, or a compaction removed its
+    /// event, so this one is kept out. It is no change, and takes no position.
     Kept {
         /// Whether the two differ in more than their source and their time.
         differs: bool,
@@ -171,8 +194,13 @@ pub trait Reader: Send {
     ///
     /// A position this store does not know gives [`ReadError::Stale`], and the reader starts again
     /// with no position: a position of another store, one later than any change of this store,
-    /// one whose check is not the one that this store holds for its change (a copy of the store
-    /// that went its own way, [`Stale::Diverged`]), or one after which the changes were compacted.
+    /// one whose check is not the one that this store gives for its change (a copy of the store
+    /// that went its own way, [`Stale::Diverged`]), or one that this store gave before a
+    /// compaction whose span holds its change ([`Stale::Pruned`]).
+    ///
+    /// After any number of compactions made before the read, a read from the beginning, in pages
+    /// of any size, reaches the end and gives each held event once, in the order of its position,
+    /// and no compacted event.
     fn read(
         &self,
         scope: &Scope,
@@ -314,6 +342,14 @@ pub struct Stored {
 }
 
 /// What a store holds, and what it refused, since it was made.
+///
+/// `unread` and `contested` are of the build that reads the store: a store opened by a build that
+/// reads other kinds than the build that read it last counts them again from the events it holds,
+/// as this build reads them, and adds nothing to what that build counted. After such an opening,
+/// `contested` counts the held starts under a name that another run holds. A name stays with the
+/// run that holds it, though the build that reads the store now cannot read the start that
+/// claimed it. The other counts are of the texts as they came, and such an opening does not change
+/// them.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct Counts {
     /// The ids it holds an event of.
@@ -322,7 +358,8 @@ pub struct Counts {
     pub unread: u64,
     /// The events that replaced the event an id held.
     pub replaced: u64,
-    /// The events kept out because the id held one that comes first, or the same text.
+    /// The events kept out because the id held one that comes first, or the same text, or a
+    /// compaction removed its event.
     pub kept_out: u64,
     /// The ids whose events differed.
     pub differing: u64,
@@ -403,7 +440,13 @@ impl From<StoreError> for ReadError {
 }
 
 /// The store cannot do what it was asked: its storage failed, or it is closed. Nothing of the
-/// call took effect.
+/// call took effect in the store as it stands.
+///
+/// Where the storage failed while it made a call durable, the call may be found done, wholly and
+/// never in part, once the store is opened again. So a caller that got an error appends the same
+/// batch again, which appending twice makes appending once, claims again, which says
+/// [`Held`](Claim::Held) where the first claim took effect, and puts the same body again, which
+/// the store keeps once ([`Blobs`]).
 #[derive(Debug)]
 pub struct StoreError(Box<dyn std::error::Error + Send + Sync>);
 
