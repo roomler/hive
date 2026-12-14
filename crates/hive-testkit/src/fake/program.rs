@@ -1,4 +1,4 @@
-//! The program `hive-fake-harness`: one session of the fake harness, or one of its two shims.
+//! The program `hive-fake-harness`: one session of the fake harness, or one of its three shims.
 //!
 //! The command line, the environment and the exit codes are in `args.rs` of the library.
 //!
@@ -82,7 +82,9 @@
 //! holds the output, so that an output that is held does not keep it from its reader; the end
 //! waits for both within the one bound.
 //!
-//! A shim reads its standard input to its end, sends it to its server, and prints the answer.
+//! A shim reads its standard input to its end, sends it to its server, and prints the answer. The
+//! shim `env` sends its environment and its words with it, and prints the names of its variables
+//! (`args.rs`).
 
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
@@ -140,6 +142,7 @@ fn main() {
         Ok(Role::Session(flags)) => session(&flags),
         Ok(Role::ShimHook(address)) => shim(&address, Surface::HookCommand),
         Ok(Role::ShimStatusLine(address)) => shim(&address, Surface::StatusLine),
+        Ok(Role::ShimEnv(address, words)) => shim_env(&address, &words),
         Err(why) => refused(USAGE, &why),
     };
     let _ = io::stdout().flush();
@@ -221,6 +224,9 @@ fn session(flags: &[String]) -> i32 {
                 &format!("the version could not be printed: {error}"),
             ),
         };
+    }
+    if std::env::var_os(args::CASE).is_some() {
+        return case(flags);
     }
     let Some(installed) = installed else {
         return refused(
@@ -320,6 +326,29 @@ fn session(flags: &[String]) -> i32 {
     loop {
         thread::park();
     }
+}
+
+/// A case of Claude Code, in the place of a script, to its exit code (`claude/play.rs`). It runs
+/// in the folder of the process, and reads its standard input for the answer to its question of
+/// trust alone.
+fn case(flags: &[String]) -> i32 {
+    let folder = match std::env::current_dir() {
+        Ok(folder) => folder,
+        Err(error) => {
+            return refused(
+                FAILED,
+                &format!("the folder of the session could not be read: {error}"),
+            );
+        }
+    };
+    let setup = match claude::play::setup(flags, &|name| std::env::var(name).ok(), &folder) {
+        Ok(setup) => setup,
+        Err(why) => return refused(USAGE, &why),
+    };
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut out = io::stdout();
+    claude::play::play(setup, &mut input, &mut out)
 }
 
 /// The process of a session as its line under `running/` shows it, which the threads of the
@@ -826,6 +855,41 @@ impl Session<'_> {
             }
         }
         None
+    }
+}
+
+/// The shim `env`: standard input and the environment to the server, and nothing printed.
+fn shim_env(address: &str, words: &[String]) -> i32 {
+    let mut input = Vec::new();
+    if let Err(error) = io::stdin().lock().take(INPUT_MOST).read_to_end(&mut input) {
+        return refused(
+            FAILED,
+            &format!("the shim could not read its input: {error}"),
+        );
+    }
+    let mut names = Vec::new();
+    let mut values = serde_json::Map::new();
+    for (name, value) in std::env::vars_os() {
+        let name = name.to_string_lossy().into_owned();
+        if args::REPORTED.contains(&name.as_str()) {
+            values.insert(name.clone(), value.to_string_lossy().into_owned().into());
+        }
+        names.push(name);
+    }
+    names.sort();
+    let body = serde_json::json!({
+        "input": String::from_utf8_lossy(&input),
+        "names": names,
+        "values": values,
+        "words": words,
+    });
+    match carry::ask(address, "/env", body.to_string().as_bytes(), SHIM_WAIT) {
+        Ok(_) => {
+            // A line that cannot be written is let go: the server has the report.
+            let _ = writeln!(io::stdout(), "names: {}", names.join(" "));
+            0
+        }
+        Err(error) => refused(FAILED, &format!("the shim sent /env to {address}: {error}")),
     }
 }
 
