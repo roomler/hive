@@ -5199,7 +5199,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -5764,7 +5764,7 @@
             "style": "form"
           },
           {
-            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first.",
+            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
             "explode": false,
             "in": "query",
             "name": "next",
@@ -8932,7 +8932,7 @@
             "style": "form"
           },
           {
-            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first.",
+            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
             "explode": false,
             "in": "query",
             "name": "next",
@@ -9488,7 +9488,7 @@
             "style": "form"
           },
           {
-            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first.",
+            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
             "explode": false,
             "in": "query",
             "name": "next",
@@ -9770,6 +9770,17 @@
             "style": "form"
           },
           {
+            "description": "Only the runs that ended at this time or after it, and no run that has not ended; it may be given with ended=true and is refused with ended=false.",
+            "explode": false,
+            "in": "query",
+            "name": "ended_since",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Timestamp"
+            },
+            "style": "form"
+          },
+          {
             "description": "Only the runs that hold this name. One run of a project at most holds a name.",
             "explode": false,
             "in": "query",
@@ -9795,7 +9806,7 @@
             "style": "form"
           },
           {
-            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first.",
+            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
             "explode": false,
             "in": "query",
             "name": "next",
@@ -10659,7 +10670,7 @@
             "style": "form"
           },
           {
-            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first.",
+            "description": "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
             "explode": false,
             "in": "query",
             "name": "next",

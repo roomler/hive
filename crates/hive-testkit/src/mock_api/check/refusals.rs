@@ -32,9 +32,21 @@ pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[(
 /// An id of the form of every id of the API that the seed log holds nowhere.
 const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";
 
-/// A value that no parameter reads: no number, no flag, no id, no name, no kind, no day, no value
-/// of a closed list, and no cursor or page token, whose alphabet it lies outside.
+/// A value that no parameter reads: no number, no flag, no id, no name, no kind, no day, no time,
+/// no value of a closed list, and no cursor or page token, whose alphabet it lies outside.
 const UNREADABLE: &str = "~";
+
+/// The pairs of parameters that a reader refuses together, each read alone: a parameter, a
+/// parameter beside it with the value that the reader refuses beside it and one that it takes, and
+/// a value of the first. `ended_since` gives only runs that have ended, so it is refused beside
+/// `ended=false` and taken beside `ended=true`.
+const APART: &[(&str, &str, &str, &str, &str)] = &[(
+    "ended_since",
+    "ended",
+    "false",
+    "true",
+    "2026-12-06T09:00:00.000Z",
+)];
 
 /// The class of routes that a refusal holds for. The check asks each refusal on every route of its
 /// class.
@@ -63,6 +75,9 @@ pub(super) enum Class {
     /// Each bound of each parameter that has bounds, on each route that takes it: the value past
     /// the bound is refused, and the value at it is answered.
     Bound,
+    /// Each pair of [`APART`] on each route that takes both: the value that the reader refuses
+    /// beside the first is refused, and the one that it takes is answered.
+    Apart,
     /// Every route that takes a page token: one that no page made.
     PageToken,
     /// Every route that takes projects: one that names nothing.
@@ -416,6 +431,22 @@ fn query_cases(cases: &mut Vec<Refusal>, route: &Route, ahead: Option<&str>) {
                 }
             }
             _ => {}
+        }
+    }
+    for (first, beside, refused, taken, value) in APART {
+        let takes = |name: &str| route.query.params.iter().any(|param| param.name == name);
+        if !(takes(first) && takes(beside)) {
+            continue;
+        }
+        for with in [refused, taken] {
+            let pairs = [(*beside, *with), (*first, *value)];
+            let expect = read(route, &pairs).unwrap_or(Expect::Answered);
+            found.push((
+                Class::Apart,
+                format!("{first} beside {beside}={with}, on {id}"),
+                format!("{beside}={with}&{first}={value}"),
+                Some(expect),
+            ));
         }
     }
     for (class, name, query, expect) in found {
@@ -875,6 +906,7 @@ mod tests {
             ("events.list", Class::CursorAhead, 1),
             ("events.live", Class::CursorAhead, 2),
             ("runs.list", Class::PageToken, 1),
+            ("runs.list", Class::Apart, 2),
             ("cost.get", Class::UnknownProject, 1),
             ("runs.get", Class::WithId, 1),
             ("open.redeem", Class::Code, 5),
@@ -885,6 +917,19 @@ mod tests {
                 "{id} is not asked {count} cases of {class:?}: cases() in check/refusals.rs"
             );
         }
+        let apart: Vec<&Expect> = table
+            .iter()
+            .filter(|case| case.class == Class::Apart)
+            .map(|case| &case.expect)
+            .collect();
+        assert_eq!(
+            apart,
+            [
+                &Expect::naming(ErrorCode::BadParameter, "ended_since"),
+                &Expect::Answered
+            ],
+            "runs.list is asked ended_since beside ended=false, which its reader refuses naming ended_since, and beside ended=true, which it answers: APART and cases() in check/refusals.rs"
+        );
         let lower: Vec<&Refusal> = table
             .iter()
             .filter(|case| case.class == Class::MethodCase)

@@ -44,6 +44,7 @@ use hive_core::event::KindName;
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::name::{AgentName, RunName};
 use hive_core::spine::Project;
+use hive_core::time::Timestamp;
 
 use super::cost::CostBy;
 use super::cursor::{Cursor, PageToken};
@@ -432,6 +433,13 @@ const ENDED: Param = Param {
     default: Default::None,
     about: "Only the runs that have ended, with true, or that have not, with false.",
 };
+const ENDED_SINCE: Param = Param {
+    name: "ended_since",
+    value: schema::<Timestamp>,
+    list: false,
+    default: Default::None,
+    about: "Only the runs that ended at this time or after it, and no run that has not ended; it may be given with ended=true and is refused with ended=false.",
+};
 const RUN_NAME: Param = Param {
     name: "name",
     value: schema::<RunName>,
@@ -472,7 +480,7 @@ const NEXT: Param = Param {
     value: schema::<PageToken>,
     list: false,
     default: Default::None,
-    about: "Where the page starts: the next of the page before, handed back unread; without it the page is the first.",
+    about: "Where the page starts: the next of the page before, handed back unread; without it the page is the first. A page asked with it is narrowed only by the parameters given again with it, the same as those of the first page.",
 };
 const BY: Param = Param {
     name: "by",
@@ -535,6 +543,10 @@ pub struct RunsQuery {
     pub project: Option<ProjectSet>,
     /// Runs that have ended (`true`), or that have not (`false`).
     pub ended: Option<bool>,
+    /// Runs that ended at this time or after it, and no run that has not ended. It may be given
+    /// with `ended=true`, and it is refused with `ended=false`. The order of the list and its
+    /// pages stay as they are: newest first by the start.
+    pub ended_since: Option<Timestamp>,
     /// Runs that hold this name. One run of a project at most holds a name.
     pub name: Option<RunName>,
     /// The page.
@@ -914,17 +926,30 @@ impl FromPairs for ProjectsQuery {
 }
 
 impl FromPairs for RunsQuery {
-    const PARAMS: &'static [Param] = &[PROJECT, ENDED, RUN_NAME, LIMIT, NEXT];
+    const PARAMS: &'static [Param] = &[PROJECT, ENDED, ENDED_SINCE, RUN_NAME, LIMIT, NEXT];
 
+    /// Reads every value first, and then refuses `ended_since` beside `ended=false`, which asks
+    /// for runs that have not ended where `ended_since` gives only runs that have.
     fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
         check_names(pairs, Self::PARAMS)?;
         let read = Read(pairs);
-        Ok(Self {
+        let query = Self {
             project: read.projects(&PROJECT)?,
             ended: read.flag(&ENDED)?,
+            ended_since: read.one(
+                &ENDED_SINCE,
+                "time: write it in UTC as 2026-12-06T09:00:00.000Z, with three digits of the second's fraction",
+            )?,
             name: read.one(&RUN_NAME, "name of a run")?,
             paging: read.paging()?,
-        })
+        };
+        if query.ended == Some(false) && query.ended_since.is_some() {
+            return Err(BadParameter::new(
+                ENDED_SINCE.name,
+                "it gives runs that have ended, and ended=false asks for runs that have not: give it with ended=true or without ended",
+            ));
+        }
+        Ok(query)
     }
 }
 
@@ -1308,6 +1333,57 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn ended_since_is_a_time_given_without_ended_or_with_ended_true() {
+        let since: Timestamp = "2026-12-06T09:00:00.000Z"
+            .parse()
+            .expect("a text of the test reads as its type");
+        for query in [
+            "ended_since=2026-12-06T09:00:00.000Z",
+            "ended=true&ended_since=2026-12-06T09:00:00.000Z",
+            "ended_since=2026-12-06T09:00:00.000Z&ended=true",
+        ] {
+            let read = read::<RunsQuery>(query).expect("the query of the test reads");
+            assert_eq!(read.ended_since, Some(since), "{query}");
+        }
+        assert_eq!(
+            read::<RunsQuery>("")
+                .expect("the query of the test reads")
+                .ended_since,
+            None,
+            "without ended_since the list of runs is narrowed by no end"
+        );
+        for refused in [
+            "ended=false&ended_since=2026-12-06T09:00:00.000Z",
+            "ended_since=2026-12-06T09:00:00.000Z&ended=false",
+        ] {
+            let refused = read::<RunsQuery>(refused).expect_err("the query of the test is refused");
+            assert_eq!(refused.parameter, "ended_since", "{refused}");
+            assert_eq!(refused.error, ErrorCode::BadParameter);
+            assert!(refused.message.contains("ended=false"), "{refused}");
+        }
+        for bad in [
+            "",
+            "2026-12-06",
+            "2026-12-06T09:00:00Z",
+            "2026-12-06T09:00:00.000+00:00",
+            "2026-12-06T09:00:00.000z",
+            "2026-02-30T09:00:00.000Z",
+            "1969-12-31T23:59:59.999Z",
+        ] {
+            let refused = read::<RunsQuery>(&format!("ended_since={bad}"))
+                .expect_err("the query of the test is refused");
+            assert_eq!(refused.parameter, "ended_since", "{bad:?} reads as a time");
+            assert_eq!(refused.error, ErrorCode::BadParameter);
+        }
+        let refused = read::<RunsQuery>("ended=false&ended_since=x")
+            .expect_err("the query of the test is refused");
+        assert!(
+            refused.message.contains("is no time"),
+            "a value that does not read is refused before the two are held together: {refused}"
+        );
     }
 
     #[test]

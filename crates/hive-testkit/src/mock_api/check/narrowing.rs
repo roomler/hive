@@ -1,7 +1,9 @@
 //! The part of the check that narrows every list by every parameter of its route: the project to
 //! a parent, to a leaf and to a project with no run, each other parameter by the values that the
 //! seed log holds, alone and beside a project. Each answer is held to what the check makes of the
-//! seed log by itself: the items in their order, and `narrowed`.
+//! seed log by itself: the items in their order, and `narrowed`. The end of a run, `ended_since`,
+//! is asked at a time before the runs of the seed, inside each run that ended, at its end and just
+//! after it, and after the runs, each also beside `ended=true`.
 //!
 //! One table, [`NARROWS`], keyed by route and parameter, says which rows each parameter leaves, and
 //! the check makes what a narrowing gives of the seed log by it alone. A test of the test kit holds
@@ -22,6 +24,7 @@ use hive_api::contract::routes::ROUTES;
 use hive_core::id::ProjectId;
 use hive_core::placement::PlacementFields;
 use hive_core::spine::Project;
+use hive_core::time::{Duration, Timestamp};
 
 use super::super::golden::Views;
 use super::{Check, Whole, stated};
@@ -62,6 +65,9 @@ pub(super) enum Rule {
     Is,
     /// It leaves the rows whose field of the parameter's name is none of the values given.
     OneOf,
+    /// It leaves the rows whose time in the field of the parameter's name is before the time given,
+    /// and the rows with no such time: a run that has not ended has no end.
+    Since,
     /// It leaves the events whose kind is none of the kinds given and of no family given.
     Kinds,
     /// It leaves no row of a list: the rows of the table of cost are summed by `cost::table` of the
@@ -78,6 +84,7 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("projects.list", "project", Rule::Projects),
     ("runs.list", "project", Rule::Projects),
     ("runs.list", "ended", Rule::Is),
+    ("runs.list", "ended_since", Rule::Since),
     ("runs.list", "name", Rule::Is),
     ("runs.list", "limit", Rule::Walked),
     ("runs.list", "next", Rule::Walked),
@@ -168,6 +175,12 @@ fn kept(asked: &Asked, row: &Row<'_>) -> bool {
             Some(Rule::OneOf) => row
                 .field(param)
                 .is_some_and(|has| given.split(',').any(|want| want == has)),
+            Some(Rule::Since) => row.field(param).is_some_and(|has| {
+                match (has.parse::<Timestamp>(), given.parse::<Timestamp>()) {
+                    (Ok(has), Ok(given)) => has >= given,
+                    _ => false,
+                }
+            }),
             Some(Rule::Kinds) => row.field(param).is_some_and(|kind| {
                 given.split(',').any(|filter| {
                     kind == filter
@@ -300,6 +313,7 @@ pub(super) fn cases(whole: &Whole) -> Result<Vec<Case>, &'static str> {
             .collect(),
     );
     let flags = || vec!["true".to_owned(), "false".to_owned()];
+    let ended_since = ended_since(views, last.at);
     let all_by: Vec<String> = CostBy::ALL.iter().map(text).collect();
     let values = |route: &str, name: &str| -> Vec<String> {
         match name {
@@ -335,6 +349,7 @@ pub(super) fn cases(whole: &Whole) -> Result<Vec<Case>, &'static str> {
                 by
             }
             "from" | "to" => vec![text(&last.today)],
+            "ended_since" => ended_since.clone(),
             _ => Vec::new(),
         }
     };
@@ -355,6 +370,17 @@ pub(super) fn cases(whole: &Whole) -> Result<Vec<Case>, &'static str> {
                     "installation" => {
                         pairs.push(vec![("project", projects[0].clone()), (param.name, value)]);
                     }
+                    // A time of the end is given beside ended=true as well, which it may be:
+                    // the two narrow together. Beside ended=false it is refused, which the
+                    // refusals ask.
+                    "ended_since" => {
+                        pairs.push(alone.clone());
+                        pairs.push(vec![
+                            ("project", projects[0].clone()),
+                            (param.name, value.clone()),
+                        ]);
+                        pairs.push(vec![("ended", "true".to_owned()), (param.name, value)]);
+                    }
                     _ => {
                         let mut beside = vec![("project", projects[0].clone())];
                         beside.extend(alone.iter().cloned());
@@ -374,6 +400,44 @@ pub(super) fn cases(whole: &Whole) -> Result<Vec<Case>, &'static str> {
         }
     }
     Ok(cases)
+}
+
+/// The times that the narrowing asks `ended_since` at, by the runs of the seed: one before every
+/// start, and for each run that ended a time inside it, its end and a millisecond after its end,
+/// and `at`, the time of the views, after every end. Each is written as a query writes a time, and
+/// each comes once.
+fn ended_since(views: &Views, at: Timestamp) -> Vec<String> {
+    let milli = Duration::from_millis(1).unwrap_or(Duration::ZERO);
+    let mut times: Vec<Timestamp> = Vec::new();
+    let first = views.runs.iter().map(|view| view.run.started_at).min();
+    if let Some(before) = first
+        .and_then(|first| first.unix_millis().checked_sub(1))
+        .and_then(|millis| Timestamp::from_unix_millis(millis).ok())
+    {
+        times.push(before);
+    }
+    for view in &views.runs {
+        let Some(end) = &view.run.end else {
+            continue;
+        };
+        let inside = end
+            .at
+            .since(view.run.started_at)
+            .and_then(|lasted| Duration::from_millis(lasted.as_millis() / 2).ok())
+            .and_then(|half| view.run.started_at.checked_add(half));
+        times.extend(inside);
+        times.push(end.at);
+        times.extend(end.at.checked_add(milli));
+    }
+    times.push(at);
+    let mut written: Vec<String> = Vec::new();
+    for time in times {
+        let time = text(&time);
+        if !written.contains(&time) {
+            written.push(time);
+        }
+    }
+    written
 }
 
 /// The kinds that an id of the seed log left: each kind that a text that a store takes states
@@ -717,10 +781,13 @@ fn rows<'a>(route: &str, views: &'a Views, tree: &'a [Project]) -> Vec<(String, 
             .runs
             .iter()
             .map(|view| {
-                let fields = vec![
+                let mut fields = vec![
                     ("ended", view.run.end.is_some().to_string()),
                     ("name", text(&view.run.name)),
                 ];
+                if let Some(end) = &view.run.end {
+                    fields.push(("ended_since", text(&end.at)));
+                }
                 (view.run.id.to_string(), row(Some(view.run.project), fields))
             })
             .collect(),

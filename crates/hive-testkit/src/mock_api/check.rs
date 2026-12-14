@@ -23,7 +23,8 @@
 //!   take, each method of the contract in lower and in mixed case as a method that is none; on
 //!   every route a name that it does not take, its first name twice, and on every parameter a value
 //!   that does not read, each as the reader of the route's query refuses it; each bound of each
-//!   parameter that has bounds, past it and at it; a page token that no page made and a project
+//!   parameter that has bounds, past it and at it; `ended_since` beside `ended=false`, refused,
+//!   and beside `ended=true`, answered; a page token that no page made and a project
 //!   that names nothing wherever a route takes one; a body on every route that takes none, a body
 //!   past `BODY_MOST` on every route, a body that is no JSON on every route that takes one, and the
 //!   codes of a route that takes a code, `401 code_refused` for a code that the server did not make
@@ -33,7 +34,8 @@
 //!   with their reasons.
 //! - **The narrowing.** Every list narrowed by every parameter of its route, the project to a
 //!   parent, a leaf and a project with no run, and each other parameter alone and beside a project,
-//!   each held to the seed log with its `narrowed`; a narrowed stream with its `caught_up`. The
+//!   each held to the seed log with its `narrowed`; the end of a run, `ended_since`, at a time
+//!   before, inside and after the runs of the seed; a narrowed stream with its `caught_up`. The
 //!   parameters that the seed log cannot show stand in [`narrowing::SEED_CANNOT_SHOW`].
 //! - **The follower.** Every narrowing case of the log, and the read that is not narrowed,
 //!   followed from each cut of the log to its end, by pages of each of `follow::LIMITS` and by
@@ -41,7 +43,10 @@
 //!   and drops the id of each `left` ends with what a new reader of the narrowing gets, and each
 //!   read keeps to the bounds of a `left` (`check/follow.rs`).
 //! - **The pages.** Every list that pages is walked one item at a time, and the log a few events at
-//!   a time, and each walk gives the whole list, once.
+//!   a time, and each walk gives the whole list, once. A narrowed list is not walked, and the seed
+//!   log ends one run, so a list narrowed by `ended_since` holds one run at most: the check holds
+//!   neither the order nor the pages of a narrowed list, and a server that orders such a list by
+//!   the end, or that narrows only its first page, passes it.
 //! - **The order of a read.** The positions of the items of every read of events that the check
 //!   makes rise strictly: within a page, across the pages of a walk, and on a stream from its
 //!   cursor on. The check places each item by its cursor in the whole log, whose items it holds to
@@ -139,7 +144,7 @@
 //! no ephemeral port of its machine waiting, however many it opens (the module doc of
 //! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
-//! Against the mock it opens 5,514, of which 965 are streams.
+//! Against the mock it opens 5,532, of which 955 are streams.
 //!
 //! The bound stands a route above that count: a list that pages and narrows opens about 100 more,
 //! as the route of the router opens 100. So the check can gain one such route before the test of
@@ -2714,6 +2719,10 @@ pub fn add_examples(folder: &Path, made: &[Example]) -> std::io::Result<Vec<Path
 #[cfg(test)]
 fn requests() -> Vec<(&'static str, ExampleRequest)> {
     let views = seed::views();
+    let last_day = views.checkpoints[views.checkpoints.len() - 1]
+        .today
+        .as_str()
+        .to_owned();
     let last = &views.checkpoints[views.checkpoints.len() - 1].views;
     let run = |name: &str| {
         last.runs
@@ -2780,7 +2789,12 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         ("installation.get", get("/v1/installation".to_owned())),
         ("actor.get", get("/v1/actor".to_owned())),
         ("projects.list", get("/v1/projects".to_owned())),
-        ("runs.list", get("/v1/runs?limit=1".to_owned())),
+        // The runs that ended today: the start of the seed's day, in its zone UTC. The run that
+        // goes on is left out, and the run that ended is given.
+        (
+            "runs.list",
+            get(format!("/v1/runs?ended_since={last_day}T00:00:00.000Z")),
+        ),
         ("runs.get", get(format!("/v1/runs/{}", run("ep-7")))),
         ("runs.tree", get(format!("/v1/runs/{}/tree", run("ep-7")))),
         (
