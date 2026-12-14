@@ -1934,12 +1934,13 @@ pub fn every_append_is_answered_and_counted_as_the_rules_say<S: Store>(make: imp
     );
 }
 
-/// A property: a reader made before an append sees it once the append has returned.
+/// A property: a reader made before an append sees it once the append has returned. The suite
+/// appends outside any group of a writer thread, so the store commits each append as it returns.
 pub fn a_reader_sees_every_append_that_returned<S: Store>(make: impl Fn() -> S) {
     let cases = (texts(), proptest::collection::vec(1..=4_usize, 1..5));
     hold::<S, _>(
         "a_reader_sees_every_append_that_returned",
-        "a reader sees every append that returned before its call began",
+        "a reader sees every append that the store committed before each of its calls began, and an append that no group holds is committed as it returns",
         "the doc of Store::reader in crates/hive-store/src/contract/events.rs",
         cases,
         |(texts, sizes)| {
@@ -1960,7 +1961,7 @@ pub fn a_reader_sees_every_append_that_returned<S: Store>(make: impl Fn() -> S) 
                         .map(|held| held.position);
                     if seen != Some(at) {
                         return fail(format!(
-                            "An append put the id {id} at {at}, and a reader made before it sees {seen:?}. Next: let every reader see each append once it returned"
+                            "An append put the id {id} at {at}, and a reader made before it sees {seen:?}. Next: commit an append that no group holds before it returns, and let every reader see each append that the store committed"
                         ));
                     }
                 }
@@ -1969,7 +1970,7 @@ pub fn a_reader_sees_every_append_that_returned<S: Store>(make: impl Fn() -> S) 
             let late = read_all(&store.reader(), &Scope::All, None, 4096)?.len();
             if early != late {
                 return fail(format!(
-                    "A reader made before the appends reads {early} events and one made after {late}. Next: let every reader see the store as it stands when each call begins"
+                    "A reader made before the appends reads {early} events and one made after {late}. Next: let every reader see every append that the store committed before each of its calls began"
                 ));
             }
             Ok(())

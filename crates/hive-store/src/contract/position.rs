@@ -108,7 +108,15 @@ impl Position {
     /// same texts in the same order give the same checks, so a copy takes the positions of the
     /// changes it shares with its original. A store keeps the check of every change that it has
     /// not compacted, also of a change whose event was replaced since, and refuses a position whose
-    /// check is not the one it holds for that change ([`Stale::Diverged`]).
+    /// check is not the one that it gives for that change ([`Stale::Diverged`]).
+    ///
+    /// Inside the span of a compaction, a store may give for a change a check made from that
+    /// compaction in place of the check of the change. How it makes it is its own: the store on
+    /// SQLite, for one, makes it from the check of the change and the check of the summary of the
+    /// latest compaction whose span holds the change. A position given before that compaction then
+    /// carries another check than one given after it: the store refuses the first
+    /// ([`Stale::Pruned`]), reads on after the second, and refuses a check that it gave for neither
+    /// ([`Stale::Diverged`]).
     pub fn check(&self) -> u32 {
         self.check
     }
@@ -194,11 +202,16 @@ pub enum Stale {
     /// older than the reader, and has taken fewer changes since than the reader read.
     Ahead,
     /// The store holds another change at the position: the check of the position is not the one
-    /// that the store holds for that change ([`Position::check`]). The store was restored from a
+    /// that the store gives for that change ([`Position::check`]). The store was restored from a
     /// copy older than the reader and took other changes since, or it is a copy that went its own
     /// way beside the store it was copied from.
     Diverged,
-    /// The changes after the position were compacted, so a read from it would miss some.
+    /// The store gave the position before a compaction whose span holds its change, so a read from
+    /// it would miss what the compaction changed.
+    ///
+    /// A store refuses with `Stale::Pruned` only a position at a change inside a compacted span
+    /// that it gave before the latest compaction whose span holds that change; a position that it
+    /// gave after that compaction, and one at a change outside every compacted span, reads on.
     ///
     /// The store in memory never compacts, so the suite cannot show this: a store that first
     /// compacts holds it with tests of its own.
