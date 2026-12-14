@@ -21,12 +21,14 @@ suite = ["dep:proptest", "hive-core/testing"]
 [dependencies]
 hive-core = { path = "../hive-core" }
 proptest = { workspace = true, optional = true }
+jiff.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+hive-api = { path = "../hive-api" }
 hive-core = { path = "../hive-core", features = ["testing"] }
 hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true

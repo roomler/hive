@@ -17,10 +17,23 @@ Hive identifies an account by a short fingerprint derived from its provider and 
 ## What Hive does with accounts
 
 - **Knows which account every session runs on.** The cockpit shows it on every agent card.
-- **Tracks each limit** and estimates when it will be reached at the current burn rate.
+- **Tracks each limit** and estimates when it will be reached at the current burn rate. See [The burn rate](#the-burn-rate).
 - **Chooses the account when a session starts or rotates.** This is part of [placement](router.md). The rule is the person's **order**: the first account that still has headroom.
 - **Prices a switch before it happens.** A prompt cache belongs to one organization. A session that continues under another account re-reads its whole context at the cache-write price. For a large context a [rotation](rotation.md) with a handoff or a pack is cheaper than a raw resume. Hive shows both numbers.
 - **Raises a [needs-you item](needs-you.md)** when the whole order is used up and no rule says whether to wait or to pay.
+
+## The burn rate
+
+Every reading of a window is kept with its source, and the latest reading stands. Two sources that read one window give two samples, and they may round a share apart, so the rate reads the samples of one source: the source of the latest reading.
+
+- **The samples it reads** are that source's readings of the period of the latest, in the hour before the latest. A reading that names no reset time is of the period of the reading before it, and the reset in force at it is the one that the last reading before it in its period named. Two readings of the source in turn are of one period where they name one reset time, or where the reset in force at the earlier had not come at the time of the later, or where no reset is in force at the earlier at all: a source that moves or jitters the reset time before it comes starts no period.
+- **A rate is of recent readings.** Where the latest reading is more than an hour old at the time of the answer, there is no rate: a source writes a reading only on a change, and a rate of readings hours old is no current rate.
+- **A rate needs ten minutes.** Where the earliest of those samples is ten minutes or more before the latest, the rate is what was used between the two, per hour, rounded down and at most the whole window. A share that fell is a rate of nothing. With a shorter span there is no rate.
+- **When a window runs out** is the time of the latest reading plus the share left at that rate. Hive names such a time only where it is not before the time of the answer and comes before the reset.
+- **A window read whole is used up.** That is a fact and no forecast: it was used up at the first of the readings of its period that read it whole without a break up to the latest, whatever the rate and however old the reading.
+- **Past the reset** in force at the latest reading there is neither a rate nor a time.
+
+A provider says how much of a window is used, and never what one request took of it. Hive reads the share of each request from two readings of that source in turn: what the window rose by between them is split over the requests on the account between the two, by the money that each is worth at list prices, since that is what a provider meters. Where none of them has a known cost, the rise is split evenly. Two readings are of one period by the rule of the burn rate, and a share that fell within a period is no rise. The first reading of a period covers the requests from the start of its own window: the later of the reset in force at the reading before it and its own reset time less the length of the window, and never before the reading before it. A window that a harness named has no length that Hive knows, so its first reading covers the requests from the reset in force before it, and with neither it covers none. What no request took is shown as not attributed, so that the shares of a period add up to its highest share, which is its latest where no share fell within it.
 
 ## The order
 
@@ -84,7 +97,7 @@ Five things bound what the order can do:
 
 - **A profile must exist.** An account is skipped on a node where the person has not signed it in.
 - **In-session workers share their parent's account.** Only a worker with a session of its own can be placed elsewhere. See [the two ways to host a worker](agent.md#two-ways-to-host-a-worker). A session the person started by hand therefore changes account as a whole, at its rotation.
-- **A reading has an age.** The same account may be in use outside Hive, so headroom can fall without Hive having spent it. That is why the rules are thresholds and not arithmetic. Once a reading's reset time has passed, the window counts as fresh until the next reading.
+- **A reading has an age.** The same account may be in use outside Hive, so headroom can fall without Hive having spent it. That is why the rules are thresholds and not arithmetic. Once the reset in force at the latest reading has passed, the window counts as fresh, with nothing used, until the next reading: the reset that the reading names, or where it names none, the one that the last reading before it in its period named.
 - **A project can narrow the list**, by tag: a client's work on the client's account only. A file in a repository never names a person's accounts. It names a tag. See [Project](project.md).
 - **A model class with a meter of its own** is one more window on the account. Hive has no name of its own for such a window, and keeps it by the name that the harness reports for it.
 

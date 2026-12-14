@@ -255,6 +255,9 @@ B10 = [
   "crates/hive-store/src/projections/cache/**",
   "crates/hive-store/src/projections/limits/**",
   "crates/hive-store/src/projections/time/**",
+  "crates/hive-store/tests/numbers.rs",
+  "crates/hive-store/tests/numbers/**",
+  "crates/hive-store/fixtures/pricing/**",
 ]
 
 B11 = ["crates/hive-registry/**", "tools/docs-check/definitions/**", "crates/hive/src/cli/check/**"]

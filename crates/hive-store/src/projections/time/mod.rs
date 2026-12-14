@@ -1,1 +1,1104 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! The projection of time: where an agent's time went (`docs/concepts/run.md`, durations).
+//!
+//! It keeps, for each session, what its events say of time, and joins them to the tree at the
+//! time of a reading ([`split`], [`uses`]):
+//!
+//! - **model time**: each request takes its duration as a source reported it, by the precedence
+//!   of the sources ([`crate::projections::cost::report`]), else the time since the latest event
+//!   of its session stamped strictly before it, else nothing. An event that the build does not
+//!   read is no event of the session for this rule, and an event stamped at the time of the
+//!   request is none before it;
+//! - **tool time**: a call that ended takes the duration that a source reported of its end, else
+//!   the time from the call to its end. The calls and the ends of a session are paired in the
+//!   order of their time, the calls of one time before its ends: an end takes the first open call
+//!   before it, in the order of their points, with the same harness id, else one of the same tool
+//!   where either has no harness id. A call that has not ended runs until the end of its session
+//!   or the time of the reading, whichever is earlier, and is added at the reading;
+//! - **what an agent used**: the calls of each tool, by its class, the failures among them and
+//!   their time, for `agents.uses` (K10 of the API).
+//!
+//! Every fact is kept by the point of its event, the time and then the id, so the projection
+//! depends on the set of events: an end written early is the same to it as an event of another
+//! session that comes late (the note of B06). An event that comes late changes the model time of
+//! the requests stamped after it and before the next event, and the pairs of the calls from its
+//! time on, and the projection works those out again. Time does not add up along the tree: an
+//! agent's time is its own, and a run's agent time is the sum of the agents' totals, kept apart
+//! from the run's duration.
+//!
+//! An event that comes again is taken in place of the earlier event of its id: the projection
+//! keeps the session and the point of every event that it holds by its id, takes back what the
+//! earlier event gave, and takes the new one.
+
+pub mod split;
+pub mod uses;
+
+use core::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet};
+
+use hive_core::event::tool::ToolClass;
+use hive_core::event::tool::ToolOutcome;
+use hive_core::event::{Data, Event, ReadEvent, model_request, tool};
+use hive_core::id::{AgentId, ExternalId, SessionId};
+use hive_core::time::{Duration, Timestamp};
+use uuid::Uuid;
+
+use crate::contract::{Projection, Reads, Stored};
+use crate::projections::cost::Point;
+use crate::projections::cost::report::{Precedence, precedence};
+
+/// A request, as the projection of time keeps it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Request {
+    /// The agent of its envelope.
+    pub agent: Option<AgentId>,
+    /// The model time that it takes, as the rule gives it now.
+    pub model: Duration,
+}
+
+/// A tool call, as the projection keeps it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Call {
+    /// The agent of its envelope.
+    pub agent: Option<AgentId>,
+    /// The harness's id of the call.
+    pub harness_id: Option<ExternalId>,
+    /// The tool.
+    pub tool: ExternalId,
+    /// Its class, where the harness or a role gave one.
+    pub class: Option<ToolClass>,
+}
+
+/// The end of a tool call, as the projection keeps it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct End {
+    /// The harness's id of the call.
+    pub harness_id: Option<ExternalId>,
+    /// The tool.
+    pub tool: ExternalId,
+    /// How it ended.
+    pub outcome: ToolOutcome,
+}
+
+/// The time of one envelope agent of a session, summed. An agent whose requests and ended calls
+/// took no time has no entry.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Spent {
+    /// The model time of its requests, in milliseconds.
+    pub model: u128,
+    /// The time of its calls that ended, in milliseconds.
+    pub tools: u128,
+}
+
+/// What one envelope agent of a session used of one tool of one class. A tool that it never
+/// called has no entry.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Used {
+    /// The calls, ended or not.
+    pub calls: u64,
+    /// The calls that ended failed.
+    pub failures: u64,
+    /// The time of the calls that ended, in milliseconds.
+    pub time: u128,
+}
+
+/// The key of what an agent used: the agent of the envelope, the tool, its class.
+pub type UseKey = (Option<AgentId>, ExternalId, Option<ToolClass>);
+
+/// What the projection keeps of one session.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Track {
+    /// Every event of the session that this build reads, by its point.
+    pub events: BTreeSet<Point>,
+    /// Its requests.
+    pub requests: BTreeMap<Point, Request>,
+    /// Its tool calls.
+    pub calls: BTreeMap<Point, Call>,
+    /// The ends of its tool calls.
+    pub ends: BTreeMap<Point, End>,
+    /// The call that each end ended, by the point of the end.
+    pub pairs: BTreeMap<Point, Point>,
+    /// The time of each envelope agent.
+    pub spent: BTreeMap<Option<AgentId>, Spent>,
+    /// What each envelope agent used.
+    pub used: BTreeMap<UseKey, Used>,
+    /// The calls that no end took, by their point: the calls less those that `pairs` names.
+    open: BTreeSet<Point>,
+}
+
+/// The reports of the duration of the events of one family: by the id of the event that each is
+/// about, and then by its precedence.
+type Durations = BTreeMap<Uuid, BTreeMap<Precedence, Duration>>;
+
+/// The projection of time.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Time {
+    /// Each session that a read event names.
+    sessions: BTreeMap<SessionId, Track>,
+    /// The duration of each request that a source reported, by the id of the request's event.
+    request_durations: Durations,
+    /// The duration of each tool call's end that a source reported, by the id of the end's event.
+    call_durations: Durations,
+    /// The session and the point of each event that the projection holds, by its id: so a report
+    /// reaches its request or its end, and an event that comes again finds the earlier one.
+    homes: BTreeMap<Uuid, (SessionId, Point)>,
+    /// The family and the id of the event that each report of a duration is about, by the id of
+    /// the report.
+    abouts: BTreeMap<Uuid, (Family, Uuid)>,
+}
+
+/// The time from one moment to another, nothing where the second is not later.
+pub(crate) fn between(from: Timestamp, to: Timestamp) -> Duration {
+    to.since(from).unwrap_or(Duration::ZERO)
+}
+
+/// A sum of milliseconds as a duration: the longest duration, the span of every time there is,
+/// where the sum passes it.
+pub(crate) fn duration(millis: u128) -> Duration {
+    let longest = between(Timestamp::MIN, Timestamp::MAX);
+    u64::try_from(millis)
+        .ok()
+        .and_then(|millis| Duration::from_millis(millis).ok())
+        .map_or(longest, |sum| sum.min(longest))
+}
+
+/// The least point at a time, before every point of that time.
+fn first_at(time: Timestamp) -> Point {
+    (time, Uuid::nil())
+}
+
+/// The greatest point at a time, after every point of that time.
+fn last_at(time: Timestamp) -> Point {
+    (time, Uuid::max())
+}
+
+/// The duration that stands of an event, where a source reported one.
+fn reported(durations: &Durations, about: Uuid) -> Option<Duration> {
+    durations
+        .get(&about)
+        .and_then(|reports| reports.values().next().copied())
+}
+
+/// The milliseconds of a duration, to be summed.
+fn millis(duration: Duration) -> u128 {
+    u128::from(duration.as_millis())
+}
+
+impl Track {
+    /// The model time of the request at a point: the duration reported for it, else the time since
+    /// the latest event of the session stamped strictly before it, else nothing.
+    fn model_time(&self, point: Point, durations: &Durations) -> Duration {
+        reported(durations, point.1).unwrap_or_else(|| {
+            self.events
+                .range(..first_at(point.0))
+                .next_back()
+                .map_or(Duration::ZERO, |before| between(before.0, point.0))
+        })
+    }
+
+    /// Works out the model time of the request at a point again, and moves its agent's sum.
+    fn retime(&mut self, point: Point, durations: &Durations) {
+        let model = self.model_time(point, durations);
+        let Some(request) = self.requests.get_mut(&point) else {
+            return;
+        };
+        let (agent, before) = (request.agent, request.model);
+        request.model = model;
+        self.spend(agent, |spent| {
+            spent.model = spent.model.saturating_sub(millis(before)) + millis(model);
+        });
+    }
+
+    /// Works out again the model time of the requests whose latest event before them may have
+    /// changed with an event at `time` that came or went: those after it, up to the next time at
+    /// which the session holds an event, that time included.
+    fn retime_after(&mut self, time: Timestamp, durations: &Durations) {
+        let after = Bound::Excluded(last_at(time));
+        let Some(next) = self
+            .events
+            .range((after, Bound::Unbounded))
+            .next()
+            .map(|point| point.0)
+        else {
+            return;
+        };
+        let points: Vec<Point> = self
+            .requests
+            .range((after, Bound::Included(last_at(next))))
+            .map(|(point, _)| *point)
+            .collect();
+        for point in points {
+            self.retime(point, durations);
+        }
+    }
+
+    /// Changes the sums of an envelope agent, and drops them where they come to nothing.
+    fn spend(&mut self, agent: Option<AgentId>, change: impl FnOnce(&mut Spent)) {
+        let spent = self.spent.entry(agent).or_default();
+        change(spent);
+        if *spent == Spent::default() {
+            self.spent.remove(&agent);
+        }
+    }
+
+    /// Changes what an envelope agent used of a tool, and drops it where it comes to nothing.
+    fn use_tool(&mut self, key: UseKey, change: impl FnOnce(&mut Used)) {
+        let used = self.used.entry(key.clone()).or_default();
+        change(used);
+        if *used == Used::default() {
+            self.used.remove(&key);
+        }
+    }
+
+    /// The time of a call that an end took: the duration reported for the end, else the time from
+    /// the call to the end.
+    fn call_time(end: Point, call: Point, durations: &Durations) -> u128 {
+        millis(reported(durations, end.1).unwrap_or_else(|| between(call.0, end.0)))
+    }
+
+    /// Adds what a pair gives, or takes it away: the time of the call to its agent and to its tool,
+    /// and a failure where the end says the call failed.
+    fn count_pair(&mut self, end: Point, call: Point, durations: &Durations, add: bool) {
+        let time = Self::call_time(end, call, durations);
+        let failed = self
+            .ends
+            .get(&end)
+            .is_some_and(|end| end.outcome == ToolOutcome::Failed);
+        let Some(call) = self.calls.get(&call) else {
+            return;
+        };
+        let (agent, key) = (
+            call.agent,
+            (call.agent, call.tool.clone(), call.class.clone()),
+        );
+        let failures = u64::from(failed);
+        if add {
+            self.spend(agent, |spent| spent.tools += time);
+            self.use_tool(key, |used| {
+                used.time += time;
+                used.failures += failures;
+            });
+        } else {
+            self.spend(agent, |spent| {
+                spent.tools = spent.tools.saturating_sub(time)
+            });
+            self.use_tool(key, |used| {
+                used.time = used.time.saturating_sub(time);
+                used.failures = used.failures.saturating_sub(failures);
+            });
+        }
+    }
+
+    /// Takes back the pairs of the ends from a time on, and leaves every call from that time on
+    /// out of the open calls, so that [`Track::pair_from`] pairs them again.
+    fn unpair_from(&mut self, from: Timestamp, durations: &Durations) {
+        let undone: Vec<(Point, Point)> = self
+            .pairs
+            .range(first_at(from)..)
+            .map(|(end, call)| (*end, *call))
+            .collect();
+        for (end, call) in undone {
+            self.count_pair(end, call, durations, false);
+            self.pairs.remove(&end);
+            self.open.insert(call);
+        }
+        let _ = self.open.split_off(&first_at(from));
+    }
+
+    /// Pairs the ends from a time on, after [`Track::unpair_from`] at that time: in the order of
+    /// their time, the calls of one time before its ends, each end with the first open call that
+    /// fits it.
+    fn pair_from(&mut self, from: Timestamp, durations: &Durations) {
+        let ends: Vec<Point> = self
+            .ends
+            .range(first_at(from)..)
+            .map(|(end, _)| *end)
+            .collect();
+        let mut calls = self
+            .calls
+            .range(first_at(from)..)
+            .map(|(call, _)| *call)
+            .collect::<Vec<Point>>()
+            .into_iter()
+            .peekable();
+        for end in ends {
+            while let Some(call) = calls.next_if(|call| call.0 <= end.0) {
+                self.open.insert(call);
+            }
+            if let Some(call) = self.open_call_for(end) {
+                self.open.remove(&call);
+                self.pairs.insert(end, call);
+                self.count_pair(end, call, durations, true);
+            }
+        }
+        self.open.extend(calls);
+    }
+
+    /// The open call that an end takes: the first with its harness id, else the first of its tool
+    /// where either has no harness id.
+    fn open_call_for(&self, end: Point) -> Option<Point> {
+        let end = self.ends.get(&end)?;
+        let first = |fits: &dyn Fn(&Call) -> bool| {
+            self.open
+                .iter()
+                .find(|point| self.calls.get(*point).is_some_and(fits))
+                .copied()
+        };
+        end.harness_id
+            .as_ref()
+            .and_then(|id| first(&|call| call.harness_id.as_ref() == Some(id)))
+            .or_else(|| {
+                first(&|call| {
+                    call.tool == end.tool && (end.harness_id.is_none() || call.harness_id.is_none())
+                })
+            })
+    }
+
+    /// The calls that no end took, by their point.
+    fn open_calls(&self) -> impl Iterator<Item = (&Point, &Call)> {
+        self.open
+            .iter()
+            .filter_map(|point| self.calls.get(point).map(|call| (point, call)))
+    }
+}
+
+impl Time {
+    /// What the projection keeps of a session.
+    pub fn track(&self, session: SessionId) -> Option<&Track> {
+        self.sessions.get(&session)
+    }
+
+    /// Takes a read event of a session: its point, and what it says of a request, a call or an
+    /// end.
+    fn take(&mut self, event: &Event, id: Uuid, session: SessionId) {
+        let point = (event.at, id);
+        self.homes.insert(id, (session, point));
+        let track = self.sessions.entry(session).or_default();
+        track.events.insert(point);
+        match &event.data {
+            Data::ModelRequestCompleted(_) => {
+                track.requests.insert(
+                    point,
+                    Request {
+                        agent: event.agent,
+                        model: Duration::ZERO,
+                    },
+                );
+                track.retime(point, &self.request_durations);
+            }
+            Data::ToolCalled(data) => {
+                let call = Call {
+                    agent: event.agent,
+                    harness_id: data.harness_id.clone(),
+                    tool: data.tool.clone(),
+                    class: data.class.clone(),
+                };
+                track.use_tool(
+                    (call.agent, call.tool.clone(), call.class.clone()),
+                    |used| used.calls += 1,
+                );
+                track.calls.insert(point, call);
+                track.unpair_from(event.at, &self.call_durations);
+                track.pair_from(event.at, &self.call_durations);
+            }
+            Data::ToolFinished(data) => {
+                track.ends.insert(
+                    point,
+                    End {
+                        harness_id: data.harness_id.clone(),
+                        tool: data.tool.clone(),
+                        outcome: data.outcome,
+                    },
+                );
+                track.unpair_from(event.at, &self.call_durations);
+                track.pair_from(event.at, &self.call_durations);
+            }
+            _ => {}
+        }
+        track.retime_after(event.at, &self.request_durations);
+    }
+
+    /// Takes a report of a duration, of a session or of none: the duration that it says, by its
+    /// precedence among the reports about the same event.
+    fn take_report(&mut self, event: &Event, id: Uuid) {
+        let report = match &event.data {
+            Data::ModelRequestReported(data) => match &data.on {
+                model_request::ReportOn::Completed {
+                    duration: Some(duration),
+                    ..
+                } => Some((Family::Request, data.about, *duration)),
+                _ => None,
+            },
+            Data::ToolReported(data) => match &data.on {
+                tool::ReportOn::Finished {
+                    duration: Some(duration),
+                    ..
+                } => Some((Family::Call, data.about, *duration)),
+                tool::ReportOn::Finished { duration: None, .. } => None,
+            },
+            _ => None,
+        };
+        if let Some((family, about, duration)) = report {
+            let about = Uuid::from_bytes(*about.as_bytes());
+            self.abouts.insert(id, (family, about));
+            let key = precedence(&event.source, event.at, id);
+            self.reported(family, about, |durations| {
+                durations.entry(about).or_default().insert(key, duration);
+            });
+        }
+    }
+
+    /// Changes the reported durations of a family about one event, and works out again what the
+    /// duration that stands gives: the model time of a request, or the time of the call that an
+    /// end took.
+    fn reported(&mut self, family: Family, about: Uuid, change: impl FnOnce(&mut Durations)) {
+        let home = self.homes.get(&about).copied();
+        match family {
+            Family::Request => {
+                change(&mut self.request_durations);
+                if let Some((session, point)) = home
+                    && let Some(track) = self.sessions.get_mut(&session)
+                {
+                    track.retime(point, &self.request_durations);
+                }
+            }
+            Family::Call => {
+                let pair = home.and_then(|(session, end)| {
+                    let track = self.sessions.get(&session)?;
+                    track.pairs.get(&end).map(|call| (session, end, *call))
+                });
+                if let Some((session, end, call)) = pair
+                    && let Some(track) = self.sessions.get_mut(&session)
+                {
+                    track.count_pair(end, call, &self.call_durations, false);
+                }
+                change(&mut self.call_durations);
+                if let Some((session, end, call)) = pair
+                    && let Some(track) = self.sessions.get_mut(&session)
+                {
+                    track.count_pair(end, call, &self.call_durations, true);
+                }
+            }
+        }
+    }
+
+    /// Takes back what the event of an id gave, where the projection holds it.
+    fn take_back(&mut self, id: Uuid) {
+        if let Some((family, about)) = self.abouts.remove(&id) {
+            self.reported(family, about, |durations| {
+                if let Some(reports) = durations.get_mut(&about) {
+                    reports.retain(|key, _| key.3 != id);
+                    if reports.is_empty() {
+                        durations.remove(&about);
+                    }
+                }
+            });
+        }
+        let Some((session, point)) = self.homes.remove(&id) else {
+            return;
+        };
+        let Some(track) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        let at = point.0;
+        if track.calls.contains_key(&point) || track.ends.contains_key(&point) {
+            track.unpair_from(at, &self.call_durations);
+            if let Some(call) = track.calls.remove(&point) {
+                track.use_tool((call.agent, call.tool, call.class), |used| {
+                    used.calls = used.calls.saturating_sub(1);
+                });
+            }
+            track.ends.remove(&point);
+            track.pair_from(at, &self.call_durations);
+        }
+        if let Some(request) = track.requests.remove(&point) {
+            track.spend(request.agent, |spent| {
+                spent.model = spent.model.saturating_sub(millis(request.model));
+            });
+        }
+        track.events.remove(&point);
+        track.retime_after(at, &self.request_durations);
+        if track.events.is_empty() {
+            self.sessions.remove(&session);
+        }
+    }
+}
+
+/// The family of the event that a report of a duration is about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Family {
+    /// A model request: its model time.
+    Request,
+    /// The end of a tool call: the time of the call.
+    Call,
+}
+
+impl Projection for Time {
+    fn name(&self) -> &'static str {
+        "time"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, stored: &Stored) {
+        let ReadEvent::Read(event) = &stored.event else {
+            return;
+        };
+        let id = stored.event.id();
+        self.take_report(event, id);
+        if let Some(session) = event.session {
+            self.take(event, id, session);
+        }
+    }
+
+    fn replace(&mut self, stored: &Stored) -> bool {
+        self.take_back(stored.event.id());
+        self.apply(stored);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.sessions.clear();
+        self.request_durations.clear();
+        self.call_durations.clear();
+        self.homes.clear();
+        self.abouts.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use hive_core::actor::Actor;
+    use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+    use hive_core::cost::{Billing, TokenCounts};
+    use hive_core::event::{
+        EventFields, EventId, KindName, ReportKey, Source, agent, run, session, turn,
+    };
+    use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, TurnId, WorkspaceId};
+    use hive_core::name::HarnessName;
+    use hive_core::placement::DialSetting;
+    use hive_core::spine::{AgentOutcome, EndCause, Hosting, Shape, Trigger};
+
+    use super::*;
+    use crate::contract::suite::check_order_of_arrival;
+    use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up, rebuild};
+    use crate::projections::tree::Tree;
+
+    /// A time of a test: a number of seconds after its start.
+    pub(super) fn time(second: u64) -> Timestamp {
+        let start = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        start.checked_add(seconds(second)).expect("a time")
+    }
+
+    /// A number of seconds.
+    pub(super) fn seconds(count: u64) -> Duration {
+        Duration::from_millis(count * 1000).expect("a duration")
+    }
+
+    /// Ten bytes for a made id: a byte for the type, and the number of the thing.
+    fn random(of: u8, number: u16) -> [u8; RANDOM_BYTES] {
+        let mut random = [0; RANDOM_BYTES];
+        random[0] = of;
+        random[1..3].copy_from_slice(&number.to_be_bytes());
+        random
+    }
+
+    pub(super) fn run_id(number: u16) -> RunId {
+        RunId::new(time(0), random(1, number))
+    }
+
+    pub(super) fn agent_id(number: u16) -> AgentId {
+        AgentId::new(time(0), random(2, number))
+    }
+
+    pub(super) fn session_id(number: u16) -> SessionId {
+        SessionId::new(time(0), random(3, number))
+    }
+
+    /// The name of a tool, or the id of a call that a harness gave.
+    pub(super) fn external(text: &str) -> ExternalId {
+        ExternalId::from_reported(text).expect("an id of the test")
+    }
+
+    /// The id of the event at a point.
+    fn event_id(point: Point) -> EventId {
+        point.1.to_string().parse().expect("the id of an event")
+    }
+
+    /// Where an event of a session sits: its run, the agent of its envelope and its session.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Place {
+        pub(super) run: RunId,
+        pub(super) agent: AgentId,
+        pub(super) session: SessionId,
+    }
+
+    /// A new store in memory with an id of its own.
+    fn store() -> MemoryStore {
+        static SEED: AtomicU64 = AtomicU64::new(0);
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let entropy = SeededEntropy::new(SEED.fetch_add(1, Ordering::Relaxed));
+        MemoryStore::new(StoreId::new(
+            draw(&clock, &entropy).expect("a seeded source never fails"),
+        ))
+    }
+
+    /// The projection of time and the tree, rebuilt from the events of a log in its order.
+    pub(super) fn rebuilt(texts: &[String]) -> (Time, Tree) {
+        let mut store = store();
+        store
+            .append(texts.to_vec())
+            .expect("the store in memory appends");
+        let reader = store.reader();
+        let (mut time, mut tree) = (Time::default(), Tree::default());
+        rebuild(&mut time, &reader).expect("the store in memory reads");
+        rebuild(&mut tree, &reader).expect("the store in memory reads");
+        (time, tree)
+    }
+
+    /// The texts of the events of a test, as `hive-core` writes them, each at a number of seconds
+    /// after the start of the test.
+    pub(super) struct Log {
+        node: NodeId,
+        person: PersonId,
+        project: ProjectId,
+        made: u16,
+        pub(super) texts: Vec<String>,
+    }
+
+    impl Log {
+        pub(super) fn new() -> Self {
+            Self {
+                node: NodeId::new(time(0), random(4, 1)),
+                person: PersonId::new(time(0), random(5, 1)),
+                project: ProjectId::new(time(0), random(6, 1)),
+                made: 0,
+                texts: Vec::new(),
+            }
+        }
+
+        /// Writes an event under the id that its kind asks for: derived from its key where it
+        /// states an id of its harness, derived from what it is about where it is a report, and
+        /// made otherwise. It gives the point of the event.
+        fn push(
+            &mut self,
+            second: u64,
+            tree: (RunId, Option<AgentId>, Option<SessionId>),
+            source: Source,
+            data: Data,
+        ) -> Point {
+            self.made += 1;
+            let at = time(second);
+            let in_turn = data.name().starts_with("tool.") || data.name().starts_with("turn.");
+            let turn = (in_turn && tree.2.is_some()).then(|| TurnId::new(time(0), random(7, 1)));
+            let actor = matches!(data, Data::RunStarted(_)).then_some(Actor::Person {
+                person: self.person,
+            });
+            let mut fields = EventFields {
+                id: EventId::new(at, random(9, self.made)),
+                at,
+                node: self.node,
+                source: source.clone(),
+                run: Some(tree.0),
+                agent: tree.1,
+                session: tree.2,
+                turn,
+                actor,
+                data,
+            };
+            if let Some(key) = fields.key() {
+                fields.id = EventId::derived(&key);
+            }
+            if let Some(about) = fields.data.about() {
+                fields.id = EventId::reported(&ReportKey {
+                    about,
+                    kind: KindName::try_from(fields.data.name().to_owned()).expect("a kind"),
+                    source,
+                });
+            }
+            let event = Event::new(fields).expect("the event keeps the rules of its kind");
+            self.texts
+                .push(serde_json::to_string(&event).expect("an event is written as JSON"));
+            (at, Uuid::from_bytes(*event.id.as_bytes()))
+        }
+
+        /// Writes the event written last again, in a version that this build does not read.
+        pub(super) fn unread(&mut self) {
+            let text = self.texts.pop().expect("an event");
+            self.texts
+                .push(text.replacen("\"version\":1", "\"version\":9", 1));
+        }
+
+        pub(super) fn run(&mut self, second: u64, run: RunId) {
+            let data = run::Started {
+                project: self.project,
+                name: "one".parse().expect("a name"),
+                trigger: Trigger::Person,
+                parent: None,
+                step: None,
+                r#loop: None,
+                shape: Some(Shape::OneAgent {}),
+                ticket: None,
+                owner: self.person,
+            };
+            self.push(second, (run, None, None), Source::Hive, data.into());
+        }
+
+        pub(super) fn agent(
+            &mut self,
+            second: u64,
+            (run, agent): (RunId, AgentId),
+            parent: Option<AgentId>,
+            name: &str,
+            hosting: Hosting,
+        ) {
+            let data = agent::Started {
+                parent,
+                step: None,
+                template: None,
+                name: name.parse().expect("a name"),
+                role: None,
+                hosting,
+                brief: None,
+                worker: None,
+            };
+            self.push(second, (run, Some(agent), None), Source::Hive, data.into());
+        }
+
+        pub(super) fn finished(&mut self, second: u64, (run, agent): (RunId, AgentId)) {
+            let data = agent::Finished {
+                outcome: AgentOutcome::Done,
+                worker: None,
+            };
+            self.push(second, (run, Some(agent), None), Source::Hive, data.into());
+        }
+
+        /// The start of the session of a place, for the agent of the place.
+        pub(super) fn session(&mut self, second: u64, place: Place) {
+            let data = session::Started {
+                harness: "claude-code".parse::<HarnessName>().expect("a name"),
+                workspace: WorkspaceId::new(time(0), random(8, 1)),
+                harness_id: None,
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hive, data.into());
+        }
+
+        pub(super) fn ended(&mut self, second: u64, place: Place) {
+            let data = session::Ended {
+                cause: EndCause::Closed {},
+                harness_id: None,
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hive, data.into());
+        }
+
+        /// The start of a turn: an event of the session that says nothing of time.
+        pub(super) fn turn(&mut self, second: u64, place: Place) -> Point {
+            let data = turn::Started { harness_id: None };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hook, data.into())
+        }
+
+        pub(super) fn request(&mut self, second: u64, place: Place) -> Point {
+            let data = model_request::Completed {
+                harness_id: None,
+                model: DialSetting::from_reported("model-a").expect("a model"),
+                tokens: TokenCounts::ZERO,
+                billing: Billing::NONE,
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hook, data.into())
+        }
+
+        /// A report by a source that the request at a point took a number of seconds.
+        pub(super) fn request_took(
+            &mut self,
+            (second, source): (u64, Source),
+            place: Place,
+            about: Point,
+            took: u64,
+        ) -> Point {
+            let data = model_request::Reported {
+                about: event_id(about),
+                on: model_request::ReportOn::Completed {
+                    asked: None,
+                    effort: None,
+                    first_token: None,
+                    duration: Some(seconds(took)),
+                    thinking: None,
+                    harness_cost: None,
+                },
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, source, data.into())
+        }
+
+        pub(super) fn called(
+            &mut self,
+            second: u64,
+            place: Place,
+            (harness_id, tool): (Option<&str>, &str),
+            class: Option<ToolClass>,
+        ) -> Point {
+            let data = tool::Called {
+                harness_id: harness_id.map(external),
+                tool: external(tool),
+                class,
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hook, data.into())
+        }
+
+        pub(super) fn call_ended(
+            &mut self,
+            second: u64,
+            place: Place,
+            (harness_id, tool): (Option<&str>, &str),
+            outcome: ToolOutcome,
+        ) -> Point {
+            let data = tool::Finished {
+                harness_id: harness_id.map(external),
+                tool: external(tool),
+                outcome,
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hook, data.into())
+        }
+
+        /// A report by telemetry that the call of the end at a point took a number of seconds.
+        pub(super) fn call_took(
+            &mut self,
+            second: u64,
+            place: Place,
+            about: Point,
+            took: u64,
+        ) -> Point {
+            let data = tool::Reported {
+                about: event_id(about),
+                on: tool::ReportOn::Finished {
+                    result_size: None,
+                    duration: Some(seconds(took)),
+                },
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Telemetry, data.into())
+        }
+    }
+
+    /// A place of the run of these tests, in a session of the number given.
+    fn place(session: u16) -> Place {
+        Place {
+            run: run_id(1),
+            agent: agent_id(1),
+            session: session_id(session),
+        }
+    }
+
+    /// The model time of each request of a session, by its point.
+    fn model_times(time: &Time, session: SessionId) -> BTreeMap<Point, Duration> {
+        time.track(session)
+            .expect("the session has events")
+            .requests
+            .iter()
+            .map(|(point, request)| (*point, request.model))
+            .collect()
+    }
+
+    #[test]
+    fn the_time_projection_is_the_same_whatever_the_order_of_arrival() {
+        let mut log = Log::new();
+        let (one, two) = (place(1), place(2));
+        log.session(0, one);
+        log.turn(1, one);
+        // A request that two sources timed, of which the first outranks the second, and a request
+        // at the same time, which the first is no event before.
+        let timed = log.request(4, one);
+        log.request_took((5, Source::Telemetry), one, timed, 2);
+        log.request_took((5, Source::TranscriptImport), one, timed, 9);
+        log.request(4, one);
+        // Calls of one tool with and without ids, and their ends: one written early and timed by
+        // a source, one at the time of its call that failed, and one refused.
+        log.called(4, one, (Some("a"), "Read"), Some(ToolClass::Read));
+        let early = log.call_ended(30, one, (Some("a"), "Read"), ToolOutcome::Ok);
+        log.call_took(31, one, early, 3);
+        log.called(6, one, (None, "Read"), Some(ToolClass::Read));
+        log.called(6, one, (Some("b"), "Read"), None);
+        log.call_ended(6, one, (None, "Read"), ToolOutcome::Failed);
+        log.call_ended(8, one, (Some("b"), "Read"), ToolOutcome::Refused);
+        log.request(10, one);
+        // An event that this build does not read, and a call that never ends.
+        log.turn(11, one);
+        log.unread();
+        log.request(12, one);
+        log.called(13, one, (None, "Bash"), Some(ToolClass::Execute));
+        // A second session, with an end whose call never came and a report whose request never
+        // came.
+        log.request(2, two);
+        log.call_ended(3, two, (None, "Write"), ToolOutcome::Ok);
+        let never = (
+            time(1),
+            Uuid::from_bytes(*RunId::new(time(1), random(10, 1)).as_bytes()),
+        );
+        log.request_took((4, Source::Telemetry), two, never, 5);
+        log.request(9, two);
+        check_order_of_arrival(store, Time::default, Time::clone, &log.texts);
+        let (time, _) = rebuilt(&log.texts);
+        assert_eq!(
+            model_times(&time, one.session).get(&timed),
+            Some(&seconds(2)),
+            "the duration of the telemetry stands over that of the transcript import, by the order of the sources: reported in crates/hive-store/src/projections/time/mod.rs"
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_reported_duration_takes_the_time_since_the_event_before_it() {
+        let mut log = Log::new();
+        let (one, two) = (place(1), place(2));
+        log.session(0, one);
+        log.turn(2, one);
+        // A call stamped at the time of the request, as a harness writes it, is no event before
+        // the request: the request takes the time since the turn.
+        let first = log.request(5, one);
+        log.called(5, one, (None, "Read"), Some(ToolClass::Read));
+        // Two requests at one time take the time since the call, and not since each other.
+        let second = log.request(9, one);
+        let third = log.request(9, one);
+        // A request that a source timed takes that time.
+        let timed = log.request(12, one);
+        log.request_took((13, Source::Telemetry), one, timed, 1);
+        // The first event of a session has no event before it.
+        let alone = log.request(3, two);
+        let (time, _) = rebuilt(&log.texts);
+        assert_eq!(
+            model_times(&time, one.session),
+            BTreeMap::from([
+                (first, seconds(3)),
+                (second, seconds(4)),
+                (third, seconds(4)),
+                (timed, seconds(1)),
+            ]),
+            "a request takes its reported duration, else the time since the latest event of its session stamped strictly before it: Track::model_time in crates/hive-store/src/projections/time/mod.rs"
+        );
+        assert_eq!(
+            model_times(&time, two.session),
+            BTreeMap::from([(alone, Duration::ZERO)]),
+            "a request with no event of its session before it takes no model time"
+        );
+    }
+
+    #[test]
+    fn an_end_takes_the_first_open_call_of_its_harness_id_else_of_its_tool() {
+        let mut log = Log::new();
+        let one = place(1);
+        log.session(0, one);
+        let (read, execute) = (Some(ToolClass::Read), Some(ToolClass::Execute));
+        let first = log.called(1, one, (Some("a"), "Read"), read.clone());
+        let second = log.called(2, one, (Some("b"), "Read"), read.clone());
+        let third = log.called(3, one, (None, "Read"), read);
+        let bash = log.called(4, one, (None, "Bash"), execute.clone());
+        // The id of the second call, while the first call of the tool is open.
+        let by_id = log.call_ended(5, one, (Some("b"), "Read"), ToolOutcome::Ok);
+        // No id: the first open call of the tool, which has an id.
+        let by_tool = log.call_ended(6, one, (None, "Read"), ToolOutcome::Ok);
+        // An id that no call has: the first open call of the tool without an id.
+        let no_id = log.call_ended(7, one, (Some("z"), "Read"), ToolOutcome::Ok);
+        let bash_end = log.call_ended(8, one, (Some("q"), "Bash"), ToolOutcome::Ok);
+        // An id that no call has, of a tool whose open call has an id of its own: no call.
+        let other = log.called(9, one, (Some("c"), "Bash"), execute);
+        let none = log.call_ended(10, one, (Some("d"), "Bash"), ToolOutcome::Ok);
+        let (time, _) = rebuilt(&log.texts);
+        let track = time.track(one.session).expect("the session has events");
+        assert_eq!(
+            track.pairs,
+            BTreeMap::from([
+                (by_id, second),
+                (by_tool, first),
+                (no_id, third),
+                (bash_end, bash),
+            ]),
+            "an end takes the first open call of its harness id, else the first of its tool where either has no harness id: Track::open_call_for in crates/hive-store/src/projections/time/mod.rs"
+        );
+        assert!(
+            !track.pairs.contains_key(&none),
+            "an end whose id and tool fit no open call takes none"
+        );
+        assert_eq!(
+            track
+                .open_calls()
+                .map(|(point, _)| *point)
+                .collect::<Vec<_>>(),
+            [other],
+            "the call that no end took stays open"
+        );
+    }
+
+    #[test]
+    fn an_event_that_the_build_does_not_read_is_no_event_before_a_request() {
+        let mut log = Log::new();
+        let one = place(1);
+        log.session(0, one);
+        log.turn(1, one);
+        log.turn(4, one);
+        log.unread();
+        let request = log.request(6, one);
+        let (time, _) = rebuilt(&log.texts);
+        assert_eq!(
+            model_times(&time, one.session),
+            BTreeMap::from([(request, seconds(5))]),
+            "the request takes the time since the turn at second 1, and not since the event at second 4, which this build does not read"
+        );
+    }
+
+    #[test]
+    fn an_end_written_early_is_the_same_as_an_event_that_comes_late() {
+        // A harness writes the end of a call where the call started, stamped at the end: the
+        // events of the time between, of its session and of another, come after it.
+        let mut log = Log::new();
+        let (one, two) = (place(1), place(2));
+        log.session(0, one);
+        log.session(0, two);
+        let call = log.called(1, one, (None, "Bash"), Some(ToolClass::Execute));
+        let end = log.call_ended(9, one, (None, "Bash"), ToolOutcome::Ok);
+        let request = log.request(5, one);
+        log.called(3, one, (None, "Bash"), Some(ToolClass::Execute));
+        log.request(4, two);
+        let in_order: Vec<String> = [0, 1, 2, 5, 6, 4, 3]
+            .map(|index: usize| log.texts[index].clone())
+            .to_vec();
+        // A follower takes the events one at a time, in the order in which they were written.
+        let mut follower = Time::default();
+        let mut store = store();
+        let mut reached: Option<Position> = None;
+        for text in &log.texts {
+            store
+                .append(vec![text.clone()])
+                .expect("the store in memory appends");
+            reached = catch_up(&mut follower, &store.reader(), reached.as_ref())
+                .expect("the store in memory reads");
+        }
+        let (in_time, _) = rebuilt(&in_order);
+        assert_eq!(
+            follower, in_time,
+            "the projection of the events as they were written is the projection of the events in the order of their time"
+        );
+        let track = follower.track(one.session).expect("the session has events");
+        assert_eq!(
+            track.pairs,
+            BTreeMap::from([(end, call)]),
+            "the end written early takes the call before it, and the call at second 3 stays open"
+        );
+        assert_eq!(
+            track.requests.get(&request).map(|request| request.model),
+            Some(seconds(2)),
+            "the request takes the time since the call at second 3, which came after it"
+        );
+    }
+}
