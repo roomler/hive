@@ -1819,8 +1819,8 @@ mod tests {
         let world = seed_world();
         let reported = reported_after_starts(&log);
         assert_eq!(
-            reported, 3,
-            "the seed log states the model and the account of each of its three sessions in a session.reported right after its start, which mock_api/seed.rs builds"
+            reported, 5,
+            "the seed log states the model and the account of each of its five sessions in a session.reported right after its start, which mock_api/seed.rs builds"
         );
         for checkpoint in &log.views.checkpoints {
             let after = checkpoint.after;
@@ -2054,12 +2054,37 @@ mod tests {
             .expect("the session of the test is in the views")
     }
 
+    /// The one agent of the views that `name` names. A name is unique within a run alone, so a
+    /// name that two runs give is refused: [`agent_of_run`] names the run as well.
     fn agent_view<'v>(views: &'v Views, name: &str) -> &'v AgentView {
+        let mut named = views
+            .agents
+            .iter()
+            .filter(|view| view.agent.name.as_str() == name);
+        let view = named
+            .next()
+            .unwrap_or_else(|| panic!("the agent {name} is in the views"));
+        assert!(
+            named.next().is_none(),
+            "the name {name} names more than one agent of the views: name its run"
+        );
+        view
+    }
+
+    /// The agent `name` of the run `run`.
+    fn agent_of_run<'v>(views: &'v Views, run: &str, name: &str) -> &'v AgentView {
+        let run = views
+            .runs
+            .iter()
+            .find(|view| view.run.name.as_str() == run)
+            .unwrap_or_else(|| panic!("the run {run} is in the views"))
+            .run
+            .id;
         views
             .agents
             .iter()
-            .find(|view| view.agent.name.as_str() == name)
-            .unwrap_or_else(|| panic!("the agent {name} is in the views"))
+            .find(|view| view.agent.run == run && view.agent.name.as_str() == name)
+            .unwrap_or_else(|| panic!("the agent {name} of its run is in the views"))
     }
 
     fn minutes(n: u64) -> Duration {
@@ -2278,10 +2303,12 @@ mod tests {
         let laptop = &views.nodes[0];
         assert_eq!(laptop.live_sessions, 1, "the coordinator's session alone");
         assert_eq!(views.accounts[0].live_sessions, 1);
-        assert_eq!(
-            views.runs[1].needs_you, 1,
-            "the coordinator waits for the person"
-        );
+        let episode = views
+            .runs
+            .iter()
+            .find(|view| view.run.name.as_str() == "ep-7")
+            .expect("the run ep-7");
+        assert_eq!(episode.needs_you, 1, "the coordinator waits for the person");
         texts.push(like(
             &asked,
             minute(&log, 59),
@@ -2408,7 +2435,7 @@ mod tests {
                 time: ninety,
             }]
         );
-        let coordinator = agent_view(&views, "coordinator");
+        let coordinator = agent_of_run(&views, "ep-7", "coordinator");
         assert_eq!(
             coordinator.time,
             AgentTime {
@@ -2856,8 +2883,13 @@ mod tests {
             agent_view(&views, "editor-1").tasks,
             Some(Progress { done: 1, of: 1 })
         );
-        assert_eq!(agent_view(&views, "coordinator").tasks, None);
-        assert_eq!(views.runs[0].tasks, None, "trailer-2 records no task");
+        assert_eq!(agent_of_run(&views, "ep-7", "coordinator").tasks, None);
+        let trailer = views
+            .runs
+            .iter()
+            .find(|view| view.run.name.as_str() == "trailer-2")
+            .expect("the run trailer-2");
+        assert_eq!(trailer.tasks, None, "trailer-2 records no task");
     }
 
     #[test]

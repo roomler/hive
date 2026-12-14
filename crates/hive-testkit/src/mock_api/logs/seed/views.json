@@ -658,7 +658,7 @@
       }
     },
     {
-      "after": 39,
+      "after": 51,
       "at": "2026-12-06T10:00:00.000Z",
       "today": "2026-12-06",
       "views": {
@@ -694,6 +694,42 @@
         "runs": [
           {
             "run": {
+              "id": "01a24abb-5240-7006-8004-000000000000",
+              "project": "01a1b016-1680-7003-8002-000000000000",
+              "name": "promo-3",
+              "trigger": "person",
+              "parent": null,
+              "step": null,
+              "loop": null,
+              "started_by": {
+                "kind": "person",
+                "person": "01a1b016-1680-7001-8001-000000000000"
+              },
+              "owner": "01a1b016-1680-7001-8001-000000000000",
+              "shape": {
+                "kind": "one_agent"
+              },
+              "ticket": null,
+              "started_at": "2026-12-06T09:42:00.000Z",
+              "end": {
+                "at": "2026-12-06T09:54:00.000Z",
+                "outcome": "met"
+              }
+            },
+            "project_path": "media/clips",
+            "duration": 720000,
+            "agent_time": 360000,
+            "cost": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "requests": 0,
+            "agents": 1,
+            "needs_you": 0,
+            "tasks": null
+          },
+          {
+            "run": {
               "id": "01a24ab0-55c0-7006-8002-000000000000",
               "project": "01a1b016-1680-7003-8002-000000000000",
               "name": "trailer-2",
@@ -725,6 +761,42 @@
             },
             "requests": 1,
             "agents": 1,
+            "needs_you": 0,
+            "tasks": null
+          },
+          {
+            "run": {
+              "id": "01a24aac-ac40-7006-8003-000000000000",
+              "project": "01a1b016-1680-7003-8002-000000000000",
+              "name": "teaser-1",
+              "trigger": "person",
+              "parent": null,
+              "step": null,
+              "loop": null,
+              "started_by": {
+                "kind": "person",
+                "person": "01a1b016-1680-7001-8001-000000000000"
+              },
+              "owner": "01a1b016-1680-7001-8001-000000000000",
+              "shape": {
+                "kind": "one_agent"
+              },
+              "ticket": null,
+              "started_at": "2026-12-06T09:26:00.000Z",
+              "end": {
+                "at": "2026-12-06T09:44:00.000Z",
+                "outcome": "stopped"
+              }
+            },
+            "project_path": "media/clips",
+            "duration": 1080000,
+            "agent_time": 0,
+            "cost": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "requests": 0,
+            "agents": 0,
             "needs_you": 0,
             "tasks": null
           },
@@ -889,9 +961,144 @@
               "cache_write": []
             },
             "tasks": null
+          },
+          {
+            "agent": {
+              "id": "01a24abc-3ca0-7007-8004-000000000000",
+              "run": "01a24abb-5240-7006-8004-000000000000",
+              "parent": null,
+              "step": null,
+              "template": null,
+              "name": "coordinator",
+              "role": {
+                "kind": "role",
+                "role": "coordinator"
+              },
+              "hosting": "own_session",
+              "end": {
+                "at": "2026-12-06T09:50:00.000Z",
+                "outcome": "done"
+              }
+            },
+            "project": "01a1b016-1680-7003-8002-000000000000",
+            "started_at": "2026-12-06T09:44:00.000Z",
+            "current": "01a24abf-e620-7008-8005-000000000000",
+            "generations": 2,
+            "time": {
+              "total": 360000,
+              "model": 0,
+              "tools": 0,
+              "waiting": 360000
+            },
+            "cost": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "requests": 0,
+            "tokens": {
+              "input": 0,
+              "output": 0,
+              "cache_read": 0,
+              "cache_write": []
+            },
+            "tasks": null
           }
         ],
         "sessions": [
+          {
+            "session": {
+              "id": "01a24abf-e620-7008-8005-000000000000",
+              "agent": "01a24abc-3ca0-7007-8004-000000000000",
+              "generation": 2,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8004-000000000000",
+                "model": "claude-opus-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:47:00.000Z",
+              "end": {
+                "at": "2026-12-06T09:49:00.000Z",
+                "cause": {
+                  "kind": "closed"
+                }
+              }
+            },
+            "run": "01a24abb-5240-7006-8004-000000000000",
+            "project": "01a1b016-1680-7003-8002-000000000000",
+            "state": "ended",
+            "since": "2026-12-06T09:49:00.000Z",
+            "idle_for": null,
+            "cache": null,
+            "context": null,
+            "compactions": 0,
+            "cost": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "requests": 0,
+            "tokens": {
+              "input": 0,
+              "output": 0,
+              "cache_read": 0,
+              "cache_write": []
+            }
+          },
+          {
+            "session": {
+              "id": "01a24abd-2700-7008-8004-000000000000",
+              "agent": "01a24abc-3ca0-7007-8004-000000000000",
+              "generation": 1,
+              "rotation": null,
+              "placement": {
+                "kind": "observed",
+                "harness": "claude-code",
+                "node": "01a1b016-1680-7002-8001-000000000000",
+                "workspace": "01a1b016-1680-7005-8004-000000000000",
+                "model": "claude-opus-4-5",
+                "effort": null,
+                "account": {
+                  "kind": "listed",
+                  "account": "01a1b016-1680-7004-8001-000000000000"
+                }
+              },
+              "harness_id": null,
+              "started_at": "2026-12-06T09:44:00.000Z",
+              "end": {
+                "at": "2026-12-06T09:46:00.000Z",
+                "cause": {
+                  "kind": "closed"
+                }
+              }
+            },
+            "run": "01a24abb-5240-7006-8004-000000000000",
+            "project": "01a1b016-1680-7003-8002-000000000000",
+            "state": "ended",
+            "since": "2026-12-06T09:46:00.000Z",
+            "idle_for": null,
+            "cache": null,
+            "context": null,
+            "compactions": 0,
+            "cost": {
+              "money": 0,
+              "unpriced": 0
+            },
+            "requests": 0,
+            "tokens": {
+              "input": 0,
+              "output": 0,
+              "cache_read": 0,
+              "cache_write": []
+            }
+          },
           {
             "session": {
               "id": "01a24ab2-2a80-7008-8003-000000000000",

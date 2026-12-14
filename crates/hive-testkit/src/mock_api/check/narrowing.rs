@@ -5,6 +5,30 @@
 //! is asked at a time before the runs of the seed, inside each run that ended, at its end and just
 //! after it, and after the runs, each also beside `ended=true`.
 //!
+//! Each case of a list that pages is walked as well, one item a page, with its narrowing given
+//! again with every page, as the sentence of `next` asks of a client, and the walk is held to the
+//! same items in the same order, and each page to its limit. So a server that orders a narrowed
+//! list otherwise fails where a case holds two items or more. The seed log ends three runs, and
+//! neither the order of their ends, newest first or oldest first, is the order of their starts, so
+//! a server that orders a list narrowed by `ended_since` by the end of its runs fails, either way.
+//!
+//! A server that narrows only the first page of a case gives on its later pages the whole list
+//! after the first item, so it fails only where the items of the case after its first are not the
+//! whole list after it. The seed holds such a case for these narrowings, and a server that drops
+//! one of them on a page asked with `next` fails:
+//!
+//! - `runs.list` by `project` (`clips`), `ended` and `ended_since`;
+//! - `agents.list` by `run` (`ep-7`) and `name` (`coordinator`, an agent of `ep-7` and one of
+//!   `promo-3`);
+//! - `sessions.list` by `project` (`clips`), `run` and `agent` (those of `promo-3`), `node`
+//!   (the laptop), `state` (`ended`) and `needs_you` (`false`);
+//! - `router.sessions` by `project` and `run`, as `sessions.list`.
+//!
+//! It holds none for these, and a server that drops one of them on a page asked with `next`
+//! passes: `runs.list` by `name`, since no two runs of the seed share a name; `agents.list` by
+//! `project`, since `media` holds every agent and the agents of `clips` are the last of the
+//! list; and `placements.list` by every parameter, since the seed holds one placement.
+//!
 //! One table, [`NARROWS`], keyed by route and parameter, says which rows each parameter leaves, and
 //! the check makes what a narrowing gives of the seed log by it alone. A test of the test kit holds
 //! that every parameter of every route has a rule there, so a parameter that a route comes to take
@@ -543,17 +567,10 @@ impl Check {
             self.rising(&place, whole, 0, got.iter().map(String::as_str));
             (got, events(whole, &asked))
         } else {
-            let pointer = match route {
-                "projects.list" => "/project/id",
-                "runs.list" => "/run/id",
-                "agents.list" => "/agent/id",
-                "sessions.list" => "/session/id",
-                "placements.list" => "/event",
-                "router.sessions" => "/session",
-                "accounts.list" => "/reference",
-                _ => "/node",
-            };
-            (ids(&answer, pointer), listed(route, views, &asked, tree))
+            (
+                ids(&answer, pointer(route)),
+                listed(route, views, &asked, tree),
+            )
         };
         if got != want {
             self.fail(
@@ -567,6 +584,70 @@ impl Check {
         }
         if marked && asked.projects.is_some() {
             self.marked(views, &place, route, &answer, &asked);
+        }
+        if rule_of(route, "next") == Some(Rule::Walked) {
+            self.walk_narrowed(&place, path, &query, pointer(route), &want);
+        }
+    }
+
+    /// Walks a narrowed list one item a page, with the narrowing given again with every page, and
+    /// holds each page to its limit, one item, and the walk to `want`, what the seed log gives for
+    /// the narrowing: each item once, in the order of the list. The walk ends at a page that holds
+    /// more than its limit, where a `next` names a place that it read before, and after as many
+    /// pages as the list has items, as the walk of a list that is not narrowed does.
+    fn walk_narrowed(
+        &mut self,
+        place: &str,
+        path: &str,
+        query: &str,
+        pointer: &str,
+        want: &[String],
+    ) {
+        let place = format!("{place}, walked one item a page");
+        let mut walked: Vec<String> = Vec::new();
+        let mut next: Option<String> = None;
+        let mut asked = BTreeSet::new();
+        for _ in 0..=want.len() + 1 {
+            let target = match &next {
+                None => format!("{path}?{query}&limit=1"),
+                Some(token) => format!("{path}?{query}&limit=1&next={token}"),
+            };
+            let Some((page, _)) = self.get::<Value>(&place, &target) else {
+                return;
+            };
+            let items = ids(&page, pointer);
+            if items.len() > 1 {
+                self.fail(
+                    &place,
+                    format!(
+                        "a page asked with limit=1 holds {} items, {items:?}, where a page holds at most as many items as its limit",
+                        items.len()
+                    ),
+                );
+                return;
+            }
+            walked.extend(items);
+            match page["next"].as_str() {
+                Some(token) if !asked.insert(token.to_owned()) => {
+                    self.fail(
+                        &place,
+                        format!(
+                            "the pages come back to the token {token}, which the walk asked already: a page token names where the next page starts, after the page that gave it"
+                        ),
+                    );
+                    return;
+                }
+                Some(token) => next = Some(token.to_owned()),
+                None => break,
+            }
+        }
+        if walked != want {
+            self.fail(
+                &place,
+                format!(
+                    "a walk of one item a page, with the narrowing given again with every page, gives {walked:?}, where the seed log gives {want:?} for this narrowing, each once and in the order of the list: a page asked with next is narrowed by the parameters given with it, and its token names where it starts in the order of the list"
+                ),
+            );
         }
     }
 
@@ -700,6 +781,20 @@ impl Check {
                 ),
             );
         }
+    }
+}
+
+/// Where the id of an item of a list of `route` stands in the item, as a pointer of JSON.
+fn pointer(route: &str) -> &'static str {
+    match route {
+        "projects.list" => "/project/id",
+        "runs.list" => "/run/id",
+        "agents.list" => "/agent/id",
+        "sessions.list" => "/session/id",
+        "placements.list" => "/event",
+        "router.sessions" => "/session",
+        "accounts.list" => "/reference",
+        _ => "/node",
     }
 }
 

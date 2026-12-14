@@ -3502,12 +3502,13 @@ Authorization: Bearer {}
         );
     }
 
-    /// The seed log with copies of texts of the run that its middle checkpoint does not know, put
-    /// in before that checkpoint: the first text of each id of the run that the seed log holds at
-    /// several positions, and of the first id of the run, after its start, that it holds once. A
-    /// store takes each copy as the first text of its id, an event of the run before its start,
-    /// which a checkpoint that does not know the run judges, and keeps out the text that it copies,
-    /// as the same text again. Gives the log and the run.
+    /// The seed log with copies of texts of a run that its middle checkpoint does not know and an
+    /// id of which it holds at several positions, put in before that checkpoint: the first text of
+    /// each id of the run that the seed log holds at several positions, and of the first id of the
+    /// run, after its start, that it holds once. A store takes each copy as the first text of its
+    /// id, an event of the run before its start, which a checkpoint that does not know the run
+    /// judges, and keeps out the text that it copies, as the same text again. Gives the log and the
+    /// run.
     fn with_events_before_their_run() -> (GoldenLog, RunId) {
         let texts = seed::events();
         let stated: Vec<Stated> = texts
@@ -3528,11 +3529,16 @@ Authorization: Bearer {}
             runs.iter().map(|view| view.run.id).collect()
         };
         let known = runs(middle);
+        let times = |id| stated.iter().filter(|line| line.id == id).count();
         let run = runs(views.checkpoints.len() - 1)
             .into_iter()
-            .find(|run| !known.contains(run))
-            .expect("a run of the seed log that starts after its middle checkpoint");
-        let times = |id| stated.iter().filter(|line| line.id == id).count();
+            .filter(|run| !known.contains(run))
+            .find(|run| {
+                stated
+                    .iter()
+                    .any(|line| line.run == Some(*run) && times(line.id) > 1)
+            })
+            .expect("a run of the seed log that starts after its middle checkpoint, an id of which it holds at several positions");
         let mut copies = Vec::new();
         let mut once = false;
         for (at, line) in stated.iter().enumerate() {

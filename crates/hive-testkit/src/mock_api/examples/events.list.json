@@ -3,7 +3,7 @@
   "log": "seed",
   "request": {
     "method": "GET",
-    "target": "/v1/events?after=$cursor:28&run=01a24ab0-55c0-7006-8002-000000000000&limit=2",
+    "target": "/v1/events?after=$cursor:30&run=01a24ab0-55c0-7006-8002-000000000000&limit=2",
     "body": null
   },
   "answer": {
@@ -14,13 +14,13 @@
       "items": [
         {
           "again": true,
-          "cursor": "$cursor:29",
+          "cursor": "$cursor:35",
           "id": "01a24ab3-ff40-700f-8001-000000000000",
           "state": "left"
         },
         {
           "again": true,
-          "cursor": "$cursor:30",
+          "cursor": "$cursor:41",
           "state": "unread",
           "unread": {
             "agent": "01a24ab1-4020-7007-8003-000000000000",
@@ -40,7 +40,7 @@
         }
       ],
       "narrowed": null,
-      "next": "$cursor:30"
+      "next": "$cursor:41"
     }
   }
 }

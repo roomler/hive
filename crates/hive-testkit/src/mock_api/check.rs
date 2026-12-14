@@ -42,11 +42,14 @@
 //!   the backlog of the stream: a client that takes each item in place of what it keeps of its id
 //!   and drops the id of each `left` ends with what a new reader of the narrowing gets, and each
 //!   read keeps to the bounds of a `left` (`check/follow.rs`).
-//! - **The pages.** Every list that pages is walked one item at a time, and the log a few events at
-//!   a time, and each walk gives the whole list, once. A narrowed list is not walked, and the seed
-//!   log ends one run, so a list narrowed by `ended_since` holds one run at most: the check holds
-//!   neither the order nor the pages of a narrowed list, and a server that orders such a list by
-//!   the end, or that narrows only its first page, passes it.
+//! - **The pages.** Every list that pages is walked one item at a time, whole and in every case of
+//!   the narrowing, with the narrowing given again with each page (`check/narrowing.rs`), each
+//!   page of one item at most, and the log a few events at a time, and each walk gives the whole
+//!   list, once, in its order. The seed log ends three runs, and neither the order of their ends,
+//!   newest first or oldest first, is the order of their starts, so a server that orders a list
+//!   narrowed by `ended_since` by the end fails. A server that narrows only the first page of a
+//!   list fails for the narrowings whose later pages the seed holds, and passes for the others,
+//!   which the module doc of `check/narrowing.rs` names.
 //! - **The order of a read.** The positions of the items of every read of events that the check
 //!   makes rise strictly: within a page, across the pages of a walk, and on a stream from its
 //!   cursor on. The check places each item by its cursor in the whole log, whose items it holds to
@@ -144,13 +147,15 @@
 //! no ephemeral port of its machine waiting, however many it opens (the module doc of
 //! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
-//! Against the mock it opens 5,803, of which 1,045 are streams.
+//! Against the mock it opens 8,555, of which 1,948 ask the path of the stream.
 //!
-//! The bound stands a route above that count: a list that pages and narrows opens about 100 more,
-//! as the route of the router opens 100. So the check can gain one such route before the test of
-//! the mock meets the bound, and the change that gives the check a route raises the bound by what
-//! that route opens, so that it keeps its margin. A change that makes the seed log longer raises
-//! it in the same way, by what the follower and the walks of the check open more on the longer log.
+//! The bound stands a route above that count, at 8,681: a list that pages and narrows opens about
+//! as many as the route of the router, which opens 126 by a count of the requests of a run on its
+//! path and on the paths near it, 21 of them pages of the walks of its narrowed lists. So the check
+//! can gain one such route before the test of the mock meets the bound, and the change that gives
+//! the check a route raises the bound by what that route opens, so that it keeps its margin. A
+//! change that makes the seed log longer raises it in the same way, by what the follower and the
+//! walks of the check open more on the longer log.
 //!
 //! # The place of an ended stream
 //!
@@ -235,7 +240,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// keeps the contract, besides those that ask for a stream again (the module doc, "The
 /// connections of a run"). It stands a route above what a run opens against the mock, and each
 /// route that the check gains raises it by what that route opens.
-pub const RUN_CONNECTIONS_MOST: u64 = 5_921;
+pub const RUN_CONNECTIONS_MOST: u64 = 8_681;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -1758,7 +1763,8 @@ impl Check {
         }
     }
 
-    /// Walks a list one item at a time, and holds the walk to the whole list.
+    /// Walks a list one item at a time, and holds each page to its limit, one item, and the walk to
+    /// the whole list. The walk ends at a page that holds more than its limit.
     fn walk<T: DeserializeOwned + PartialEq + fmt::Debug>(&mut self, path: &str) {
         let place = format!("the pages of {path}");
         let Some((whole, _)) =
@@ -1778,6 +1784,16 @@ impl Check {
             else {
                 return;
             };
+            if page.items.len() > 1 {
+                self.fail(
+                    &place,
+                    format!(
+                        "a page asked with limit=1 holds {} items, where a page holds at most as many items as its limit",
+                        page.items.len()
+                    ),
+                );
+                return;
+            }
             walked.extend(page.items);
             match page.next {
                 Some(token) if !asked.insert(token.as_str().to_owned()) => {
@@ -2790,11 +2806,15 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         ("installation.get", get("/v1/installation".to_owned())),
         ("actor.get", get("/v1/actor".to_owned())),
         ("projects.list", get("/v1/projects".to_owned())),
-        // The runs that ended today: the start of the seed's day, in its zone UTC. The run that
-        // goes on is left out, and the run that ended is given.
+        // The runs that ended since the start of the seed's day, in its zone UTC, a page of one:
+        // its answer shows a page of one item, promo-3, and its `$next`. The run that started last
+        // has ended, so the page is that of the whole list as well: what `ended_since` leaves is
+        // held by the cases of the narrowing, and not by this example.
         (
             "runs.list",
-            get(format!("/v1/runs?ended_since={last_day}T00:00:00.000Z")),
+            get(format!(
+                "/v1/runs?ended_since={last_day}T00:00:00.000Z&limit=1"
+            )),
         ),
         ("runs.get", get(format!("/v1/runs/{}", run("ep-7")))),
         ("runs.tree", get(format!("/v1/runs/{}/tree", run("ep-7")))),
@@ -2822,13 +2842,13 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         (
             "events.list",
             get(format!(
-                "/v1/events?after=$cursor:28&run={}&limit=2",
+                "/v1/events?after=$cursor:30&run={}&limit=2",
                 run("trailer-2")
             )),
         ),
         (
             "events.live",
-            get("/v1/events/live?after=$cursor:27".to_owned()),
+            get("/v1/events/live?after=$cursor:28".to_owned()),
         ),
         ("events.get", get(format!("/v1/events/{again}"))),
         ("placements.list", get("/v1/placements".to_owned())),

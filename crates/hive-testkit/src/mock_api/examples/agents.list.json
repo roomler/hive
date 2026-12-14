@@ -52,6 +52,47 @@
             "input": 3200,
             "output": 200
           }
+        },
+        {
+          "agent": {
+            "end": {
+              "at": "2026-12-06T09:50:00.000Z",
+              "outcome": "done"
+            },
+            "hosting": "own_session",
+            "id": "01a24abc-3ca0-7007-8004-000000000000",
+            "name": "coordinator",
+            "parent": null,
+            "role": {
+              "kind": "role",
+              "role": "coordinator"
+            },
+            "run": "01a24abb-5240-7006-8004-000000000000",
+            "step": null,
+            "template": null
+          },
+          "cost": {
+            "money": 0,
+            "unpriced": 0
+          },
+          "current": "01a24abf-e620-7008-8005-000000000000",
+          "generations": 2,
+          "project": "01a1b016-1680-7003-8002-000000000000",
+          "requests": 0,
+          "started_at": "2026-12-06T09:44:00.000Z",
+          "tasks": null,
+          "time": {
+            "model": 0,
+            "tools": 0,
+            "total": 360000,
+            "waiting": 360000
+          },
+          "tokens": {
+            "cache_read": 0,
+            "cache_write": [],
+            "input": 0,
+            "output": 0
+          }
         }
       ],
       "narrowed": [

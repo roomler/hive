@@ -648,12 +648,25 @@ mod tests {
         assert!(
             findings[0].contains("the project books/clips")
                 && findings[0].contains("at media/clips and at books/clips")
-                && findings[0].contains("after 17 and after 39"),
+                && findings[0].contains("after 17 and after 51"),
             "{findings:#?}"
         );
         let mut log = seed_log();
         let mut before = log.views.checkpoints[last].clone();
-        let back = position(&log, r#""data":{"step":3}"#);
+        // The checkpoint before the move reflects the last event of a run of clips.
+        let of_clips: Vec<String> = before
+            .views
+            .runs
+            .iter()
+            .filter(|view| view.project_path == "media/clips")
+            .map(|view| format!(r#""run":"{}""#, view.run.id))
+            .collect();
+        let back = log
+            .texts
+            .iter()
+            .rposition(|text| of_clips.iter().any(|run| text.contains(run.as_str())))
+            .expect("the seed log holds an event of a run of clips")
+            + 1;
         before.after = u32::try_from(back).expect("a short log");
         before.at = log.views.checkpoints[1].at;
         moved(&mut log.views.checkpoints[last], "clips", "books");
