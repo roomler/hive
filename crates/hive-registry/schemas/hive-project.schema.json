@@ -1,0 +1,493 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ProjectFile",
+  "description": "A project file as it is written.",
+  "type": "object",
+  "properties": {
+    "defaults": {
+      "description": "What a child replaces.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Defaults"
+        }
+      ],
+      "default": {
+        "connectors": [],
+        "harness": null,
+        "roles": [],
+        "skills": [],
+        "swarm": null,
+        "templates": [],
+        "tiers": {},
+        "workflows": []
+      }
+    },
+    "id": {
+      "description": "The project's id. Read as text, so that a file without one, or with another text, is told\nwhat to write.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/ProjectId"
+        }
+      ]
+    },
+    "limits": {
+      "description": "What a child may only tighten.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Limits"
+        }
+      ],
+      "default": {
+        "accounts": [],
+        "budget_per_day_usd": null,
+        "budget_per_run_usd": null,
+        "handles": [],
+        "landscapes": []
+      }
+    },
+    "name": {
+      "description": "The project's name within its parent.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ProjectName"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parent": {
+      "description": "The path of the parent, names joined by `/`.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sealed": {
+      "description": "Whether the project is sealed.",
+      "type": "boolean",
+      "default": false
+    },
+    "tags": {
+      "description": "Free labels, each a name.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/Tag"
+      }
+    },
+    "tracker": {
+      "description": "The tracker of its tickets.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Tracker"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "workspace": {
+      "description": "Its checkouts, each on a node.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/WorkspaceEntry"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "id"
+  ],
+  "definitions": {
+    "Amount": {
+      "description": "An amount of US dollars as a file writes it: a whole number, a decimal, or a decimal text. The\nproject's limits and the price table read money so. It is read by hand, with one message for\nevery value that is none: \"an amount of US dollars, as 40, 0.3 or \\\"0.30\\\"\".",
+      "anyOf": [
+        {
+          "description": "A whole number of dollars.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        {
+          "description": "A decimal, read by its shortest spelling.",
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "description": "A decimal text, as `\"0.30\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "ConnectorName": {
+      "description": "The name of a connector, such as `gpu-rental`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Defaults": {
+      "description": "What a child project replaces.",
+      "type": "object",
+      "properties": {
+        "connectors": {
+          "description": "The connectors switched on.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ConnectorName"
+          }
+        },
+        "harness": {
+          "description": "The harness to use where no rule names one.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "roles": {
+          "description": "The roles on offer.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/RoleName"
+          }
+        },
+        "skills": {
+          "description": "The skills on offer.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/PlainName"
+          }
+        },
+        "swarm": {
+          "description": "The swarm to use.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SwarmName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "templates": {
+          "description": "The templates on offer.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/TemplateName"
+          }
+        },
+        "tiers": {
+          "description": "A tier per role. Read as text, so that a tier that is none is `unknown_tier`.",
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,63}$": {
+              "$ref": "#/definitions/Tier"
+            }
+          }
+        },
+        "workflows": {
+          "description": "The workflows on offer.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/WorkflowName"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Folder": {
+      "description": "A folder of a node, as text: the folder that a harness reported, or a folder that the node's\nfile system resolved, spelled as the system of the node spells it.\n\nIt holds any text of 1 to [`Folder::MOST`] characters, as the exported schema counts them,\nwithout a zero byte, so the long paths of Windows and folders in any script fit. It is a place\nof a machine, so it goes into one kind of event alone, the record of a workspace, and never into\na brief, a body or a resume. Serialised as the text.",
+      "type": "string",
+      "maxLength": 32768,
+      "minLength": 1,
+      "pattern": "^[^\\u{0}]+$"
+    },
+    "HarnessName": {
+      "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "LandscapeName": {
+      "description": "The name the person gave a thing in a landscape file: a landscape, a node, a VPN or a\ntunnel, such as `app-vm` or `corp`. It is never a host name or an address, which stay in\nthe file (`docs/concepts/node-and-landscape.md`).",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Limits": {
+      "description": "What a child project may only tighten.",
+      "type": "object",
+      "properties": {
+        "accounts": {
+          "description": "The accounts allowed: `tag:<tag>`, or a name in a kept folder.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "budget_per_day_usd": {
+          "description": "The most a day may cost, in US dollars.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budget_per_run_usd": {
+          "description": "The most a run may cost, in US dollars.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "handles": {
+          "description": "The handles allowed: handles, the last name of each may be `*`.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "landscapes": {
+          "description": "The landscapes allowed.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/LandscapeName"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlainName": {
+      "description": "A text that keeps the one rule of every name of `hive-core`: 1 to 64 of `a` to `z`, `0` to\n`9`, `-` and `_`, a letter or a digit first, and no name that Windows reserves. For what a\ndefinition names that has no name type of its own in `hive-core`: a skill, a kind of task.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "ProjectId": {
+      "description": "The id of a project: a named body of work that Hive manages. It stays when the project is\nrenamed or moved in the project tree.",
+      "type": "string",
+      "format": "uuid",
+      "maxLength": 36,
+      "minLength": 36,
+      "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "ProjectName": {
+      "description": "The name of a project within its parent, such as `shop-backend`. The project tree gives its\nfull path.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RoleName": {
+      "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "SwarmName": {
+      "description": "The name of a swarm: a team formation that a run can take, such as `feature-delivery`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Tag": {
+      "description": "A free label on a Hive object, such as `work` on an account. A project narrows the accounts\nit may use by tag, so that a file in a repository names a tag and never an account.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "TemplateName": {
+      "description": "The name of a template: a reusable definition of a unit that Hive places in a run's graph or\non an interceptor point, such as `second-opinion`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Tier": {
+      "description": "A named class of capability and price that resolves to a concrete model and effort on each\nharness. The five names are decided (decision D13). Which model and effort each one is on a\nharness is configuration, and it changes when a vendor ships a model.\n\nThe tiers have no order here. Which of two tiers costs less is decided by that mapping, so the\nrouter owns the rule that a downgrade goes to a cheaper tier. One rule holds by the meaning of\nthe names and is kept here: nothing is downgraded to `max`.\n\nSerialised as its name: `\"deep\"`, `\"standard\"`, `\"fast\"`, `\"bulk\"` or `\"max\"`.",
+      "oneOf": [
+        {
+          "description": "Planning, architecture, hard debugging, review of risky changes.",
+          "type": "string",
+          "const": "deep"
+        },
+        {
+          "description": "Most implementation and scoped research.",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "Mechanical edits, formatting, file moves, summaries.",
+          "type": "string",
+          "const": "fast"
+        },
+        {
+          "description": "Reading many files or clips, extraction over large inputs.",
+          "type": "string",
+          "const": "bulk"
+        },
+        {
+          "description": "The rare task where correctness matters more than cost.",
+          "type": "string",
+          "const": "max"
+        }
+      ]
+    },
+    "Tracker": {
+      "description": "The tracker of a project's tickets, as it is written. One table for every kind of tracker, so\nthat each key that is no key of it is reported at its own place: `make` asks for the keys\nthat the kind needs, `repo` for GitHub and `site` and `project` for Jira, and refuses the\nothers.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of tracker.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrackerKind"
+            }
+          ]
+        },
+        "project": {
+          "description": "The key of the Jira project.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "The repository of GitHub, as `owner/name`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "site": {
+          "description": "The site of Jira, as its domain name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "trigger_label": {
+          "description": "The label whose setting on a ticket triggers a run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "TrackerKind": {
+      "description": "The kinds of tracker (`docs/concepts/project.md`).",
+      "oneOf": [
+        {
+          "description": "GitHub Issues of one repository.",
+          "type": "string",
+          "const": "github"
+        },
+        {
+          "description": "Jira, one project of one site.",
+          "type": "string",
+          "const": "jira"
+        }
+      ]
+    },
+    "WorkflowName": {
+      "description": "The name of a workflow: a declared graph of steps that a run can follow, such as\n`daily-import`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "WorkspaceEntry": {
+      "description": "A checkout of the project on a node.",
+      "type": "object",
+      "properties": {
+        "node": {
+          "description": "The node, by the name the person gives it, or none for the node of the home.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LandscapeName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "description": "The folder of the checkout, as the node's system spells it.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Folder"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    }
+  }
+}

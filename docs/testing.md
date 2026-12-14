@@ -351,7 +351,7 @@ What the blocks ask a real node to tick:
 | **a block with the label `nodes`** | `just nodes-check` for that block, as a step of its workflow before the merge gate | real nodes | every step under the carrier's limit |
 | **every acceptance** | the cells of the phase, and the phase's own run | real nodes, in daily use | the days of use the phase asks for |
 
-A change that touches only `docs/`, and no page there that a test of a crate reads, skips the heavy jobs and runs the docs checks: every diagram parses, every relative link resolves and, from block B11 on, every definition example loads.
+A change that touches only `docs/`, and no page there that a test of a crate reads, skips the heavy jobs and runs the docs checks: every diagram parses and every relative link resolves. From block B11 on, the concept pages and the examples are pages that a test of a crate reads: every sketch of a definition on them loads, or waits for the block of its kind (`crates/hive-registry/tests/sketches.rs`), so a change to one of them runs that test.
 
 A lane that fails at night opens one ticket and keeps it up to date. It does not open one a night. A test that failed and passed on a retry is marked flaky and listed. One that stays on the list for a week gets a ticket.
 

@@ -1,0 +1,144 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RoleFile",
+  "description": "The front matter of a role file as it is written.",
+  "type": "object",
+  "properties": {
+    "description": {
+      "description": "One line on what the role does.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "hosting": {
+      "description": "How its worker is hosted.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/HostingWord"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "name": {
+      "description": "The role's name, which equals the file's stem.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RoleName"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "skills": {
+      "description": "The skills it is given.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/PlainName"
+      }
+    },
+    "tier": {
+      "description": "The tier of its work. Read as text, so that a tier that is none is `unknown_tier`.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/Tier"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tools": {
+      "description": "The classes of tool it may use, or none written, which narrows nothing: what its agent's\nharness and the limits above it allow. An empty list gives it no class of tool. Read as\ntext, so that the message lists the classes.",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/definitions/ToolClass"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "HostingWord": {
+      "description": "How a role's worker is hosted, as a file spells it. The spelling of the record of an agent,\n`in_session` or `own_session`, is refused with the word to write.",
+      "oneOf": [
+        {
+          "description": "`in-session`.",
+          "type": "string",
+          "const": "in-session"
+        },
+        {
+          "description": "`own-session`.",
+          "type": "string",
+          "const": "own-session"
+        }
+      ]
+    },
+    "PlainName": {
+      "description": "A text that keeps the one rule of every name of `hive-core`: 1 to 64 of `a` to `z`, `0` to\n`9`, `-` and `_`, a letter or a digit first, and no name that Windows reserves. For what a\ndefinition names that has no name type of its own in `hive-core`: a skill, a kind of task.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RoleName": {
+      "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Tier": {
+      "description": "A named class of capability and price that resolves to a concrete model and effort on each\nharness. The five names are decided (decision D13). Which model and effort each one is on a\nharness is configuration, and it changes when a vendor ships a model.\n\nThe tiers have no order here. Which of two tiers costs less is decided by that mapping, so the\nrouter owns the rule that a downgrade goes to a cheaper tier. One rule holds by the meaning of\nthe names and is kept here: nothing is downgraded to `max`.\n\nSerialised as its name: `\"deep\"`, `\"standard\"`, `\"fast\"`, `\"bulk\"` or `\"max\"`.",
+      "oneOf": [
+        {
+          "description": "Planning, architecture, hard debugging, review of risky changes.",
+          "type": "string",
+          "const": "deep"
+        },
+        {
+          "description": "Most implementation and scoped research.",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "Mechanical edits, formatting, file moves, summaries.",
+          "type": "string",
+          "const": "fast"
+        },
+        {
+          "description": "Reading many files or clips, extraction over large inputs.",
+          "type": "string",
+          "const": "bulk"
+        },
+        {
+          "description": "The rare task where correctness matters more than cost.",
+          "type": "string",
+          "const": "max"
+        }
+      ]
+    },
+    "ToolClass": {
+      "description": "The class of a tool, against which policies are written so that they hold on every harness.\n\nSerialised as the text a role lists: `\"read\"`, `\"write\"`, `\"execute\"`, `\"network\"`,\n`\"browser\"`, `\"delegate\"`, or `\"connector:<name>\"` for the tools of one connector.",
+      "type": "string",
+      "maxLength": 74,
+      "minLength": 4,
+      "not": {
+        "pattern": "^connector:(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^(?:read|write|execute|network|browser|delegate|connector:[a-z0-9][a-z0-9_-]{0,63})$"
+    }
+  }
+}

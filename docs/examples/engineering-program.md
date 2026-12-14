@@ -81,7 +81,7 @@ flowchart LR
 %%{init: {"flowchart": {"wrappingWidth": 420}}}%%
 flowchart TD
     R["RUN · the programme<br/>trigger: ticket · shape: workflow"]
-    R --> C["COORDINATOR<br/>tier max, pinned by a route<br/>keeps the plan and the decisions"]
+    R --> C["COORDINATOR<br/>tier max, pinned by a rule<br/>keeps the plan and the decisions"]
     C --> D["DEVELOPER, one per open phase<br/>tier max, pinned<br/>own session · own worktree"]
     C --> V["REVIEWER<br/>tier max, pinned · a fresh session<br/>gets the diff and the brief only"]
     C --> F["TESTER<br/>tier max, pinned<br/>runs on the node that<br/>reaches the test machines"]
@@ -97,7 +97,7 @@ flowchart TD
 
 Two things in this picture are deliberate.
 
-**Every agent is on the top tier.** The progress line says `opus/max`, and that is the owner's choice for this kind of work. Most of this surface cannot be reached by tests, so the reasoning done before a change ships is the verification. Today such a requirement is a paragraph in an instruction file, which states it and enforces nothing. In Hive it is a [route](../concepts/router.md): it is applied at every spawn, and every placement it causes says so. The router's job is to make the choice explicit. Here the explicit choice is the expensive one.
+**Every agent is on the top tier.** The progress line says `opus/max`, and that is the owner's choice for this kind of work. Most of this surface cannot be reached by tests, so the reasoning done before a change ships is the verification. Today such a requirement is a paragraph in an instruction file, which states it and enforces nothing. In Hive it is a [rule](../concepts/router.md): it is applied at every spawn, and every placement it causes says so. The router's job is to make the choice explicit. Here the explicit choice is the expensive one.
 
 **The savings are elsewhere.** The step log and the progress comment are rendered from events and cost no tokens. A week of waiting keeps no session open. The coordinator holds the plan and the decisions, and the reading is done by workers who return summaries. A reviewer starts fresh from the diff and the brief, which makes the review cheaper as well as more independent.
 
@@ -133,5 +133,5 @@ steps:
 
 ## Open questions
 
-- A route can pin a tier by path. This programme also needs "by project": every agent of the run is pinned, whatever file it touches. A pin set on a project now holds for everything below it in the [project tree](../concepts/project.md#the-project-tree). Should a run be able to carry a pin of its own as well?
+- A rule can pin a tier by path. This programme also needs "by project": every agent of the run is pinned, whatever file it touches. A pin set on a project now holds for everything below it in the [project tree](../concepts/project.md#the-project-tree). Should a run be able to carry a pin of its own as well?
 - Publishing to a ticket with no model call works for tables and checklists. The prose of a field read is written by an agent. Where is the line?

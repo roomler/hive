@@ -67,6 +67,8 @@ Idle handoffs have to be written unattended and while the cache is still warm. T
 
 A handoff has front matter that Hive writes and a body the next generation reads. The events stand: the front matter is a copy written from them, and Hive never reads it back.
 
+<!-- sketch: not a definition -->
+
 ```markdown
 ---
 agent: media-ep26/finish-1

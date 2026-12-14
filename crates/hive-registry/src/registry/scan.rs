@@ -1,0 +1,167 @@
+//! A scan: the roots listed again, the files whose stamp moved or whose read failed read again,
+//! the last good definition of a file that stopped loading kept, and what changed between two
+//! snapshots.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hive_core::plan::DefinitionVersion;
+
+use super::load::{self, Said};
+use super::{FileChange, FileState, Origin, Snapshot};
+use crate::file::{FilePath, Files, Root};
+use crate::kind::Kinds;
+use crate::problem::Code;
+
+/// What a registry keeps of the files that the kinds ship, read once when it is made.
+#[derive(Debug)]
+pub(super) struct Shipped {
+    /// The shipped files, read.
+    pub(super) files: Vec<Arc<FileState>>,
+    /// The errors of the shipped files whose path is none.
+    pub(super) refused: Vec<Said>,
+}
+
+impl Shipped {
+    /// The shipped files of the kinds, read.
+    pub(super) fn of(kinds: &Kinds) -> Self {
+        let (files, refused) = load::shipped(kinds);
+        Self { files, refused }
+    }
+}
+
+/// The snapshot of the roots as they stand, made from the snapshot before it (the module doc of
+/// `crate::registry`). A file whose stamp is the one it had is taken over from the snapshot
+/// before, and shared with it, unless `every` asks for every file to be read. A file that is read
+/// and does not load, and loaded before, keeps the definition, the version and the places it had,
+/// with the problems of its new text.
+pub(super) fn refresh(
+    kinds: &Kinds,
+    roots: &[Root],
+    shipped: &Shipped,
+    before: &Snapshot,
+    files: &dyn Files,
+    every: bool,
+) -> Snapshot {
+    let earlier: BTreeMap<(&Origin, &FilePath), &Arc<FileState>> = before
+        .files
+        .iter()
+        .map(|file| ((&file.origin, &file.path), file))
+        .collect();
+    let (roots, mut said) = load::roots_of(kinds, roots, files);
+    said.extend(shipped.refused.iter().cloned());
+    let mut read_files = shipped.files.clone();
+    for root in &roots {
+        let listing = load::list(kinds, root, files);
+        said.extend(listing.said);
+        for listed in listing.files {
+            let Some(kind) = kinds.built().get(listed.kind) else {
+                continue;
+            };
+            let origin = Origin::Root(root.clone());
+            let old = earlier.get(&(&origin, &listed.path)).copied();
+            // A read that failed is tried again at the next scan, whatever the stamp says: the
+            // failure may have passed, as a file that an editor or a scanner held a moment.
+            if let Some(old) = old
+                && !every
+                && listed.stamp.is_some()
+                && old.stamp == listed.stamp
+                && !old
+                    .problems
+                    .iter()
+                    .any(|problem| problem.code == Code::Unreadable)
+            {
+                read_files.push(Arc::clone(old));
+                continue;
+            }
+            let bytes = load::read_listed(files, root, &listed);
+            let fresh = load::read(kind.as_ref(), origin, listed.path, listed.stamp, bytes);
+            read_files.push(kept(old, fresh));
+        }
+    }
+    load::assemble(kinds, roots, read_files, said)
+}
+
+/// A file that was read again, against what the snapshot before held of it. Where it loads with
+/// the version and the stamp it had, the earlier state is shared, and where it loads with the
+/// version it had and a new stamp, the earlier definition is shared. Where it does not load and
+/// loaded before, it keeps the last good definition, version and places, and says its problems.
+fn kept(old: Option<&Arc<FileState>>, fresh: FileState) -> Arc<FileState> {
+    let Some(old) = old else {
+        return Arc::new(fresh);
+    };
+    match (&fresh.loaded, &old.loaded) {
+        (Some(_), Some(_)) if fresh.version == old.version && fresh.stamp == old.stamp => {
+            Arc::clone(old)
+        }
+        (Some(_), Some(last)) if fresh.version == old.version => Arc::new(FileState {
+            loaded: Some(Arc::clone(last)),
+            ..fresh
+        }),
+        (None, Some(last)) => Arc::new(FileState {
+            version: old.version.clone(),
+            loaded: Some(Arc::clone(last)),
+            places: old.places.clone(),
+            ..fresh
+        }),
+        _ => Arc::new(fresh),
+    }
+}
+
+/// Each file whose version changed, appeared or went between two snapshots, in the order of a
+/// snapshot. A file that never loaded has no version, and is in neither.
+pub(super) fn changes(before: &Snapshot, after: &Snapshot) -> Vec<FileChange> {
+    let versions = |snapshot: &Snapshot| -> BTreeMap<Key, (String, DefinitionVersion)> {
+        snapshot
+            .files
+            .iter()
+            .filter_map(|file| {
+                let version = file.version.clone()?;
+                Some((key(&file.origin, &file.path), (file.shown.clone(), version)))
+            })
+            .collect()
+    };
+    let mut before = versions(before);
+    let after = versions(after);
+    let mut changed = Vec::new();
+    for (key, (shown, version)) in after {
+        let earlier = before.remove(&key).map(|(_, version)| version);
+        if earlier.as_ref() != Some(&version) {
+            changed.push((
+                key,
+                FileChange {
+                    file: shown,
+                    before: earlier,
+                    after: Some(version),
+                },
+            ));
+        }
+    }
+    for (key, (shown, version)) in before {
+        changed.push((
+            key,
+            FileChange {
+                file: shown,
+                before: Some(version),
+                after: None,
+            },
+        ));
+    }
+    changed.sort_by(|one, other| one.0.cmp(&other.0));
+    changed.into_iter().map(|(_, change)| change).collect()
+}
+
+/// The key of a file in the order of a snapshot: shipped, then the home, then the kept projects
+/// and the repositories by their folder, then the path.
+type Key = (u8, PathBuf, String);
+
+/// The key of a file.
+fn key(origin: &Origin, path: &FilePath) -> Key {
+    let (rank, folder) = match origin {
+        Origin::Shipped => (0, PathBuf::new()),
+        Origin::Root(Root::Home(folder)) => (1, folder.clone()),
+        Origin::Root(root) => (2, root.folder()),
+    };
+    (rank, folder, path.as_str().to_owned())
+}

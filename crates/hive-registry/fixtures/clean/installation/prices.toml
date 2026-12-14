@@ -1,0 +1,12 @@
+# The prices of the installation, laid over the shipped table.
+as_of = 2026-11-02
+
+[[model]]
+names = ["example-model-1", "example-model-1-20261001"]
+window = 100000
+
+[[model.price]]
+from = 2026-10-01
+input = "3.00"
+output = "15.00"
+cache_read = "0.30"

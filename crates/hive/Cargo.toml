@@ -18,6 +18,7 @@ hive-adapter = { path = "../hive-adapter" }
 hive-api = { path = "../hive-api" }
 hive-claude = { path = "../hive-claude" }
 hive-core = { path = "../hive-core" }
+hive-registry = { path = "../hive-registry" }
 hive-rules = { path = "../hive-rules" }
 hive-store = { path = "../hive-store" }
 serde_json.workspace = true

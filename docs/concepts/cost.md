@@ -85,6 +85,44 @@ Hive ships a price table, dated. A vendor prices one model by more than the clas
 
 A request counts on the day of its time, a calendar day in the zone of the installation. The zone is an IANA name, such as `Europe/Vienna`, read from the database of zones that the build of Hive carries and from no other: neither the environment nor the zone files of the system. So the same requests fall on the same days on every node and after every rebuild, and a name is a zone, or is refused, on every node alike. The rules of the zones are those of the build: a change of a zone's rules reaches Hive with a release.
 
+The table is the file `prices.toml`. The one that Hive ships holds the vendors' list prices with the day they were read, and names each model by every spelling that a harness writes for it. A file of the same name in the home is laid over it: for each model, token class and conditions that the person prices, the person's rows hold from their first day on, and the shipped rows before it. Amounts are US dollars per million tokens, or per million uses:
+
+```toml
+# ~/.hive/prices.toml   (syntax not final)
+as_of = 2026-12-01
+neutral = { speed = "standard" }
+
+[[model]]
+names = ["example-model-2", "example-model-2-20261101"]
+window = 200000
+
+[[model.price]]
+from = 2026-11-01
+input = "3"
+output = "15"
+cache_read = "0.30"
+cache_write = { "5m" = "3.75", "1h" = "6" }
+
+# Fast mode is priced in a row of its own.
+[[model.price]]
+from = 2026-11-01
+when = { speed = "fast" }
+input = "6"
+output = "30"
+
+# A long prompt is priced above its threshold.
+[[model.price]]
+from = 2026-11-01
+prompt_above = 100000
+input = "6"
+output = "22.50"
+
+[[use]]
+unit = "web_search_requests"
+from = 2026-11-01
+per_million = "10000"
+```
+
 ## Reused, and what Hive adds
 
 | Already exists | Hive adds |

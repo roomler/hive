@@ -44,7 +44,7 @@ Three of these seams are held by tests of the domain types (`crates/hive-core/sr
 
 The proposal is to build them in that order and to stop as early as possible. A guest is a small step from the API. A team home reuses the node model unchanged. Linked homes are the only shape that needs something new, and they wait for someone who needs them.
 
-Definitions need none of this. A project's `.hive/` directory is in its repository, so two people who share a repository already share its roles, swarms, workflows and routes.
+Definitions need none of this. A project's `.hive/` directory is in its repository, so two people who share a repository already share its roles, swarms, workflows and the rules of its router.
 
 ### A team home
 

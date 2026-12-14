@@ -1,0 +1,300 @@
+# The price table that ships with Hive: the list prices of the Claude API that the vendor publishes,
+# in US dollars per million tokens, as its page of prices read on the day of `as_of`. It names each
+# model by every spelling that the vendor's pages give for the Claude API, which are the spellings
+# that Claude Code writes, and gives each model the context window of the vendor's page of models.
+#
+# The page gives no earlier prices, so each row holds from the first day of 1970: from the start,
+# until a later row of a later table. A person's own table in the home is laid over this one.
+#
+# Fast mode is a row of its own under `speed = "fast"`, with its cache prices written out as the
+# page's multipliers of caching make them. Batch, and inference kept in the United States
+# (`inference_geo = "us"`), have no rows: a request under either has an unknown cost, which a
+# person's table may price. Prices of the cloud platforms are their providers' and are not here.
+
+as_of = 2026-12-13
+neutral = { inference_geo = "global", service_tier = "standard", speed = "standard" }
+
+[[model]]
+names = ["claude-fable-5-2"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "8"
+output = "40"
+cache_read = "0.20"
+cache_write = { "5m" = "10", "1h" = "16" }
+
+[[model.price]]
+from = 1970-01-01
+when = { speed = "fast" }
+input = "16"
+output = "80"
+cache_read = "0.40"
+cache_write = { "5m" = "20", "1h" = "32" }
+
+[[model]]
+names = ["claude-mythos-5-2"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "8"
+output = "40"
+cache_read = "0.20"
+cache_write = { "5m" = "10", "1h" = "16" }
+
+[[model.price]]
+from = 1970-01-01
+when = { speed = "fast" }
+input = "16"
+output = "80"
+cache_read = "0.40"
+cache_write = { "5m" = "20", "1h" = "32" }
+
+[[model]]
+names = ["claude-fable-5-1"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "10"
+output = "50"
+cache_read = "0.25"
+cache_write = { "5m" = "12.50", "1h" = "20" }
+
+[[model]]
+names = ["claude-mythos-5-1"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "10"
+output = "50"
+cache_read = "0.25"
+cache_write = { "5m" = "12.50", "1h" = "20" }
+
+[[model]]
+names = ["claude-fable-5"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "10"
+output = "50"
+cache_read = "1"
+cache_write = { "5m" = "12.50", "1h" = "20" }
+
+[[model]]
+names = ["claude-mythos-5"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "10"
+output = "50"
+cache_read = "1"
+cache_write = { "5m" = "12.50", "1h" = "20" }
+
+[[model]]
+names = ["claude-opus-5-5"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "4"
+output = "20"
+cache_read = "0.20"
+cache_write = { "5m" = "5", "1h" = "8" }
+
+[[model.price]]
+from = 1970-01-01
+when = { speed = "fast" }
+input = "8"
+output = "40"
+cache_read = "0.40"
+cache_write = { "5m" = "10", "1h" = "16" }
+
+[[model]]
+names = ["claude-opus-5"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "5"
+output = "25"
+cache_read = "0.50"
+cache_write = { "5m" = "6.25", "1h" = "10" }
+
+[[model.price]]
+from = 1970-01-01
+when = { speed = "fast" }
+input = "10"
+output = "50"
+cache_read = "1"
+cache_write = { "5m" = "12.50", "1h" = "20" }
+
+[[model]]
+names = ["claude-opus-4-8"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "5"
+output = "25"
+cache_read = "0.50"
+cache_write = { "5m" = "6.25", "1h" = "10" }
+
+[[model]]
+names = ["claude-opus-4-7"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "5"
+output = "25"
+cache_read = "0.50"
+cache_write = { "5m" = "6.25", "1h" = "10" }
+
+[[model]]
+names = ["claude-opus-4-6"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "5"
+output = "25"
+cache_read = "0.50"
+cache_write = { "5m" = "6.25", "1h" = "10" }
+
+[[model]]
+names = ["claude-opus-4-5-20251101", "claude-opus-4-5"]
+window = 200000
+
+[[model.price]]
+from = 1970-01-01
+input = "5"
+output = "25"
+cache_read = "0.50"
+cache_write = { "5m" = "6.25", "1h" = "10" }
+
+[[model]]
+names = ["claude-opus-4-1-20250805"]
+window = 200000
+
+[[model.price]]
+from = 1970-01-01
+input = "15"
+output = "75"
+cache_read = "1.50"
+cache_write = { "5m" = "18.75", "1h" = "30" }
+
+[[model]]
+names = ["claude-opus-4-20250514"]
+window = 200000
+
+[[model.price]]
+from = 1970-01-01
+input = "15"
+output = "75"
+cache_read = "1.50"
+cache_write = { "5m" = "18.75", "1h" = "30" }
+
+[[model]]
+names = ["claude-sonnet-5-5"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "2"
+output = "10"
+cache_read = "0.10"
+cache_write = { "5m" = "2.50", "1h" = "4" }
+
+[[model]]
+names = ["claude-sonnet-5"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "2"
+output = "10"
+cache_read = "0.20"
+cache_write = { "5m" = "2.50", "1h" = "4" }
+
+[[model]]
+names = ["claude-sonnet-4-6"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "3"
+output = "15"
+cache_read = "0.30"
+cache_write = { "5m" = "3.75", "1h" = "6" }
+
+[[model]]
+names = ["claude-sonnet-4-5-20250929", "claude-sonnet-4-5"]
+window = 200000
+
+[[model.price]]
+from = 1970-01-01
+input = "3"
+output = "15"
+cache_read = "0.30"
+cache_write = { "5m" = "3.75", "1h" = "6" }
+
+[[model]]
+names = ["claude-sonnet-4-20250514"]
+window = 200000
+
+[[model.price]]
+from = 1970-01-01
+input = "3"
+output = "15"
+cache_read = "0.30"
+cache_write = { "5m" = "3.75", "1h" = "6" }
+
+[[model]]
+names = ["claude-haiku-5-5"]
+window = 1000000
+
+# For prompts up to 100,000 tokens.
+[[model.price]]
+from = 1970-01-01
+input = "0.10"
+output = "0.50"
+cache_read = "0.01"
+cache_write = { "5m" = "0.125", "1h" = "0.20" }
+
+# For prompts over 100,000 tokens, counting cache reads and cache writes.
+[[model.price]]
+from = 1970-01-01
+prompt_above = 100000
+input = "0.50"
+output = "2.50"
+cache_read = "0.05"
+cache_write = { "5m" = "0.625", "1h" = "1" }
+
+[[model]]
+names = ["claude-haiku-4-5-20251001", "claude-haiku-4-5"]
+window = 200000
+
+[[model.price]]
+from = 1970-01-01
+input = "1"
+output = "5"
+cache_read = "0.10"
+cache_write = { "5m" = "1.25", "1h" = "2" }
+
+# Ten dollars per thousand searches.
+[[use]]
+unit = "web_search_requests"
+from = 1970-01-01
+per_million = "10000"
+
+# A fetch costs nothing beyond its tokens.
+[[use]]
+unit = "web_fetch_requests"
+from = 1970-01-01
+per_million = "0"

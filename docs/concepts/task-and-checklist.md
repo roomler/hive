@@ -61,6 +61,8 @@ Agents read and update tasks through the [toolbelt](tool.md), on any harness.
 
 ## Sketch
 
+<!-- sketch: not a definition -->
+
 ```yaml
 # what an agent sees through the toolbelt   (shape not final)
 task:

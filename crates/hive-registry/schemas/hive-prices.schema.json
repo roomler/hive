@@ -1,0 +1,213 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "PricesFile",
+  "description": "A price table as it is written.",
+  "type": "object",
+  "properties": {
+    "as_of": {
+      "description": "The date of the table.",
+      "allOf": [
+        {
+          "$ref": "#/definitions/Day"
+        }
+      ]
+    },
+    "model": {
+      "description": "The models.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/ModelEntry"
+      }
+    },
+    "neutral": {
+      "description": "The conditions that change no price, by name and setting.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "use": {
+      "description": "The uses that are no tokens.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/UseEntry"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "as_of"
+  ],
+  "definitions": {
+    "Amount": {
+      "description": "An amount of US dollars as a file writes it: a whole number, a decimal, or a decimal text. The\nproject's limits and the price table read money so. It is read by hand, with one message for\nevery value that is none: \"an amount of US dollars, as 40, 0.3 or \\\"0.30\\\"\".",
+      "anyOf": [
+        {
+          "description": "A whole number of dollars.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        {
+          "description": "A decimal, read by its shortest spelling.",
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "description": "A decimal text, as `\"0.30\"`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Day": {
+      "description": "A day, `YYYY-MM-DD`, as a file writes it: a date of TOML, `2026-12-01`, or a text of one,\n`\"2026-12-01\"`, which is how YAML writes it. It stands for midnight UTC of the day, from 1970 on\n([`Day::timestamp`]). A date of TOML reaches serde as a map of one entry, which the crate\n`toml` names `$__toml_private_datetime`, whose value is its text: the reader takes that, and\nrefuses a time, an offset and any other value with one message, \"a day, as 2026-12-01\". A unit\ntest reads a date of TOML through the crate, so that a version of it that hands a date over in\nanother way fails it.",
+      "type": "string",
+      "format": "date"
+    },
+    "ModelEntry": {
+      "description": "One model as it is written.",
+      "type": "object",
+      "properties": {
+        "names": {
+          "description": "Every spelling by which a harness names it.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "price": {
+          "description": "Its prices.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/PriceEntry"
+          }
+        },
+        "window": {
+          "description": "Its context window, in tokens.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "names"
+      ]
+    },
+    "PriceEntry": {
+      "description": "The prices of a model from a date, under conditions, as they are written.",
+      "type": "object",
+      "properties": {
+        "cache_read": {
+          "description": "Tokens read from the cache.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cache_write": {
+          "description": "Tokens written to the cache, by lifetime.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/Amount"
+          },
+          "default": {}
+        },
+        "from": {
+          "description": "From when.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Day"
+            }
+          ]
+        },
+        "input": {
+          "description": "Input tokens.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "description": "Output tokens.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt_above": {
+          "description": "The length of prompt above which these prices hold, in tokens.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "when": {
+          "description": "The conditions, by name and setting.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from"
+      ]
+    },
+    "UseEntry": {
+      "description": "A use that is no token as it is written.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "From when.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Day"
+            }
+          ]
+        },
+        "per_million": {
+          "description": "The price per million uses.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Amount"
+            }
+          ]
+        },
+        "unit": {
+          "description": "The unit, as the harness reports it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "from",
+        "per_million"
+      ]
+    }
+  }
+}

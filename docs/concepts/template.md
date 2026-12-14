@@ -148,6 +148,8 @@ ladder:
 limits: { budget_usd: 3, timeout: 20m }
 ```
 
+<!-- sketch: not built yet, B46 -->
+
 ```yaml
 # shipped with Hive: the planner
 name: planner
