@@ -2,13 +2,13 @@
 # each place of the data of each kind that holds an id: the kind, the path of the place, and the
 # type of the id. A list item is # in the path, and a variant of an enum is named by its kind in
 # parentheses. One line as well for each place that names something by no id, by a name, an
-# external id, a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point,
-# a path in a workspace or a folder of a node, which says after its type what the place names:
-# a join to the place of each event that it pairs with, the definition of which it names, or a
-# label that joins nothing. The file is derived from the types and from NAMED in
-# crates/hive-core/src/event/tests/places.rs: the tests write it anew with HIVE_GOLDEN=add, under
-# cargo test, and hold it equal to them otherwise. Its diff shows every reference that a change
-# adds, moves or takes away.
+# external id, a fingerprint, the key of a profile, a handle, a body, a class of tools, the
+# setting of a dial, a point, a path in a workspace or a folder of a node, which says after its
+# type what the place names: a join to the place of each event that it pairs with, the definition
+# of which it names, or a label that joins nothing. The file is derived from the types and from
+# NAMED in crates/hive-core/src/event/tests/places.rs: the tests write it anew with
+# HIVE_GOLDEN=add, under cargo test, and hold it equal to them otherwise. Its diff shows every
+# reference that a change adds, moves or takes away.
 run.started /loop LoopId
 run.started /name RunName label
 run.started /owner PersonId
@@ -30,7 +30,7 @@ agent.started /worker/session SessionId
 agent.finished /worker/harness_id ExternalId join agent.started /worker/harness_id
 agent.finished /worker/session SessionId
 session.started /harness HarnessName definition of a harness, as the installation's adapters name it
-session.started /harness_id ExternalId join session.reported /on(started)/derived_from/#/session, session.ended /harness_id
+session.started /harness_id ExternalId join session.reported /on(started)/derived_from/#/session
 session.started /workspace WorkspaceId
 session.launched /carry/body BodyRef label
 session.launched /continues SessionId
@@ -40,7 +40,7 @@ session.reported /on(started)/account(listed)/account AccountId
 session.reported /on(started)/derived_from/#/session ExternalId join session.started /harness_id
 session.reported /on(started)/effort DialSetting label
 session.reported /on(started)/model DialSetting label
-session.ended /harness_id ExternalId join session.started /harness_id
+session.ended /harness_id ExternalId label
 session.resumed /placement(chosen)/account(fingerprint)/fingerprint AccountFingerprint label
 session.resumed /placement(chosen)/account(listed)/account AccountId
 session.resumed /placement(chosen)/effort DialSetting label
@@ -295,3 +295,10 @@ workspace.recorded /repository Folder join workspace.recorded /repository
 workspace.recorded /resolved Folder label
 workspace.recorded /source Folder join workspace.recorded /source
 workspace.recorded /workspace WorkspaceId
+session.status_read /effort DialSetting label
+session.status_read /harness_version ExternalId label
+session.status_read /limits/#/window(reported)/name ExternalId label
+session.status_read /model DialSetting label
+session.status_read /profile ProfileKey join session.status_read /profile
+skill.loaded /harness_id ExternalId join tool.called /harness_id
+skill.loaded /skill ExternalId definition of a skill, by the name under which its harness knows it

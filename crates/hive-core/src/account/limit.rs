@@ -44,6 +44,15 @@ impl Share {
         }
     }
 
+    /// The share of `parts` per million, and the whole window where they pass it. A harness may
+    /// report more than the whole of a window, as of a ceiling that a provider lets an account
+    /// pass. Such a window is used up, and a share never says by how much it was passed, so every
+    /// adapter brings a reading to a share here and two adapters cannot store one reading in two
+    /// ways.
+    pub fn at_most_whole(parts: u64) -> Self {
+        Self(u32::try_from(parts).map_or(Self::WHOLE.0, |parts| parts.min(Self::WHOLE.0)))
+    }
+
     /// The parts per million.
     pub const fn parts(self) -> u32 {
         self.0
@@ -129,10 +138,48 @@ impl Limit {
     }
 }
 
+/// One reading of a limit by a source that does not say whose it is: how much of a window was
+/// used, and when the window resets. A [`Limit`] without its account.
+///
+/// A status line reports the windows of the account that its session runs on and never names
+/// that account, so its readings sit in the reading of the status of that session
+/// (`session.status_read`), which names the session and the profile. A reader that knows the
+/// account of the session, from a report on its start or from the profile, makes the reading a
+/// limit of that account with [`LimitReading::of`]. The window and the share are those of a
+/// limit, so a reading past the whole is the whole ([`Share::at_most_whole`]).
+///
+/// Serialised as `{"window":{"kind":"weekly"},"used":300000,"resets_at":"..."}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitReading {
+    /// The window.
+    pub window: LimitWindow,
+    /// The share of the window used.
+    pub used: Share,
+    /// When the window resets, or `None` where the harness reported no reset, as for a window that
+    /// has not started.
+    pub resets_at: Option<Timestamp>,
+}
+
+impl LimitReading {
+    /// The reading as a limit of this account: the same window, share and reset time.
+    pub fn of(&self, account: AccountRef) -> Limit {
+        Limit {
+            account,
+            window: self.window.clone(),
+            used: self.used,
+            resets_at: self.resets_at,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strategy::{assert_covers, config, kinds_without_fields, limit, limit_window};
+    use crate::strategy::{
+        account_ref, assert_covers, config, kinds_without_fields, limit, limit_reading,
+        limit_window,
+    };
     use proptest::prelude::*;
 
     #[test]
@@ -143,6 +190,49 @@ mod tests {
         for text in ["1000001", "0.96", "-1"] {
             assert!(share(text).is_err(), "{text}");
         }
+    }
+
+    /// A reading past the whole is the whole, from the first part past it to the largest number
+    /// that a harness can report, and a reading up to the whole keeps its parts.
+    #[test]
+    fn a_share_past_the_whole_is_the_whole() {
+        for parts in [0, 1, 300_000, 999_999, 1_000_000] {
+            assert_eq!(u64::from(Share::at_most_whole(parts).parts()), parts);
+        }
+        for parts in [
+            1_000_001,
+            1_500_000,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+            u64::MAX,
+        ] {
+            assert_eq!(Share::at_most_whole(parts), Share::WHOLE, "{parts}");
+        }
+    }
+
+    #[test]
+    fn a_reading_without_its_account_is_a_limit_once_the_account_is_known() {
+        let json =
+            r#"{"window":{"kind":"weekly"},"used":300000,"resets_at":"2030-01-11T09:27:35.000Z"}"#;
+        let reading: LimitReading = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&reading).unwrap(), json);
+        let account: AccountRef =
+            serde_json::from_str(r#"{"kind":"fingerprint","fingerprint":"3f9a0c12b7e4d561"}"#)
+                .unwrap();
+        let limit = reading.of(account.clone());
+        assert_eq!(
+            limit,
+            Limit {
+                account,
+                window: LimitWindow::Weekly {},
+                used: Share::per_million(300_000).unwrap(),
+                resets_at: reading.resets_at,
+            }
+        );
+        // A reading names no account, and refuses one as it refuses any field it does not know.
+        let with_account = json.replacen('{', r#"{"account":null,"#, 1);
+        assert!(serde_json::from_str::<LimitReading>(&with_account).is_err());
+        assert!(serde_json::from_str::<LimitReading>(&json.replace("300000", "1000001")).is_err());
     }
 
     #[test]
@@ -200,6 +290,22 @@ mod tests {
         fn a_limit_survives_its_text(limit in limit()) {
             let json = serde_json::to_string(&limit).unwrap();
             prop_assert_eq!(serde_json::from_str::<Limit>(&json).unwrap(), limit);
+        }
+
+        /// A reading survives its text, and with an account it is the limit of the same window,
+        /// share and reset time, so that a reader of both kinds holds one form.
+        #[test]
+        fn a_reading_survives_its_text_and_keeps_its_facts_as_a_limit(
+            reading in limit_reading(),
+            account in account_ref(),
+        ) {
+            let json = serde_json::to_string(&reading).unwrap();
+            prop_assert_eq!(&serde_json::from_str::<LimitReading>(&json).unwrap(), &reading);
+            let limit = reading.of(account.clone());
+            prop_assert_eq!(&limit.account, &account);
+            prop_assert_eq!(&limit.window, &reading.window);
+            prop_assert_eq!(limit.used, reading.used);
+            prop_assert_eq!(limit.resets_at, reading.resets_at);
         }
     }
 }

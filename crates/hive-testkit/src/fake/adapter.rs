@@ -21,9 +21,13 @@
 //!   under a made id, as the declaration names. A session starts once: no source writes a start
 //!   of a session whose start Hive holds ([`hive_adapter::Known::started`]), and a source still
 //!   reports on the start that Hive holds, where its id is the one that the key derives.
-//! - The start of a worker and the end of a session are keyed by their occurrence as well, by the
-//!   harness's id of the worker and of the session, and the hook alone writes them: a step that
-//!   the hook says again gives the same event, and the log of the bench one text of each.
+//! - The start of a worker is keyed by its occurrence as well, by the harness's id of the worker,
+//!   and the hook alone writes it: a step that the hook says again gives the same event, and the
+//!   log of the bench one text of it.
+//! - The end of a session is keyed as the core keys it, through [`session::Ended::reported`], and
+//!   the hook alone writes it: by the harness's id of the turn that the session ended in, which is
+//!   that of the prompt that began it, and under a made id where it ended in no turn, as the
+//!   declaration names. The harness's id of the session keys no end.
 //! - A report is written by each source that has one, under the id that its source derives: the
 //!   start of a session by each source that states it, the status by the status line, and the
 //!   time of a tool call and of a model request by telemetry.
@@ -183,8 +187,10 @@ pub fn declaration(harness: HarnessName) -> Declaration {
         (KindName::of::<turn::Ended>(), Source::Hook),
         (KindName::of::<Limit>(), Source::StatusLine),
     ]);
-    declaration.writers.unidentified =
-        BTreeMap::from([(KindName::of::<session::Started>(), Source::Hook)]);
+    declaration.writers.unidentified = BTreeMap::from([
+        (KindName::of::<session::Started>(), Source::Hook),
+        (KindName::of::<session::Ended>(), Source::Hook),
+    ]);
     declaration
 }
 
@@ -937,9 +943,10 @@ impl NativeAdapter {
         );
     }
 
-    /// The end of the process, which the hook writes as the end of the session, keyed by the
-    /// harness's id of the session, and of the turn it ends with it, where Hive did not end the
-    /// session. Hive wrote that end, as what it meant.
+    /// The end of the process, which the hook writes as the end of the session, and of the turn it
+    /// ends with it, where Hive did not end the session. Hive wrote that end, as what it meant. The
+    /// end of the session is keyed as the core keys it ([`session::Ended::reported`]): by the
+    /// harness's id of the turn that it ended in, and under a made id where it ended in no turn.
     fn ended(&self, exit: i32, session: &ExternalId, place: &Place<'_>, observed: &mut Observed) {
         if *place.source != Source::Hook || place.cx.known.ended(place.tree.session).is_some() {
             return;
@@ -958,11 +965,17 @@ impl NativeAdapter {
         } else {
             EndCause::Crashed {}
         };
-        let ended = session::Ended {
-            cause,
-            harness_id: Some(session.clone()),
+        let prompt = place.turn.as_ref().map(|(prompt, _)| prompt);
+        let ended = session::Ended::reported(cause, session, prompt);
+        let id = match &ended.harness_id {
+            Some(prompt) => place.keyed::<session::Ended>(prompt),
+            None => {
+                let Some(id) = place.made("the end of a session at no prompt", observed) else {
+                    return;
+                };
+                id
+            }
         };
-        let id = place.keyed::<session::Ended>(session);
         write(observed, place.fields(id, None, ended.into()));
     }
 }
@@ -1838,6 +1851,66 @@ mod tests {
             every.steps.len(),
             "a step of the script was said by no line"
         );
+    }
+
+    /// The end of a session is keyed as the core keys it ([`session::Ended::reported`]): an end in a
+    /// turn by the harness's id of that turn, which is that of its prompt, under the id that this
+    /// key derives, and an end in no turn, as of a session that took no prompt, by no id of the
+    /// harness and under a made id. The harness's id of the session keys neither.
+    #[test]
+    fn an_end_is_keyed_as_the_core_keys_it() {
+        let adapter = NativeAdapter::observing(kit_harness());
+        let start = (0, Step::Start { resumed_from: None });
+        let prompt = (
+            0,
+            Step::Prompt {
+                text: "Deliver the ticket.".into(),
+            },
+        );
+        let end = (1000, Step::End { exit: 0 });
+        let session = ExternalId::from_reported("coordinator")
+            .unwrap_or_else(|error| panic!("coordinator is an external id: {error:?}"));
+        for (steps, in_turn) in [
+            (vec![start.clone(), prompt, end.clone()], true),
+            (vec![start, end], false),
+        ] {
+            let said = said(example::script(steps), &SURFACES);
+            let observed = observed(&adapter, &said);
+            let ends: Vec<(&Line, &Event)> = said
+                .iter()
+                .zip(&observed)
+                .flat_map(|(one, observed)| observed.events.iter().map(|event| (&one.line, event)))
+                .filter(|(_, event)| event.data.name() == "session.ended")
+                .collect();
+            let [(line, event)] = ends.as_slice() else {
+                panic!(
+                    "the script gave the ends {ends:?}, and not one: look at NativeAdapter::ended in crates/hive-testkit/src/fake/adapter.rs"
+                );
+            };
+            let Data::SessionEnded(ended) = &event.data else {
+                panic!("an end of a session: {event:?}");
+            };
+            let prompt = line.turn.map(|count| counted("t", count));
+            assert_eq!(prompt.is_some(), in_turn, "the end is in a turn: {line:?}");
+            assert_eq!(
+                *ended,
+                session::Ended::reported(EndCause::Closed {}, &session, prompt.as_ref()),
+                "look at NativeAdapter::ended in crates/hive-testkit/src/fake/adapter.rs"
+            );
+            match &prompt {
+                Some(prompt) => {
+                    let key = EventKey {
+                        session: event
+                            .session
+                            .unwrap_or_else(|| panic!("an end names its session")),
+                        kind: KindName::of::<session::Ended>(),
+                        harness_id: prompt.clone(),
+                    };
+                    assert_eq!(event.id, EventId::derived(&key), "an end in a turn");
+                }
+                None => assert!(!event.id.is_derived(), "an end in no turn has a made id"),
+            }
+        }
     }
 
     /// A step that two sources state gives one event of each kind keyed by its occurrence, under

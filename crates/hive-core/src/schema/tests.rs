@@ -23,8 +23,8 @@ use crate::event::workspace::Folder;
 use crate::finding::{FindingId, ProposalId};
 use crate::handle::{Handle, PatternName};
 use crate::id::{
-    AccountFingerprint, AccountId, ExternalId, LoopId, PersonId, ProjectId, ReportedName, StepId,
-    WorkspaceId,
+    AccountFingerprint, AccountId, ExternalId, LoopId, PersonId, ProfileKey, ProjectId,
+    ReportedName, StepId, WorkspaceId,
 };
 use crate::name::{
     AgentName, HarnessName, LandscapeName, RoleName, RuleName, RunName, ScheduleName, SwarmName,
@@ -36,7 +36,7 @@ use crate::plan::{ConnectorName, InputName};
 use crate::spine::Generation;
 use crate::strategy::{
     account_ref, body_ref, config, dial, event_id, external_id, folder, handle, id, name,
-    reported_name, reported_text, runner_of, source, timestamp, tool_class,
+    profile_key, reported_name, reported_text, runner_of, source, timestamp, tool_class,
 };
 use crate::task::{ChecklistItemId, TaskId};
 use crate::time::Duration;
@@ -555,6 +555,23 @@ fn leaves() -> Vec<Leaf> {
                 AccountRef::Fingerprint { fingerprint } => Some(String::from(fingerprint)),
                 AccountRef::Listed { .. } => None,
             }),
+            &[
+                "0000000000000000",
+                "0123456789abcdef",
+                "00000000",
+                "000000000000000",
+                "000000000000000g",
+                "A000000000000000",
+            ],
+        )
+        .and([
+            times('f', 15),
+            times('f', 16),
+            times('f', 17),
+            times('f', 64),
+        ]),
+        leaf::<ProfileKey>(
+            profile_key().prop_map(String::from),
             &[
                 "0000000000000000",
                 "0123456789abcdef",

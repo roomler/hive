@@ -131,7 +131,10 @@ pub(crate) fn make() -> Toy {
         ),
         (Point::PromptSubmitted, Can::new(true, false, false, true)),
     ]);
-    declaration.writers.unidentified = BTreeMap::from([(KindName::of::<Started>(), Source::Hook)]);
+    declaration.writers.unidentified = BTreeMap::from([
+        (KindName::of::<Started>(), Source::Hook),
+        (KindName::of::<Ended>(), Source::Hook),
+    ]);
     let harness = Arc::new(ToyHarness::default());
     Toy {
         control: ToyControl::new(declaration.clone(), Arc::clone(&harness)),
@@ -424,23 +427,24 @@ impl Toy {
                 observed.ask = Some(self.ask(point, can, subject, at, tree, cx));
             }
             Some("end") => {
-                // The hook alone writes the end, keyed by the harness's id of the session.
+                // The end is keyed as the core keys it, through `Ended::reported`. The toy's
+                // harness names no prompt in its end, so the end has a made id, and the hook alone
+                // writes it, as the declaration names.
                 if *source != Source::Hook || cx.known.ended(tree.session).is_some() {
                     return;
                 }
-                let key = EventKey {
-                    session: tree.session,
-                    kind: KindName::of::<Ended>(),
-                    harness_id: session.clone(),
+                let Ok(event) = draw(cx.clock, cx.entropy) else {
+                    observed.skipped.push(Skipped::NoId { what: "an end" });
+                    return;
                 };
                 let change = |data: &mut Data| {
                     if let Data::SessionEnded(end) = data {
-                        end.harness_id = Some(session.clone());
+                        *end = Ended::reported(end.cause, session, None);
                     }
                 };
                 Self::event(
                     self.ended,
-                    EventId::derived(&key),
+                    event.id(EventId::new),
                     at,
                     source,
                     tree,
@@ -608,3 +612,65 @@ impl Adapter for Toy {
 }
 
 crate::adapter_suite!(make, recording, controls);
+
+/// The toy's own tests, in a module of their own, so that the tests of the suite that the toy runs
+/// are the tests of its module alone.
+mod tests {
+    use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_core::event::Data;
+    use hive_core::event::session::Ended;
+    use hive_core::id::{ExternalId, NodeId};
+    use hive_core::time::Timestamp;
+
+    use super::{make, recording};
+    use crate::declare::HarnessVersion;
+    use crate::observe::{Adapter, Cx, Input};
+    use crate::suite::{Facts, Take};
+
+    /// The end that the toy's harness says is keyed as the core keys it, through
+    /// [`Ended::reported`]: the harness names no prompt in its end, so the end names no id of the
+    /// harness and has a made id, and the harness's id of the session keys no end.
+    #[test]
+    fn the_toy_keys_an_end_as_the_core_does() {
+        let toy = make();
+        let session = "toy-session-1";
+        let version =
+            HarnessVersion::from_reported("1.0").unwrap_or_else(|error| panic!("{error}"));
+        let recording = recording(&Take::new(Some(version), session.to_owned()));
+        let at = Timestamp::from_unix_millis(1_000_000).unwrap_or_else(|error| panic!("{error:?}"));
+        let (clock, entropy, facts) = (
+            SimulatedClock::new(at),
+            SeededEntropy::new(7),
+            Facts::default(),
+        );
+        let cx = Cx::new(
+            NodeId::new(Timestamp::MIN, [1; 10]),
+            &clock,
+            &entropy,
+            &facts,
+        );
+        let ends: Vec<_> = recording
+            .inputs
+            .iter()
+            .flat_map(|(source, bytes)| {
+                toy.observe(Input::new(source, bytes), &cx)
+                    .unwrap_or_else(|error| panic!("the toy refused its own input: {error}"))
+                    .events
+            })
+            .filter_map(|event| match &event.data {
+                Data::SessionEnded(end) => Some((event.id, end.clone())),
+                _ => None,
+            })
+            .collect();
+        let harness_id =
+            ExternalId::from_reported(session).unwrap_or_else(|error| panic!("{error:?}"));
+        let [(id, end)] = ends.as_slice() else {
+            panic!("the recording of the toy gave the ends {ends:?}, and not one");
+        };
+        assert_eq!(*end, Ended::reported(end.cause, &harness_id, None));
+        assert!(
+            !id.is_derived(),
+            "the end at no prompt has the derived id {id}, where it has a made id"
+        );
+    }
+}

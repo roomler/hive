@@ -19,11 +19,12 @@
 //!
 //! Beside the ledger, `crates/hive-core/golden/references.txt` names, for every kind, each place of
 //! its data that holds an id, with the type of the id, and each place that names something by no
-//! id, by a name, an external id, a fingerprint, a handle, a body, a class of tools, the setting of
-//! a dial, a point, a path in a workspace or a folder of a node, with its type and what it names: a
-//! join to an event, a definition, or a label, as `NAMED` in `src/event/tests/places.rs` says. It
-//! is derived from the types and that table, so the tests write it anew with `HIVE_GOLDEN=add`, as
-//! the exported schema is, and otherwise hold it equal to them.
+//! id, by a name, an external id, a fingerprint, the key of a profile, a handle, a body, a class of
+//! tools, the setting of a dial, a point, a path in a workspace or a folder of a node, with its
+//! type and what it names: a join to an event, a definition, or a label, as `NAMED` in
+//! `src/event/tests/places.rs` says. It is derived from the types and that table, so the tests
+//! write it anew with `HIVE_GOLDEN=add`, as the exported schema is, and otherwise hold it equal to
+//! them.
 //!
 //! With `HIVE_GOLDEN=add`, under `cargo test`, the tests write a missing golden file of the current
 //! version of a kind and its missing line of the ledger, in its place in the order of the file.
@@ -1504,13 +1505,13 @@ const REFERENCES_HEAD: &str = "\
 # each place of the data of each kind that holds an id: the kind, the path of the place, and the
 # type of the id. A list item is # in the path, and a variant of an enum is named by its kind in
 # parentheses. One line as well for each place that names something by no id, by a name, an
-# external id, a fingerprint, a handle, a body, a class of tools, the setting of a dial, a point,
-# a path in a workspace or a folder of a node, which says after its type what the place names:
-# a join to the place of each event that it pairs with, the definition of which it names, or a
-# label that joins nothing. The file is derived from the types and from NAMED in
-# crates/hive-core/src/event/tests/places.rs: the tests write it anew with HIVE_GOLDEN=add, under
-# cargo test, and hold it equal to them otherwise. Its diff shows every reference that a change
-# adds, moves or takes away.
+# external id, a fingerprint, the key of a profile, a handle, a body, a class of tools, the
+# setting of a dial, a point, a path in a workspace or a folder of a node, which says after its
+# type what the place names: a join to the place of each event that it pairs with, the definition
+# of which it names, or a label that joins nothing. The file is derived from the types and from
+# NAMED in crates/hive-core/src/event/tests/places.rs: the tests write it anew with
+# HIVE_GOLDEN=add, under cargo test, and hold it equal to them otherwise. Its diff shows every
+# reference that a change adds, moves or takes away.
 ";
 
 /// The places that hold an id in a schema, by their paths from `path`, each with the type of the
@@ -1603,13 +1604,13 @@ fn references_text(root: &Value) -> String {
 }
 
 /// Every place of the data of a kind that names something by no id, by a name, an external id, a
-/// fingerprint, a handle, a body, a class of tools, the setting of a dial, a point, a path in a
-/// workspace or a folder of a node ([`names_by_no_id`]), says what it names in [`NAMED`] in
-/// `src/event/tests/places.rs`: a join to an event, with the kind and the place it joins, the
-/// name of a definition, with what is defined, or a label. The check refuses a place of such a
-/// type that the table does not hold, a line of the table whose place is gone or holds no such
-/// type, a line said twice, and a join to a place that no kind has with the type of the place
-/// that joins. It names every breach.
+/// fingerprint, the key of a profile, a handle, a body, a class of tools, the setting of a dial, a
+/// point, a path in a workspace or a folder of a node ([`names_by_no_id`]), says what it names in
+/// [`NAMED`] in `src/event/tests/places.rs`: a join to an event, with the kind and the place it
+/// joins, the name of a definition, with what is defined, or a label. The check refuses a place of
+/// such a type that the table does not hold, a line of the table whose place is gone or holds no
+/// such type, a line said twice, and a join to a place that no kind has with the type of the
+/// place that joins. It names every breach.
 #[test]
 fn every_place_that_names_by_no_id_says_what_it_names() {
     let root = crate::schema::event().to_value();

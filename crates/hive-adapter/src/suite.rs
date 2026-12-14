@@ -934,7 +934,7 @@ pub fn an_end_hive_caused_is_not_written_by_the_adapter<A: Adapter>(
             };
             if ends(&observe_all(&adapter, &recording, &scene)?).is_empty() {
                 return fail(String::from(
-                    "Its recording, where the harness ends the session by itself, gave no end of the session. Next: write the end that the harness reports, keyed by the harness's id of the session, and give a recording whose session ends",
+                    "Its recording, where the harness ends the session by itself, gave no end of the session. Next: write the end that the harness reports through session::Ended::reported, under the id derived from the harness's id of the prompt at which the session ended, or under a made id from the source that Writers::unidentified names where the harness names no such prompt, and give a recording whose session ends",
                 ));
             }
             scene.known.ended.insert(tree.session, *cause);

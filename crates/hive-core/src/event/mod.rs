@@ -70,6 +70,7 @@ pub mod run;
 pub mod schedule;
 pub mod secret;
 pub mod session;
+pub mod skill;
 pub mod task;
 pub mod template;
 pub mod tool;
@@ -362,6 +363,10 @@ kinds! {
     ArtifactProduced(artifact::Produced),
     /// `workspace.recorded`
     WorkspaceRecorded(workspace::Recorded),
+    /// `session.status_read`
+    SessionStatusRead(session::StatusRead),
+    /// `skill.loaded`
+    SkillLoaded(skill::Loaded),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

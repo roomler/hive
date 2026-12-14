@@ -965,6 +965,16 @@ const LISTS: &[List] = &[
         values: values::<crate::event::workspace::System>,
     },
     List {
+        page: "docs/concepts/event.md",
+        place: "the row of session, column Carries",
+        form: Form::Text(
+            "the state of its prompt `cache`: `warm`, with when it goes cold, `expires_at`, and how long an entry lives, its `lifetime`, or `cold`",
+        ),
+        words: &[("`warm`", "warm"), ("`cold`", "cold")],
+        of: "CacheReading",
+        values: values::<crate::event::session::CacheReading>,
+    },
+    List {
         page: "docs/concepts/router.md",
         place: "what a session's record holds, under Three levels of control",
         form: Form::Text(
@@ -1192,16 +1202,6 @@ const NOT_YET_SAID: &[NotYetSaid] = &[
         thing: "A call that a rule refuses without a match of the sanitizer",
         page: "docs/concepts/interceptor.md",
         words: "for any other rule, as one on paths or commands or one that enforces a limit, an event of the kind",
-    },
-    NotYetSaid {
-        thing: "A loaded skill",
-        page: "docs/concepts/skill.md",
-        words: "Loading a skill is an [event](event.md)",
-    },
-    NotYetSaid {
-        thing: "A loaded skill",
-        page: "docs/concepts/run.md",
-        words: "a skill that was loaded",
     },
     NotYetSaid {
         thing: "What a session was given",

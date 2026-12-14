@@ -15,6 +15,13 @@
 //! stays there (principle 10 of `docs/architecture.md`). Hive tells accounts apart by a
 //! fingerprint of 16 hexadecimal digits derived from the provider and the organisation id, never
 //! from a token, by the one function [`AccountFingerprint::derive`].
+//!
+//! An event of a source that sees a session and not its account names the profile by a key, the
+//! [`ProfileKey`](crate::id::ProfileKey): 16 hexadecimal digits derived from the node, the harness
+//! and the configuration directory by the one function
+//! [`ProfileKey::derive`](crate::id::ProfileKey::derive). The folder itself stays in the person's
+//! accounts file, and the reader of that file derives the same key to say which account a profile
+//! holds.
 
 use core::fmt;
 use std::collections::BTreeSet;
@@ -30,8 +37,9 @@ use crate::spine::{Generation, Session};
 
 mod fingerprint;
 mod limit;
+mod profile;
 
-pub use limit::{Limit, LimitWindow, Share};
+pub use limit::{Limit, LimitReading, LimitWindow, Share};
 
 define_name! {
     /// The name the person gives an account in their list, such as `personal-max`. It is a label:

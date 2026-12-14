@@ -8,6 +8,8 @@ use serde_json::Value;
 use super::needs::needs_kinds;
 use super::plan::plan_kinds;
 use super::secret::secret_kinds;
+use super::skill::skill_kinds;
+use super::status::status_kinds;
 use super::workspace::workspace_kinds;
 use super::{
     account_ref, actor, agent_started, any_billing_fields, any_proposed_change_fields, body_ref,
@@ -693,6 +695,8 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(loop_kinds());
     kinds.extend(last_kinds());
     kinds.extend(workspace_kinds());
+    kinds.extend(status_kinds());
+    kinds.extend(skill_kinds());
     kinds
 }
 
