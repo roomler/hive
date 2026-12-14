@@ -27,6 +27,8 @@ extend-ignore-re = [
   # quotes, because in a string in double quotes TOML reads \b as a backspace.
   '\b[0-9a-f]{40}\b',
   'sha(256|512)-[A-Za-z0-9+/=]+',
+  # The switch of `schtasks` on Windows that names the form of its output, as /FO CSV.
+  '/FO\b',
 ]
 
 [default.extend-words]
