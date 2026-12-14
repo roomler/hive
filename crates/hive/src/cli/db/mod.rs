@@ -1,1 +1,564 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! `hive db`: the check and the backup of the database of the home, which run beside a daemon
+//! that writes it.
+//!
+//! - `hive db check` reads the whole file (`PRAGMA integrity_check` and the rules of the schema),
+//!   and prints the version of its schema, its counts and what is wrong. It ends with 1 where
+//!   something is.
+//! - `hive db backup <file>` copies the database into `<file>`, a file that is not there yet. It
+//!   holds the log and not the bodies under `blobs/`, and it says so. The copy is written beside
+//!   it as `<file>.part` from one transaction of reading, and moved onto its name by the store's
+//!   one move onto a name (`hive_store::sqlite::moving`). Windows refuses the move while another
+//!   program holds the new file open, as a scanner of endpoint protection does, so the move is
+//!   tried again, [`MOVE_PAUSE`] apart ([`pause`]), `MOVE_TRIES` times at the most, waiting on the
+//!   timer of the daemon's sources. Where the move still fails, the copy stays whole in
+//!   `<file>.part`, and the message says so.
+//!
+//! A restore is a copy put back while the daemon is stopped. A client's cursor of the store before
+//! the restore is then stale, as the contract of the store says.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+use hive_store::sqlite::FILE;
+use hive_store::sqlite::backup::{self, Backup, Depth, Integrity};
+use hive_store::sqlite::moving::{self, Onto, Pause};
+
+use crate::daemon::sources::Deadline;
+
+/// What `hive db` prints where it does not know its words.
+pub const USAGE: &str = "usage: hive db check | hive db backup <file>\n";
+
+/// The pause between two tries of a move onto a name that another program holds.
+pub const MOVE_PAUSE: Duration = Duration::from_millis(100);
+
+/// The pause of `hive db` between two tries of a move onto a name that another program holds:
+/// [`MOVE_PAUSE`] on the timer of the daemon's sources, in a runtime of its own on the thread that
+/// moves, so that the store itself never waits. A runtime that cannot be made waits for nothing,
+/// and the tries stay bounded.
+pub fn pause() -> Pause {
+    Pause::new(|_| {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        {
+            runtime.block_on(Deadline::after(MOVE_PAUSE));
+        }
+    })
+}
+
+/// Runs `hive db` with the words after `db`.
+pub fn run(
+    home: &Path,
+    words: &[&str],
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let file = home.join(FILE);
+    match words {
+        ["check"] => match backup::check(&file, Depth::Full) {
+            Ok(found) => {
+                let _ = output.write_all(said(&found).as_bytes());
+                if found.problems.is_empty() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(errors, "hive db check: {}", backup::cause(&error));
+                ExitCode::FAILURE
+            }
+        },
+        ["backup", into] => match backed_up(&file, Path::new(into), &pause()) {
+            Ok(copy) => {
+                let _ = writeln!(
+                    output,
+                    "{}: schema {}, {} bytes, the log without the bodies under blobs/",
+                    into, copy.schema, copy.bytes
+                );
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                let _ = writeln!(errors, "hive db backup: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            let _ = errors.write_all(USAGE.as_bytes());
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// What `hive db check` prints of what it found: the version of the schema and the counts on one
+/// line, and then each problem on a line of its own.
+fn said(found: &Integrity) -> String {
+    let counts = found.counts;
+    let mut text = format!(
+        "schema {}: {} events held, {} unread, {} replaced, {} kept out, {} differing, {} refused, {} contested\n",
+        found.schema,
+        counts.held,
+        counts.unread,
+        counts.replaced,
+        counts.kept_out,
+        counts.differing,
+        counts.refused,
+        counts.contested
+    );
+    if found.problems.is_empty() {
+        text.push_str("nothing is wrong\n");
+    }
+    for problem in &found.problems {
+        text.push_str("wrong: ");
+        text.push_str(problem);
+        text.push('\n');
+    }
+    text
+}
+
+/// Copies the database of `file` into `<into>.part` and moves the copy onto `into`, a name that is
+/// not there, with `pause` between the tries of the move ([`moving::moved`]). On Linux and macOS
+/// the folder is synced after the move, so the name lasts through a lost power supply.
+fn backed_up(file: &Path, into: &Path, pause: &Pause) -> Result<Backup, String> {
+    if taken(into) {
+        return Err(format!(
+            "{} is there already, and a backup replaces no file",
+            into.display()
+        ));
+    }
+    let part = part_of(into);
+    let copy = backup::backup(file, &part).map_err(|error| error.to_string())?;
+    moved(&part, into, pause).map_err(|error| {
+        format!(
+            "the copy is whole in {}, and it was not moved onto {}: {error}",
+            part.display(),
+            into.display()
+        )
+    })?;
+    Ok(copy)
+}
+
+/// The name beside a file under which its copy is written before it is moved onto the file's.
+fn part_of(into: &Path) -> PathBuf {
+    let mut part = into.as_os_str().to_owned();
+    part.push(".part");
+    PathBuf::from(part)
+}
+
+/// Whether a name is taken by any entry, a link that leads nowhere among them.
+fn taken(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// Moves the copy onto its name, a name that is not there, and syncs the folder of the name.
+fn moved(part: &Path, into: &Path, pause: &Pause) -> io::Result<()> {
+    moving::moved(part, into, Onto::Free, pause).and_then(|_| synced(into))
+}
+
+/// Puts the name of a file on the disk: on Linux and macOS a sync of its folder. Windows gives the
+/// standard library no handle of a folder to sync, and its file system logs the rename.
+fn synced(file: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        let folder = match file.parent() {
+            Some(folder) if !folder.as_os_str().is_empty() => folder,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroUsize;
+    use std::path::Path;
+    use std::process::ExitCode;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+    use hive_core::time::Timestamp;
+    use hive_store::contract::{Counts, Position, Reader, Scope, Store, StoreId, Writer};
+    use hive_store::log::writer::Log;
+    use hive_store::sqlite::local::Roots;
+    use hive_store::sqlite::{FILE, SqliteStore};
+    use hive_testkit::golden::samples::Sample;
+    use hive_testkit::runner::home::Home;
+
+    use hive_store::sqlite::moving::Pause;
+
+    use super::{moved, part_of, run};
+
+    /// How long a test waits for what the writer thread sends, by the timeout of a channel: far
+    /// past what it takes.
+    const WAIT: Duration = Duration::from_secs(60);
+
+    /// What `hive db` gave: its exit code, its output and its errors.
+    struct Said {
+        code: ExitCode,
+        output: String,
+        errors: String,
+    }
+
+    /// Runs `hive db` in a home with the words after `db`.
+    fn db(home: &Path, words: &[&str]) -> Said {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = run(home, words, &mut output, &mut errors);
+        Said {
+            code,
+            output: String::from_utf8(output).expect("the output is UTF-8"),
+            errors: String::from_utf8(errors).expect("the errors are UTF-8"),
+        }
+    }
+
+    /// Opens the store of a home, makes it where it is missing, and gives it.
+    fn store_of(home: &Path) -> SqliteStore {
+        let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(9))
+            .expect("a seeded source never fails");
+        SqliteStore::open(
+            home,
+            made,
+            &Roots::default(),
+            hive_store::sqlite::moving::Pause::none(),
+        )
+        .unwrap_or_else(|error| panic!("the store of {} opens: {error}", home.display()))
+        .store
+    }
+
+    /// The texts of the sample run `ep-7`, twelve hours of content production.
+    fn ep7() -> Vec<String> {
+        Sample::Ep7.read().expect("the kit holds ep-7").texts
+    }
+
+    /// The id of a store, every event that it holds by position with its text, and its counts.
+    fn everything(store: &SqliteStore) -> (StoreId, Vec<(Position, String)>, Counts) {
+        let reader = store.reader();
+        let mut events = Vec::new();
+        let mut after = None;
+        loop {
+            let page = reader
+                .read(
+                    &Scope::All,
+                    after.as_ref(),
+                    NonZeroUsize::new(512).expect("not 0"),
+                )
+                .expect("the store reads");
+            events.extend(
+                page.entries
+                    .iter()
+                    .filter_map(|entry| entry.event())
+                    .map(|stored| (stored.position, stored.text.get().to_owned())),
+            );
+            after = page.until;
+            if !page.more {
+                break;
+            }
+        }
+        let counts = reader.counts().expect("the store counts");
+        (Writer::store(store), events, counts)
+    }
+
+    /// The bytes of a file.
+    fn bytes(file: &Path) -> Vec<u8> {
+        std::fs::read(file).unwrap_or_else(|error| panic!("{} reads: {error}", file.display()))
+    }
+
+    /// A backup refuses a name that a file holds, and leaves that file as it was, and it refuses
+    /// the name beside it that a backup which died left, and leaves that as it was too. The move
+    /// refuses a file that came after the copy, and keeps the copy.
+    #[test]
+    fn a_backup_replaces_no_file() {
+        let home = Home::new("db-replaces").expect("a home of the kit");
+        store_of(home.folder()).close().expect("the store closes");
+        let into = home.folder().join("a backup");
+        std::fs::write(&into, b"a file of the person").expect("a file is written");
+        let said = db(home.folder(), &["backup", &into.to_string_lossy()]);
+        assert_eq!(said.code, ExitCode::FAILURE, "{}", said.errors);
+        assert!(
+            said.errors.contains(&*into.to_string_lossy())
+                && said.errors.contains("replaces no file"),
+            "the refusal names the file and why: {}",
+            said.errors
+        );
+        assert_eq!(bytes(&into), b"a file of the person");
+        assert!(!part_of(&into).exists(), "a refused backup writes no copy");
+
+        let other = home.folder().join("another backup");
+        let left = part_of(&other);
+        std::fs::write(&left, b"half of a copy").expect("a file is written");
+        let said = db(home.folder(), &["backup", &other.to_string_lossy()]);
+        assert_eq!(said.code, ExitCode::FAILURE, "{}", said.errors);
+        assert!(
+            said.errors.contains(&*left.to_string_lossy()),
+            "the refusal names what a backup that died left: {}",
+            said.errors
+        );
+        assert_eq!(bytes(&left), b"half of a copy");
+        assert!(!other.exists(), "a refused backup makes no file");
+
+        let came = home
+            .folder()
+            .join("a name that a file takes during the copy");
+        let part = part_of(&came);
+        std::fs::write(&part, b"a copy").expect("a file is written");
+        std::fs::write(&came, b"a file that came meanwhile").expect("a file is written");
+        let moved = moved(&part, &came, &Pause::none());
+        assert!(
+            moved
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists),
+            "the move onto a name that a file took gives {moved:?}"
+        );
+        assert_eq!(bytes(&came), b"a file that came meanwhile");
+        assert_eq!(bytes(&part), b"a copy");
+    }
+
+    /// `hive db check` of a new store says its schema and its counts, and that nothing is wrong. Of
+    /// a home without a store, and of a file of another program, it says what it found instead,
+    /// and ends with 1.
+    #[test]
+    fn db_check_of_a_store_says_its_schema_and_its_counts() {
+        let home = Home::new("db-check-new").expect("a home of the kit");
+        let said = db(home.folder(), &["check"]);
+        assert_eq!(said.code, ExitCode::FAILURE);
+        assert!(
+            said.errors.contains("there is no database"),
+            "{}",
+            said.errors
+        );
+        store_of(home.folder()).close().expect("the store closes");
+        let said = db(home.folder(), &["check"]);
+        assert_eq!(
+            said.code,
+            ExitCode::SUCCESS,
+            "{}{}",
+            said.output,
+            said.errors
+        );
+        assert_eq!(
+            said.output,
+            "schema 1: 0 events held, 0 unread, 0 replaced, 0 kept out, 0 differing, 0 refused, 0 contested\nnothing is wrong\n"
+        );
+
+        let other = Home::new("db-check-other").expect("a home of the kit");
+        std::fs::write(other.folder().join(FILE), b"a file of another program")
+            .expect("a file is written");
+        let said = db(other.folder(), &["check"]);
+        assert_eq!(said.code, ExitCode::FAILURE);
+        assert!(said.errors.contains("holds no database"), "{}", said.errors);
+    }
+
+    /// The words that `hive db` does not know give its usage, and the code 2.
+    #[test]
+    fn db_without_its_words_says_its_usage() {
+        let home = Home::new("db-usage").expect("a home of the kit");
+        for words in [
+            &[][..],
+            &["backup"],
+            &["check", "more"],
+            &["restore", "a file"],
+        ] {
+            let said = db(home.folder(), words);
+            assert_eq!(said.code, ExitCode::from(2), "{words:?}");
+            assert_eq!(said.errors, super::USAGE, "{words:?}");
+        }
+    }
+
+    /// A backup of a store that holds `ep-7` opens as that store: the same id, every event at its
+    /// position with its text byte for byte, and the same counts. The output names the copy, the
+    /// version of its schema and its size.
+    #[test]
+    fn a_backup_opens_with_the_events_and_the_counts_of_its_store() {
+        let home = Home::new("db-backup").expect("a home of the kit");
+        let mut store = store_of(home.folder());
+        for batch in ep7().chunks(512) {
+            store
+                .append(batch.to_vec())
+                .expect("a batch of ep-7 is appended");
+        }
+        let before = everything(&store);
+        assert!(
+            before.1.len() > 10_000,
+            "ep-7 holds {} events",
+            before.1.len()
+        );
+        let other = Home::new("db-backup-copy").expect("a home of the kit");
+        let into = other.folder().join(FILE);
+        let said = db(home.folder(), &["backup", &into.to_string_lossy()]);
+        assert_eq!(said.code, ExitCode::SUCCESS, "{}", said.errors);
+        let size = std::fs::metadata(&into).expect("the copy is there").len();
+        assert_eq!(
+            said.output,
+            format!(
+                "{}: schema 1, {size} bytes, the log without the bodies under blobs/\n",
+                into.to_string_lossy()
+            )
+        );
+        assert!(!part_of(&into).exists(), "the copy is moved, not copied");
+        store.close().expect("the store closes");
+        let copy = store_of(other.folder());
+        assert!(everything(&copy) == before, "the copy is not the store");
+        copy.close().expect("the copy closes");
+    }
+
+    /// A backup taken while the writer thread holds a group open, with a batch written in it,
+    /// holds the store as it stood before that group, and the group commits after it all the
+    /// same: the backup takes no lock of the writer, and waits on none.
+    #[test]
+    fn a_backup_beside_a_writer_is_one_state_of_the_store() {
+        let home = Home::new("db-beside").expect("a home of the kit");
+        let mut store = store_of(home.folder());
+        let texts = ep7();
+        let (first, rest) = texts.split_at(texts.len() / 2);
+        store
+            .append(first.to_vec())
+            .expect("the first half of ep-7 is appended");
+        let before = everything(&store);
+        let (log, running) = Log::start(store, NonZeroUsize::new(4).expect("not 0"))
+            .expect("the writer thread starts");
+        let (written, inside) = channel();
+        let (release, released) = channel::<()>();
+        let (answer, answered) = channel();
+        let rest = rest.to_vec();
+        log.run(
+            move |store: &mut SqliteStore| {
+                let appended = store.append(rest)?;
+                let _ = written.send(());
+                // The group stays open until the backup is done, or the wait ends.
+                let _ = released.recv_timeout(WAIT);
+                Ok(appended.len())
+            },
+            move |appended| {
+                let _ = answer.send(appended.map_err(|error| error.to_string()));
+            },
+        )
+        .expect("the job is queued");
+        inside
+            .recv_timeout(WAIT)
+            .expect("the job wrote its batch in its group within the wait");
+        let copy = Home::new("db-beside-copy").expect("a home of the kit");
+        let into = copy.folder().join(FILE);
+        let said = db(home.folder(), &["backup", &into.to_string_lossy()]);
+        let _ = release.send(());
+        assert_eq!(said.code, ExitCode::SUCCESS, "{}", said.errors);
+        let appended = answered
+            .recv_timeout(WAIT)
+            .expect("the job was answered within the wait")
+            .expect("the second half of ep-7 is appended");
+        assert_eq!(appended, rest_len(&texts));
+        let store = running
+            .stop()
+            .expect("the writer thread gives the store back");
+        let after = everything(&store);
+        store.close().expect("the store closes");
+        assert!(
+            after.1.len() > before.1.len(),
+            "the group after the backup committed"
+        );
+        let copied = store_of(copy.folder());
+        assert!(
+            everything(&copied) == before,
+            "the copy is not the store before the group that was open"
+        );
+        copied.close().expect("the copy closes");
+    }
+
+    /// The number of texts in the second half of a list, which the test beside a writer appends.
+    fn rest_len(texts: &[String]) -> usize {
+        texts.len() - texts.len() / 2
+    }
+
+    /// `hive db check` names what is wrong and ends with 1: the check of a change whose event's
+    /// text changed in the file, as a disk or another program would change it; and what SQLite
+    /// finds in a page of the file that is gone, where the rules that read that page are said to
+    /// be unread and the check still ends with what it found.
+    #[test]
+    fn db_check_names_what_is_wrong() {
+        let home = Home::new("db-wrong").expect("a home of the kit");
+        let mut store = store_of(home.folder());
+        let texts: Vec<String> = ep7().into_iter().take(64).collect();
+        store.append(texts.clone()).expect("the texts are appended");
+        store.close().expect("the store closes");
+        let file = home.folder().join(FILE);
+        let said = db(home.folder(), &["check"]);
+        assert_eq!(
+            said.code,
+            ExitCode::SUCCESS,
+            "{}{}",
+            said.output,
+            said.errors
+        );
+
+        // A digit of the id of the first event, in every place of the file that holds the start of
+        // its text, is changed into another: the text keeps its length and stays JSON.
+        let mut changed = bytes(&file);
+        let start = &texts[0].as_bytes()[..48];
+        let digit = start
+            .iter()
+            .position(|byte| (b'0'..=b'8').contains(byte))
+            .expect("the start of a text holds a digit");
+        let places: Vec<usize> = changed
+            .windows(start.len())
+            .enumerate()
+            .filter(|(_, window)| *window == start)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            !places.is_empty(),
+            "the text of the first event is in the file"
+        );
+        for at in &places {
+            changed[at + digit] += 1;
+        }
+        std::fs::write(&file, &changed).expect("the file is written");
+        let said = db(home.folder(), &["check"]);
+        assert_eq!(
+            said.code,
+            ExitCode::FAILURE,
+            "{}{}",
+            said.output,
+            said.errors
+        );
+        assert!(
+            said.output.ends_with(
+                "wrong: the check of the change 1 is not the check of its event: the text of the event or the check changed after the append\n"
+            ) && said.output.matches("wrong: ").count() == 1,
+            "{}",
+            said.output
+        );
+
+        // The page that holds that text is gone: every byte of it is 0.
+        let size = match u16::from_be_bytes([changed[16], changed[17]]) {
+            1 => 65_536,
+            size => usize::from(size),
+        };
+        let page = places[0] / size * size;
+        changed[page..page + size].fill(0);
+        std::fs::write(&file, &changed).expect("the file is written");
+        let said = db(home.folder(), &["check"]);
+        assert_eq!(
+            said.code,
+            ExitCode::FAILURE,
+            "{}{}",
+            said.output,
+            said.errors
+        );
+        assert!(said.errors.is_empty(), "{}", said.errors);
+        let wrong: Vec<&str> = said
+            .output
+            .lines()
+            .filter_map(|line| line.strip_prefix("wrong: "))
+            .collect();
+        assert!(
+            wrong.len() >= 2
+                && !wrong[0].starts_with("the rules")
+                && wrong
+                    .iter()
+                    .any(|line| line.starts_with("the rules of the schema cannot be read: ")),
+            "{}",
+            said.output
+        );
+    }
+}

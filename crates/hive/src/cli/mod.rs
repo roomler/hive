@@ -90,6 +90,7 @@ fn run_with(
     };
     match words {
         ["tree"] | ["tree", _] => tree::run(&home, words.get(1).copied(), output, errors),
+        ["db", rest @ ..] => db::run(&home, rest, output, errors),
         ["daemon"] | ["daemon", "--until-stdin-ends"] => {
             let config = Config {
                 home,

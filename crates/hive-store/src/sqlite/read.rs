@@ -1,0 +1,646 @@
+//! A read, as `Reader::read` states it, in SQL.
+//!
+//! A read is one transaction of reading, so it sees the store as it stood when it began. It judges
+//! the position first: another store's, one later than the last change, one whose check is no
+//! check that the store gave for its change, or one given before a roll-up whose span holds its
+//! change, is stale ([`judge`]). It then reads at most `limit + 1` events of the scope after the
+//! position, and for a run or a session at most `limit + 1` notices that an id left the scope
+//! ([`LEFT_RUN`], [`LEFT_SESSION`]), merges the two by change ([`merge`]), and gives the first
+//! `limit`. `until` is the position of the last entry given where more follow, and the position of
+//! the last change of the store where none do. Every query reads an index: the events of a run or
+//! of a session by `(run, change)` and `(session, change)`, the candidates of a notice by the
+//! partial index of the events whose id held an earlier change, and the earlier changes of an id
+//! by the key of `moved`. The check of a change comes by the key of `changes`, in a subquery, so
+//! that the events stay the outer loop of every plan.
+//!
+//! # The checks that a read gives
+//!
+//! A roll-up removes events from the span that runs from the least first change of their ids to
+//! the change of its summary, which is the last change of the store when it is made. A reader that
+//! took a position inside that span before the roll-up may hold an event that is gone, so a read
+//! after that position is `Stale::Pruned`. A reader that took the same change after the roll-up
+//! took none of them, and reads on. A position is a change and its check, so the read tells the
+//! two apart by the check: for a change inside the span of a roll-up, it gives the check derived
+//! from the change's own and the check of the summary of the latest roll-up whose span holds the
+//! change ([`spanned`]), and for any other change the change's own. Every position that a read
+//! gives is made so: of an event, of a notice, and `until`.
+//!
+//! A read after a position whose check is the one that a read gives now reads on. One whose check
+//! is the change's own, or derived from an earlier roll-up whose span holds the change, was given
+//! before the latest such roll-up, and is `Stale::Pruned`. Any other check is no check that the
+//! store gave, and is `Stale::Diverged`. So after any number of roll-ups, a read from the
+//! beginning in pages of any size reaches the end, and a reader is refused only for a roll-up made
+//! after it took its position.
+//!
+//! The derived check is computed at the read, and a roll-up writes no row of the log again: the
+//! latest roll-up whose span holds a change is one row of the table `latest` ([`OVER`]), by its
+//! key. A change at or after the summary of the latest roll-up is inside no span ([`REACH`]), so a
+//! store that made no roll-up looks nothing up.
+
+use core::num::{NonZeroU64, NonZeroUsize};
+
+use hive_core::event::ReadEvent;
+use hive_core::id::{ProjectId, RunId};
+use hive_core::name::RunName;
+use rusqlite::{Connection, OptionalExtension as _, Params, Row, Statement, params};
+use serde_json::value::RawValue;
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+use super::{append, id_of, signed};
+use crate::contract::{
+    Counts, Difference, Entry, Page, Position, Scope, Stale, StoreError, StoreId, Stored,
+};
+
+/// The counts of the store: those that its row keeps, and the ids whose events differed, one row
+/// of `differences` each.
+pub const COUNTS: &str = "SELECT held, unread, replaced, kept_out, refused, contested, (SELECT count(*) FROM differences) FROM store WHERE one = 1";
+
+/// The number of the last change of the store, 0 where it made none, and its check.
+pub const LAST: &str = r#"SELECT s.last, (SELECT c."check" FROM changes c WHERE c.change = s.last) FROM store s WHERE s.one = 1"#;
+
+/// The check that the store holds for a change, no row where it made no such change.
+pub const CHECK: &str = r#"SELECT "check" FROM changes WHERE change = ?1"#;
+
+/// The change of the summary of the latest roll-up, 0 where the store made none: no span holds a
+/// change at or after it.
+pub const REACH: &str = "SELECT coalesce(max(at), 0) FROM pruned";
+
+/// The roll-up of the row of `latest` with the greatest start at or before a change: the change
+/// of its summary and the summary's check. Its span holds the change where its summary comes after
+/// the change, and no span holds the change otherwise.
+pub const OVER: &str = r#"SELECT l.at, (SELECT c."check" FROM changes c WHERE c.change = l.at) FROM latest l WHERE l.least <= ?1 ORDER BY l.least DESC LIMIT 1"#;
+
+/// The checks of the summaries of the roll-ups whose spans hold a change.
+pub const HOLDING: &str = r#"SELECT (SELECT c."check" FROM changes c WHERE c.change = p.at) FROM pruned p WHERE p.at > ?1 AND p.least <= ?1"#;
+
+/// The events of every scope after a change.
+pub const EVENTS_ALL: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.change > ?1 ORDER BY e.change LIMIT ?2"#;
+
+/// The events of a run after a change.
+pub const EVENTS_RUN: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.run = ?2 AND e.change > ?1 ORDER BY e.change LIMIT ?3"#;
+
+/// The events of a session after a change.
+pub const EVENTS_SESSION: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.session = ?2 AND e.change > ?1 ORDER BY e.change LIMIT ?3"#;
+
+/// The ids that left a run: an id whose last change comes after the position and states another
+/// run, and which held an event of the run at a change at or before the position. The term
+/// `first < change` is the one of the partial index, written out so that the planner takes it.
+pub const LEFT_RUN: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.first <= ?1 AND e.run IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.run = ?2) ORDER BY e.change LIMIT ?3"#;
+
+/// The ids that left a session, as [`LEFT_RUN`] says for a run.
+pub const LEFT_SESSION: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.first <= ?1 AND e.session IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.session = ?2) ORDER BY e.change LIMIT ?3"#;
+
+/// The event that an id holds, as a read gives it.
+pub const GET: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.id = ?1"#;
+
+/// The record of the differences of an id.
+pub const DIFFERENCE: &str = "SELECT count, parts, first FROM differences WHERE id = ?1";
+
+/// The held events after a change, each with its text and whether it is marked unread, which an
+/// opening reads again in pages by the key of the events, where the build that read them last
+/// read other kinds than this one.
+pub const REREAD: &str =
+    "SELECT change, text, unread FROM events WHERE change > ?1 ORDER BY change LIMIT ?2";
+
+/// The counts of the store, in one statement, so that they are of one state of it.
+pub fn counts(connection: &Connection) -> Result<Counts, StoreError> {
+    connection
+        .query_row(COUNTS, [], |row| {
+            Ok(Counts {
+                held: unsigned(row, 0)?,
+                unread: unsigned(row, 1)?,
+                replaced: unsigned(row, 2)?,
+                kept_out: unsigned(row, 3)?,
+                refused: unsigned(row, 4)?,
+                contested: unsigned(row, 5)?,
+                differing: unsigned(row, 6)?,
+            })
+        })
+        .map_err(StoreError::new)
+}
+
+/// A number of a row that is no less than 0: a count or a change.
+pub fn unsigned(row: &Row<'_>, at: usize) -> rusqlite::Result<u64> {
+    let number: i64 = row.get(at)?;
+    u64::try_from(number).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            at,
+            rusqlite::types::Type::Integer,
+            Box::new(error),
+        )
+    })
+}
+
+/// The number of the last change of the store, 0 where it made none, and its check.
+pub fn last(connection: &Connection) -> Result<(u64, Option<u32>), StoreError> {
+    connection
+        .query_row(LAST, [], |row| Ok((unsigned(row, 0)?, row.get(1)?)))
+        .map_err(StoreError::new)
+}
+
+/// One page of a scope after a position, or why the position is stale.
+pub fn page(
+    connection: &Connection,
+    store: StoreId,
+    scope: &Scope,
+    after: Option<&Position>,
+    limit: NonZeroUsize,
+) -> Result<Result<Page, Stale>, StoreError> {
+    let (last, check) = last(connection)?;
+    let mut given = Given::new(connection)?;
+    let start = match after {
+        None => 0,
+        Some(after) => match judge(connection, &mut given, store, last, after)? {
+            Some(stale) => return Ok(Err(stale)),
+            None => after.change().get(),
+        },
+    };
+    let from = signed(start)?;
+    let take = i64::try_from(limit.get())
+        .unwrap_or(i64::MAX)
+        .saturating_add(1);
+    let (events, notices) = match scope {
+        Scope::All => (
+            events(
+                connection,
+                &mut given,
+                EVENTS_ALL,
+                params![from, take],
+                store,
+                start,
+            )?,
+            Vec::new(),
+        ),
+        Scope::Run(run) => {
+            let scope = params![from, run.as_bytes(), take];
+            (
+                events(connection, &mut given, EVENTS_RUN, scope, store, start)?,
+                notices(connection, &mut given, LEFT_RUN, scope, store)?,
+            )
+        }
+        Scope::Session(session) => {
+            let scope = params![from, session.as_bytes(), take];
+            (
+                events(connection, &mut given, EVENTS_SESSION, scope, store, start)?,
+                notices(connection, &mut given, LEFT_SESSION, scope, store)?,
+            )
+        }
+    };
+    let (entries, more) = merge(events, notices, limit.get());
+    let until = match (more, entries.last()) {
+        (true, Some(entry)) => Some(entry.position()),
+        _ => {
+            let check = check.map(|check| given.check(last, check)).transpose()?;
+            position(store, last, check)
+        }
+    };
+    Ok(Ok(Page {
+        entries,
+        until,
+        more,
+    }))
+}
+
+/// Why a position is stale for a read of this store, in the order of the contract: another
+/// store's, later than the last change, given before a roll-up whose span holds its change, or
+/// with a check that the store never gave for its change. `None` where a read may start after it.
+fn judge(
+    connection: &Connection,
+    given: &mut Given<'_>,
+    store: StoreId,
+    last: u64,
+    after: &Position,
+) -> Result<Option<Stale>, StoreError> {
+    if after.store() != store {
+        return Ok(Some(Stale::OtherStore));
+    }
+    if after.change().get() > last {
+        return Ok(Some(Stale::Ahead));
+    }
+    let change = signed(after.change().get())?;
+    let own: Option<u32> = connection
+        .query_row(CHECK, [change], |row| row.get(0))
+        .optional()
+        .map_err(StoreError::new)?;
+    let Some(own) = own else {
+        return Ok(Some(Stale::Diverged));
+    };
+    let Some(summary) = given.over(after.change().get())? else {
+        return Ok((after.check() != own).then_some(Stale::Diverged));
+    };
+    if after.check() == spanned(own, summary) {
+        return Ok(None);
+    }
+    if after.check() == own {
+        return Ok(Some(Stale::Pruned));
+    }
+    // A check derived from an earlier roll-up whose span holds the change was given before the
+    // latest one. The read looks for it only here, where the position is stale either way.
+    let mut holding = connection.prepare(HOLDING).map_err(StoreError::new)?;
+    let earlier = holding
+        .query_map([change], |row| row.get::<_, u32>(0))
+        .map_err(StoreError::new)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(StoreError::new)?;
+    Ok(Some(
+        match earlier
+            .into_iter()
+            .any(|summary| spanned(own, summary) == after.check())
+        {
+            true => Stale::Pruned,
+            false => Stale::Diverged,
+        },
+    ))
+}
+
+/// The check that a read gives for a change inside the span of a roll-up: the first four bytes of
+/// the SHA-256 of the change's own check and of the check of the summary of the latest roll-up
+/// whose span holds the change, each as four bytes, the most significant first. A later roll-up
+/// whose span holds the change gives it another, so a position given before that roll-up is told
+/// from one given after it, but for a chance of about one in 2^32 that the two checks are one.
+pub fn spanned(own: u32, summary: u32) -> u32 {
+    let digest = Sha256::new()
+        .chain_update(own.to_be_bytes())
+        .chain_update(summary.to_be_bytes())
+        .finalize();
+    u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+/// The checks that one read gives: the check of a change, or, for a change inside the span of a
+/// roll-up, the check derived from it ([`spanned`]).
+struct Given<'c> {
+    connection: &'c Connection,
+    /// The change of the summary of the latest roll-up: no span holds a change at or after it.
+    reach: u64,
+    /// [`OVER`], prepared at the first change that a span may hold.
+    over: Option<Statement<'c>>,
+}
+
+impl<'c> Given<'c> {
+    /// The checks of a read on this connection, inside its transaction.
+    fn new(connection: &'c Connection) -> Result<Self, StoreError> {
+        let reach = connection
+            .query_row(REACH, [], |row| unsigned(row, 0))
+            .map_err(StoreError::new)?;
+        Ok(Self {
+            connection,
+            reach,
+            over: None,
+        })
+    }
+
+    /// The check of the summary of the latest roll-up whose span holds a change, where one does.
+    fn over(&mut self, change: u64) -> Result<Option<u32>, StoreError> {
+        if change >= self.reach {
+            return Ok(None);
+        }
+        let over = match &mut self.over {
+            Some(over) => over,
+            None => self
+                .over
+                .insert(self.connection.prepare(OVER).map_err(StoreError::new)?),
+        };
+        let latest = over
+            .query_row([signed(change)?], |row| {
+                Ok((unsigned(row, 0)?, row.get::<_, u32>(1)?))
+            })
+            .optional()
+            .map_err(StoreError::new)?;
+        Ok(latest.and_then(|(at, summary)| (at > change).then_some(summary)))
+    }
+
+    /// The check that a read gives for a change whose own check is `own`.
+    fn check(&mut self, change: u64, own: u32) -> Result<u32, StoreError> {
+        Ok(match self.over(change)? {
+            Some(summary) => spanned(own, summary),
+            None => own,
+        })
+    }
+}
+
+/// The position of a change of the store, where it made one.
+fn position(store: StoreId, change: u64, check: Option<u32>) -> Option<Position> {
+    Some(Position::new(store, NonZeroU64::new(change)?, check?))
+}
+
+/// The row of an event as a read takes it.
+struct EventRow {
+    change: i64,
+    first: i64,
+    text: String,
+    check: u32,
+}
+
+impl EventRow {
+    /// The row of a statement that selects the change, the first change, the text and the check.
+    fn of(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            change: row.get(0)?,
+            first: row.get(1)?,
+            text: row.get(2)?,
+            check: row.get(3)?,
+        })
+    }
+
+    /// The event as the store holds it, for a read that started after the change `start`: its
+    /// text read by this build, which may read more of it than the build that stored it, at the
+    /// position that the read gives.
+    fn stored(
+        self,
+        given: &mut Given<'_>,
+        store: StoreId,
+        start: u64,
+    ) -> Result<Stored, StoreError> {
+        let change = u64::try_from(self.change).ok().and_then(NonZeroU64::new);
+        let Some(change) = change else {
+            return Err(StoreError::new(format!(
+                "the table events holds the change {}, which no store makes",
+                self.change
+            )));
+        };
+        let check = given.check(change.get(), self.check)?;
+        let text = RawValue::from_string(self.text).map_err(StoreError::new)?;
+        let (event, stated) = ReadEvent::from_text_stated(text.clone()).map_err(|error| {
+            StoreError::new(format!(
+                "the text of the change {change} is no event, though it was one when it was stored: {error}"
+            ))
+        })?;
+        let first = u64::try_from(self.first).unwrap_or_default();
+        Ok(Stored {
+            position: Position::new(store, change, check),
+            event,
+            stated,
+            text,
+            again: first <= start,
+        })
+    }
+}
+
+/// The events that a statement selects, by their changes.
+fn events(
+    connection: &Connection,
+    given: &mut Given<'_>,
+    sql: &str,
+    params: impl Params,
+    store: StoreId,
+    start: u64,
+) -> Result<Vec<(u64, Entry)>, StoreError> {
+    let mut statement = connection.prepare(sql).map_err(StoreError::new)?;
+    let rows = statement
+        .query_map(params, EventRow::of)
+        .map_err(StoreError::new)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(StoreError::new)?;
+    rows.into_iter()
+        .map(|row| {
+            let stored = row.stored(given, store, start)?;
+            Ok((
+                stored.position.change().get(),
+                Entry::Event(Box::new(stored)),
+            ))
+        })
+        .collect()
+}
+
+/// The notices that a statement selects, by their changes.
+fn notices(
+    connection: &Connection,
+    given: &mut Given<'_>,
+    sql: &str,
+    params: impl Params,
+    store: StoreId,
+) -> Result<Vec<(u64, Entry)>, StoreError> {
+    let mut statement = connection.prepare(sql).map_err(StoreError::new)?;
+    let rows = statement
+        .query_map(params, |row| {
+            Ok((
+                row.get::<_, [u8; 16]>(0)?,
+                unsigned(row, 1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(StoreError::new)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(StoreError::new)?;
+    rows.into_iter()
+        .map(|(id, change, check)| {
+            let check = given.check(change, check)?;
+            let Some(position) = position(store, change, Some(check)) else {
+                return Err(StoreError::new("the table events holds the change 0"));
+            };
+            Ok((
+                change,
+                Entry::Left {
+                    id: Uuid::from_bytes(id),
+                    position,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// The event that an id holds, at the position that a read gives.
+pub fn get(
+    connection: &Connection,
+    store: StoreId,
+    id: Uuid,
+) -> Result<Option<Stored>, StoreError> {
+    let row = connection
+        .query_row(GET, [id.as_bytes()], EventRow::of)
+        .optional()
+        .map_err(StoreError::new)?;
+    let mut given = Given::new(connection)?;
+    row.map(|row| row.stored(&mut given, store, 0)).transpose()
+}
+
+/// The record of the differences of an id, where its events differed.
+pub fn difference(connection: &Connection, id: Uuid) -> Result<Option<Difference>, StoreError> {
+    let row = connection
+        .query_row(DIFFERENCE, [id.as_bytes()], |row| {
+            Ok((
+                unsigned(row, 0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()
+        .map_err(StoreError::new)?;
+    row.map(|(count, parts, first)| {
+        Ok(Difference {
+            id,
+            count,
+            parts: append::parts_of(parts),
+            first: RawValue::from_string(first).map_err(StoreError::new)?,
+        })
+    })
+    .transpose()
+}
+
+/// The run that holds a name of a project.
+pub fn run_named(
+    connection: &Connection,
+    project: ProjectId,
+    name: &RunName,
+) -> Result<Option<RunId>, StoreError> {
+    let holder: Option<[u8; 16]> = connection
+        .query_row(
+            append::NAME_HOLDER,
+            params![project.as_bytes(), name.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::new)?;
+    holder
+        .map(|holder| {
+            id_of(holder).ok_or_else(|| StoreError::new("the table names holds no id of a run"))
+        })
+        .transpose()
+}
+
+/// Merges the events and the notices of a page, each in the order of its changes, and gives the
+/// first `limit` with whether more follow. No change is in both: a notice stands at the last
+/// change of an id whose event is not of the scope.
+pub fn merge<T>(events: Vec<(u64, T)>, notices: Vec<(u64, T)>, limit: usize) -> (Vec<T>, bool) {
+    // A limit may be any number: the page holds no more than what was read.
+    let mut page = Vec::with_capacity(limit.min(events.len().saturating_add(notices.len())));
+    let mut events = events.into_iter().peekable();
+    let mut notices = notices.into_iter().peekable();
+    loop {
+        let next = match (events.peek(), notices.peek()) {
+            (Some((a, _)), Some((b, _))) if b < a => notices.next(),
+            (Some(_), _) => events.next(),
+            (None, Some(_)) => notices.next(),
+            (None, None) => return (page, false),
+        };
+        let Some((_, entry)) = next else {
+            return (page, false);
+        };
+        if page.len() == limit {
+            return (page, true);
+        }
+        page.push(entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+    use hive_core::time::Timestamp;
+    use hive_testkit::runner::home::Home;
+
+    use super::*;
+    use crate::sqlite::SqliteStore;
+    use crate::sqlite::local::Roots;
+
+    /// What `EXPLAIN QUERY PLAN` says of a statement, one line for each step of its plan. The
+    /// plan does not depend on the values bound, since no `ANALYZE` wrote statistics, so each
+    /// parameter is bound to NULL.
+    fn plan(connection: &Connection, sql: &str) -> Vec<String> {
+        let mut statement = connection
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let nulls = vec![rusqlite::types::Null; statement.parameter_count()];
+        statement
+            .query_map(rusqlite::params_from_iter(nulls), |row| {
+                row.get::<_, String>(3)
+            })
+            .and_then(|rows| rows.collect())
+            .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    }
+
+    #[test]
+    fn every_statement_of_a_read_reads_an_index() {
+        let home = Home::new("store-plans").expect("a home of the kit");
+        let clock = SimulatedClock::new(Timestamp::MIN);
+        let made = draw(&clock, &SeededEntropy::new(5)).expect("a seeded source never fails");
+        let store = SqliteStore::open(
+            home.folder(),
+            made,
+            &Roots::default(),
+            crate::sqlite::moving::Pause::none(),
+        )
+        .unwrap_or_else(|error| panic!("the store opens: {error}"))
+        .store;
+        let connection = &store.connection;
+        // A read, a lookup of the append and the reread of an opening: no statement scans a table
+        // or an index, or sorts what it found. `SCAN CONSTANT ROW` is the one row of a `SELECT`
+        // without a table.
+        let scans = |step: &String| step.starts_with("SCAN") && step != "SCAN CONSTANT ROW";
+        let statements = [
+            LAST,
+            CHECK,
+            REACH,
+            OVER,
+            HOLDING,
+            EVENTS_ALL,
+            EVENTS_RUN,
+            EVENTS_SESSION,
+            LEFT_RUN,
+            LEFT_SESSION,
+            GET,
+            DIFFERENCE,
+            REREAD,
+            append::HELD,
+            append::REMOVED,
+            append::NAME_HOLDER,
+        ];
+        for sql in statements {
+            let plan = plan(connection, sql);
+            assert!(
+                plan.iter()
+                    .all(|step| !scans(step) && !step.contains("TEMP B-TREE")),
+                "{sql} reads no index in a step: {plan:?}"
+            );
+        }
+        // The reads of a run or a session take their indexes, and the notices take the partial
+        // index of the events whose id held an earlier change, once `first < change` is written
+        // out. The latest roll-up over a change is found by the key of `latest`, and the roll-ups
+        // whose spans hold a change by the key of `pruned`, from the change on.
+        for (sql, index) in [
+            (EVENTS_RUN, "events_of_run"),
+            (EVENTS_SESSION, "events_of_session"),
+            (LEFT_RUN, "events_again"),
+            (LEFT_SESSION, "events_again"),
+            (REREAD, "INTEGER PRIMARY KEY (rowid>?)"),
+            (OVER, "INTEGER PRIMARY KEY (rowid<?)"),
+            (HOLDING, "INTEGER PRIMARY KEY (rowid>?)"),
+        ] {
+            let plan = plan(connection, sql);
+            assert!(
+                plan.iter().any(|step| step.contains(index)),
+                "{sql} does not read {index}: {plan:?}"
+            );
+        }
+        // The counts count the records of differences by an index that covers them.
+        let plan = plan(connection, COUNTS);
+        assert!(
+            plan.iter()
+                .all(|step| !scans(step) || step.contains("COVERING INDEX")),
+            "{COUNTS}: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_merges_events_and_notices_by_change() {
+        let events = vec![(2, "e2"), (5, "e5"), (9, "e9")];
+        let notices = vec![(3, "n3"), (7, "n7")];
+        assert_eq!(
+            merge(events.clone(), notices.clone(), 10),
+            (vec!["e2", "n3", "e5", "n7", "e9"], false)
+        );
+        assert_eq!(
+            merge(events.clone(), notices.clone(), 4),
+            (vec!["e2", "n3", "e5", "n7"], true)
+        );
+        assert_eq!(
+            merge(events.clone(), notices.clone(), 5),
+            (vec!["e2", "n3", "e5", "n7", "e9"], false)
+        );
+        assert_eq!(
+            merge(events, notices, usize::MAX),
+            (vec!["e2", "n3", "e5", "n7", "e9"], false),
+            "a page of any limit"
+        );
+    }
+}
