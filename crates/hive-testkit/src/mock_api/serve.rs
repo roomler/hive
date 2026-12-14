@@ -1360,13 +1360,17 @@ impl Shared {
     }
 
     /// The items after `after` up to `upto`, each id once, at its last change up to `upto`, at
-    /// most `limit` of them; and the last position read. A change is a line that a store takes
-    /// ([`Shared::taken`]), and a line that it keeps out gives nothing. An id whose text there
-    /// `narrowing` admits is its event, with the flag `again` where it held a place at or before
-    /// `after`. An id whose text there it does not admit, and one of whose texts at or before
-    /// `after` it admitted, is a `left` ([`EventItem::left`], the module doc of `live.rs`). The log
-    /// holds every text that an id held at its position, so each is judged as it stood. A read
-    /// from the beginning, `after` 0, and a read that is not narrowed give no `left`.
+    /// most `limit` of them; and the position that the read reaches. Where the page is full and a
+    /// later line up to `upto` gives an item of `narrowing`, the read reaches its last item, as the
+    /// read of a store that holds more ends there; otherwise it reaches `upto`, since a store holds
+    /// no more of that narrowing. `events.list` gives a `next` where the read reaches less than
+    /// `upto`. A change is a line that a store takes ([`Shared::taken`]), and a line that it keeps
+    /// out gives nothing. An id whose text there `narrowing` admits is its event, with the flag
+    /// `again` where it held a place at or before `after`. An id whose text there it does not
+    /// admit, and one of whose texts at or before `after` it admitted, is a `left`
+    /// ([`EventItem::left`], the module doc of `live.rs`). The log holds every text that an id held
+    /// at its position, so each is judged as it stood. A read from the beginning, `after` 0, and a
+    /// read that is not narrowed give no `left`.
     ///
     /// The texts of an id come from [`Shared::positions`]: a read looks the id of each position up
     /// once, and compares no id with that of another position.
@@ -1380,10 +1384,6 @@ impl Shared {
         let mut items = Vec::new();
         let mut read = after;
         for position in after + 1..=upto {
-            if items.len() >= limit {
-                break;
-            }
-            read = position;
             if !self.taken[position as usize - 1] {
                 continue;
             }
@@ -1395,13 +1395,25 @@ impl Shared {
                 continue;
             }
             let held = &texts[..texts.partition_point(|at| *at <= after)];
-            if self.admits(narrowing, position) {
-                items.push(self.item(position, !held.is_empty())?.0);
-            } else if held.iter().any(|earlier| self.admits(narrowing, *earlier)) {
-                items.push(EventItem::left(self.cursor(position), id));
+            let admitted = self.admits(narrowing, position);
+            if !admitted && !held.iter().any(|earlier| self.admits(narrowing, *earlier)) {
+                continue;
             }
+            // An item after a full page is the more that a store holds: the page gives a `next`.
+            if items.len() >= limit {
+                return Ok((items, read));
+            }
+            items.push(if admitted {
+                self.item(position, !held.is_empty())?.0
+            } else {
+                EventItem::left(self.cursor(position), id)
+            });
+            read = position;
         }
-        Ok((items, read))
+        // No line after the last item up to `upto` gives an item of the narrowing, and a line that
+        // a store keeps out gives none, so a store holds no more there: the read reaches `upto`,
+        // and the page gives no `next` to an empty one.
+        Ok((items, upto))
     }
 
     /// A whole list, with no page after it.
@@ -3122,10 +3134,6 @@ Authorization: Bearer {}
         let mut items = Vec::new();
         let mut read = after;
         for position in after + 1..=upto {
-            if items.len() >= limit {
-                break;
-            }
-            read = position;
             if !taken(position) {
                 continue;
             }
@@ -3137,17 +3145,24 @@ Authorization: Bearer {}
             let held: Vec<u32> = (1..=after)
                 .filter(|earlier| taken(*earlier) && id(*earlier) == id(position))
                 .collect();
-            if shared.admits(narrowing, position) {
-                items.push(shared.item(position, !held.is_empty())?.0);
+            let item = if shared.admits(narrowing, position) {
+                shared.item(position, !held.is_empty())?.0
             } else if held
                 .iter()
                 .any(|earlier| shared.admits(narrowing, *earlier))
             {
                 let id = shared.stated[position as usize - 1].id;
-                items.push(EventItem::left(shared.cursor(position), AnyUuid(id)));
+                EventItem::left(shared.cursor(position), AnyUuid(id))
+            } else {
+                continue;
+            };
+            if items.len() >= limit {
+                return Ok((items, read));
             }
+            items.push(item);
+            read = position;
         }
-        Ok((items, read))
+        Ok((items, upto))
     }
 
     /// What a server on `log` shares, made without a socket: what a read is made from.
@@ -3397,8 +3412,13 @@ Authorization: Bearer {}
     /// The most lines of a log that the mock is held to the store at every line of, and through
     /// the reads of each session. A longer log is held at its checkpoints, through the reads of
     /// every event and of each run: the longer logs, `export-214` and `ep-7`, are samples of the
-    /// cockpit whose ids, where one comes twice, differ in their source alone, and the shorter logs
-    /// hold every way in which the lines of an id come and leave a read.
+    /// cockpit whose ids, where one comes twice, differ in their source alone. Of the ways in which
+    /// the lines of an id come, only `export-214` holds a text of a kind that a build reads in the
+    /// place of an earlier one. A read chooses among the texts of an id whatever their kind, as it
+    /// does in the seed log, whose texts in the place of earlier ones are of kinds that no build
+    /// reads. The shorter logs hold every other way in which the lines of an id come and leave a
+    /// read: a later text in the place of an earlier one, in its run and session or in others, a
+    /// text that a store keeps out, and both under one id.
     const EVERY_CUT_MOST: u32 = 200;
 
     /// What a reader of a store gets, as an item of the mock on the same log: each position of the
@@ -3434,7 +3454,11 @@ Authorization: Bearer {}
     /// cut, which is the backlog of a stream from there; each of every event, of each run, and of
     /// each session where every line is a cut, at most one item, two items and any number; and the
     /// event that each id holds, at each cut where every line is one and at the end otherwise.
-    /// Gives how many events came again and how many `left`s came.
+    /// Where every line is a cut, the read of every event of at most one item and of two starts
+    /// after every line up to the cut as well, as a client that pages through the list does. Where
+    /// the store holds more, a read ends at the line where the read of the store ends; and every
+    /// read, of every event, of a run or of a session, gives a `next` exactly where the store holds
+    /// more. Gives how many events came again and how many `left`s came.
     fn reads_as_the_store(name: &str, log: GoldenLog) -> Gave {
         let len = log.len();
         let cuts: Vec<u32> = if len <= EVERY_CUT_MOST {
@@ -3508,9 +3532,16 @@ Authorization: Bearer {}
             }
             afters.sort_unstable();
             afters.dedup();
-            for after in afters {
-                for (scope, narrowing) in &scopes {
-                    for limit in [1, 2, usize::MAX] {
+            let every: Vec<u32> = (0..=upto).collect();
+            for (scope, narrowing) in &scopes {
+                for limit in [1, 2, usize::MAX] {
+                    let starts =
+                        if len <= EVERY_CUT_MOST && limit < usize::MAX && *scope == Scope::All {
+                            &every
+                        } else {
+                            &afters
+                        };
+                    for &after in starts {
                         let (items, read) = shared
                             .read(after, upto, narrowing, limit)
                             .expect("the mock reads");
@@ -3543,6 +3574,12 @@ Authorization: Bearer {}
                                 "the read of {name} after line {after} with {upto} lines released, of {scope:?}, of {of}, ends at another line than the read of the store, which holds more"
                             );
                         }
+                        assert_eq!(
+                            read < upto,
+                            more,
+                            "the read of {name} after line {after} with {upto} lines released, of {scope:?}, of {of}, ends at line {read}, and the store holds {} after it: a read gives a next exactly where the store holds more, and one whose page fills where no later line up to the release gives an item of its narrowing, an event that it admits or a left, reaches the release (Shared::read in mock_api/serve.rs)",
+                            if more { "more" } else { "no more" }
+                        );
                         for item in &items {
                             match item {
                                 EventItem::Left { .. } => gave.lefts += 1,
