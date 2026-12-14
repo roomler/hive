@@ -15,14 +15,11 @@
 //! only for a folder that a `Seen` names. No golden log holds the record of a workspace either, so
 //! each placement shows the workspace that it names, as the views of the kit do.
 //!
-//! The views of the seed log give each of its sessions the model and the account that it runs
-//! with, and no event of the seed log says them. The replay gives a report of them right after the
-//! start of each session, as the kit's own test of its reference reading does
-//! (`the_standing_of_the_seed_log_is_its_views_at_every_checkpoint`), and adds nothing to the
-//! logs of the kit, whose events say all that their views show.
+//! The replay adds nothing to a log: the events of every log say all that its views show. The seed
+//! log states the model and the account of each of its sessions in a report right after the start
+//! of the session, as its views show them.
 
 use core::num::NonZeroUsize;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use hive_core::actor::Actor;
@@ -30,15 +27,14 @@ use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::{
-    Data, Event, EventFields, EventId, KindName, ReadEvent, ReportKey, Source, agent, needs,
-    permission, run, session, turn,
+    Data, Event, EventFields, EventId, ReadEvent, Source, agent, needs, permission, run, session,
+    turn,
 };
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId, TurnId,
     WorkspaceId,
 };
 use hive_core::needs::{NeedsYouId, NeedsYouKind, RaisedItem, RaisedItemFields};
-use hive_core::placement::PlacementFields;
 use hive_core::spine::{EndCause, Hosting, Run, Shape, Trigger, TurnEndCause};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::{
@@ -342,73 +338,9 @@ fn check(name: &str, checkpoint: &Checkpoint, replay: &Replay) {
     }
 }
 
-/// What the seed's views say of each of its sessions and no event of the seed log says: the model
-/// and the account that it runs with, as a report of the source of its start, at the time of its
-/// start, by the position of the start in the log. The kit's test of its reference reading writes
-/// the same reports.
-fn seed_reports(log: &GoldenLog) -> BTreeMap<usize, String> {
-    let end = log
-        .views
-        .checkpoints
-        .last()
-        .expect("the seed log has a checkpoint");
-    let mut reports = BTreeMap::new();
-    for (at, text) in log.texts.iter().enumerate() {
-        let Some(event) = read(text) else {
-            continue;
-        };
-        let (Data::SessionStarted(_), Some(session)) = (&event.data, event.session) else {
-            continue;
-        };
-        let view = end
-            .views
-            .sessions
-            .iter()
-            .find(|view| view.session.id == session)
-            .unwrap_or_else(|| panic!("the seed's views show the session {session}"));
-        let (model, account) = match &*view.session.placement {
-            PlacementFields::Chosen { model, account, .. } => (Some(model), account.as_ref()),
-            PlacementFields::Observed { model, account, .. } => (model.as_ref(), account.as_ref()),
-        };
-        let data = session::Reported {
-            about: event.id,
-            on: session::ReportOn::Started {
-                model: model.cloned(),
-                effort: None,
-                account: account.cloned(),
-                derived_from: None,
-            },
-        };
-        let kind = KindName::try_from("session.reported".to_owned()).expect("a kind");
-        let report = Event::new(EventFields {
-            id: EventId::reported(&ReportKey {
-                about: event.id,
-                kind,
-                source: event.source.clone(),
-            }),
-            at: event.at,
-            node: event.node,
-            source: event.source.clone(),
-            run: event.run,
-            agent: event.agent,
-            session: event.session,
-            turn: None,
-            actor: None,
-            data: data.into(),
-        })
-        .unwrap_or_else(|why| panic!("the report keeps every rule: {why}"));
-        reports.insert(
-            at,
-            serde_json::to_string(&report).expect("an event is written as JSON"),
-        );
-    }
-    reports
-}
-
 /// The replay layer of the ticket.
 #[test]
 fn every_golden_log_gives_its_expected_tree_state_by_state() {
-    let seed = hive_testkit::mock_api::seed::folder();
     for folder in folders() {
         let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
         let name = folder.display().to_string();
@@ -417,20 +349,11 @@ fn every_golden_log_gives_its_expected_tree_state_by_state() {
             0,
             "{name} holds the record of a workspace: the tree shows a placement in the workspace that shows its place (Tree::placements), and the reading of the kit knows no record"
         );
-        let reports = if folder == seed {
-            seed_reports(&log)
-        } else {
-            BTreeMap::new()
-        };
         let mut replay = Replay::of(&log);
         let mut taken = 0;
         for checkpoint in &log.views.checkpoints {
             let after = checkpoint.after as usize;
-            let mut texts = Vec::new();
-            for (at, text) in log.texts.iter().enumerate().take(after).skip(taken) {
-                texts.push(text.clone());
-                texts.extend(reports.get(&at).cloned());
-            }
+            let texts: Vec<String> = log.texts.iter().take(after).skip(taken).cloned().collect();
             replay.take(&texts);
             taken = after;
             check(&name, checkpoint, &replay);
