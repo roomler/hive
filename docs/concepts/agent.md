@@ -86,6 +86,8 @@ of the agent that wrote it, never its conversation. Report findings with a
 file and line, most severe first. Say plainly when you found nothing.
 ```
 
+A role without `tools` narrows nothing: it may use what its agent's harness and the limits above it allow. `tools: []` gives it no class of tool at all.
+
 ## Open questions
 
 - Should a worker be allowed to start workers of its own? The proposal is yes, to a depth the [swarm](swarm.md) sets, default two.

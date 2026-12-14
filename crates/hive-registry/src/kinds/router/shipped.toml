@@ -1,0 +1,24 @@
+# The router's file that ships with Hive: the default tier, and what each tier is on each harness
+# that Hive ships an adapter for, by the table of docs/concepts/model-and-effort.md. It holds no
+# rule. A person's file names a tier only to change it.
+#
+# Each tier names its model by an id of the price table that ships with Hive on the same day, and
+# never by an alias, so that every shipped tier has a price and a context window. An alias follows
+# the vendor's newest model of its family: on the day it moves, no row would price what it names.
+# The two files change together when the vendor ships a model. Claude Code takes an effort as its
+# flag `--effort` takes one: low, medium, high, xhigh or max.
+
+[default]
+tier = "standard"
+
+[tiers.claude-code]
+# The strongest model at high effort.
+deep = { model = "claude-opus-5-5", effort = "high" }
+# A mid-priced model at medium effort.
+standard = { model = "claude-sonnet-5-5", effort = "medium" }
+# A small model at low effort.
+fast = { model = "claude-haiku-5-5", effort = "low" }
+# A small model at low effort, for reading much.
+bulk = { model = "claude-haiku-5-5", effort = "low" }
+# The strongest model at its highest effort.
+max = { model = "claude-opus-5-5", effort = "max" }

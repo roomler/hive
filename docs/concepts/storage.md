@@ -10,7 +10,7 @@ Cluster: seeing and steering · Related: [Event](event.md), [Knowledge base](kno
 
 | Kind | Examples | Lives in | Why there |
 |---|---|---|---|
-| **definitions** | projects, roles, swarms, workflows, templates, routes, schedules, connectors, the sanitizer's patterns | files: `.hive/` in a repository, `~/.hive/` for what is personal or sensitive | reviewable, versioned, diffable, and they travel with the project |
+| **definitions** | projects, roles, swarms, workflows, templates, the router's rules and tiers, prices, schedules, connectors, the sanitizer's patterns | files: `.hive/` in a repository, `~/.hive/` for what is personal or sensitive | reviewable, versioned, diffable, and they travel with the project |
 | **history** | events, and everything derived from them: runs, agents, sessions, cost, cache state, inbox | an embedded database | queried, aggregated, appended to constantly |
 | **bodies** | transcript copies, handoffs, packs, artifacts, large tool outputs | a blob store on disk, addressed by content hash | large, written once, rarely read |
 | **index** | the full-text index over the knowledge base, and the [relations](knowledge-base.md#relations-and-the-knowledge-graph) between its entries and the things they are about | beside the database | can be rebuilt from definitions, events and entries. The knowledge graph has no store of its own |

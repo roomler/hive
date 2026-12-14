@@ -61,6 +61,8 @@ A loop that repeats the same failure is burning money. Hive compares iterations 
 
 ## Sketch
 
+<!-- sketch: not built yet, B47 -->
+
 ```yaml
 # syntax not final
 loop:

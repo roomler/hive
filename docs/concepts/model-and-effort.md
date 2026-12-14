@@ -20,6 +20,18 @@ A **tier** puts one harness-independent name on a pair of dial settings. Policie
 
 The five tiers and their names are decided. The mapping is configuration. It changes when a vendor ships a model, and the policies do not.
 
+The mapping is the `[tiers.<harness>]` tables of the [router](router.md)'s file. The file that Hive ships holds them for every harness that it ships an adapter for, and a file of the installation or of a project names a tier only to change it. A model is written as the harness takes it, and an effort too, left out where the model has none to set. Each begins with a letter or a digit, so that a harness never reads a setting as a flag of its own. A tier that a file names replaces the dial of the file below whole: a dial without an effort sets none, and the harness takes its own. The shipped file names each model by an id of the price table that ships with it, and never by an alias, which follows the vendor's newest model and would leave a tier without a price on the day it moves. The two files change together when a vendor ships a model. A person's file may name an alias, whose cost is unknown until a row of a price table names that spelling.
+
+```toml
+# ~/.hive/router.toml   (syntax not final: what the shipped file holds for Claude Code)
+[tiers.claude-code]
+deep = { model = "claude-opus-5-5", effort = "high" }
+standard = { model = "claude-sonnet-5-5", effort = "medium" }
+fast = { model = "claude-haiku-5-5", effort = "low" }
+bulk = { model = "claude-haiku-5-5", effort = "low" }
+max = { model = "claude-opus-5-5", effort = "max" }
+```
+
 ## What the dials do
 
 - **Effort is the first lever inside one model.** The top levels repay their cost only on hard problems. Vendors now say this in their own guidance: start one or two levels below the maximum and raise only where a gain is measured.

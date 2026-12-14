@@ -1,0 +1,7 @@
+id = "019a3c00-0000-7000-8000-000000000001"
+tags = ["client-work"]
+
+[limits]
+budget_per_run_usd = 40
+accounts = ["tag:client-work", "work-account"]
+handles = ["vault:clients/*", "vault:shared/registry"]

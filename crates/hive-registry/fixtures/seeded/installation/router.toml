@@ -1,0 +1,36 @@
+# The rules of the installation.
+
+[[rule]]
+name = "reviewers"
+match = { role = "reviewer" }
+tier = "deep"
+ladder = ["max"]
+why = "a review is read by a person"
+
+[[rule]]
+name = "reviewers-of-docs"
+match = { role = "reviewer", kind = "docs" }
+tier = "standard"
+
+[[rule]]
+name = "reviewers"
+match = { kind = "notes" }
+tier = "fast"
+
+[[rule]]
+name = "bulk-work"
+match = { kind = "rename" }
+tier = "cheapest"
+
+[[rule]]
+name = "network"
+match = { paths = ["../x", "crates/net/**"] }
+tier = "max"
+pin = true
+
+[default]
+tier = "standard"
+harness = "claude-code"
+
+[tiers.claude-code]
+fast = { model = "haiku" }

@@ -46,7 +46,7 @@ The design below answers both. It has one place for each fact, it has no ties to
 | 6 | **Agents outlive sessions.** A session ends for many reasons. The work continues under the same identity | this turns "continue under another account" from a rescue into a routine operation |
 | 7 | **Every placement is explicit and explained.** Model, effort, account and node are chosen by rule, and the reason is recorded | "everything at the maximum" is what happens when nobody chooses |
 | 8 | **Documented surfaces first.** Undocumented ones sit behind a versioned importer and never drive enforcement | harnesses change their internals without notice |
-| 9 | **Definitions in files, history in the database.** Roles, swarms, workflows and routes are reviewable text | what you would review belongs under version control |
+| 9 | **Definitions in files, history in the database.** Roles, swarms, workflows, the router's rules and tiers, and prices are reviewable text | what you would review belongs under version control |
 | 10 | **Secrets by handle. Logins are never copied.** A secret reaches a tool, not a model. A subscription login stays where its vendor put it | transcripts leak, and vendors' terms forbid brokering their logins |
 | 11 | **Local first.** One binary, an embedded database, no service to run | hosted layers in this field keep shutting down |
 | 12 | **Every phase is useful alone** | this is the rule that prevents the bloat |
@@ -99,7 +99,7 @@ Solid lines are control. Dotted lines are observation. The dotted line that runs
 
 | Part | Does | Concept page |
 |---|---|---|
-| **Registry** | loads projects, landscapes, accounts, roles, swarms, workflows, templates, routes, connectors and schedules from files | [Project](concepts/project.md), [Storage](concepts/storage.md), [Template](concepts/template.md) |
+| **Registry** | loads projects, landscapes, accounts, roles, swarms, workflows, templates, the router's rules and tiers, prices, connectors and schedules from files | [Project](concepts/project.md), [Storage](concepts/storage.md), [Template](concepts/template.md) |
 | **Planner** | prepares every launched run: matches the request to a definition, runs the preflight, and starts an interview or a draft only when one is needed | [Planner](concepts/planner.md) |
 | **Orchestrator** | owns runs: starts agents, applies swarm bounds, advances workflows and loops, verifies before accepting | [Run](concepts/run.md), [Swarm](concepts/swarm.md), [Workflow](concepts/workflow.md), [Loop](concepts/loop.md) |
 | **Router** | chooses a placement for each session and records why | [Router](concepts/router.md), [Model, effort and tier](concepts/model-and-effort.md), [Account](concepts/account.md) |

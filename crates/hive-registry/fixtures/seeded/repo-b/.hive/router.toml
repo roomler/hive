@@ -1,0 +1,4 @@
+[[rule]
+name = "pages"
+match = { paths = ["pages/**"] }
+tier = "fast"

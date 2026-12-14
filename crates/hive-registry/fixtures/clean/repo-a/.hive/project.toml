@@ -1,0 +1,7 @@
+id = "019a3c00-0000-7000-8000-000000000006"
+name = "shop"
+parent = "clients"
+tags = ["lang-rust"]
+
+[[workspace]]
+path = "/work/shop"

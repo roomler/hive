@@ -1,0 +1,287 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RouterFile",
+  "description": "The router's file as it is written.",
+  "type": "object",
+  "properties": {
+    "default": {
+      "description": "The tier and the harness where no rule matched.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/DefaultEntry"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rule": {
+      "description": "The rules, in their order.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/RuleEntry"
+      }
+    },
+    "tiers": {
+      "description": "What each tier is on each harness. The keys of each table are read as text, so that a tier\nthat is none is `unknown_tier`.",
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,63}$": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/DialEntry"
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "DefaultEntry": {
+      "description": "`[default]` as it is written.",
+      "type": "object",
+      "properties": {
+        "harness": {
+          "description": "The harness where no rule names one.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tier": {
+          "description": "The tier where no rule matched.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Tier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DialEntry": {
+      "description": "The settings of a tier on one harness, as they are written.",
+      "type": "object",
+      "properties": {
+        "effort": {
+          "description": "The effort, where one is set. A dial without it sets none, and the harness takes its own:\na dial replaces the dial of the file below whole, and takes nothing of it.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WrittenSetting"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "description": "The model.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/WrittenSetting"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model"
+      ]
+    },
+    "HarnessName": {
+      "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "MatchEntry": {
+      "description": "What a rule matches, as it is written.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "The kind of the task, a name.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PlainName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "paths": {
+          "description": "Patterns of the paths the task touches.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "role": {
+          "description": "The role of the agent.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlainName": {
+      "description": "A text that keeps the one rule of every name of `hive-core`: 1 to 64 of `a` to `z`, `0` to\n`9`, `-` and `_`, a letter or a digit first, and no name that Windows reserves. For what a\ndefinition names that has no name type of its own in `hive-core`: a skill, a kind of task.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RoleName": {
+      "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RuleEntry": {
+      "description": "One rule as it is written.",
+      "type": "object",
+      "properties": {
+        "harness": {
+          "description": "The harness it names.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ladder": {
+          "description": "The tiers to try after a failed check, one rung each.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Tier"
+          }
+        },
+        "match": {
+          "description": "What it matches.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/MatchEntry"
+            }
+          ],
+          "default": {
+            "kind": null,
+            "paths": [],
+            "role": null
+          }
+        },
+        "name": {
+          "description": "The rule's name, unique in its file.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuleName"
+            }
+          ]
+        },
+        "pin": {
+          "description": "Whether it is a pin, which holds for every project below the one that declares it.",
+          "type": "boolean",
+          "default": false
+        },
+        "tier": {
+          "description": "The tier it gives.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Tier"
+            }
+          ]
+        },
+        "why": {
+          "description": "Why the rule is there, for the person who reads the file and the reason of a placement.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "tier"
+      ]
+    },
+    "RuleName": {
+      "description": "The name of a rule that acts without a person: a rule of the router, a loop, a rule of a\nworkflow, a standing rule of the inbox, an interceptor rule, or a project's rule for ticket\nevents. It is unique within the project whose files declare the rule, and among the\ninstallation's own rules, so an actor that is a rule names that project beside it, or none\nfor one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that project is\nthe run's or an ancestor of it, since a rule of a parent acts in the runs of its children.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Tier": {
+      "description": "A named class of capability and price that resolves to a concrete model and effort on each\nharness. The five names are decided (decision D13). Which model and effort each one is on a\nharness is configuration, and it changes when a vendor ships a model.\n\nThe tiers have no order here. Which of two tiers costs less is decided by that mapping, so the\nrouter owns the rule that a downgrade goes to a cheaper tier. One rule holds by the meaning of\nthe names and is kept here: nothing is downgraded to `max`.\n\nSerialised as its name: `\"deep\"`, `\"standard\"`, `\"fast\"`, `\"bulk\"` or `\"max\"`.",
+      "oneOf": [
+        {
+          "description": "Planning, architecture, hard debugging, review of risky changes.",
+          "type": "string",
+          "const": "deep"
+        },
+        {
+          "description": "Most implementation and scoped research.",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "Mechanical edits, formatting, file moves, summaries.",
+          "type": "string",
+          "const": "fast"
+        },
+        {
+          "description": "Reading many files or clips, extraction over large inputs.",
+          "type": "string",
+          "const": "bulk"
+        },
+        {
+          "description": "The rare task where correctness matters more than cost.",
+          "type": "string",
+          "const": "max"
+        }
+      ]
+    },
+    "WrittenSetting": {
+      "description": "The setting of a dial, the model or the effort, as the harness takes it: 1 to 128 characters of printable ASCII, `!` to `~`, of which the first is a letter or a digit.",
+      "type": "string",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][!-~]*$"
+    }
+  }
+}

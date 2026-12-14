@@ -1,0 +1,3 @@
+[[rule]]
+match = { role = "reviewer" }
+tier = "max"

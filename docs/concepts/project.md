@@ -12,7 +12,7 @@ A project is the unit everything else is filed under. Runs, cost, knowledge and 
 - One repository can be checked out many times. Each checkout is a **workspace**: a node and a path, with the repository it came from. The branch is what is checked out there. A git worktree made for one worker is a workspace too. A project declares its own checkout on each node in its file, and a session that the router places there says so in the reason of its placement.
 - A project can have no repository at all, for example a media production that lives in a folder of assets.
 
-A project has at most one **tracker** (GitHub Issues, Jira, or none). A **ticket** from that tracker can be linked to a run, and a ticket event can trigger one. **Tags** are free labels (`critical`, `lang:rust`) that routing rules, cost reports and cockpit filters match on.
+A project has at most one **tracker** (GitHub Issues, Jira, or none). A **ticket** from that tracker can be linked to a run, and a ticket event can trigger one. **Tags** are free labels (`critical`, `lang-rust`) that routing rules, cost reports and cockpit filters match on.
 
 ## How it fits
 
@@ -24,14 +24,14 @@ flowchart LR
     P --> W3["Workspace<br/>build box · main checkout"]
     P --> T["Tracker"] --> K["Ticket"]
     P --> PP["Project prompt"]
-    P --> PO["Policies<br/>routes · budgets · permissions"]
+    P --> PO["Policies<br/>rules · budgets · permissions"]
     P --> KB["Knowledge base entries"]
     R["Run"] --> P
     R -. "linked to" .-> K
     A["Agent"] --> W2
 ```
 
-- The [router](router.md) reads the project's routes and budgets when it places a session.
+- The [router](router.md) reads the project's rules and budgets when it places a session.
 - An [agent](agent.md) runs in exactly one workspace. Workers that edit in parallel each get their own worktree, so they cannot collide. A workspace that Hive made for an agent, a worktree of its own or a checkout on a node that the work moved to, says so in the reason of its placement.
 - A run that is linked to a ticket can publish its progress there, as a single comment that is edited in place.
 
@@ -113,13 +113,16 @@ Some things belong to the installation and to no project. A project uses them, w
 
 ## Sketch
 
-Definitions are files, so they are versioned and reviewable. A project that may not carry Hive files in its repository (client work) keeps the same file under `~/.hive/projects/`. A grouping has no repository, so its file is always there.
+Definitions are files, so they are versioned and reviewable. A project that may not carry Hive files in its repository (client work) keeps the same files in a folder of its own under `~/.hive/projects/`, whose path below that folder is the project's path in the tree: `~/.hive/projects/clients/acme/` holds what a `.hive/` folder holds, for the project `acme` below `clients`. A grouping has no repository, so its folder is always there.
+
+The `id` is the project's id, which stays when the project is renamed or moved. Hive never writes it into the file: `hive check` gives a fresh id to write for a file without one. Every checkout of a repository holds its `.hive/project.toml`, and checkouts whose files give one id, one name and one parent are one project: each checkout is a workspace of it, and it is sealed where any of them says so. A project is kept in its repositories or in a folder of the home, never in both.
 
 ```toml
 # .hive/project.toml   (syntax not final)
+id = "0193a5b2-7c00-7abc-8def-0123456789ab"
 name = "shop-backend"
 parent = "clients/acme"
-tags = ["lang:rust"]
+tags = ["lang-rust"]
 
 [tracker]
 kind = "github"
@@ -138,9 +141,8 @@ budget_per_run_usd = 40
 ```
 
 ```toml
-# ~/.hive/projects/clients/acme.toml   (a grouping, and sealed)
-name = "acme"
-parent = "clients"
+# ~/.hive/projects/clients/acme/project.toml   (a grouping, and sealed)
+id = "0193a5b2-7c00-7abc-8def-0123456789ac"
 sealed = true
 
 [limits]
@@ -150,6 +152,10 @@ handles = ["vault:acme/*"]
 budget_per_day_usd = 80
 ```
 
+In a folder under `~/.hive/projects/`, the folder gives the name and the parent, and a `name` or a `parent` written in the file must agree with it. Such a file may name an account by its name, which a file in a repository may not: there an account is named by a tag, since a repository file names nobody's accounts.
+
+A repository is content of somebody else, so a link in it is followed within its checkout alone: Hive learns where a link leads from its text, and asks nothing of a place outside the checkout, also while it looks for the checkout that holds a folder. A folder that the person names on the command line is followed where the system leads, links and all. The checkout that holds a folder is the nearest folder at or above it whose `.hive` holds `project.toml` or leads out of that folder: a folder whose own `.hive` leads out of it is a checkout of its own, whose `.hive` is an error, also where a folder above it is a checkout and the link leads into that one. A folder whose `.hive` goes round a loop of links, or through more than 40 of them, is a checkout too, with the error `unreadable`, since nothing is known of where it leads. The person's own folder is never a checkout, whatever home `HIVE_HOME` names: its `.hive` is the name of the default home, `~/.hive/`, and no repository keeps its definitions there, so Hive looks past that `.hive` while it looks for the checkout, and goes on above. A repository whose checkout is the person's own folder is therefore not checked, and `hive check` says of a folder in it that it lies in no repository. Nor is the folder whose `.hive` is the home that Hive uses, whether that `.hive` is a link or not, since the home is no project. A link that leaves the checkout is an error at the top of `.hive/` and in the folders that a kind of definition reads, under any name. A link whose text is written from the root of the volume is within the checkout where the text begins with the checkout, by its canonical path or as Hive was given it, which may be through a link or by a short name of Windows such as `RUNNER~1`; a text that names the checkout in a third way is taken to leave it. A chain of more than 40 links is an error too, since it may hide where it leads. The links of `~/.hive/` are the person's own, and are followed wherever they lead.
+
 ## Open questions
 
 - A project with several repositories: one workspace per repository, or a named set that is checked out together?
@@ -157,4 +163,4 @@ budget_per_day_usd = 80
 - May a project have two parents? The proposal is no. The tree carries inheritance, and tags carry everything that cuts across it.
 - Moving a project to another parent changes what it inherits and what it may search. Should a move need a confirmation that lists both?
 - Should a grouping be able to say "every child of mine is sealed"? It would make the safe case the default for client work.
-- Where does the project live that Hive keeps for a folder that no project declares? Every run has a project, so an adopted run in such a folder gets one of Hive's own (see [Run](run.md#adopted-runs)). The proposal: its file lies under `~/.hive/projects/`, sealed, in a grouping for unfiled work, so that nothing of one such folder is found from another, and the person files it later by moving the file.
+- Where does the project live that Hive keeps for a folder that no project declares? Every run has a project, so an adopted run in such a folder gets one of Hive's own (see [Run](run.md#adopted-runs)). The proposal: its folder lies under `~/.hive/projects/`, sealed, in a grouping for unfiled work, so that nothing of one such folder is found from another, and the person files it later by moving the folder.

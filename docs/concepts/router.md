@@ -24,7 +24,7 @@ For a run that Hive launches, the kind and the size of each step come from its [
 flowchart LR
     subgraph IN["What the router knows"]
         A["the request:<br/>role, task kind, size hints,<br/>files it will touch"]
-        B["policy:<br/>project routes, budgets, pins"]
+        B["policy:<br/>project rules, budgets, pins"]
         C["state:<br/>account limits and headroom,<br/>node load, cache state"]
         D["capabilities:<br/>what each harness can do"]
     end
@@ -36,7 +36,7 @@ flowchart LR
 
 ## Rules
 
-Rules are ordered. The first match gives the tier, and a rule may name the harness. Where no rule names a harness, the default of the routes file gives it, as it gives the tier where no rule matched. Constraints then pick the account and the node.
+Rules are ordered. The first match gives the tier, and a rule may name the harness. Where no rule names a harness, the default of the router's file gives it, as it gives the tier where no rule matched. Constraints then pick the account and the node.
 
 The reason of a placement says, for each part, what chose it:
 
@@ -50,35 +50,43 @@ The reason of a placement says, for each part, what chose it:
 
 A part that the router did not choose, because it took the part as it found the session, as for a session the person started by hand, has no source. The account has none where no order of accounts is known, and a placement whose account has no source names no account. A placement may name the source of an account that is not known: a worker shares its parent's account and a rotation keeps its account, also where no harness has reported which account that is. The router names no actor of its decision: a person behind a placement is in the sources of its reason, and who asked for the launch or the rotation is the actor of the launch.
 
-A rule in a reason, whether it gave the harness or the tier or its ladder escalated, is named with the project whose routes declare it, or none for one of the installation's own, since a pin of a parent holds in its children beside the child's own rules and a rule's name is unique only within the project that declares it.
+A rule in a reason, whether it gave the harness or the tier or its ladder escalated, is named with the project whose router's file declares it, or none for one of the installation's own, since a pin of a parent holds in its children beside the child's own rules and a rule's name is unique only within the project that declares it.
 
 ```toml
-# .hive/routes.toml   (syntax not final)
+# .hive/router.toml   (syntax not final)
 
 # A pin: the requirement, stated once, in a place that enforces it.
-[[route]]
+[[rule]]
+name  = "net-and-media"
+pin   = true
 match = { paths = ["agents/**/net/**", "crates/media/**"] }
 tier  = "max"
 why   = "networking and media: field bugs cost a release cycle"
 
-[[route]]
+[[rule]]
+name  = "coordinators"
 match = { role = "coordinator" }
 tier  = "deep"
 
-[[route]]
+[[rule]]
+name  = "reviewers"
 match = { role = "reviewer" }
 tier  = "deep"
+ladder = ["max"]
 harness = "other-family"        # not the harness that wrote the change
 
-[[route]]
+[[rule]]
+name  = "researchers"
 match = { role = "researcher" }
 tier  = "standard"
 
-[[route]]
+[[rule]]
+name  = "mechanical"
 match = { kind = "mechanical" }  # renames, formatting, file moves, summaries
 tier  = "fast"
 
-[[route]]
+[[rule]]
+name  = "bulk-reads"
 match = { kind = "bulk-read" }
 tier  = "bulk"
 
@@ -86,13 +94,21 @@ tier  = "bulk"
 tier = "standard"
 harness = "claude-code"
 
-[accounts]
-allow = ["tag:work"]   # which of the person's accounts this project may use
+# What a tier is on a harness, where this project wants it otherwise than the installation.
+[tiers.claude-code]
+fast = { model = "haiku" }
+
+# A harness that Hive ships no tiers for has its tiers written where a rule names it.
+[tiers.other-family]
+deep = { model = "other-large", effort = "high" }
+max = { model = "other-large", effort = "max" }
 ```
 
-Which of the allowed accounts comes first is the person's own [order](account.md#the-order). It is kept under `~/.hive/`, because a repository file should not name anyone's accounts.
+Every rule has a name, unique in its file, since a placement names the rule that chose it. A rule that an earlier rule of the file covers can never match, and `hive check` says so. Whether the router tries the pins of a file before its other rules is still open, so a pin is said to be so only where an earlier pin covers it. Every tier that a rule or the default names, a rung of a ladder among them, has a dial on the harness it runs on, in the project's own file, in a file of a project above it, in the installation's or in the shipped one, and `hive check` says where one has none. `[tiers.<harness>]` says what each [tier](model-and-effort.md) is on that harness: a model and an effort. The file that Hive ships holds the default tier and the tiers of every harness that Hive ships an adapter for, so a file of the installation or of a project names a tier only to change it. A project's file comes before the installation's, and the installation's before the shipped one.
 
-The first rule deserves a note. A sentence such as "work on this subsystem always runs on the top tier" usually lives in a project's instruction file. There it states the requirement and enforces nothing. As a route it is enforced, and it shows up in the reason on every placement it caused.
+Which accounts a project may use is a limit of its [project](project.md) file, and the router's file names no account. Which of the allowed accounts comes first is the person's own [order](account.md#the-order). It is kept under `~/.hive/`, because a repository file should not name anyone's accounts.
+
+The first rule deserves a note. A sentence such as "work on this subsystem always runs on the top tier" usually lives in a project's instruction file. There it states the requirement and enforces nothing. As a rule it is enforced, and it shows up in the reason on every placement it caused.
 
 ## Constraints the rules cannot override
 
@@ -113,7 +129,7 @@ Cheaper first is safe only with a check behind it. A rule can name a ladder:
 3. on failure, retry once at the next tier up, with the failure attached;
 4. on a second failure, raise a needs-you item.
 
-What is judged is the cost per **completed** task. A cheap attempt that fails and is redone at full price costs more than starting at full price. Hive measures the escalation rate per rule so that rules can be corrected. The [analyser](analyser.md) turns that rate into proposals for the routes file.
+What is judged is the cost per **completed** task. A cheap attempt that fails and is redone at full price costs more than starting at full price. Hive measures the escalation rate per rule so that rules can be corrected. The [analyser](analyser.md) turns that rate into proposals for the router's file.
 
 ## Three levels of control
 
