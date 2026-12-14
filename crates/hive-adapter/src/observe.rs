@@ -9,7 +9,7 @@ use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ReportedName, RunId, SessionId, TurnId, WorkspaceId,
 };
 use hive_core::name::HarnessName;
-use hive_core::spine::EndCause;
+use hive_core::spine::{EndCause, TurnEnd};
 use hive_rules::contract::{Answer, Ask, Point};
 
 use super::control::Control;
@@ -135,7 +135,7 @@ pub struct Cx<'a> {
     /// The source of randomness, for made ids.
     pub entropy: &'a dyn Entropy,
     /// What Hive knows of its sessions: those it launched and ended, those whose start it holds,
-    /// and what stands open in them.
+    /// what stands open in them, and how their turns ended.
     pub known: &'a dyn Known,
     /// The person of the home: the person whom the installation serves, as the daemon of the home
     /// knows them, or `None` where the daemon knows no person. A session that the person started
@@ -181,7 +181,8 @@ impl fmt::Debug for Cx<'_> {
 }
 
 /// What Hive knows of the sessions on the node of an input, as the daemon tells an adapter: those
-/// that it launched and ended, those whose start it holds, and what stands open in them.
+/// that it launched and ended, those whose start it holds, what stands open in them, and how their
+/// turns ended.
 pub trait Known: Send + Sync {
     /// The tree of a session that Hive launched, by the harness's own id of it, or `None` for a
     /// session that Hive did not launch.
@@ -220,6 +221,46 @@ pub trait Known: Send + Sync {
     /// adapter told that nothing stands closes nothing.
     fn standing(&self, _session: SessionId) -> Standing {
         Standing::default()
+    }
+
+    /// The ends of a turn of a session that Hive holds before this input, each with the agent
+    /// whose turn it ended, in the order of their times ([`EndedTurn`]).
+    ///
+    /// The input of a point may reach Hive after the end of its turn, though the point came before
+    /// that end: the hooks of a harness that run side by side reach Hive in any order. An adapter
+    /// that closes what a turn leaves open where its harness ends the turn ([`Known::standing`])
+    /// reads here whether the turn of such an input had ended at a time at or after the time of the
+    /// input, and closes what the input opens as the first such end closed what stood. A turn ends
+    /// once as a rule. A harness that lets a hook keep its agent going at the end of a turn gives
+    /// that turn a further end each time, and an end before the time of an input closed nothing of
+    /// it.
+    ///
+    /// It is answered over every input of the session that Hive took before this one, the inputs
+    /// that waited in the spool included, whatever their order of arrival.
+    ///
+    /// The default answers that no turn ended, so that every implementor builds unchanged, and an
+    /// adapter told so closes nothing at an input that opens.
+    fn turn_ends(&self, _session: SessionId, _turn: TurnId) -> Vec<EndedTurn> {
+        Vec::new()
+    }
+}
+
+/// An end of a turn that Hive holds ([`Known::turn_ends`]): the agent whose turn it ended, and when
+/// and why, as its `turn.ended` says.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct EndedTurn {
+    /// The agent whose turn ended: the session's own agent, or a worker that the harness started
+    /// in the session.
+    pub agent: AgentId,
+    /// When and why the turn ended.
+    pub end: TurnEnd,
+}
+
+impl EndedTurn {
+    /// An end of a turn, from what its `turn.ended` holds.
+    pub fn new(agent: AgentId, end: TurnEnd) -> Self {
+        Self { agent, end }
     }
 }
 
@@ -695,6 +736,87 @@ mod tests {
         );
         assert_eq!(standing, Standing::default());
         assert_eq!(standing, Standing::new(Vec::new(), Vec::new()));
+        let turn = TurnId::new(hive_core::time::Timestamp::MIN, [4; 10]);
+        assert_eq!(
+            cx.known.turn_ends(session, turn),
+            Vec::new(),
+            "the default of Known::turn_ends answers that no turn ended: look at it in crates/hive-adapter/src/observe.rs"
+        );
+    }
+
+    /// What Hive holds of the ends of the turns of one session.
+    struct Ended {
+        session: SessionId,
+        turn: TurnId,
+        ends: Vec<EndedTurn>,
+    }
+
+    impl Known for Ended {
+        fn session(&self, _: &ExternalId) -> Option<Tree> {
+            None
+        }
+        fn ended(&self, _: SessionId) -> Option<EndCause> {
+            None
+        }
+        fn started(&self, _: SessionId) -> bool {
+            true
+        }
+        fn turn_ends(&self, session: SessionId, turn: TurnId) -> Vec<EndedTurn> {
+            if (session, turn) == (self.session, self.turn) {
+                self.ends.clone()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    /// An implementor that holds the ends of a turn gives them to an adapter through what the
+    /// adapter is handed, for that turn of that session alone, each with its agent, its time and
+    /// its cause, and nothing stands open for it.
+    #[test]
+    fn the_ends_of_a_turn_reach_an_adapter_as_hive_holds_them() {
+        let at = hive_core::time::Timestamp::MIN;
+        let later = at
+            .checked_add(
+                hive_core::time::Duration::from_millis(5).unwrap_or_else(|e| panic!("{e:?}")),
+            )
+            .unwrap_or_else(|| panic!("a later time"));
+        let session = SessionId::new(at, [3; 10]);
+        let (turn, other) = (TurnId::new(at, [7; 10]), TurnId::new(at, [8; 10]));
+        let own = AgentId::new(at, [5; 10]);
+        let ends = vec![
+            EndedTurn::new(
+                own,
+                TurnEnd {
+                    at,
+                    cause: hive_core::spine::TurnEndCause::Finished {},
+                },
+            ),
+            EndedTurn::new(
+                own,
+                TurnEnd {
+                    at: later,
+                    cause: hive_core::spine::TurnEndCause::Interrupted {},
+                },
+            ),
+        ];
+        let held = Ended {
+            session,
+            turn,
+            ends: ends.clone(),
+        };
+        let node = NodeId::new(at, [1; 10]);
+        let clock = hive_core::clock::SimulatedClock::new(at);
+        let entropy = hive_core::clock::SeededEntropy::new(7);
+        let cx = Cx::new(node, &clock, &entropy, &held);
+        assert_eq!(cx.known.turn_ends(session, turn), ends);
+        assert_eq!(cx.known.turn_ends(session, turn)[1].agent, own);
+        assert_eq!(cx.known.turn_ends(session, turn)[1].end.at, later);
+        assert!(
+            cx.known.turn_ends(session, other).is_empty(),
+            "another turn"
+        );
+        assert!(cx.known.standing(session).is_empty());
     }
 
     /// An implementor that holds what stands open gives it to an adapter through what the adapter
