@@ -2081,8 +2081,11 @@ mod tests {
         }
     }
 
-    /// Each position whose id a later line of the log takes, with the first such later position.
+    /// Each position whose id a later line of the log that a store takes states, with the first
+    /// such later position: a line that a store keeps out replaces nothing
+    /// ([`taken`](crate::mock_api::golden::taken)).
     fn replaced_at(log: &GoldenLog) -> BTreeMap<u32, u32> {
+        let taken = crate::mock_api::golden::taken(&log.texts);
         let ids: Vec<_> = log
             .texts
             .iter()
@@ -2093,12 +2096,35 @@ mod tests {
             .collect();
         let mut replaced = BTreeMap::new();
         for (at, id) in ids.iter().enumerate() {
-            if let Some(later) = ids[at + 1..].iter().position(|other| other == id) {
+            let later = ids[at + 1..]
+                .iter()
+                .zip(&taken[at + 1..])
+                .position(|(other, taken)| *taken && other == id);
+            if let Some(later) = later {
                 let position = |index: usize| u32::try_from(index + 1).expect("a short log");
                 replaced.insert(position(at), position(at + 1 + later));
             }
         }
         replaced
+    }
+
+    #[test]
+    fn the_relay_of_a_replaced_position_counts_only_a_line_that_a_store_takes() {
+        let log = live_log(0);
+        let taken = crate::mock_api::golden::taken(&log.log.texts);
+        let replaced = replaced_at(&log.log);
+        assert!(
+            taken.contains(&false) && !replaced.is_empty(),
+            "the log of the live phase holds a line that a store keeps out and a line that a store takes in the place of an earlier one, as the seed log does: {} kept out, {} replaced",
+            taken.iter().filter(|taken| !**taken).count(),
+            replaced.len()
+        );
+        for (position, by) in replaced {
+            assert!(
+                taken[by as usize - 1],
+                "replaced_at in runner/live.rs says that line {by} replaces line {position}, where a store keeps line {by} out: a line that a store keeps out replaces nothing"
+            );
+        }
     }
 
     /// What passes a frame of a stream through a relay.

@@ -2567,14 +2567,29 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         .last()
         .map(|view| view.session.id.to_string())
         .unwrap_or_default();
+    // An event that a build reads, of an id that two lines of the log state: the answer is the one
+    // of its texts that a store holds.
     let again = seed_log()
         .ok()
         .and_then(|log| {
-            let ids: Vec<String> = ids_taken(&log.texts).into_iter().flatten().collect();
-            ids.iter()
-                .enumerate()
-                .find(|(at, id)| ids[at + 1..].contains(id))
-                .map(|(_, id)| id.clone())
+            let ids: Vec<Option<String>> = log
+                .texts
+                .iter()
+                .map(|text| stated(text).map(|stated| stated.id.to_string()))
+                .collect();
+            let taken = ids_taken(&log.texts);
+            let reads = |text: &str| {
+                serde_json::value::RawValue::from_string(text.to_owned())
+                    .ok()
+                    .and_then(|raw| hive_core::event::ReadEvent::from_text(raw).ok())
+                    .is_some_and(|read| matches!(read, hive_core::event::ReadEvent::Read(_)))
+            };
+            ids.iter().enumerate().find_map(|(at, id)| {
+                let id = id.as_ref()?;
+                let held = taken.iter().rposition(|taken| taken.as_ref() == Some(id))?;
+                let twice = ids[at + 1..].iter().any(|other| other.as_ref() == Some(id));
+                (twice && reads(&log.texts[held])).then(|| id.clone())
+            })
         })
         .unwrap_or_default();
     let get = |target: String| ExampleRequest {
@@ -2611,13 +2626,14 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             get("/v1/sessions?needs_you=true".to_owned()),
         ),
         ("sessions.get", get(format!("/v1/sessions/{session}"))),
-        // An event that comes again and a `left`, after a cursor where no server may give a
+        // A `left` and an event that comes again, after a cursor where no server may give a
         // `left` more: every id that comes again in the read and is not admitted now was
-        // admitted at or before the cursor, so every server answers alike.
+        // admitted at or before the cursor, so every server answers alike. Another `left` of the
+        // run follows the page, so that its `next` is one that a store gives as well.
         (
             "events.list",
             get(format!(
-                "/v1/events?after=$cursor:26&run={}&limit=2",
+                "/v1/events?after=$cursor:25&run={}&limit=2",
                 run("trailer-2")
             )),
         ),
@@ -3228,6 +3244,67 @@ mod tests {
                 example.route
             );
         }
+    }
+
+    /// The example of the route `route`, held to ask what [`requests`] asks for it, or none while
+    /// the examples are written: [`every_route_has_an_example`] may not have written it yet, and the
+    /// plain run that follows holds it.
+    fn asked_as_requests(route: &str) -> Option<(PathBuf, Example)> {
+        let adding = may_add(std::env::var_os("HIVE_GOLDEN"), std::env::var_os("NEXTEST"))
+            .unwrap_or_else(|refusal| panic!("{refusal}"));
+        if adding {
+            return None;
+        }
+        let (file, example) = read_examples(&examples())
+            .unwrap_or_else(|why| panic!("{why}"))
+            .into_iter()
+            .find(|(_, example)| example.route == route)
+            .unwrap_or_else(|| panic!("the route {route} has no example: run {ADD}"));
+        let asked = requests()
+            .into_iter()
+            .find_map(|(id, request)| (id == route).then_some(request));
+        assert_eq!(
+            Some(&example.request),
+            asked.as_ref(),
+            "{} asks otherwise than requests() in mock_api/check.rs: remove the file and run {ADD}",
+            shown(&file)
+        );
+        Some((file, example))
+    }
+
+    #[test]
+    fn the_example_of_a_list_of_events_shows_a_left_an_event_again_and_a_next() {
+        let Some((file, example)) = asked_as_requests("events.list") else {
+            return;
+        };
+        let body = &example.answer.body;
+        let items = body["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let left = items.iter().any(|item| item["state"] == "left");
+        let again = items
+            .iter()
+            .any(|item| item["state"] != "left" && item["again"] == true);
+        let next = body["next"].is_string();
+        assert!(
+            left && again && next,
+            "{} shows a left: {left}, an event that comes again: {again}, and a next: {next}, where it shows all three: requests() in mock_api/check.rs asks for a page of a run with more of the run after it, so that an example shows GET /v1/events giving a next where a store holds more",
+            shown(&file)
+        );
+    }
+
+    #[test]
+    fn the_example_of_an_event_by_id_asks_for_an_event_that_a_build_reads() {
+        let Some((file, example)) = asked_as_requests("events.get") else {
+            return;
+        };
+        assert_eq!(
+            example.answer.body.pointer("/item/state"),
+            Some(&Value::from("read")),
+            "{} answers no event that a build reads: requests() in mock_api/check.rs asks for an event of an id that two lines of the seed log state and whose text that a store holds a build reads, so that an example shows GET /v1/events/{{event}} answering one",
+            shown(&file)
+        );
     }
 
     #[test]

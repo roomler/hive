@@ -11,7 +11,8 @@
 //!   `hive_store::contract`), whatever the order in which the texts came. A line under an id that
 //!   comes first before the text that the id holds takes its place, at its own position. Any other
 //!   line under an id that the store holds is kept out: it is no change, and no read gives it
-//!   ([`taken`]). So two sources that report one occurrence leave the text of the better source.
+//!   ([`taken`]). So two sources that report one occurrence leave the text of the better source,
+//!   where both state one version.
 //! - **[`VIEWS`], `views.json`:** [`GoldenViews`], the views of phase 1 that the builder of the
 //!   log intends, at named positions of the log. The builder writes them from the facts that it
 //!   means the log to hold, never by a projection, so that the projections (B09, B10) are held
