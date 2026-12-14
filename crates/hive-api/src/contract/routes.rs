@@ -44,9 +44,10 @@ use super::error::{ErrorCode, Problem};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery,
-    Pairs, Param, PlacementsQuery, ProjectsQuery, RunsQuery, SessionsQuery,
+    Pairs, Param, PlacementsQuery, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery,
 };
 use super::resource::Resource;
+use super::router::RouterSessionPage;
 use super::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -493,6 +494,19 @@ pub const ROUTES: &[Route] = &[
         summary: "Cost, grouped by the keys asked for.",
     },
     Route {
+        id: "router.sessions",
+        method: Method::Get,
+        path: "/v1/router/sessions",
+        resource: Resource::Router,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<RouterSessionsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<RouterSessionPage>),
+        errors: LIST,
+        summary: "What the router decided for each session, beside what the session cost and what it would have cost as decided.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -680,6 +694,7 @@ mod tests {
         ("accounts.list", "GET", "/v1/accounts"),
         ("nodes.list", "GET", "/v1/nodes"),
         ("cost.get", "GET", "/v1/cost"),
+        ("router.sessions", "GET", "/v1/router/sessions"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];

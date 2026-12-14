@@ -45,6 +45,8 @@ pub enum Resource {
     Codes,
     /// Where a page of the web UI hands in its one-time code and gets its credential.
     Open,
+    /// The router: what it decided for each session, beside what the session cost.
+    Router,
     /// Reserved: the inbox of needs-you items, with answers (phase 2).
     Inbox,
     /// Reserved: schedules (phase 3).
@@ -64,7 +66,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -78,6 +80,7 @@ impl Resource {
         Self::Cost,
         Self::Codes,
         Self::Open,
+        Self::Router,
         Self::Inbox,
         Self::Schedules,
         Self::Proposals,
@@ -101,6 +104,7 @@ impl Resource {
             Self::Cost => "cost",
             Self::Codes => "codes",
             Self::Open => "open",
+            Self::Router => "router",
             Self::Inbox => "inbox",
             Self::Schedules => "schedules",
             Self::Proposals => "proposals",
@@ -156,6 +160,7 @@ mod tests {
             | Resource::Cost
             | Resource::Codes
             | Resource::Open
+            | Resource::Router
             | Resource::Inbox
             | Resource::Schedules
             | Resource::Proposals
