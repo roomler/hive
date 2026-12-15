@@ -21,10 +21,10 @@
       }
     },
     "neutral": {
-      "description": "The conditions that change no price, by name and setting.",
+      "description": "The conditions that change no price, by name: a setting, or a list of settings.",
       "type": "object",
       "additionalProperties": {
-        "type": "string"
+        "$ref": "#/definitions/NeutralSettings"
       },
       "default": {}
     },
@@ -99,6 +99,24 @@
       "additionalProperties": false,
       "required": [
         "names"
+      ]
+    },
+    "NeutralSettings": {
+      "description": "The settings of one condition that change no price, as a file writes them: a setting, as\n`speed = \"standard\"`, or a list of settings, as `speed = [\"standard\", \"normal\"]`, where a\nharness writes one setting in more than one word. It is read by hand, with one message for every\nvalue that is neither.",
+      "anyOf": [
+        {
+          "description": "One setting.",
+          "type": "string"
+        },
+        {
+          "description": "A list of settings, one at least and each once.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
       ]
     },
     "PriceEntry": {

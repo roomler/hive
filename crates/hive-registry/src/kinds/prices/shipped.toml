@@ -10,9 +10,13 @@
 # page's multipliers of caching make them. Batch, and inference kept in the United States
 # (`inference_geo = "us"`), have no rows: a request under either has an unknown cost, which a
 # person's table may price. Prices of the cloud platforms are their providers' and are not here.
+#
+# The neutral settings change no price. Claude Code writes the standard speed in two words:
+# `standard` in a transcript, and `normal` in what its telemetry writes of the same setting. So
+# `speed` lists both.
 
 as_of = 2026-12-13
-neutral = { inference_geo = "global", service_tier = "standard", speed = "standard" }
+neutral = { inference_geo = "global", service_tier = "standard", speed = ["standard", "normal"] }
 
 [[model]]
 names = ["claude-fable-5-2"]
