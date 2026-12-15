@@ -25,9 +25,23 @@
 //! daemon that the registry names for its next scan ([`Watching::due_in`]), on the timer of the
 //! daemon (`sources::Deadline`), and scans every root at the time of the clock on a thread that
 //! may block ([`Watching::scan`]). Where a definition, a problem or a root changed, the hub takes
-//! what the new snapshot defines (`Hub::define`). The task ends with the serving, before the parts
-//! stop. A clock that a correction moved back holds no scan back for longer than the interval of
-//! the scans (`hive_registry::version::SCAN_EVERY_MS`).
+//! what the snapshot that then stands defines (`Hub::define`). The task ends with the serving,
+//! before the parts stop. A clock that a correction moved back holds no scan back for longer than
+//! the interval of the scans (`hive_registry::version::SCAN_EVERY_MS`).
+//!
+//! The scan is the registry's scan in two phases (`Registry::scan_shared`): the lock of the
+//! registry is held to take what the scan reads against and to swap in its snapshot, and for no
+//! work on the file system. So the writer of the store never waits on a scan, and a scan whose
+//! listing takes long, as on a share that does not answer, holds no hook: a session that starts in
+//! a checkout has the checkout added while the scan reads (A checkout that a session starts in). A
+//! scan that a checkout was added beside is dropped by the registry, and the hub takes the world
+//! with the checkout, as after any checkout that was added.
+//!
+//! The adding of a checkout holds the lock for its own listing. A hook whose session starts in a
+//! checkout that is not yet a root has its job add the checkout on the writer, under the lock of
+//! the registry, and `Registry::add_repository` lists every root there. A listing of the home that
+//! takes long then holds that hook, the writer, every reader of the registry and the second phase
+//! of a scan, until it ends.
 //!
 //! # A checkout that a session starts in
 //!
@@ -254,32 +268,29 @@ impl Watching {
         std::time::Duration::from_millis(millis)
     }
 
-    /// Scans every root at the time of the clock. What the files define where anything changed,
-    /// or where a checkout was added since the scan before, with what the daemon says of it, and
-    /// `None` where neither came.
+    /// Scans every root at the time of the clock, in the two phases of the registry (the module
+    /// doc, The scan). What the files define where anything changed, or where a checkout was added
+    /// since the scan before, with what the daemon says of it, and `None` where neither came. What
+    /// the files define is that of the snapshot that stands once the checkouts are counted, so that
+    /// a checkout added just after the scan is in what the hub takes where it is counted.
     pub fn scan(&mut self) -> Option<(Defined, String)> {
-        let changed = self.registry().scan(self.files.as_ref(), self.clock.now());
+        let changed = Registry::scan_shared(&self.registry, self.files.as_ref(), self.clock.now());
         let added = self.added.load(Ordering::SeqCst);
         let checkouts = added.saturating_sub(self.given);
         self.given = added;
-        let (snapshot, mut line) = match changed {
+        let mut line = match changed {
             Some(changed) => {
                 let files = changed.files.len();
-                (
-                    changed.snapshot,
-                    format!(
-                        "hive daemon: the definition files changed ({files} of them), and each run that starts from now on takes them"
-                    ),
+                format!(
+                    "hive daemon: the definition files changed ({files} of them), and each run that starts from now on takes them"
                 )
             }
-            None if checkouts > 0 => (
-                self.current(),
-                format!(
-                    "hive daemon: sessions started in {checkouts} checkouts with definition files, which the registry reads from now on"
-                ),
+            None if checkouts > 0 => format!(
+                "hive daemon: sessions started in {checkouts} checkouts with definition files, which the registry reads from now on"
             ),
             None => return None,
         };
+        let snapshot = self.current();
         if let Some(problems) = problems_line(&snapshot) {
             line = format!("{line}; {problems}");
         }

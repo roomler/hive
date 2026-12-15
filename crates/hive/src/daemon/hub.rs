@@ -3666,6 +3666,144 @@ mod tests {
             );
         }
 
+        /// Files in memory whose next listing, once the test holds it, waits until the test lets
+        /// it go, as a listing of a share that does not answer: it says that it is held, and goes
+        /// on once the test sends on its channel or drops it. Every other listing goes on at once.
+        #[derive(Default)]
+        struct Slow {
+            memory: hive_registry::file::Memory,
+            hold: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+        }
+
+        impl Slow {
+            /// Holds the next listing, and gives the channel on which it says that it is held and
+            /// the one that lets it go.
+            fn hold_next(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+                let (held, is_held) = mpsc::channel();
+                let (go, goes) = mpsc::channel();
+                *self
+                    .hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, goes));
+                (is_held, go)
+            }
+        }
+
+        impl hive_registry::file::Files for Slow {
+            fn items(
+                &self,
+                folder: &std::path::Path,
+            ) -> std::io::Result<Vec<hive_registry::file::Item>> {
+                let hold = self
+                    .hold
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some((held, go)) = hold {
+                    let _ = held.send(());
+                    let _ = go.recv();
+                }
+                self.memory.items(folder)
+            }
+
+            fn stamp(
+                &self,
+                file: &std::path::Path,
+            ) -> std::io::Result<Option<hive_registry::file::Stamp>> {
+                self.memory.stamp(file)
+            }
+
+            fn read(&self, file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+                self.memory.read(file)
+            }
+
+            fn canonical(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+                self.memory.canonical(path)
+            }
+        }
+
+        /// A scan of the definition files whose listing is held, as on a share that does not
+        /// answer, holds no answer to a hook (`defined.rs`, The scan): a session that starts in a
+        /// checkout while the scan waits has the checkout added, its run filed by what the
+        /// checkout declares, and its hook answered, before the listing goes on. The scan, which
+        /// read against the snapshot before the checkout, then gives the hub the world with it.
+        #[test]
+        fn a_scan_held_in_its_listing_does_not_hold_the_answer_to_a_hook() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let clone = project_id(0x61);
+            let (mut hub, bearer) = seeing(&clock, world_of(vec![project(clone, "clone", None)]));
+            let files = Arc::new(Slow::default());
+            files.memory.write(
+                &std::path::Path::new(FOLDER)
+                    .join(".hive")
+                    .join("project.toml"),
+                format!("id = \"{clone}\"\nname = \"clone\"\n").as_bytes(),
+            );
+            let ids = Home {
+                node: hub.installation.node,
+                person: hub.installation.person,
+                unfiled: project_id(0x62),
+            };
+            let mut watching = crate::daemon::defined::Watching::load(
+                std::path::Path::new("/hive-home"),
+                ids,
+                Arc::clone(&clock) as _,
+                Arc::clone(&files) as _,
+                Arc::new(hive_store::ingest::places::Unresolved),
+            );
+            hub.watch_checkouts(watching.checkouts(None));
+            let (held, go) = files.hold_next();
+            let (hub_of_the_hook, bearer_of_the_hook) = (&mut hub, &bearer);
+            let scanned = std::thread::scope(|scope| {
+                let scanning = scope.spawn(|| watching.scan());
+                let listed = held.recv_timeout(WAIT);
+                let (said, answered) = mpsc::channel();
+                if listed.is_ok() {
+                    scope.spawn(move || {
+                        let answer = ask(
+                            hub_of_the_hook,
+                            bearer_of_the_hook,
+                            "POST",
+                            "/hooks/claude-code",
+                            &session_start("first"),
+                        );
+                        let _ = said.send(answer);
+                    });
+                }
+                let answer = answered.recv_timeout(WAIT);
+                drop(go);
+                listed.unwrap_or_else(|_| panic!("the scan lists the home within {WAIT:?}"));
+                let (status, body) = answer.unwrap_or_else(|_| {
+                    panic!("the answer to a hook waited for a scan whose listing was held")
+                });
+                assert_eq!((status, body.as_slice()), (200, &b""[..]));
+                scanning
+                    .join()
+                    .unwrap_or_else(|_| panic!("the scan ends once its listing goes on"))
+            });
+            let runs: Page<RunView> = get!(&mut hub, &bearer, "/v1/runs");
+            assert_eq!(
+                runs.items
+                    .iter()
+                    .map(|view| view.run.project)
+                    .collect::<Vec<_>>(),
+                [clone],
+                "the run is filed under the project that the checkout declares"
+            );
+            let (defined, said) =
+                scanned.expect("the scan gives the hub the world with the checkout");
+            assert!(said.contains("1 checkouts"), "{said}");
+            assert!(
+                defined
+                    .world
+                    .projects
+                    .iter()
+                    .flat_map(|(_, tree)| tree)
+                    .any(|project| project.id == clone),
+                "the world that the hub takes holds the project of the checkout"
+            );
+        }
+
         /// The project tree at past positions stays in memory: where a scan moves a project, a read
         /// narrowed to a project judges each event by the tree that stood at its position. An event
         /// before the move, the last one included, is not under the new parent, and an event after
