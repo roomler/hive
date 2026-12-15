@@ -37,6 +37,30 @@ enum Edge {
 /// that the list stays exact.
 const ACROSS: &[(&str, &str, Edge, &str)] = &[
     (
+        "import.progressed",
+        "/data/lines",
+        Edge::Lowest,
+        "a progress counts bytes and a head exactly where it counts a whole line",
+    ),
+    (
+        "import.progressed",
+        "/data/lines",
+        Edge::Highest,
+        "a progress counts no more whole lines than bytes",
+    ),
+    (
+        "import.progressed",
+        "/data/read",
+        Edge::Lowest,
+        "a progress counts no more whole lines than bytes",
+    ),
+    (
+        "import.progressed",
+        "/data/read",
+        Edge::Highest,
+        "a progress counts bytes only where it counts a whole line",
+    ),
+    (
         "loop.iteration",
         "/data/checked/exit/code",
         Edge::Lowest,

@@ -53,6 +53,14 @@ pub(in crate::event) const LEFT_OUT: &[(&str, &str)] = &[
         "how Hive learned of an event, a word of Hive's own whose list later builds extend, and no name of a thing",
     ),
     ("Timestamp", "a point in time, which names nothing"),
+    (
+        "Resume",
+        "where an import goes on from in a transcript, opaque to all but the adapter that gave it, which names nothing",
+    ),
+    (
+        "Head",
+        "a digest of the first line of a transcript, by which an importer tells a file that was replaced, which names nothing",
+    ),
 ];
 
 use What::{Definition, Join, Label};
@@ -592,6 +600,14 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ),
     ("skill.loaded", "/harness_id", CALL),
     ("skill.loaded", "/skill", SKILL),
+    // The progress of an import names its harness, and the transcript by the ids of its harness,
+    // by which the progress of one transcript pairs with its earlier progress.
+    ("import.progressed", "/harness", HARNESS),
+    (
+        "import.progressed",
+        "/transcript",
+        Join(&[("import.progressed", "/transcript")]),
+    ),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

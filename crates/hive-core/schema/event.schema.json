@@ -1886,6 +1886,39 @@
         "session",
         "turn"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/import.progressed"
+        },
+        "kind": {
+          "const": "import.progressed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -3877,6 +3910,13 @@
         }
       ]
     },
+    "Head": {
+      "description": "The head of a transcript: a digest of its first line, by which an importer tells a file that\nwas replaced from a file that was appended to.\n\nIt is the first 8 bytes of the SHA-256 of the first line of the file with its line ending, the\nbyte `\\n` and a `\\r` before it where there is one, and of a first line longer than\n[`Head::LINE_MOST`] bytes, the first [`Head::LINE_MOST`] bytes of the file, as 16 lowercase\nhexadecimal digits. [`Head::of_first_line`] takes those bytes from the start of a file, so that\nevery version of an importer digests the same bytes, and [`Head::of`] digests them. So it says\nnothing of the line to a reader that does not hold the line, and a text of any other length is\nno head. Serialised as that text.",
+      "type": "string",
+      "maxLength": 16,
+      "minLength": 16,
+      "pattern": "^[0-9a-f]{16}$"
+    },
     "Hosting": {
       "description": "How a worker is hosted.\n\nSerialised as `\"in_session\"` or `\"own_session\"`. A role file spells the second `own-session`\n(`docs/concepts/agent.md`), and the record stores `own_session`.",
       "oneOf": [
@@ -5340,6 +5380,13 @@
       "maxLength": 128,
       "minLength": 1,
       "pattern": "^[^ \\u{0}-\\u{1f}\\u{7f}-\\u{a0}\\u{ad}-\\u{ad}\\u{34f}-\\u{34f}\\u{600}-\\u{605}\\u{61c}-\\u{61c}\\u{6dd}-\\u{6dd}\\u{70f}-\\u{70f}\\u{890}-\\u{891}\\u{8e2}-\\u{8e2}\\u{115f}-\\u{1160}\\u{1680}-\\u{1680}\\u{17b4}-\\u{17b5}\\u{180b}-\\u{180f}\\u{2000}-\\u{200f}\\u{2028}-\\u{202f}\\u{205f}-\\u{206f}\\u{2800}-\\u{2800}\\u{3000}-\\u{3000}\\u{3164}-\\u{3164}\\u{e000}-\\u{f8ff}\\u{fdd0}-\\u{fdef}\\u{fe00}-\\u{fe0f}\\u{feff}-\\u{feff}\\u{ffa0}-\\u{ffa0}\\u{fff0}-\\u{fffc}\\u{fffe}-\\u{ffff}\\u{110bd}-\\u{110bd}\\u{110cd}-\\u{110cd}\\u{13430}-\\u{1343f}\\u{1bca0}-\\u{1bca3}\\u{1d173}-\\u{1d17a}\\u{1fffe}-\\u{1ffff}\\u{2fffe}-\\u{2ffff}\\u{3fffe}-\\u{3ffff}\\u{4fffe}-\\u{4ffff}\\u{5fffe}-\\u{5ffff}\\u{6fffe}-\\u{6ffff}\\u{7fffe}-\\u{7ffff}\\u{8fffe}-\\u{8ffff}\\u{9fffe}-\\u{9ffff}\\u{afffe}-\\u{affff}\\u{bfffe}-\\u{bffff}\\u{cfffe}-\\u{cffff}\\u{dfffe}-\\u{e0fff}\\u{efffe}-\\u{10ffff}]+(?: [^ \\u{0}-\\u{1f}\\u{7f}-\\u{a0}\\u{ad}-\\u{ad}\\u{34f}-\\u{34f}\\u{600}-\\u{605}\\u{61c}-\\u{61c}\\u{6dd}-\\u{6dd}\\u{70f}-\\u{70f}\\u{890}-\\u{891}\\u{8e2}-\\u{8e2}\\u{115f}-\\u{1160}\\u{1680}-\\u{1680}\\u{17b4}-\\u{17b5}\\u{180b}-\\u{180f}\\u{2000}-\\u{200f}\\u{2028}-\\u{202f}\\u{205f}-\\u{206f}\\u{2800}-\\u{2800}\\u{3000}-\\u{3000}\\u{3164}-\\u{3164}\\u{e000}-\\u{f8ff}\\u{fdd0}-\\u{fdef}\\u{fe00}-\\u{fe0f}\\u{feff}-\\u{feff}\\u{ffa0}-\\u{ffa0}\\u{fff0}-\\u{fffc}\\u{fffe}-\\u{ffff}\\u{110bd}-\\u{110bd}\\u{110cd}-\\u{110cd}\\u{13430}-\\u{1343f}\\u{1bca0}-\\u{1bca3}\\u{1d173}-\\u{1d17a}\\u{1fffe}-\\u{1ffff}\\u{2fffe}-\\u{2ffff}\\u{3fffe}-\\u{3ffff}\\u{4fffe}-\\u{4ffff}\\u{5fffe}-\\u{5ffff}\\u{6fffe}-\\u{6ffff}\\u{7fffe}-\\u{7ffff}\\u{8fffe}-\\u{8ffff}\\u{9fffe}-\\u{9ffff}\\u{afffe}-\\u{affff}\\u{bfffe}-\\u{bffff}\\u{cfffe}-\\u{cffff}\\u{dfffe}-\\u{e0fff}\\u{efffe}-\\u{10ffff}]+)*$"
+    },
+    "Resume": {
+      "description": "Where the import of a transcript goes on from: the resume that the adapter of its harness gave\nwith the part that the import read last, opaque to everyone but that adapter.\n\nIt is the text of the adapter's resume, by its grammar: 1 to [`Resume::MOST`] characters of\nASCII letters and digits and `-`, `_`, `.`, `:`, `=` and `,`. So it holds no space and no\nseparator of a path, and no path as it is written. An adapter puts no place of a machine into a\nresume in any form, and the adapter suite holds it to that. Serialised as the text.",
+      "type": "string",
+      "maxLength": 1024,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_.:=,-]+$"
     },
     "RoleName": {
       "description": "The name of a role: a reusable description of a kind of agent, such as `reviewer`.",
@@ -7131,6 +7178,62 @@
       "required": [
         "kind",
         "tasks"
+      ]
+    },
+    "import.progressed": {
+      "description": "`import.progressed`: how far an import read one transcript of a harness.\n\nAn importer writes one after each part of a transcript that it read, in the batch that holds the\nevents of the part, so that what it read and how far it read are one change of the log. The last\nof them for a transcript is where its import stands: an importer that starts again reads it and\ngoes on from it, with the resume for the adapter and with the bytes read and the head for the\nfile, which it reads again from its start where the file is now shorter than what was read or\nbegins with another first line. It is the pointer to the transcript that Hive keeps as well: the\nharness and its ids of the session and the worker name the transcript, and the harness keeps it\nwhere it keeps its transcripts.\n\nThe counts are of the file as the importer last read it, from its start: the bytes and the whole\nlines read, and the readings of those lines that the adapter skipped, each of a shape that it\ndoes not know or with an id that does not fit, so that a reader sees how much of a transcript\nan import could not read. A file read again from its start counts again from none.\n\nA transcript is known by the node of the envelope and the transcript together, since the ids\nof some harnesses are unique only on their node: the last progress of a transcript is the last\none on its node.\n\nEvery byte read is part of a whole line, and every line holds one byte at least, its `\\n`. So\nthe check holds that no more whole lines were read than bytes, that bytes were read only where a\nwhole line was, and that the head is there exactly where a whole line was read. The readings\nskipped are not bound by the lines, since the adapter may skip several readings of one line.\n\nIt names no place of a machine: no folder, no file and no host. Nobody causes it, and its events\nname no actor. Only Hive writes the kind, from the source `hive`, which its check holds, in no\nrun, and the kind has no key: each event has a made id. Serialised as\n`{\"harness\":\"claude-code\",\"transcript\":\"<session>.<worker>\",\"resume\":\"v1:l=136\",\"read\":48213,\"head\":\"5be20c9d4a71f386\",\"lines\":136,\"skipped\":2}`.",
+      "type": "object",
+      "properties": {
+        "harness": {
+          "description": "The harness that wrote the transcript, by the name under which the installation's adapters\nknow it.",
+          "$ref": "#/$defs/HarnessName"
+        },
+        "head": {
+          "description": "The head of the transcript, once its first line was read whole, or `None` before.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Head"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lines": {
+          "description": "The whole lines of the transcript read so far, from its start.",
+          "$ref": "#/$defs/Count"
+        },
+        "read": {
+          "description": "The bytes of the transcript read so far, from its start, every one of them part of a whole\nline.",
+          "$ref": "#/$defs/Count"
+        },
+        "resume": {
+          "description": "Where the import goes on from: the resume that the adapter gave with the last part, or\n`None` where it gave none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Resume"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skipped": {
+          "description": "The readings of the lines read so far that the adapter skipped.",
+          "$ref": "#/$defs/Count"
+        },
+        "transcript": {
+          "description": "The transcript, by the harness's own id of its session, and for the transcript of a worker of\nthe session, a dot and the harness's own id of the worker: `<session>` or\n`<session>.<worker>`. It is never a folder or a file of a node: the type takes any\nprintable text without a space, and the adapter of the harness holds that it names none.",
+          "$ref": "#/$defs/ExternalId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "transcript",
+        "read",
+        "lines",
+        "skipped"
       ]
     },
     "loop.iteration": {

@@ -302,3 +302,5 @@ session.status_read /model DialSetting label
 session.status_read /profile ProfileKey join session.status_read /profile
 skill.loaded /harness_id ExternalId join tool.called /harness_id
 skill.loaded /skill ExternalId definition of a skill, by the name under which its harness knows it
+import.progressed /harness HarnessName definition of a harness, as the installation's adapters name it
+import.progressed /transcript ExternalId join import.progressed /transcript

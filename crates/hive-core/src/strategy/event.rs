@@ -5,6 +5,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use serde_json::Value;
 
+use super::import::import_kinds;
 use super::needs::needs_kinds;
 use super::plan::plan_kinds;
 use super::secret::secret_kinds;
@@ -697,6 +698,7 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(workspace_kinds());
     kinds.extend(status_kinds());
     kinds.extend(skill_kinds());
+    kinds.extend(import_kinds());
     kinds
 }
 
@@ -708,8 +710,9 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
 /// say: the one place that names them. Such a kind has no key, and its events name the source
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
-/// record of a workspace alone holds its source in its own check.
-pub const ONLY_HIVE: [&str; 27] = [
+/// record of a workspace and the progress of an import alone hold their source in their own
+/// checks.
+pub const ONLY_HIVE: [&str; 28] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -737,6 +740,7 @@ pub const ONLY_HIVE: [&str; 27] = [
     "agent.message_sent",
     "artifact.produced",
     "workspace.recorded",
+    "import.progressed",
 ];
 
 /// The named sources of a harness: every named source but Hive.

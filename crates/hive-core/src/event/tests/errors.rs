@@ -7,12 +7,12 @@
 //! generator no longer draws a value that breaks its rule, or the rule that returned it is gone.
 //!
 //! The draws come from the generators that break rules on purpose: the `any_..._fields`, the texts
-//! of events changed in one place of their data, the texts that a reader keeps unread, and
-//! collections of records made here for the checks that hold several records together. A value
-//! type that refuses a number of its own, such as an attempt of 1, is drawn from a range of
-//! numbers, since a reader that refuses such a number says only that the data does not read. The
-//! variants of an error are read from the source of its enum, so that a variant added there is
-//! held here without a word added to this file.
+//! of events changed in one place of their data, the events of the kinds that only Hive writes
+//! from any source, the texts that a reader keeps unread, and collections of records made here for
+//! the checks that hold several records together. A value type that refuses a number of its own,
+//! such as an attempt of 1, is drawn from a range of numbers, since a reader that refuses such a
+//! number says only that the data does not read. The variants of an error are read from the source
+//! of its enum, so that a variant added there is held here without a word added to this file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -33,11 +33,12 @@ use crate::spine::{
     check_generations, check_projects, check_runs,
 };
 use crate::strategy::{
-    any_agent_fields, any_answer_fields, any_check_fields, any_event_fields, any_placement_fields,
-    any_plan_decision_fields, any_project_fields, any_proposal_decision_fields,
-    any_proposed_change_fields, any_proposed_plan_fields, any_raised_item_fields, any_run_fields,
-    any_session_fields, any_task_fields, changed_text, checker, config, data, event_of, every,
-    finder, finding, generators, id, runner_of, shape, timestamp, unread_text,
+    ONLY_HIVE, any_agent_fields, any_answer_fields, any_check_fields, any_event_fields,
+    any_placement_fields, any_plan_decision_fields, any_project_fields,
+    any_proposal_decision_fields, any_proposed_change_fields, any_proposed_plan_fields,
+    any_raised_item_fields, any_run_fields, any_session_fields, any_task_fields, changed_text,
+    checker, config, data, event_of, every, finder, finding, generators, id, runner_of, shape,
+    source, timestamp, unread_text,
 };
 use crate::task::{Check, Task, TaskError};
 
@@ -182,6 +183,9 @@ fn broken_text() -> impl Strategy<Value = String> {
 /// How many changed texts are drawn of each kind.
 const CHANGED: usize = 128;
 
+/// How many events are drawn from any source, of each kind that only Hive writes.
+const SOURCES: usize = 32;
+
 /// How many texts are drawn that a reader keeps unread, of each generator.
 const TEXTS: usize = 128;
 
@@ -200,12 +204,29 @@ fn reach_text(reached: &mut Reached, text: &str) {
 }
 
 /// The errors of events: of the fields of any event, which often break a rule of the envelope; of
-/// the texts of each kind changed in one place of the data, so that the rules of every kind are
-/// reached; and of the texts that a reader keeps unread or refuses.
+/// the events of each kind that only Hive writes from any source; of the texts of each kind
+/// changed in one place of the data, so that the rules of every kind are reached; and of the texts
+/// that a reader keeps unread or refuses.
 fn reach_events(reached: &mut Reached) {
     for fields in draws("any event", any_event_fields()) {
         if let Err(error) = crate::event::Event::new(fields) {
             reached.event(&error);
+        }
+    }
+    // A generator draws the source `hive` alone for a kind that only Hive writes, so the events of
+    // such a kind are drawn here from any source as well, which a kind that holds its source in its
+    // own check refuses.
+    for generator in generators() {
+        if !ONLY_HIVE.contains(&generator.name) {
+            continue;
+        }
+        let name = format!("{} from any source", generator.name);
+        for (event, source) in some(&name, SOURCES, (event_of(generator.data), source())) {
+            let mut fields = event.into_fields();
+            fields.source = source;
+            if let Err(error) = crate::event::Event::new(fields) {
+                reached.event(&error);
+            }
         }
     }
     for generator in generators() {
