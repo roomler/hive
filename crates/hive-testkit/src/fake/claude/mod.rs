@@ -8,7 +8,10 @@
 //! of release 2.1.346 of the harness, in the orders of arrival that the harness gives
 //! ([`case`]). The program plays a case through the hooks and the status line of its own settings
 //! file, as the harness runs them ([`play`], [`hooks`], [`settings`]), with no network and no
-//! model. The doc of `hive_claude::hooks::HookInput` lists the fields that the adapter reads
+//! model. Where its variables say so, a case writes its transcripts in the shapes of release
+//! 2.1.332, workers and failed calls in those of release 2.1.347 ([`transcript`]), and posts its
+//! telemetry as OTLP logs in JSON in the shapes of release 2.1.347 to an endpoint on loopback
+//! ([`telemetry`]). The doc of `hive_claude::hooks::HookInput` lists the fields that the adapter reads
 //! beside the ones that the page "Hooks reference" of the documentation of Claude Code gives
 //! (<https://code.claude.com/docs/en/hooks>).
 //!
@@ -27,7 +30,7 @@
 //!
 //! Every other step of a script says nothing, and so does every surface that is no hook: Claude
 //! Code states its status line, its transcript, its stream and its telemetry in forms of their
-//! own, which a case or the blocks that read them add. A session with a parent plays a sub-agent,
+//! own, which a case writes and a script does not. A session with a parent plays a sub-agent,
 //! which Claude Code hosts in the session of its parent. In a live play it runs as a process of its
 //! own, and speaks as the sub-agent of that session: under its parent's id. A sub-agent of Claude
 //! Code ends its work once, so a script of a worker ends one turn.
@@ -58,6 +61,8 @@ pub mod play;
 #[cfg(test)]
 mod played;
 pub mod settings;
+pub mod telemetry;
+pub mod transcript;
 
 use serde_json::{Map, Value, json};
 

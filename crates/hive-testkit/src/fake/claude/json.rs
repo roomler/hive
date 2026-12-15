@@ -17,6 +17,9 @@ pub enum Json {
     Object(Object),
     /// An array.
     Array(Vec<Json>),
+    /// A value as the JSON text of an input holds it, with the keys of its objects in their
+    /// order, written as it is.
+    Raw(String),
 }
 
 /// An object of JSON whose keys stay in the order in which they were put in.
@@ -59,6 +62,7 @@ impl Object {
 fn write(json: &Json, out: &mut String) {
     match json {
         Json::Value(value) => out.push_str(&value.to_string()),
+        Json::Raw(text) => out.push_str(text),
         Json::Object(object) => write_object(object, out),
         Json::Array(items) => {
             out.push('[');

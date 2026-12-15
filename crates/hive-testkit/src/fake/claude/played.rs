@@ -19,7 +19,7 @@ use super::hooks::{CLAUDECODE, PID, PROJECT_DIR, SESSION_ID, SYSTEM};
 use super::play::{CLOSED_TERMINAL, ENDED_TREE, NOT_TRUSTED, QUESTION};
 use super::settings::{CONFIG_DIR, Shells};
 use crate::fake::args::live::{Process, Scratch, WAIT, the_program};
-use crate::fake::args::{CASE, DIALECT, ORDER};
+use crate::fake::args::{CASE, DIALECT, ORDER, TELEMETRY, TRANSCRIPT};
 use crate::runner::process::Deadline;
 
 /// Every point that the cases fire, each of which the settings of a test register.
@@ -51,6 +51,13 @@ const POINTS: &[&str] = &[
 
 /// The name under which the recorder books a run of the status line.
 const STATUS: &str = "status line";
+
+/// The name under which the recorder books a body of telemetry.
+const LOGS: &str = "telemetry";
+
+/// The path at which the recorder takes the bodies of telemetry, Hive's route of the logs of
+/// Claude Code.
+const LOGS_PATH: &str = "/telemetry/claude-code/v1/logs";
 
 /// The timeout, in seconds, of the handler of `SessionEnd` that a test does not name. The hooks of
 /// `SessionEnd` share a budget of 1.5 s, which the process of a hook can miss as it starts on a
@@ -111,6 +118,9 @@ struct Book {
     inputs: Vec<(String, Value)>,
     /// What the shim `env` reported, for each input that it sent.
     reports: Vec<Report>,
+    /// Each input of a hook that names a transcript in `transcript_path`, with the text of that
+    /// file as the input arrived, where it was there.
+    found: Vec<(Value, String)>,
     /// Whether the test released the inputs held [`Hold::Released`].
     released: bool,
     ending: bool,
@@ -273,6 +283,10 @@ impl Recorder {
     fn reports(&self) -> Vec<Report> {
         lock(&self.shared.0).reports.clone()
     }
+
+    fn found(&self) -> Vec<(Value, String)> {
+        lock(&self.shared.0).found.clone()
+    }
 }
 
 impl Drop for Recorder {
@@ -356,10 +370,20 @@ fn serve(
         (body, None)
     };
     let point = match input["hook_event_name"].as_str() {
+        _ if path == LOGS_PATH => LOGS.to_owned(),
         Some(point) if path != "/status-line" => point.to_owned(),
         _ => STATUS.to_owned(),
     };
-    let rule = hold(&point, &input);
+    // The transcript that a hook names, as the hook found it.
+    let found = input["transcript_path"]
+        .as_str()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    // A body of telemetry is answered at once, with nothing.
+    let rule = if point == LOGS {
+        Hold::Now
+    } else {
+        hold(&point, &input)
+    };
     let count = {
         let mut book = lock(book_of);
         if let Some(report) = report {
@@ -370,6 +394,9 @@ fn serve(
                 words: serde_json::from_value(report["words"].clone()).unwrap_or_default(),
                 values: report["values"].clone(),
             });
+        }
+        if let Some(found) = found {
+            book.found.push((input.clone(), found));
         }
         book.seen.push(Seen::Arrived(point.clone()));
         book.inputs.push((point.clone(), input));
@@ -406,6 +433,8 @@ fn serve(
     // what the test says.
     let line = if point == STATUS {
         format!("line {count}\n")
+    } else if point == LOGS {
+        String::new()
     } else {
         says(&point).to_owned()
     };
@@ -424,7 +453,7 @@ fn serve(
 }
 
 /// The settings of a test: each point with one handler, `hook`, but where `own` gives others, the
-/// status line where one is named, and the variables `env` where the test names some. The handler
+/// status line where one is given, and the variables `env` where the test names some. The handler
 /// of `SessionEnd` that the test does not name has a timeout of its own ([`SESSION_END_OWN`]).
 fn settings(
     hook: &Value,
@@ -478,7 +507,7 @@ impl Played {
             .seen()
             .into_iter()
             .filter_map(|seen| match seen {
-                Seen::Arrived(point) if point != STATUS => Some(point),
+                Seen::Arrived(point) if point != STATUS && point != LOGS => Some(point),
                 _ => None,
             })
             .collect()
@@ -533,6 +562,10 @@ struct Play {
     env: Vec<(&'static str, String)>,
     /// Other variables of the program, which a test sets for the program alone.
     vars: Vec<(&'static str, OsString)>,
+    /// Whether the case writes its transcripts in the folder `transcripts` of the test.
+    transcripts: bool,
+    /// Whether the case posts its telemetry to the recorder.
+    telemetry: bool,
 }
 
 impl Play {
@@ -554,7 +587,17 @@ impl Play {
             outer: &[],
             env: Vec::new(),
             vars: Vec::new(),
+            transcripts: false,
+            telemetry: false,
         }
+    }
+
+    /// Writing its transcripts in the folder `transcripts` of the test, and posting its
+    /// telemetry to the recorder.
+    fn recording(mut self) -> Self {
+        self.transcripts = true;
+        self.telemetry = true;
+        self
     }
 
     /// Played headless, with `-p`.
@@ -631,9 +674,7 @@ impl Play {
         self
     }
 
-    /// The program runs with this variable, and the case is told nothing of it: a test of macOS
-    /// and Linux alone sets one.
-    #[cfg(unix)]
+    /// The program runs with this variable, and the case is told nothing of it.
     fn with_var(mut self, name: &'static str, value: impl Into<OsString>) -> Self {
         self.vars.push((name, value.into()));
         self
@@ -688,6 +729,18 @@ impl Play {
                 .map(|(name, value)| (*name, (*value).into())),
         );
         vars.extend(self.vars);
+        if self.transcripts {
+            vars.push((
+                TRANSCRIPT,
+                scratch.path().join("transcripts").into_os_string(),
+            ));
+        }
+        if self.telemetry {
+            vars.push((
+                TELEMETRY,
+                format!("http://{}{LOGS_PATH}", recorder.address).into(),
+            ));
+        }
         let mut process = Process::start_in(&self.flags, &vars, &work);
         let pid = process.id();
         if let Some(answer) = self.answer {
@@ -1179,6 +1232,396 @@ fn an_interrupt_of_a_call_that_runs_has_no_failure() {
     assert_eq!(played.inputs_of("Interrupt")[0]["reason"], "stop");
 }
 
+/// The points of the two cases of an interrupt and the turn that follows it, up to the question
+/// of the slow call: the launch of the command in the background in a turn of its own, whose end
+/// arrives as `end` says, and the start of the next turn.
+fn up_to_the_slow_call(end: [&'static str; 2]) -> Vec<&'static str> {
+    let mut points = vec![
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "PostToolUse",
+        "PostToolBatch",
+    ];
+    points.extend(end);
+    points.extend(["UserPromptSubmit", "PreToolUse", "PermissionRequest"]);
+    points
+}
+
+#[test]
+fn a_task_notification_follows_an_interrupt_at_once_with_its_own_stop() {
+    let mut expected = up_to_the_slow_call(["Stop", "MessageDisplay"]);
+    expected.extend([
+        "Interrupt",
+        "UserPromptSubmit",
+        "Stop",
+        "MessageDisplay",
+        "SessionEnd",
+    ]);
+    let played = holds(Play::of("interrupted-then-notified"), &expected);
+    assert_eq!(played.code, 0);
+    let launch = &played.inputs_of("PostToolUse")[0];
+    assert_eq!(launch["tool_input"]["run_in_background"], true);
+    let task = &launch["tool_response"]["backgroundTaskId"];
+    let stops = played.inputs_of("Stop");
+    assert_eq!(&stops[0]["background_tasks"][0]["id"], task);
+    assert_eq!(stops[0]["background_tasks"][0]["type"], "shell");
+    let prompts = played.inputs_of("UserPromptSubmit");
+    let interrupt = &played.inputs_of("Interrupt")[0];
+    assert_eq!(interrupt["reason"], "stop");
+    assert_eq!(prompt_of(interrupt), prompt_of(&prompts[1]));
+    assert_ne!(prompt_of(&prompts[2]), prompt_of(&prompts[1]));
+    assert!(
+        prompts[2]["prompt"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<task-notification>")),
+        "{}",
+        prompts[2]
+    );
+    assert_eq!(prompt_of(&stops[1]), prompt_of(&prompts[2]));
+    // The notification's prompt and the interrupt arrive the other way round, as they reached
+    // the recorders of the recording, and the end of the notification's turn after both.
+    let mut reversed = up_to_the_slow_call(["MessageDisplay", "Stop"]);
+    reversed.extend([
+        "UserPromptSubmit",
+        "Interrupt",
+        "MessageDisplay",
+        "Stop",
+        "SessionEnd",
+    ]);
+    holds(Play::of("interrupted-then-notified").reversed(), &reversed);
+}
+
+/// The `Stop` of the turn that follows an interrupt arrives before the `Interrupt` where the
+/// order says so, as the harness starts that turn while the hook of `Interrupt` runs, and never
+/// before the `UserPromptSubmit` of its own turn, whose hook the harness waits for. Headless, the
+/// harness fires the message of the end of a turn before its `Stop`.
+#[test]
+fn the_end_of_the_turn_after_an_interrupt_can_arrive_before_the_interrupt() {
+    let mut expected = up_to_the_slow_call(["Stop", "MessageDisplay"]);
+    expected.extend([
+        "UserPromptSubmit",
+        "MessageDisplay",
+        "Stop",
+        "Interrupt",
+        "SessionEnd",
+    ]);
+    let played = holds(
+        Play::of("interrupted-beside-next-turn")
+            .headless()
+            .reversed(),
+        &expected,
+    );
+    let prompts = played.inputs_of("UserPromptSubmit");
+    let stops = played.inputs_of("Stop");
+    assert_eq!(prompt_of(&stops[1]), prompt_of(&prompts[2]));
+    assert_eq!(
+        prompt_of(&played.inputs_of("Interrupt")[0]),
+        prompt_of(&prompts[1])
+    );
+    let mut harness = up_to_the_slow_call(["Stop", "MessageDisplay"]);
+    harness.extend([
+        "Interrupt",
+        "UserPromptSubmit",
+        "Stop",
+        "MessageDisplay",
+        "SessionEnd",
+    ]);
+    holds(Play::of("interrupted-beside-next-turn"), &harness);
+}
+
+/// The case `teardown` cancels the `async` hooks that still run at the end of its last turn,
+/// before `SessionEnd` fires: its debug file says so before the end of the hook of
+/// `SessionEnd`. The hooks of `PostToolBatch` and of `Stop`, which the harness waits for, are
+/// answered once the hooks of `PreToolUse` and of `PostToolUse` arrived, so that the teardown
+/// ends hooks that wait for their answer. The two arrive in no order of their own beside the
+/// points after them, as hooks in the background do.
+#[test]
+fn a_headless_teardown_at_the_end_of_the_last_turn_cancels_before_session_end() {
+    let played = Play::of("teardown")
+        .headless()
+        .own(|point, recorder| {
+            let mut hook = recorder.hook();
+            hook["async"] = json!(true);
+            hook["timeout"] = json!(5);
+            matches!(point, "PreToolUse" | "PostToolUse").then(|| vec![hook])
+        })
+        .hold(|point, _| match point {
+            "PreToolUse" | "PostToolUse" => Hold::Never,
+            "PostToolBatch" => Hold::Until("PreToolUse"),
+            "Stop" => Hold::Until("PostToolUse"),
+            _ => Hold::Now,
+        })
+        .played();
+    assert_eq!(played.code, 0, "{}", played.log);
+    let mut points = played.points();
+    points.sort();
+    let mut expected = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolBatch",
+        "MessageDisplay",
+        "Stop",
+        "SessionEnd",
+    ];
+    expected.sort_unstable();
+    assert_eq!(points, expected, "{}", played.log);
+    let lines: Vec<&str> = played.log.lines().collect();
+    let place = |wanted: &dyn Fn(&str) -> bool| lines.iter().position(|line| wanted(line));
+    let session_end = place(&|line| line.starts_with("Hooks: SessionEnd"));
+    for point in ["PreToolUse", "PostToolUse"] {
+        let cancelled = place(&|line| {
+            line.starts_with(&format!("Hooks: {point}:")) && line.ends_with(" cancelled")
+        });
+        assert!(
+            cancelled.is_some() && session_end.is_some() && cancelled < session_end,
+            "the async hook of {point} was not cancelled at the end of the last turn, before SessionEnd: look at Beat::Teardown in crates/hive-testkit/src/fake/claude/case.rs and Hooks::teardown in hooks.rs. The debug file says:\n{}",
+            played.log
+        );
+    }
+    played.recorder.once("both hooks gone", |book| {
+        ["PreToolUse", "PostToolUse"].iter().all(|point| {
+            book.seen
+                .iter()
+                .any(|seen| matches!(seen, Seen::Dropped(one) if one == point))
+        })
+    });
+    holds(
+        Play::of("teardown"),
+        &[
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolBatch",
+            "Stop",
+            "MessageDisplay",
+            "SessionEnd",
+        ],
+    );
+}
+
+/// The records of the bodies of telemetry that the recorder took, in their order, each as its
+/// event and its attributes by key.
+fn records(played: &Played) -> Vec<(String, serde_json::Map<String, Value>)> {
+    let mut all = Vec::new();
+    for body in played.inputs_of(LOGS) {
+        let list = |value: &Value, key: &str| value[key].as_array().cloned().unwrap_or_default();
+        for logs in list(&body, "resourceLogs") {
+            for scope in list(&logs, "scopeLogs") {
+                for record in list(&scope, "logRecords") {
+                    let attributes = list(&record, "attributes")
+                        .iter()
+                        .map(|attribute| {
+                            let value = attribute["value"]
+                                .as_object()
+                                .and_then(|value| value.values().next().cloned())
+                                .unwrap_or_default();
+                            (
+                                attribute["key"].as_str().unwrap_or_default().to_owned(),
+                                value,
+                            )
+                        })
+                        .collect();
+                    let event = record["body"]["stringValue"].as_str().unwrap_or_default();
+                    all.push((event.to_owned(), attributes));
+                }
+            }
+        }
+    }
+    all
+}
+
+/// The lines of a transcript file.
+fn lines_of(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("the transcript {} was not read: {error}", path.display()))
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_default())
+        .collect()
+}
+
+/// A case writes its transcripts where its hooks name them, under the folder that
+/// `HIVE_FAKE_TRANSCRIPT` names, and the worker's beside them, and posts its telemetry to the
+/// endpoint that `HIVE_FAKE_TELEMETRY` names: the records of a turn before the hooks of its
+/// `Stop`, with the ids of the hooks and of the transcript.
+#[test]
+fn a_case_writes_its_transcripts_and_posts_its_telemetry_where_its_variables_say() {
+    let played = Play::of("worker-waited").recording().played();
+    assert_eq!(played.code, 0, "{}", played.log);
+    let folder = played.scratch.path().join("transcripts");
+    let named = |input: &Value, key: &str| PathBuf::from(input[key].as_str().unwrap_or_default());
+    let main = named(&played.inputs_of("SessionStart")[0], "transcript_path");
+    assert!(
+        main.starts_with(&folder),
+        "the hooks name {} outside {}: look at setup in crates/hive-testkit/src/fake/claude/play.rs",
+        main.display(),
+        folder.display()
+    );
+    let lines = lines_of(&main);
+    assert_eq!(lines[0]["type"], "mode");
+    assert_eq!(lines[1]["type"], "permission-mode");
+    let prompt = &played.inputs_of("UserPromptSubmit")[0];
+    assert!(
+        lines.iter().any(
+            |line| line["promptId"] == prompt["prompt_id"] && line["origin"]["kind"] == "human"
+        ),
+        "{lines:#?}"
+    );
+    let mut requests = Vec::new();
+    let worker = played
+        .inputs_of("SubagentStop")
+        .into_iter()
+        .find(|input| input["agent_type"] != "")
+        .unwrap_or_else(|| panic!("no worker with a type stopped"));
+    let worker_lines = lines_of(&named(&worker, "agent_transcript_path"));
+    for line in &worker_lines {
+        assert_eq!(line["agentId"], worker["agent_id"], "{line}");
+        assert_eq!(line["isSidechain"], true, "{line}");
+    }
+    for line in lines.iter().chain(&worker_lines) {
+        if let Some(request) = line["requestId"].as_str() {
+            requests.push(request.to_owned());
+        }
+    }
+    let seen = played.recorder.seen();
+    let first = |point: &str| {
+        seen.iter()
+            .position(|one| *one == Seen::Arrived(point.to_owned()))
+    };
+    assert!(
+        first(LOGS).is_some() && first(LOGS) < first("Stop"),
+        "no telemetry came before the hooks of Stop: look at play in crates/hive-testkit/src/fake/claude/play.rs. The recorder saw {seen:?}"
+    );
+    let records = records(&played);
+    // A command and a side request write no line of the transcript, and name no prompt or request
+    // of it.
+    let side = [
+        "generate_session_title",
+        "prompt_suggestion",
+        "web_search_tool",
+        "compact",
+    ];
+    let of = |event: &str, key: &str| -> Vec<Value> {
+        records
+            .iter()
+            .filter(|(one, attributes)| {
+                one == &format!("claude_code.{event}")
+                    && attributes.get("command_name").is_none()
+                    && !attributes
+                        .get("query_source")
+                        .is_some_and(|source| side.iter().any(|one| source == one))
+            })
+            .map(|(_, attributes)| attributes.get(key).cloned().unwrap_or_default())
+            .collect()
+    };
+    assert_eq!(
+        of("user_prompt", "prompt.id"),
+        [prompt["prompt_id"].clone()]
+    );
+    let asked: Vec<Value> = of("api_request", "request_id");
+    assert!(!asked.is_empty());
+    for request in &asked {
+        assert!(
+            requests.iter().any(|one| *request == *one),
+            "the request {request} of the telemetry is in no transcript: {requests:?}"
+        );
+    }
+    let calls: Vec<Value> = played
+        .inputs_of("PreToolUse")
+        .iter()
+        .map(|input| input["tool_use_id"].clone())
+        .collect();
+    // The launch of the worker is allowed as the worker starts, before the calls of the worker.
+    assert_eq!(of("tool_decision", "tool_use_id"), calls);
+    let ended: Vec<Value> = played
+        .inputs_of("PostToolUse")
+        .iter()
+        .map(|input| input["tool_use_id"].clone())
+        .collect();
+    assert_eq!(of("tool_result", "tool_use_id"), ended);
+    assert!(
+        of("user_prompt", "session.id")
+            .iter()
+            .all(|session| session == "s1"),
+        "{records:?}"
+    );
+}
+
+/// The harness writes the lines of a point before its hooks run, so that a hook finds the line of
+/// its prompt, its call, its result or its answer in the transcript that it names.
+#[test]
+fn the_lines_of_a_point_are_in_its_transcript_when_its_hooks_run() {
+    let played = Play::of("allowed").recording().played();
+    assert_eq!(played.code, 0, "{}", played.log);
+    let mut held = Vec::new();
+    for (input, text) in played.recorder.found() {
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_default())
+            .collect();
+        let has = |wanted: &dyn Fn(&Value) -> bool| lines.iter().any(wanted);
+        let point = input["hook_event_name"].as_str().unwrap_or_default();
+        let written = match point {
+            "UserPromptSubmit" => has(&|line| {
+                line["promptId"] == input["prompt_id"]
+                    && line["message"]["content"] == input["prompt"]
+            }),
+            "PreToolUse" => {
+                has(&|line| line["message"]["content"][0]["id"] == input["tool_use_id"])
+            }
+            "PostToolUse" => {
+                has(&|line| line["message"]["content"][0]["tool_use_id"] == input["tool_use_id"])
+            }
+            "Stop" => has(&|line| {
+                line["message"]["content"][0]["text"] == input["last_assistant_message"]
+            }),
+            _ => continue,
+        };
+        assert!(
+            written,
+            "the line of {point} was not in its transcript as its hook ran: look at play in crates/hive-testkit/src/fake/claude/play.rs"
+        );
+        held.push(point.to_owned());
+    }
+    assert_eq!(
+        held,
+        ["UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"]
+    );
+}
+
+/// A post of telemetry that fails is let go: the debug file says so, and the session goes on to
+/// its end.
+#[test]
+fn a_post_of_telemetry_that_fails_is_logged_and_the_session_goes_on() {
+    // A port on loopback that nothing listens on, once the listener that the system gave it to
+    // is dropped.
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .unwrap_or_else(|error| panic!("no port was given: {error}"));
+    let endpoint = format!("http://{closed}{LOGS_PATH}");
+    let played = holds(
+        Play::of("prompt").with_var(TELEMETRY, endpoint.clone()),
+        &[
+            "SessionStart",
+            "UserPromptSubmit",
+            "Stop",
+            "MessageDisplay",
+            "SessionEnd",
+        ],
+    );
+    assert_eq!(played.code, 0, "{}", played.log);
+    let failed = format!("Telemetry: the post to {endpoint} failed: ");
+    assert!(
+        played.log.lines().any(|line| line.starts_with(&failed)),
+        "the debug file does not say that the post failed: look at Telemetry::send in crates/hive-testkit/src/fake/claude/telemetry.rs. It says:\n{}",
+        played.log
+    );
+}
+
 #[test]
 fn a_call_that_fails() {
     let played = holds(
@@ -1449,10 +1892,15 @@ fn holds_the_cancelled_run(point: &str, input: &Value) -> Hold {
 /// fake until the recorder ends the hold, past the wait of the test on a loaded runner.
 #[test]
 fn the_status_line_shows_its_readings_held_back_and_cancelled() {
+    shows_its_readings_held_back_and_cancelled(Play::with_status_in_exec_form);
+}
+
+/// Plays the case `status` with its status line in the form that `form` gives, and holds what
+/// it shows: its readings, the update held back, which never runs, and the run in flight, which
+/// the next update cancels.
+fn shows_its_readings_held_back_and_cancelled(form: fn(Play) -> Play) {
     let played = holds(
-        Play::of("status")
-            .with_status_in_exec_form()
-            .hold(holds_the_cancelled_run),
+        form(Play::of("status")).hold(holds_the_cancelled_run),
         &[
             "SessionStart",
             "UserPromptSubmit",
@@ -1502,15 +1950,20 @@ fn the_status_line_shows_its_readings_held_back_and_cancelled() {
         1,
         "the run in flight was not cancelled by the next update: {status:?}"
     );
-    let headless = Play::of("status")
-        .headless()
-        .with_status_in_exec_form()
-        .played();
+    let headless = form(Play::of("status").headless()).played();
     assert!(
         headless.inputs_of(STATUS).is_empty(),
         "a headless session ran its status line"
     );
     assert!(played.scratch.path().is_dir());
+}
+
+/// The status line in the shell form, on Linux and macOS, where its cancel is not raced: what
+/// `hooks.rs` says the end of a tree does not hold is said of Windows alone.
+#[cfg(unix)]
+#[test]
+fn the_status_line_in_the_shell_form_shows_its_readings_held_back_and_cancelled() {
+    shows_its_readings_held_back_and_cancelled(Play::with_status);
 }
 
 #[test]

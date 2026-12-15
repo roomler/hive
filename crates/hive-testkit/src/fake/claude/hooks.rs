@@ -40,7 +40,9 @@
 //! of more than one command, as `a; b` or `a | b`, in processes that it forks, whose parent may end
 //! before them, so a process of such a line can outlive the end of its hook. A job object holds
 //! those, and needs a crate from outside or unsafe code. A line of one command is ended with its
-//! shell.
+//! shell, once the shell started its program: a program that the shell starts after `taskkill`
+//! looked at its tree, as a shell ended at once after its own start can still do, outlives the
+//! end as well.
 //!
 //! What a hook prints does not change what a case plays: a case that a hook refuses plays the
 //! refusal itself (`refused-by-rule`). The fake reads it all the same, the first 4 KiB of each of
@@ -59,9 +61,13 @@
 //!   it started it, and no wait holds it while the session runs. At `Interrupt` the harness
 //!   ignores `async` and waits for the hook.
 //! - **The end.** A headless session, started with `-p`, kills every hook that still runs in the
-//!   background at its teardown, after its last point, and the hook ends `cancelled`. The harness
-//!   says nothing of such a hook as an interactive session ends: the fake waits for it there
-//!   within the wait of its point, counted from its input, so that it leaves no process behind.
+//!   background at its teardown, and the hook ends `cancelled`. The teardown comes after the last
+//!   point of the case, or at the end of its last turn where the case says so
+//!   ([`Beat::Teardown`](super::case::Beat::Teardown)), as release 2.1.347 was recorded to tear
+//!   down: a hook that starts after it, as one of `SessionEnd`, is ended at the end of the
+//!   session. The harness says nothing of such a hook as an interactive session ends: the fake
+//!   waits for it there within the wait of its point, counted from its input, so that it leaves no
+//!   process behind.
 //! - **A tree that is ended.** Where the tree of the harness is ended from outside, every hook
 //!   ends with it at once.
 //!
@@ -429,7 +435,7 @@ impl Log {
 
     /// Writes one line. A line that cannot be written is let go: the file says what happened,
     /// and nothing of the session hangs on it.
-    fn line(&self, text: &str) {
+    pub(super) fn line(&self, text: &str) {
         let Some(file) = &self.file else {
             return;
         };
@@ -590,14 +596,16 @@ impl Hooks {
     }
 
     /// Fires points that the harness fires side by side, in the order in which it fired them,
-    /// and lets them arrive in that order, or the other way round (the module doc).
-    pub fn together(&mut self, fired: &[Fired], reversed: bool) {
+    /// and lets them arrive in the order of `arrival`, the places of the points in `fired` (the
+    /// module doc).
+    pub fn together(&mut self, fired: &[Fired], arrival: &[usize]) {
         self.reap();
         let mut started: Vec<Vec<Hook>> = fired.iter().map(|one| self.start(one)).collect();
-        let mut order: Vec<usize> = (0..fired.len()).collect();
-        if reversed {
-            order.reverse();
-        }
+        let order: Vec<usize> = arrival
+            .iter()
+            .copied()
+            .filter(|place| *place < fired.len())
+            .collect();
         let last = order.last().copied();
         for place in order {
             let mut hooks = std::mem::take(&mut started[place]);
@@ -619,32 +627,44 @@ impl Hooks {
         }
     }
 
-    /// The teardown of the session, after its last point (the module doc, The end).
+    /// The end of the session, after its last point: the teardown of a headless one, and the
+    /// wait for the hooks in the background of an interactive one (the module doc, The end).
     pub fn end(&mut self) {
         if let Some(status) = self.status.take() {
             status.stop();
         }
-        self.reap();
-        let background = std::mem::take(&mut self.background);
         if self.headless {
-            for hook in background {
-                match self.procs.stands(hook.id) {
-                    Stands::Runs => {
-                        let killed = self.procs.kill(hook.id);
-                        let outcome = ended(&killed, "cancelled".to_owned());
-                        self.log.line(&format!("Hooks: {} {outcome}", hook.named));
-                    }
-                    Stands::Ended(status) => self.log.line(&finished(&hook, status)),
-                    Stands::Gone => {}
-                }
-            }
+            self.teardown();
         } else {
+            self.reap();
+            let background = std::mem::take(&mut self.background);
             self.wait_out(background);
         }
         for why in self.procs.end() {
             self.log.line(&format!(
                 "Hooks: a process of the session failed to end: {why}"
             ));
+        }
+    }
+
+    /// The teardown of a headless session: every hook that still runs in the background is
+    /// killed and ends `cancelled`, and one that ended is written as it ended (the module doc,
+    /// The end). An interactive session has none, and its hooks in the background run on.
+    pub fn teardown(&mut self) {
+        self.reap();
+        if !self.headless {
+            return;
+        }
+        for hook in std::mem::take(&mut self.background) {
+            match self.procs.stands(hook.id) {
+                Stands::Runs => {
+                    let killed = self.procs.kill(hook.id);
+                    let outcome = ended(&killed, "cancelled".to_owned());
+                    self.log.line(&format!("Hooks: {} {outcome}", hook.named));
+                }
+                Stands::Ended(status) => self.log.line(&finished(&hook, status)),
+                Stands::Gone => {}
+            }
         }
     }
 
