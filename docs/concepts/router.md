@@ -104,11 +104,65 @@ deep = { model = "other-large", effort = "high" }
 max = { model = "other-large", effort = "max" }
 ```
 
-Every rule has a name, unique in its file, since a placement names the rule that chose it. A rule that an earlier rule of the file covers can never match, and `hive check` says so. Whether the router tries the pins of a file before its other rules is still open, so a pin is said to be so only where an earlier pin covers it. Every tier that a rule or the default names, a rung of a ladder among them, has a dial on the harness it runs on, in the project's own file, in a file of a project above it, in the installation's or in the shipped one, and `hive check` says where one has none. `[tiers.<harness>]` says what each [tier](model-and-effort.md) is on that harness: a model and an effort. The file that Hive ships holds the default tier and the tiers of every harness that Hive ships an adapter for, so a file of the installation or of a project names a tier only to change it. A project's file comes before the installation's, and the installation's before the shipped one.
+Every rule has a name, unique in its file, since a placement names the rule that chose it. A rule that an earlier rule of the file covers can never match, and `hive check` says so. The router tries the pins of a file before its other rules ([Rules across the tree](#rules-across-the-tree)), so a pin is said to be so only where an earlier pin covers it. Every tier that a rule or the default names, a rung of a ladder among them, has a dial on the harness it runs on, in the project's own file, in a file of a project above it, in the installation's or in the shipped one, and `hive check` says where one has none. `[tiers.<harness>]` says what each [tier](model-and-effort.md) is on that harness: a model and an effort. The file that Hive ships holds the default tier and the tiers of every harness that Hive ships an adapter for, so a file of the installation or of a project names a tier only to change it. A project's file comes before the installation's, and the installation's before the shipped one.
 
 Which accounts a project may use is a limit of its [project](project.md) file, and the router's file names no account. Which of the allowed accounts comes first is the person's own [order](account.md#the-order). It is kept under `~/.hive/`, because a repository file should not name anyone's accounts.
 
 The first rule deserves a note. A sentence such as "work on this subsystem always runs on the top tier" usually lives in a project's instruction file. There it states the requirement and enforces nothing. As a rule it is enforced, and it shows up in the reason on every placement it caused.
+
+### Thirty example requests
+
+The requests below are placed by the sketch above as the router's file of a project, with no file of the installation's own, so the dials that the sketch does not write are those that Hive ships. Each is a launch in that project, in one state: one node runs `claude-code` and `other-family` and holds the project's workspace, no account is listed, and no budget is set, so no price moves a row. A retry names the rule whose ladder it climbs and the tier that failed. An empty cell is a part that the request does not name, or that the placement does not have. The test `crates/hive-router/tests/page.rs` routes each row by the sketch, and fails where the router and the row differ.
+
+| # | Role | Kind | Paths | Retry | Harness | Tier | Model | Effort | Tier chosen by |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | `coordinator` |  |  |  | `claude-code` | `deep` | `claude-opus-5-5` | `high` | rule `coordinators` |
+| 2 | `reviewer` |  |  |  | `other-family` | `deep` | `other-large` | `high` | rule `reviewers` |
+| 3 | `researcher` |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | rule `researchers` |
+| 4 |  | `mechanical` |  |  | `claude-code` | `fast` | `haiku` |  | rule `mechanical` |
+| 5 |  | `bulk-read` |  |  | `claude-code` | `bulk` | `claude-haiku-5-5` | `low` | rule `bulk-reads` |
+| 6 |  |  | `crates/media/src/lib.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 7 |  |  | `agents/edge/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 8 | `reviewer` |  | `crates/media/src/codec.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 9 | `writer` |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
+| 10 |  |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
+| 11 |  | `summary` |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
+| 12 | `coordinator` | `bulk-read` |  |  | `claude-code` | `deep` | `claude-opus-5-5` | `high` | rule `coordinators` |
+| 13 | `researcher` | `mechanical` |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | rule `researchers` |
+| 14 | `reviewer` | `mechanical` |  |  | `other-family` | `deep` | `other-large` | `high` | rule `reviewers` |
+| 15 |  | `mechanical` | `docs/readme.md` |  | `claude-code` | `fast` | `haiku` |  | rule `mechanical` |
+| 16 |  |  | `crates/media` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 17 |  |  | `crates/mediation/src/lib.rs` |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
+| 18 |  |  | `agents/edge/network/link.rs` |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
+| 19 |  |  | `agents/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 20 |  |  | `docs/readme.md`, `crates/media/build.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 21 | `coordinator` |  | `agents/edge/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 22 |  | `bulk-read` | `crates/media/assets/clip.mp4` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 23 | `reviewer` | `bulk-read` |  |  | `other-family` | `deep` | `other-large` | `high` | rule `reviewers` |
+| 24 | `writer` | `bulk-read` |  |  | `claude-code` | `bulk` | `claude-haiku-5-5` | `low` | rule `bulk-reads` |
+| 25 | `reviewer` |  |  | `reviewers` failed at `deep` | `other-family` | `max` | `other-large` | `max` | the ladder of `reviewers` |
+| 26 | `tester` | `mechanical` |  |  | `claude-code` | `fast` | `haiku` |  | rule `mechanical` |
+| 27 | `reviewer` |  |  | `reviewers` failed at `max` |  |  |  |  | no placement: the ladder of `reviewers` is done |
+| 28 | `reviewer` |  |  | `reviewers` failed at `standard` |  |  |  |  | no placement: the ladder of `reviewers` is done |
+| 29 | `coordinator` |  |  | `coordinators` failed at `deep` |  |  |  |  | no placement: the ladder of `coordinators` is done |
+| 30 |  |  |  | `nightly` failed at `fast` |  |  |  |  | no placement: the ladder of `nightly` is done |
+
+Row 8 is the pin at work: the request of a reviewer that touches the media code runs at `max` on the harness of the project, and not on the reviewers' harness. A retry climbs the ladder of the rule it names, whatever the request matches now, and a ladder ends at its last rung, at a tier that is not on it, and at a rule that has none. A tier that a ladder names again after its first place, as the rule's own tier written on its ladder, counts at its first place alone, so that every retry climbs and a climb ends within the length of the ladder.
+
+### Rules across the tree
+
+A request is placed by the router's files of its project, of every ancestor of its project up to the root, and of the installation's own. Where a project has several checkouts, the file of the request's own checkout is its project's, and for a project above the files of all its checkouts count: of two rules of one name, two defaults, or two dials of one harness and one tier, the first checkout's stands, in the order in which the registry lists them. The own checkout of a session's request is the checkout of its workspace, and where a request names none, the files of every checkout of its project count, as for a project above. A project that no file declares, as the one that the home keeps for the work of a folder that no project declares, is placed by the installation's file and the shipped one alone. A project that the tree does not hold, as one whose parent no file declares, gets no policy, and nor does a project where a router file of its own, of a project above it or of the installation never loaded, so that no decision rests on a part of its files. A file that loaded once and then broke counts as it last loaded, as the registry keeps it. The router does not read the [project tree](project.md#the-project-tree). Hive puts the rules of those files in one order, and the router takes the first that matches:
+
+1. the pins of the installation's own file;
+2. the pins of the projects, from the root down to the project of the run;
+3. the other rules of the projects, from the project of the run up to the root;
+4. the other rules of the installation's own file.
+
+Each file keeps its own order, and the file that Hive ships holds no rule. So no project overrides a pin above it, and of two plain rules the nearer wins. A rule is named by its name and the project that declares it, so two rules of one name in two projects are two rules, and of two of one name in one project the first stands.
+
+A seal does not stop a rule. A [sealed project](project.md#sealed-projects) stops content, and the accounts, landscapes and secret handles of the projects above it, but a rule is the person's own policy, and a requirement that ended at a seal unseen would be lost where it matters most. So a pin of a parent holds in a sealed child and below it.
+
+The default tier and the default harness are those of the nearest file that names one, then of the installation's own, then of the shipped one, and the default tier is `standard` where none names one. Of the dials of one harness and one tier, the installation's own stands over those of every project. The file of a project is written by whoever wrote its repository, so it cannot change what a tier of the person's own file is, and a pin of that file places its tier on the model and the effort that the file gives it. A tier that the installation's file does not define is defined by the nearest file of a project that defines it, and else by the shipped one. Each dial stands whole, its model with its effort.
 
 ## Constraints the rules cannot override
 
@@ -119,6 +173,12 @@ The first rule deserves a note. A sentence such as "work on this subsystem alway
 | **capabilities** | a role that needs a capability (a blocking hook, a permission callback) is placed only on a harness that has it. Where only one harness has what the role needs, this constraint chose the harness |
 | **node** | the workspace, the harness, the profile and any [route](node-and-landscape.md) the work needs must exist on the node. Of the nodes where they do, the one that runs the fewest sessions is taken, and of two with the same load the one whose id comes first, so the choice does not depend on the order in which the nodes are listed. This constraint then chose the node |
 | **budget** | a placement that would exceed the run's [budget](cost.md) is refused or downgraded, according to policy |
+
+## Tiers
+
+The [tiers](model-and-effort.md) have no order of their own, since the mapping of a tier to a model is configuration. Which of two tiers costs less is the router's to know. On each harness a tier costs what one million output tokens of the model of its dial cost at the time of the decision, by the row of the [price table](cost.md) that prices them with no condition and no threshold, and nothing else counts. Two dials of one model cost the same, and a change of price takes effect on its date.
+
+A budget that the routed tier would exceed lowers it, on the same harness, to the dearest tier that costs less and fits the budget, and of two that cost the same to the first in the order `deep`, `standard`, `fast`, `bulk`. Nothing is lowered to `max`. A model that the table does not price costs more than any price, so it is never the tier that a budget lowers to.
 
 ## Escalation
 
@@ -142,6 +202,12 @@ What is judged is the cost per **completed** task. A cheap attempt that fails an
 A session's record holds the chosen placement where the level is enforce, and else what its start and the reports on it observed. A resumed session that names a placement replaces it. A decision at shadow or advise never enters the record.
 
 Shadow mode comes first on purpose. It shows whether the rules are right before they change anything.
+
+### Shadow mode
+
+Hive decides each session that it sees once, when it takes the start of the session, from what is known then, as the router decides a launch before it starts: the project of its run, the role of its agent, and the harness, the node and the workspace that the session was found with. The decision is a `placement.decided` at the level `shadow`, at the time of the start. It names the source of its tier and no other, since the router chose nothing else of a session that it found, and it changes nothing in any session: the record of a session never takes a decision in shadow. The next session of a rotation is a new session, with a decision of its own. A resume in place is the same session and gets none, so a placement that a resume names is the business of the record of the session alone. A worker that a harness starts inside the session of another agent, as Claude Code starts its native workers, has no session of its own and no decision in shadow yet: a `placement.decided` is about the session it is for, and the route of the router shows one decision a session. Its requests count in the session of its host as requests that no decided model prices, so that the saving leaves them out, and the requests of the host's own agent alone are priced at the host's decision. Where the rules give a tier that has no dial on the harness of the session, the router decides nothing for it, and the session counts with those that have no decision until the policy changes or the daemon starts again. So does a session that has no policy, as one of a project that the tree does not hold, until the files change. The first decision of a session stands, by its time and then by its id, and a session decided twice in shadow is a fault: the ledger counts such sessions, the tests read the count, and the daemon's diagnostics are to name it where it rises above nothing, once the daemon keeps the ledger.
+
+A session that the person started by hand has no plan, so nothing names the kind of its work, and no model is asked to label it. One fact of its start says it: the name that the harness gives a worker that it started natively, such as `Explore` or `Code Reviewer`, which the [agent](agent.md) keeps as the kind of worker that the harness reported. It decides such a worker where the harness gives the worker a session of its own, and a worker hosted in the session of another agent has no decision yet, as above. The router takes that name as the kind of the request, each capital letter made small and each space made `-`, so `Code Reviewer` is the kind `code-reviewer`. A name that is no name after that, such as one with a letter outside ASCII, gives no kind. Every other session, the person's own session in a terminal among them, has no kind: its kind is unknown, and no rule on a kind matches it.
 
 ## Where enforcement actually happens
 

@@ -522,6 +522,7 @@ dependencies = [
  "hive-claude",
  "hive-core",
  "hive-registry",
+ "hive-router",
  "hive-rules",
  "hive-store",
  "hive-testkit",
@@ -633,7 +634,11 @@ version = "0.0.0"
 dependencies = [
  "hive-adapter",
  "hive-core",
+ "hive-registry",
+ "hive-store",
+ "hive-testkit",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]

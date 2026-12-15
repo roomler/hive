@@ -20,8 +20,13 @@ suite = ["dep:proptest", "hive-core/testing"]
 [dependencies]
 hive-adapter = { path = "../hive-adapter" }
 hive-core = { path = "../hive-core" }
+hive-registry = { path = "../hive-registry" }
+hive-store = { path = "../hive-store" }
 proptest = { workspace = true, optional = true }
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
+hive-store = { path = "../hive-store", features = ["suite"] }
+hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true
+serde_json.workspace = true

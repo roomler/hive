@@ -56,6 +56,8 @@ A block names each of its tests by one of these layers.
 
 A property test of any crate runs from the one configuration of `hive-core`, `strategy::config()`: a fixed seed and no file of failures, so that a failure in CI is the same failure on every machine. The generators of `hive-core` make values of every type, events of every kind that keep every rule, and texts of events that a reader keeps unread. They are there for the tests of every crate behind the feature `testing` of `hive-core`, and a crate draws the events of its tests from them rather than making its own. A crate turns the feature on under its `[dev-dependencies]` alone, so that the release binary is built without it, and the test kit, from which nothing but a test is built, is the one exception ([The test kit](#the-test-kit)).
 
+The router holds to its input by a scan as well. `crates/hive-router/tests/pure.rs` reads every source of the router but its contract, comments included, word by word, and fails on a word that reads a clock, a file, the environment, a thread or a process, keeps a value from one call to the next, or brings in a hash map or a floating point number. The properties of its rules then hold that two calls on one input give one answer.
+
 How many of each the blocks of the plan name. Each stands for a suite, not for a single case.
 
 <!-- generated:tests -->
@@ -351,7 +353,7 @@ What the blocks ask a real node to tick:
 | **a block with the label `nodes`** | `just nodes-check` for that block, as a step of its workflow before the merge gate | real nodes | every step under the carrier's limit |
 | **every acceptance** | the cells of the phase, and the phase's own run | real nodes, in daily use | the days of use the phase asks for |
 
-A change that touches only `docs/`, and no page there that a test of a crate reads, skips the heavy jobs and runs the docs checks: every diagram parses and every relative link resolves. From block B11 on, the concept pages and the examples are pages that a test of a crate reads: every sketch of a definition on them loads, or waits for the block of its kind (`crates/hive-registry/tests/sketches.rs`), so a change to one of them runs that test.
+A change that touches only `docs/`, and no page there that a test of a crate reads, skips the heavy jobs and runs the docs checks: every diagram parses and every relative link resolves. From block B11 on, the concept pages and the examples are pages that a test of a crate reads: every sketch of a definition on them loads, or waits for the block of its kind (`crates/hive-registry/tests/sketches.rs`), so a change to one of them runs that test. The page of the [router](concepts/router.md#thirty-example-requests) is read the same way by `crates/hive-router/tests/page.rs`, which routes its thirty example requests by the rules of its sketch, so a change to the page, the sketch or the router that moves a placement fails until the table says so.
 
 A lane that fails at night opens one ticket and keeps it up to date. It does not open one a night. A test that failed and passed on a retry is marked flaky and listed. One that stays on the list for a week gets a ticket.
 

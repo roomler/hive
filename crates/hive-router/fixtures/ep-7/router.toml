@@ -1,0 +1,52 @@
+# The router's file of the project `media` of the sample run ep-7, the rules that
+# docs/examples/content-production.md prices against the measured day in "Where the cost would
+# move". The candidates for a cheaper tier, reviewing clips, drafting texts and the thumbnail, go
+# to `fast`. The work that the page keeps high, directing the renders and judging a voice take,
+# stays at `deep` with the coordinator. The finishing work has no rule and takes the default.
+#
+# The tiers are the models of the test kit's price list (runner::bench::MODELS) on the harness
+# that the sample's sessions run in.
+
+[[rule]]
+name = "coordinator"
+match = { role = "coordinator" }
+tier = "deep"
+
+[[rule]]
+name = "renders"
+match = { role = "renderer" }
+tier = "deep"
+why = "a failed render costs GPU hours as well as tokens"
+
+[[rule]]
+name = "voice"
+match = { role = "voice" }
+tier = "deep"
+why = "judging a voice take"
+
+[[rule]]
+name = "clip-reviews"
+match = { role = "clip-reviewer" }
+tier = "fast"
+ladder = ["deep"]
+
+[[rule]]
+name = "texts"
+match = { role = "writer" }
+tier = "fast"
+ladder = ["standard"]
+
+[[rule]]
+name = "thumbnails"
+match = { role = "thumbnailer" }
+tier = "fast"
+ladder = ["standard"]
+
+[default]
+tier = "standard"
+harness = "hive-fake"
+
+[tiers.hive-fake]
+deep = { model = "opus-5.5" }
+standard = { model = "sonnet-5.5" }
+fast = { model = "haiku-5.5" }

@@ -131,6 +131,27 @@ Unlike [the engineering example](engineering-program.md), nothing pins this work
 
 These are candidates, and each has a check behind it. The router's shadow mode prices each rule against a measured day like this one before anything changes. Where a cheaper tier fails its check, the escalation ladder retries one tier up. What is compared is the cost per finished episode.
 
+### What shadow mode shows of this day
+
+The router's shadow mode, run over the measured day, gives the table below: for each rule, the sessions whose tier it gave, what they cost, what the same requests would have cost at the model of that tier, and the difference. The day is the sample run `ep-7` of the test kit, which plays it, and the rules are those of the project's router file in the sketch's terms: a rule for each stage that the levers above name, and the default for the rest. The tiers are those of the kit, `deep` Opus 5.5, `standard` Sonnet 5.5 and `fast` Haiku 5.5, at the list prices of the measured day.
+
+The sessions of that day named no role. So each agent is labelled by its name with the role that a workflow would have started it in, and the saving stands on those labels: the second column names them.
+
+| Rule | Agents, and the role that labels them | Tier | Sessions | Measured | Predicted | Saving |
+|---|---|---|---|---|---|---|
+| `clip-reviews` | pilot-review and reader-1 to reader-4, `clip-reviewer` | fast | 5 | $28.01 | $5.60 | $22.40 |
+| `coordinator` | the coordinator, `coordinator` | deep | 1 | $70.42 | $70.42 | $0.00 |
+| the default | finish and second-pass, `finisher`, which no rule names | standard | 13 | $36.04 | $36.04 | $0.00 |
+| `renders` | render-1 to render-4 and reshoot, `renderer` | deep | 7 | $54.22 | $54.22 | $0.00 |
+| `texts` | texts, `writer` | fast | 1 | $2.99 | $1.00 | $1.99 |
+| `thumbnails` | thumbnail, `thumbnailer` | fast | 2 | $4.79 | $1.60 | $3.19 |
+| `voice` | voice, `voice` | deep | 6 | $32.54 | $32.54 | $0.00 |
+| all | | | 35 | $228.99 | $201.40 | $27.59 |
+
+Three rules move the cost, those of the candidates for a cheaper tier, and the review of the clips is most of it: $27.59 of $228.99. Each figure is its exact sum in micro-dollars, rounded once to the cent. So a saving may be a cent off the difference of the two figures beside it, as that of the review of the clips is, and the savings of the rows add up to a cent less than the total.
+
+A prediction prices each request of the day again at the model of the tier that the rules chose, and changes nothing else of it: its tokens, its billing and its cache stay as they were. So it says what those requests would have cost, and not what the work would have cost. A cheaper tier may need more turns, a model of another family counts tokens otherwise, and effort is not priced. `hive router report` prints this table for the sessions that Hive observed, with that caveat under it.
+
 ## Sketch
 
 ```yaml

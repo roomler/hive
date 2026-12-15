@@ -1,0 +1,35 @@
+# The labels of the agents of the sample run ep-7 of the test kit, by their names: the role of
+# Hive that each would have been started in, had the run been launched by a workflow
+# (docs/examples/content-production.md, the sketch). The sample states no role, so the replay of
+# B19 gives each agent its label before the router decides, and the rules of router.toml beside
+# this file match on it. Every agent of the sample has one.
+#
+# A sample that states its roles itself is the better proof, and waits for the next time that the
+# logs of the kit are made again (B19's D1, a note for B06).
+
+coordinator = "coordinator"
+
+# Render on rented GPUs, and the shot redone.
+render-1 = "renderer"
+render-2 = "renderer"
+render-3 = "renderer"
+render-4 = "renderer"
+reshoot = "renderer"
+
+# Review the pilot clips and the rendered clips.
+pilot-review = "clip-reviewer"
+reader-1 = "clip-reviewer"
+reader-2 = "clip-reviewer"
+reader-3 = "clip-reviewer"
+reader-4 = "clip-reviewer"
+
+# Finish the film, and the second finishing pass.
+finish = "finisher"
+second-pass = "finisher"
+
+# The texts for the video page, and the thumbnail with its dry run.
+texts = "writer"
+thumbnail = "thumbnailer"
+
+# The lines voiced again.
+voice = "voice"
