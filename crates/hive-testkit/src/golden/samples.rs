@@ -1,6 +1,7 @@
-//! The sample runs: the four runs that the pages of the cockpit show, and one run that holds a
-//! prompt cache through its life, each as a scenario under `scenarios/` and the golden log under
-//! `logs/` that the scenario plays to on the bench.
+//! The sample runs: the four runs that the pages of the cockpit show, one run that holds a prompt
+//! cache through its life, and one live run of forty agents for the execution graph, each as a
+//! scenario under `scenarios/` and the golden log under `logs/` that the scenario plays to on the
+//! bench.
 //!
 //! | Sample | Shows | Size |
 //! |---|---|---|
@@ -9,6 +10,7 @@
 //! | `nightly-import` | a run that a schedule started, planned by code and done by one agent in four minutes | about 130 events |
 //! | `ep-8-plan` | the plan of a run that waits for the answer to one question, with no session | six events |
 //! | `cache` | one session that writes its context to the cache, reads it back, lets it go cold while the person is away, writes it again and compacts: the only log of the kit whose requests write to the cache | about 20 events |
+//! | `forty` | a live run of forty agents three levels deep: a coordinator, five leads and two workers of its own, and 32 workers of the leads. A lead and its five workers finished beside four leads that still work, and the worker `glyphs` goes through ten generations, rotated for its context, for a cache gone cold and for the limit of its account. The execution graph holds it on a screen 1440 pixels wide | about 2,500 events, 1.7 MB |
 //!
 //! Of the pages that show them (`docs/concepts/cockpit.md`, `docs/concepts/run.md` and
 //! `docs/examples/content-production.md`) a sample keeps the run names, the counts, the money and
@@ -17,7 +19,8 @@
 //! ([`crate::runner::bench::MODELS`]) give each agent its money. The comment at the head of each
 //! scenario names what of its page no event carries. No page shows `cache`: its test holds the
 //! cache of its session at each checkpoint, and its cold starts, to the amounts that its scenario
-//! works out.
+//! works out. No page shows `forty` either, and every name and count of it is invented: its tests
+//! hold the shape of its tree, its finished agents, its compactions and the rotations of `glyphs`.
 //!
 //! The command [`ADD`] runs the test that plays each scenario on the bench and adds the files of
 //! its log that are missing ([`super::hold`]), and that test alone: a test that read a stored log
@@ -52,6 +55,8 @@ pub enum Sample {
     Ep8Plan,
     /// The prompt cache of one session through its life.
     Cache,
+    /// A live run of forty agents three levels deep.
+    Forty,
 }
 
 impl Sample {
@@ -62,6 +67,7 @@ impl Sample {
         Self::NightlyImport,
         Self::Ep8Plan,
         Self::Cache,
+        Self::Forty,
     ];
 
     /// The name of the sample: the folder of its log and the file of its scenario.
@@ -72,6 +78,7 @@ impl Sample {
             Self::NightlyImport => "nightly-import",
             Self::Ep8Plan => "ep-8-plan",
             Self::Cache => "cache",
+            Self::Forty => "forty",
         }
     }
 
@@ -100,6 +107,7 @@ impl Sample {
             Self::NightlyImport => 75_000,
             Self::Ep8Plan => 6_500,
             Self::Cache => 33_000,
+            Self::Forty => 1_900_000,
         }
     }
 }
@@ -1118,6 +1126,175 @@ mod tests {
                 expected.len()
             );
         }
+    }
+
+    /// The depth of each agent of the views in the tree of its run, from 1 for an agent that no
+    /// agent started.
+    fn depths(views: &Views) -> BTreeMap<AgentId, u32> {
+        let parents: BTreeMap<AgentId, Option<AgentId>> = views
+            .agents
+            .iter()
+            .map(|view| (view.agent.id, view.agent.parent))
+            .collect();
+        parents
+            .keys()
+            .map(|id| {
+                let (mut depth, mut at) = (1, *id);
+                while let Some(Some(parent)) = parents.get(&at) {
+                    depth += 1;
+                    at = *parent;
+                }
+                (*id, depth)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn forty_is_a_live_run_of_forty_agents_three_levels_deep() {
+        let log = stored(Sample::Forty);
+        let views = &end(&log).views;
+        assert_eq!(
+            views.agents.len(),
+            40,
+            "forty agents, each a card of the graph"
+        );
+        assert!(
+            run(views, "forty").run.end.is_none(),
+            "the run is live: it has no end"
+        );
+        let depths = depths(views);
+        let mut levels: BTreeMap<u32, usize> = BTreeMap::new();
+        for depth in depths.values() {
+            *levels.entry(*depth).or_default() += 1;
+        }
+        assert_eq!(
+            levels.into_iter().collect::<Vec<_>>(),
+            [(1, 1), (2, 7), (3, 32)],
+            "a coordinator, five leads and two workers of its own, and 32 workers of the leads"
+        );
+        // The finished subtree beside the running ones: the lead of the legend and its five
+        // workers ended, and so did the workers of the tiles under a lead that runs.
+        let ended = |name: &str| agent(views, name).agent.end.is_some();
+        let mut finished: Vec<&str> = views
+            .agents
+            .iter()
+            .filter(|view| view.agent.end.is_some())
+            .map(|view| view.agent.name.as_str())
+            .collect();
+        finished.sort_unstable();
+        assert_eq!(
+            finished,
+            [
+                "lead-legend",
+                "legend-1",
+                "legend-2",
+                "legend-3",
+                "legend-4",
+                "legend-5",
+                "survey",
+                "tile-1",
+                "tile-2",
+                "tile-3",
+                "tile-4",
+                "tile-5",
+                "tile-6",
+                "tile-7",
+                "tile-8"
+            ],
+            "the agents that finished"
+        );
+        let legend = agent(views, "lead-legend").agent.id;
+        assert!(
+            views
+                .agents
+                .iter()
+                .filter(|view| view.agent.parent == Some(legend))
+                .count()
+                == 5
+                && ![
+                    "coordinator",
+                    "lead-tiles",
+                    "lead-fonts",
+                    "lead-roads",
+                    "lead-labels"
+                ]
+                .into_iter()
+                .any(ended),
+            "a finished subtree of a lead and five workers beside four leads that run"
+        );
+        let compactions = |name: &str| -> u64 {
+            sessions_of(views, agent(views, name).agent.id)
+                .iter()
+                .map(|view| view.compactions.get())
+                .sum()
+        };
+        assert_eq!(
+            [
+                "coordinator",
+                "lead-tiles",
+                "lead-fonts",
+                "lead-roads",
+                "lead-labels",
+                "lead-legend",
+                "review"
+            ]
+            .map(compactions),
+            [2, 1, 1, 1, 1, 1, 1],
+            "the compactions of the coordinator, the leads and the reviewer"
+        );
+    }
+
+    #[test]
+    fn the_worker_of_ten_generations_in_forty_is_rotated_for_its_three_causes() {
+        use RotationCause::{Account, Cache, Context};
+
+        let log = stored(Sample::Forty);
+        let views = &end(&log).views;
+        let glyphs = agent(views, "glyphs");
+        assert_eq!(
+            glyphs.generations, 10,
+            "glyphs goes through ten generations"
+        );
+        assert_eq!(
+            depths(views).get(&glyphs.agent.id),
+            Some(&3),
+            "glyphs is a worker of a lead"
+        );
+        let sessions = sessions_of(views, glyphs.agent.id);
+        let causes: Vec<Option<RotationCause>> =
+            sessions.iter().map(|view| view.session.rotation).collect();
+        assert_eq!(
+            causes,
+            [
+                None,
+                Some(Context),
+                Some(Context),
+                Some(Cache),
+                Some(Context),
+                Some(Account),
+                Some(Context),
+                Some(Cache),
+                Some(Context),
+                Some(Context)
+            ],
+            "the cause of each rotation of glyphs"
+        );
+        for pair in sessions.windows(2) {
+            assert!(
+                pair[0]
+                    .session
+                    .end
+                    .as_ref()
+                    .is_some_and(|end| end.at <= pair[1].session.started_at),
+                "g{} of glyphs starts after g{} ended",
+                pair[1].session.generation.get(),
+                pair[0].session.generation.get()
+            );
+        }
+        assert!(
+            sessions[9].session.end.is_none(),
+            "the tenth generation of glyphs still runs"
+        );
     }
 
     /// The test holds the minute itself, by the one reading of the real clock that the kit allows,
