@@ -1,10 +1,11 @@
 // Usage: node tools/ci/crates.mjs <all | none | name,name,...>
 //
 // Turns the crates that a change touches into the packages that cargo builds and tests: each named
-// crate, and every crate of the workspace that depends on one of them, through any number of
-// crates in between. Prints the flags for cargo, `--workspace` or `-p a -p b`, and writes them
-// where the later steps of the job read them ($GITHUB_OUTPUT): `flags`, the names as `crates`, and
-// `doc`, the flags for the examples in the documentation, which only a crate with a library has.
+// crate, every crate of the workspace that depends on one of them, through any number of crates in
+// between, and each crate whose program the tests of one of those run (`PROGRAMS`). Prints the
+// flags for cargo, `--workspace` or `-p a -p b`, and writes them where the later steps of the job
+// read them ($GITHUB_OUTPUT): `flags`, the names as `crates`, and `doc`, the flags for the examples
+// in the documentation, which only a crate with a library has.
 //
 // The crates and what they depend on come from cargo itself: `cargo metadata --no-deps`. It ends
 // with 1 where a package under crates/ lives in a folder that does not bear its name.
@@ -13,9 +14,21 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { isMain } from "./main.mjs";
 
+// The crates whose programs the tests of a crate run, by the name of that crate. Cargo builds the
+// programs of a crate where it builds the tests of that crate, and not where it builds its library
+// alone for the tests of another, so a crate here is chosen with the one that names it, and its
+// tests run too. The tests of hive run the fake harness of hive-testkit
+// (crates/hive/tests/skeleton.rs).
+// Without it, the test built the program itself, every crate that it needs, into a target folder
+// of its own (crates/hive-testkit/src/fake/args.rs): that took minutes, on Windows more than the
+// three that nextest gives a test, for a change to a crate that hive depends on and the kit does not.
+export const PROGRAMS = new Map([["hive", ["hive-testkit"]]]);
+
 // The names of the affected packages, sorted, or null where the whole workspace is meant. A name
 // that the workspace does not have is a crate that the change removed or renamed, and then nobody
-// can say what depended on it, so the whole workspace is meant.
+// can say what depended on it, so the whole workspace is meant. A crate whose program the tests of
+// an affected crate run is chosen as well, and the crates that depend on it are not: its tests are
+// built for its program, and they run as the tests of a chosen crate do.
 export function affected(metadata, names) {
   const members = new Set(metadata.packages.map((p) => p.name));
   if (names.some((n) => !members.has(n))) return null;
@@ -25,6 +38,7 @@ export function affected(metadata, names) {
   const found = new Set(names);
   const queue = [...names];
   while (queue.length) for (const user of users.get(queue.pop())) if (!found.has(user)) (found.add(user), queue.push(user));
+  for (const name of [...found]) for (const program of PROGRAMS.get(name) || []) if (members.has(program)) found.add(program);
   return found.size === members.size ? null : [...found].sort();
 }
 
