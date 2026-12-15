@@ -17,7 +17,7 @@ import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./co
 import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf } from "./gate.mjs";
 import { LEDGER, GOLDEN, SCHEMA, DOCUMENT, FORMATS } from "./frozen.mjs";
 import { CHECK, WORKFLOW, EVENT, ESCAPES, ENQUEUE, QUEUE, USAGE, newest, judgedIn, verdict, genuine, askers, main as genuineMain } from "./genuine.mjs";
-import { REQUIRED, LABEL, PAGE, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
+import { REQUIRED, LABEL, PAGE, HISTORY, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
 import { NEXT as TWIN_NEXT, kindOf, docsOf, compare, problemsOf, check as checkTwins } from "./twins.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -144,6 +144,18 @@ test("a light change needs no heavy check, and the web UI is built for its own p
   for (const path of light) assert.deepEqual(scopeOf([path]), { rust: [], ui: false, deps: false }, path);
   assert.deepEqual(outputOf(scopeOf(light)), { rust: "none", ui: "false", deps: "false", heavy: "false" });
   assert.deepEqual(outputOf(scopeOf(["ui/src/App.vue", "docs/plan.md"])), { rust: "none", ui: "true", deps: "false", heavy: "true" });
+});
+
+test("the scripts of the lanes of the night and the dictionaries of their fuzzing are light, and a path beside them is not", () => {
+  const light = ["tools/nightly/lane.mjs", "tools/nightly/schema/package.json", "tools/ledger/ledger.mjs", "tools/budgets/judge.test.mjs", "fuzz/dict/hive-event.dict", "fuzz/README.md"];
+  for (const path of light) assert.deepEqual(scopeOf([path]), { rust: [], ui: false, deps: false }, path);
+  assert.deepEqual(outputOf(decide("pull_request", light)), { rust: "none", ui: "false", deps: "false", heavy: "false", macos: "false" });
+  assert.deepEqual(outputOf(decide("merge_group", light)), { rust: "none", ui: "false", deps: "false", heavy: "false", macos: "true" }, "the merge queue checks a change to these paths alone in full");
+  // A crate's own folder of that name is the crate, and a name that only begins alike, or a file
+  // of that name beside the folder, is a path that no line names.
+  assert.deepEqual(scopeOf(["crates/hive/tests/fuzz/main.rs"]).rust, ["hive"]);
+  assert.deepEqual(scopeOf(["crates/hive-testkit/src/nightly/mod.rs"]).rust, ["hive-testkit"]);
+  for (const path of ["tools/nightly.mjs", "tools/nightly-old/lane.mjs", "tools/ledgers/ledger.mjs", "tools/budget/judge.mjs", "fuzz", "fuzzing/dict/a.dict"]) assert.equal(scopeOf([path]).rust, "all", path);
 });
 
 test("a change to the document of the API needs its crate and the web UI, whose types are made from it", () => {
@@ -2519,7 +2531,7 @@ function forgeOf({ files = [], passed = [], anyBranch = false } = {}) {
     return structuredClone(list[at]);
   };
   const ruleset = (name) => lists.rulesets.find((r) => r.name === name) || null;
-  return { gh, calls, bodies, lists, parents, labels, passed, files, repository: () => single.get(REPOSITORY), kept: () => ruleset("The main branch is kept"), queue: () => ruleset("The merge queue") };
+  return { gh, calls, bodies, lists, parents, labels, passed, files, repository: () => single.get(REPOSITORY), kept: () => ruleset("The main branch is kept"), history: () => ruleset("The history of the nights is kept"), queue: () => ruleset("The merge queue") };
 }
 const WORKFLOWS = [WORKFLOW, ".github/workflows/ci.yml"];
 const settled = (mode, forge) => {
@@ -2544,23 +2556,25 @@ test("each required check of the queue waits for its own proof, and a check that
   assert.equal(wanted(15368).at(-1).name, "queue", "and it is set last");
 });
 
-test("a read sets nothing, and the first --apply sets all but the queue, the ruleset that keeps the main branch included", () => {
+test("a read sets nothing, and the first --apply sets all but the queue, the rulesets that keep the main branch and the history of the nights included", () => {
   const before = forgeOf();
   const read = settled("", before);
   assert.equal(read.code, 1);
   assert.ok(before.calls.every((c) => c.startsWith("GET ")), "a read asks, and sets nothing");
-  assert.deepEqual(read.said.slice(0, 9), ["actions: differs. It is set otherwise.", "actions, the list: differs. It is not set.", "token: differs. It is set otherwise.", "forks: differs. It is set otherwise.", "policy: differs. It is not set.", "label: differs. It is not set.", "merges: differs. It is set otherwise.", "kept: differs. It is not set.", "queue: differs. It is not set. It waits: the workflows are not on the main branch yet."]);
-  assert.equal(read.said.at(-1), "9 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
+  assert.deepEqual(read.said.slice(0, 10), ["actions: differs. It is set otherwise.", "actions, the list: differs. It is not set.", "token: differs. It is set otherwise.", "forks: differs. It is set otherwise.", "policy: differs. It is not set.", "label: differs. It is not set.", "merges: differs. It is set otherwise.", "kept: differs. It is not set.", "history: differs. It is not set.", "queue: differs. It is not set. It waits: the workflows are not on the main branch yet."]);
+  assert.equal(read.said.at(-1), "10 settings differ from what tools/ci/settings.mjs says. `node tools/ci/settings.mjs --apply` sets them, and that is the person's step.");
 
   // The workflows are merged, and nothing has run yet.
   const merged = forgeOf({ files: WORKFLOWS });
   const first = settled("apply", merged);
   assert.equal(first.code, 1);
-  assert.deepEqual(first.said.slice(0, 8), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set.", "label: set.", "merges: set.", "kept: set."]);
+  assert.deepEqual(first.said.slice(0, 9), ["actions: set.", "actions, the list: set.", "token: set.", "forks: set.", "policy: set.", "label: set.", "merges: set.", "kept: set.", "history: set."]);
   assert.match(ofQueue(first.said), /^queue: not set\. It waits: `checks` has not passed on a push to the main branch yet\. A required check that cannot pass would stop every merge/);
   assert.equal(first.said.at(-1), "1 setting differs from what tools/ci/settings.mjs says.");
   assert.deepEqual(merged.kept().rules, [{ type: "deletion" }, { type: "non_fast_forward" }]);
   assert.equal(merged.kept().enforcement, "active");
+  assert.deepEqual(merged.history().rules, [{ type: "deletion" }, { type: "non_fast_forward" }]);
+  assert.equal(merged.history().enforcement, "active");
   assert.equal(merged.queue(), null);
 });
 
@@ -2593,10 +2607,10 @@ test("`ownership` joins the queue only after owners.yml has passed on pull_reque
   assert.equal(ofQueue(both.said), "queue: set, with `ownership` and `checks`. It rests on the runs https://example.invalid/runs/1001 and https://example.invalid/runs/1002.");
   assert.equal(both.said.at(-1), "Every setting is as tools/ci/settings.mjs says.");
   assert.deepEqual(requiredIn(f.queue()).sort(), ["checks", "ownership"]);
-  assert.equal(f.lists.rulesets.length, 2, "the ruleset of the queue is the same, changed");
+  assert.equal(f.lists.rulesets.length, 3, "the ruleset of the queue is the same, changed");
   const read = settled("", f);
   assert.equal(read.code, 0);
-  assert.deepEqual(read.said.slice(0, 9), ["actions", "actions, the list", "token", "forks", "policy", "label", "merges", "kept", "queue"].map((n) => `${n}: as wanted.`));
+  assert.deepEqual(read.said.slice(0, 10), ["actions", "actions, the list", "token", "forks", "policy", "label", "merges", "kept", "history", "queue"].map((n) => `${n}: as wanted.`));
   // The proofs are gone, as old runs are after a while. The required checks stay.
   f.passed.length = 0;
   assert.equal(settled("apply", f).code, 0);
@@ -2617,6 +2631,7 @@ test("--suspend switches the queue off and leaves the ruleset that keeps the mai
   assert.deepEqual(f.calls.filter((c) => !c.startsWith("GET ")), [`PUT rulesets/${f.queue().id}`], "the queue alone is touched");
   assert.equal(f.queue().enforcement, "disabled");
   assert.equal(f.kept().enforcement, "active");
+  assert.equal(f.history().enforcement, "active");
   // The request names the whole ruleset, its rules included, so that a forge which replaces what it is sent keeps them.
   const { id, ...whole } = before;
   assert.equal(f.bodies[0].call, `PUT rulesets/${id}`);
@@ -2641,7 +2656,7 @@ test("--suspend switches the queue off and leaves the ruleset that keeps the mai
   const on = settled("resume", f);
   assert.equal(on.code, 0);
   assert.equal(ofQueue(on.said), "queue: set, with `ownership` and `checks`.");
-  assert.equal(f.lists.rulesets.length, 2);
+  assert.equal(f.lists.rulesets.length, 3);
   assert.equal(f.queue().enforcement, "active");
   assert.ok(holds(f.queue(), wanted(15368).at(-1).body), "the queue is as wanted, its rules sent whole");
   assert.equal(settled("apply", f).code, 0, "and --apply then finds it as wanted");
@@ -2698,11 +2713,13 @@ test("a proof is a run on the main branch: ci.yml on a push there, and owners.ym
   assert.equal(ofQueue(settled("apply", f).said), "queue: set, with `ownership` and `checks`. It rests on the runs https://example.invalid/runs/1002 and https://example.invalid/runs/1004.");
 });
 
-test("neither ruleset has an actor that may pass it by", () => {
+test("no ruleset has an actor that may pass it by", () => {
+  assert.deepEqual(wanted(15368).filter((x) => x.list === "rulesets").map((x) => x.name), ["kept", "history", "queue"]);
   for (const item of wanted(15368).filter((x) => x.list === "rulesets")) assert.deepEqual(item.body.bypass_actors, [], item.name);
   const f = forgeOf({ files: WORKFLOWS, passed: [...ALL_PROOFS] });
   settled("apply", f);
   assert.deepEqual(f.kept().bypass_actors, []);
+  assert.deepEqual(f.history().bypass_actors, []);
   assert.deepEqual(f.queue().bypass_actors, []);
   // An actor added by hand is a difference, and --apply takes it away.
   f.kept().bypass_actors = [{ actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" }];
@@ -2739,6 +2756,7 @@ test("no sequence of --apply, --suspend, --resume and proofs breaks the rules th
       for (const c of now) assert.ok(proven.has(c), `${where}: ${c} is required without its proof`);
       required = [...new Set([...required, ...now])];
       if (f.kept()) assert.equal(f.kept().enforcement, "active", where);
+      if (f.history()) assert.equal(f.history().enforcement, "active", where);
       if (q && step === "suspend") assert.equal(q.enforcement, "disabled", where);
       if (q && step === "resume") assert.equal(q.enforcement, "active", where);
       if (q && step === "apply") assert.equal(q.enforcement, before?.enforcement === "disabled" ? "disabled" : "active", where);
@@ -2752,6 +2770,36 @@ test("no sequence of --apply, --suspend, --resume and proofs breaks the rules th
   };
   for (const start of starts) walk(start, []);
   assert.ok(walked > 10000, `${walked} sequences`);
+});
+
+test("the branch of the history of the nights is kept: not deleted and not force-pushed, from the first --apply, and pushed to by the night", () => {
+  const history = wanted(15368).find((x) => x.name === "history");
+  assert.equal(HISTORY, "nightly-history");
+  // Only that branch: not the main branch, not every branch, and no pattern that reaches another.
+  assert.deepEqual(history.body.target, "branch");
+  assert.deepEqual(history.body.conditions, { ref_name: { include: ["refs/heads/nightly-history"], exclude: [] } });
+  // The job of the night creates the branch and pushes to it, so neither is refused: only a push
+  // that is no fast-forward, and the deletion.
+  assert.deepEqual(history.body.rules, [{ type: "deletion" }, { type: "non_fast_forward" }]);
+  assert.equal(history.staged, undefined, "it waits for no proof");
+  assert.ok(wanted(15368).findIndex((x) => x.name === "history") < wanted(15368).findIndex((x) => x.name === "queue"), "it is set before the queue");
+  // No proof has run: --apply sets it at once.
+  const f = forgeOf();
+  settled("apply", f);
+  assert.ok(holds(f.history(), history.body));
+  assert.equal(f.history().enforcement, "active");
+  // Switched off or loosened by hand, it differs, and --apply sets it back.
+  for (const [loosen, now] of [[(r) => (r.enforcement = "disabled"), "It is switched off."], [(r) => r.rules.pop(), "It is set otherwise."], [(r) => r.conditions.ref_name.include.push("~ALL"), "It is set otherwise."]]) {
+    loosen(f.history());
+    assert.ok(settled("", f).said.includes(`history: differs. ${now}`), now);
+    assert.ok(settled("apply", f).said.includes("history: set."));
+    assert.ok(holds(f.history(), history.body));
+  }
+  // --suspend switches the queue off, and leaves this ruleset on.
+  const g = forgeOf({ files: WORKFLOWS, passed: [...ALL_PROOFS] });
+  settled("apply", g);
+  settled("suspend", g);
+  assert.equal(g.history().enforcement, "active");
 });
 
 test("the label of the approval is a setting: made where it is missing, and corrected where it differs", () => {
@@ -2869,7 +2917,7 @@ test("the rulesets and the policies are read page by page, and only those of the
   assert.equal(settled("apply", f).code, 0);
   const read = settled("", f);
   assert.equal(read.code, 0, read.said.join("\n"));
-  assert.equal(f.lists.rulesets.length, 152, "each ruleset was made once, on a page after the first");
+  assert.equal(f.lists.rulesets.length, 153, "each ruleset was made once, on a page after the first");
   assert.equal(f.lists["actions/policies"].length, 121, "and so was the policy");
   assert.ok(f.lists.rulesets.slice(150).every((r) => r.enforcement === "active"));
   assert.ok(f.calls.includes("GET rulesets?includes_parents=false&per_page=100&page=2"), f.calls.join("\n"));

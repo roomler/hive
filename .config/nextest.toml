@@ -1,5 +1,6 @@
 # nextest, which runs the tests of the Cargo workspace: https://nexte.st
-# `cargo nextest run` reads this file. CI runs with the profile `ci`, which it names in NEXTEST_PROFILE.
+# `cargo nextest run` reads this file. CI runs with the profile `ci`, which it names in
+# NEXTEST_PROFILE, and the lanes of the night run with the profile `nightly`.
 
 [profile.default]
 # A test is reported as slow after a minute and stopped after three. A test that waits for
@@ -17,10 +18,13 @@ retries = 0
 
 # The load test of the daemon holds that a thousand hooks a second are answered within the budget
 # of the shim, a time on the real clock. It takes every thread of the run, so that no other test
-# runs beside it and what it measures is the daemon, and not what else the runner does.
+# runs beside it and what it measures is the daemon, and not what else the runner does. It prints
+# the times that it measured, and what a test that passed printed is shown at the end of the run,
+# so that the log of every system holds them.
 [[profile.default.overrides]]
 filter = 'package(hive) and test(/^load::/)'
 threads-required = "num-test-threads"
+success-output = "final"
 
 [profile.ci]
 # Every test runs to its end, so that one failure does not hide the next.
@@ -31,6 +35,23 @@ retries = 2
 failure-output = "immediate-final"
 
 [profile.ci.junit]
-# The report that the lanes of the night read: target/nextest/ci/junit.xml, or under
+# The report of a run of the checks of a change: target/nextest/ci/junit.xml, or under
 # target/llvm-cov-target/ where coverage is measured.
 path = "junit.xml"
+
+[profile.nightly]
+# The lanes of the night run every test to its end. A test that fails is tried once more, and one
+# that passes then is marked flaky in the report, from which the lane of flaky tests lists it.
+fail-fast = false
+retries = 1
+failure-output = "final"
+# A soak plays a simulated week and a performance budget is measured over minutes, so a test is
+# reported as slow after five minutes and stopped after an hour, and not after the three minutes
+# of a change.
+slow-timeout = { period = "300s", terminate-after = 12 }
+
+[profile.nightly.junit]
+# target/nextest/nightly/junit.xml. The report keeps what every test printed, a test that passed
+# included, since the measures of the performance budgets are printed by tests that pass.
+path = "junit.xml"
+store-success-output = true

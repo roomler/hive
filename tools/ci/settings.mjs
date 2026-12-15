@@ -19,6 +19,8 @@
 //                forge does not say whether it holds the head until then. Without it the only way
 //                into the queue is at a named head, now: tools/ci/genuine.mjs --queue does that
 //   kept         a ruleset that is always on: the main branch is not deleted and not force-pushed
+//   history      a ruleset that is always on: the branch nightly-history, on which the lanes of the
+//                night keep their measures, is not deleted and not force-pushed
 //   queue        a ruleset with the merge queue and its required checks, `checks` and `ownership`
 //
 // The ruleset of the queue comes last, and in steps. A required check that cannot pass stops every
@@ -31,8 +33,9 @@
 // it waits for. A required check that is set stays, whatever the proofs say later.
 //
 // --suspend switches the ruleset of the queue off and changes nothing else. It is the way out where
-// the queue holds every change back. The ruleset that keeps the main branch stays on. After it,
-// --apply sets everything else, leaves the queue switched off, says so and ends with 1. --resume
+// the queue holds every change back. The rulesets that keep the main branch and the branch of the
+// measures stay on. After it, --apply sets everything else, leaves the queue switched off, says so
+// and ends with 1. --resume
 // does what --apply does and switches the queue on again. Where the forge refuses to switch the
 // queue off, the last way out is by hand, on the Rules page of the repository.
 //
@@ -55,6 +58,9 @@ const CI = ".github/workflows/ci.yml";
 const QUEUE = { check_response_timeout_minutes: 60, grouping_strategy: "ALLGREEN", max_entries_to_build: 5, max_entries_to_merge: 5, merge_method: "SQUASH", min_entries_to_merge: 1, min_entries_to_merge_wait_minutes: 0 };
 export const LABEL = { name: APPROVED, color: "1a7f37", description: "The person's approval of this contract change. No form and no workflow of this repository sets it." };
 const onMainBranch = { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } };
+// The branch on which the lanes of the night keep the measures of every night, one commit a night.
+// Each performance budget is judged against the trend that it holds, so the branch only grows.
+export const HISTORY = "nightly-history";
 
 // What is wanted, in the order it is set. `app` is the id of GitHub Actions, which reports the
 // checks, and `required` the checks that the merge queue requires.
@@ -77,6 +83,12 @@ export const wanted = (app, required = REQUIRED) => [
     list: "rulesets",
     key: null,
     body: { name: "The main branch is kept", target: "branch", enforcement: "active", bypass_actors: [], conditions: onMainBranch, rules: [{ type: "deletion" }, { type: "non_fast_forward" }] },
+  },
+  {
+    name: "history",
+    list: "rulesets",
+    key: null,
+    body: { name: "The history of the nights is kept", target: "branch", enforcement: "active", bypass_actors: [], conditions: { ref_name: { include: [`refs/heads/${HISTORY}`], exclude: [] } }, rules: [{ type: "deletion" }, { type: "non_fast_forward" }] },
   },
   {
     name: "queue",
