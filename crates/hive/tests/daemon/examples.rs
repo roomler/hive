@@ -3,9 +3,9 @@
 //! of the real daemon against the golden views of the kit.
 //!
 //! Each test starts the daemon in the process of the test, in a home of its own whose store holds
-//! the lines of a golden log, each appended alone in the order of the log, on the simulated clock
-//! of the kit at the time of a checkpoint (`listen::start_given`). The daemon serves on a thread
-//! of the test until the test stops it.
+//! the lines of a golden log, appended in the order of the log in one batch up to each checkpoint
+//! (`append`), on the simulated clock of the kit at the time of a checkpoint
+//! (`listen::start_given`). The daemon serves on a thread of the test until the test stops it.
 //!
 //! The check of the examples runs twice: on the stand-in (`Given::stand_in`), the golden views of
 //! the seed at its last checkpoint, with the events of the seed from the daemon's own store; and on
@@ -49,6 +49,7 @@ use hive_testkit::mock_api::check::{DEV_ORIGIN, run_bounded_asking};
 use hive_testkit::mock_api::golden::{Checkpoint, GoldenLog};
 use hive_testkit::runner::bench;
 use hive_testkit::runner::home::Home;
+use hive_testkit::runner::process::Deadline;
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 
@@ -57,6 +58,11 @@ use crate::golden::Golden;
 /// The most that a test waits for each step: a socket and channel timeout far past what a step
 /// takes, which only a failure reaches.
 const WAIT: Wait = Wait::from_secs(60);
+
+/// The bound of the test of the views at every checkpoint, under the three minutes after which
+/// nextest stops a test (`.config/nextest.toml`): the test fails at the first checkpoint that it
+/// has not reached by then, and names it, where nextest would stop it and say nothing.
+const VIEWS_WITHIN: Wait = Wait::from_secs(150);
 
 /// The time of the last checkpoint of the seed, at which the examples of the contract are written.
 const SEED_AT: &str = "2026-12-06T10:00:00.000Z";
@@ -70,10 +76,14 @@ const USED_UP: &[(&str, u32, &str)] = &[
     ("export-214", 4332, "2030-01-04T21:13:00.000Z"),
 ];
 
-/// Appends to the store of `home` the lines `from..to` of `log`, each alone in the order of the
-/// log, the store made with the ids drawn at `at` where it is new, and gives the position that each
-/// line took, or `None` for a line that the store kept out. The store closes before the daemon
-/// opens it.
+/// Appends to the store of `home` the lines `lines` of `log` in one batch, in the order of the
+/// log, and gives the position that each line took, or `None` for a line that the store kept out.
+/// The store takes a batch as it takes its lines one by one, each line that is new or replaces
+/// another a change at a position of its own ([`Writer::append`]), and commits it once, with one
+/// sync of the disk. A line appended alone was a commit and a sync of its own: some eighteen
+/// thousand for the golden logs, which held the test of the views for most of two minutes on a
+/// runner of Windows, and past the three of nextest on a slow one. The store closes before the
+/// daemon opens it.
 fn append(home: &Path, log: &GoldenLog, lines: core::ops::Range<usize>) -> Vec<Option<Position>> {
     let clock = SimulatedClock::new(Timestamp::MIN);
     let made = draw(&clock, &SeededEntropy::new(11)).expect("seeded entropy draws");
@@ -85,18 +95,25 @@ fn append(home: &Path, log: &GoldenLog, lines: core::ops::Range<usize>) -> Vec<O
     )
     .unwrap_or_else(|why| panic!("the store of the home opens: {why}"))
     .store;
-    let positions = log.texts[lines]
-        .iter()
-        .map(|text| {
-            let appended = store
-                .append(vec![text.clone()])
-                .unwrap_or_else(|why| panic!("the store takes the line {text}: {why}"));
-            match appended.as_slice() {
-                [Appended::New(position) | Appended::Replaced { position, .. }] => Some(*position),
+    let texts = log.texts[lines.clone()].to_vec();
+    let positions = if texts.is_empty() {
+        Vec::new()
+    } else {
+        store
+            .append(texts)
+            .unwrap_or_else(|why| panic!("the store takes the lines {lines:?} of the log: {why}"))
+            .iter()
+            .map(|appended| match appended {
+                Appended::New(position) | Appended::Replaced { position, .. } => Some(*position),
                 _ => None,
-            }
-        })
-        .collect();
+            })
+            .collect()
+    };
+    assert_eq!(
+        positions.len(),
+        lines.len(),
+        "the store says what became of each line of the batch"
+    );
     store
         .close()
         .unwrap_or_else(|why| panic!("the store closes: {why}"));
@@ -445,6 +462,13 @@ fn without_tasks(runs: Vec<RunView>, agents: Vec<AgentView>) -> (Vec<RunView>, V
 /// model and the account that the seed log reports after each start (#269).
 #[test]
 fn views_match_the_golden_views_at_every_checkpoint() {
+    let bound = Deadline::after(VIEWS_WITHIN);
+    let within = |case: &str| {
+        assert!(
+            !bound.passed(),
+            "the test of the views did not reach {case} within {VIEWS_WITHIN:?}, its bound under the stop of nextest"
+        );
+    };
     let mut used_up = Vec::new();
     for (name, folder) in bench_logs() {
         let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
@@ -453,6 +477,7 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         let mut appended = 0;
         for checkpoint in &log.views.checkpoints {
             let case = format!("{name} after {} events", checkpoint.after);
+            within(&case);
             let to = checkpoint.after as usize;
             append(home.folder(), &log, appended..to);
             appended = to;
@@ -512,6 +537,7 @@ fn views_match_the_golden_views_at_every_checkpoint() {
     let mut placed = 0;
     for checkpoint in &log.views.checkpoints {
         let case = format!("the seed after {} events", checkpoint.after);
+        within(&case);
         let to = checkpoint.after as usize;
         append(home.folder(), &log, appended..to);
         appended = to;
