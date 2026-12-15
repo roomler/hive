@@ -85,12 +85,12 @@ Hive ships a price table, dated. A vendor prices one model by more than the clas
 
 A request counts on the day of its time, a calendar day in the zone of the installation. The zone is an IANA name, such as `Europe/Vienna`, read from the database of zones that the build of Hive carries and from no other: neither the environment nor the zone files of the system. So the same requests fall on the same days on every node and after every rebuild, and a name is a zone, or is refused, on every node alike. The rules of the zones are those of the build: a change of a zone's rules reaches Hive with a release.
 
-The table is the file `prices.toml`. The one that Hive ships holds the vendors' list prices with the day they were read, and names each model by every spelling that a harness writes for it. A file of the same name in the home is laid over it: for each model, token class and conditions that the person prices, the person's rows hold from their first day on, and the shipped rows before it. Amounts are US dollars per million tokens, or per million uses:
+The table is the file `prices.toml`. The one that Hive ships holds the vendors' list prices with the day they were read, and names each model by every spelling that a harness writes for it. A file of the same name in the home is laid over it: for each model, token class and conditions that the person prices, the person's rows hold from their first day on, and the shipped rows before it. `neutral` names each condition that changes no price with its setting, or with a list of its settings where a harness writes one setting in more than one word: Claude Code writes the standard speed as `standard` in a transcript and as `normal` in what its telemetry writes, so the shipped table names `speed = ["standard", "normal"]`. A list names one setting at least and each setting once, or the table is refused at that line. The neutral settings of the person's table join those of the shipped one. Amounts are US dollars per million tokens, or per million uses:
 
 ```toml
 # ~/.hive/prices.toml   (syntax not final)
 as_of = 2026-12-01
-neutral = { speed = "standard" }
+neutral = { speed = ["standard", "normal"] }
 
 [[model]]
 names = ["example-model-2", "example-model-2-20261101"]

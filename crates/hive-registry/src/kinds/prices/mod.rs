@@ -4,7 +4,7 @@
 //! ```toml
 //! # ~/.hive/prices.toml
 //! as_of = 2026-12-13
-//! neutral = { speed = "standard" }
+//! neutral = { inference_geo = "global", speed = ["standard", "normal"] }
 //!
 //! [[model]]
 //! names = ["claude-haiku-5-5"]
@@ -45,13 +45,18 @@
 //!   or `h`.
 //! - A name or a setting of a condition, and the unit of a use, is printable text without spaces,
 //!   as the harness reports it.
+//! - `neutral` names each condition that changes no price with its setting, or with a list of its
+//!   settings where a harness writes one setting in more than one word, as
+//!   `speed = ["standard", "normal"]`. A list names one setting at least and each setting once, or
+//!   it is `wrong_value` at the setting, which names the first by its index in the list.
 //! - The rows that a file gives make a `PriceTable` of `hive-core`, whose checks hold: two prices
 //!   of one key from one day are `prices` at the second, naming the first by its path.
 //!
 //! # Rules across files
 //!
 //! - The home's table is laid over the shipped one (`PriceTable::laid_over`), and [`of`] gives the
-//!   result. A home table that cannot be laid over it is `prices`.
+//!   result. A home table that cannot be laid over it is `prices`. The neutral settings of both
+//!   tables join, so a home table that lists a setting of a name adds it to the shipped ones.
 //!
 //! The shipped file is `shipped.toml` beside this module, dated, and carries every spelling of the
 //! models of the harnesses that Hive ships an adapter for. B10 prices requests with [`of`], and
@@ -107,7 +112,7 @@ impl Kind for PricesKind {
 
     fn make(&self, fields: PricesFile, file: &FileOf<'_>) -> Result<PriceList, Vec<Problem>> {
         let mut problems = Vec::new();
-        let neutral = conditions_of(&fields.neutral, "neutral", file, &mut problems);
+        let neutral = neutral_of(&fields.neutral, file, &mut problems);
         let mut made = Made::default();
         for (index, model) in fields.models.iter().enumerate() {
             made.model(model, &Places::item("model", index), file, &mut problems);
@@ -375,6 +380,68 @@ impl Made {
     }
 }
 
+/// What a condition that is no such text is refused with.
+const CONDITION: &str = "expected a condition as the harness reports it: a name and a setting, each printable text without spaces, of 1 to 256 characters";
+
+/// The conditions that change no price, each name with each of its settings, sorted by name and
+/// setting as the table of `hive-core` asks. A name or a setting that is no such text, a list of no
+/// setting and a setting listed twice are each a `wrong_value` problem, at the name or at the
+/// setting, and the setting listed twice names the first by its index in the list.
+fn neutral_of(
+    written: &BTreeMap<String, NeutralSettings>,
+    file: &FileOf<'_>,
+    problems: &mut Vec<Problem>,
+) -> Vec<Condition> {
+    let mut conditions = Vec::new();
+    for (name, settings) in written {
+        let name_at = Places::key("neutral", name);
+        let Ok(name) = ExternalId::try_from(name.clone()) else {
+            problems.push(file.problem(&name_at, Code::WrongValue, CONDITION));
+            continue;
+        };
+        // Each setting with its place and its index in the list, which a message names, as the
+        // place holds the name of the condition, a key of the file.
+        let listed: Vec<(String, usize, &String)> = match settings {
+            NeutralSettings::One(setting) => vec![(name_at.clone(), 0, setting)],
+            NeutralSettings::List(list) => list
+                .iter()
+                .enumerate()
+                .map(|(index, setting)| (Places::item(&name_at, index), index, setting))
+                .collect(),
+        };
+        if listed.is_empty() {
+            problems.push(file.problem(
+                &name_at,
+                Code::WrongValue,
+                "expected the settings of a condition that change no price: a setting, or a list of one setting at least",
+            ));
+        }
+        let mut firsts: BTreeMap<&String, usize> = BTreeMap::new();
+        for (setting_at, index, setting) in listed {
+            if let Some(first) = firsts.get(setting) {
+                problems.push(file.problem(
+                    &setting_at,
+                    Code::WrongValue,
+                    format!(
+                        "each setting of a condition that changes no price is listed once, and the setting at `[{first}]` of this list names this one"
+                    ),
+                ));
+                continue;
+            }
+            match ExternalId::try_from(setting.clone()) {
+                Ok(text) => conditions.push(Condition {
+                    name: name.clone(),
+                    setting: text,
+                }),
+                Err(_) => problems.push(file.problem(&setting_at, Code::WrongValue, CONDITION)),
+            }
+            firsts.insert(setting, index);
+        }
+    }
+    conditions.sort();
+    conditions
+}
+
 /// The conditions of a table of names and settings, sorted by name as the table of `hive-core`
 /// asks, with a `wrong_value` problem for each name or setting that is no such text.
 fn conditions_of(
@@ -390,11 +457,7 @@ fn conditions_of(
             ExternalId::try_from(setting.clone()),
         ) {
             (Ok(name), Ok(setting)) => conditions.push(Condition { name, setting }),
-            _ => problems.push(file.problem(
-                &Places::key(at, name),
-                Code::WrongValue,
-                "expected a condition as the harness reports it: a name and a setting, each printable text without spaces, of 1 to 256 characters",
-            )),
+            _ => problems.push(file.problem(&Places::key(at, name), Code::WrongValue, CONDITION)),
         }
     }
     conditions
@@ -436,15 +499,60 @@ fn lifetime_of(text: &str) -> Option<CacheLifetime> {
 pub struct PricesFile {
     /// The date of the table.
     pub as_of: Day,
-    /// The conditions that change no price, by name and setting.
+    /// The conditions that change no price, by name: a setting, or a list of settings.
     #[serde(default)]
-    pub neutral: BTreeMap<String, String>,
+    pub neutral: BTreeMap<String, NeutralSettings>,
     /// The models.
     #[serde(default, rename = "model")]
     pub models: Vec<ModelEntry>,
     /// The uses that are no tokens.
     #[serde(default, rename = "use")]
     pub uses: Vec<UseEntry>,
+}
+
+/// The settings of one condition that change no price, as a file writes them: a setting, as
+/// `speed = "standard"`, or a list of settings, as `speed = ["standard", "normal"]`, where a
+/// harness writes one setting in more than one word. It is read by hand, with one message for every
+/// value that is neither.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum NeutralSettings {
+    /// One setting.
+    One(String),
+    /// A list of settings, one at least and each once.
+    List(#[schemars(length(min = 1), extend("uniqueItems" = true))] Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for NeutralSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(SettingsVisitor)
+    }
+}
+
+/// The visitor of [`NeutralSettings`]: a text, or a list of texts.
+struct SettingsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for SettingsVisitor {
+    type Value = NeutralSettings;
+
+    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("a setting of a condition, as \"standard\", or a list of settings, as [\"standard\", \"normal\"]")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<NeutralSettings, E> {
+        Ok(NeutralSettings::One(text.to_owned()))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq: A,
+    ) -> Result<NeutralSettings, A::Error> {
+        let mut settings = Vec::new();
+        while let Some(setting) = seq.next_element::<String>()? {
+            settings.push(setting);
+        }
+        Ok(NeutralSettings::List(settings))
+    }
 }
 
 /// One model as it is written.
@@ -788,6 +896,279 @@ mod tests {
         ] {
             assert_eq!(lifetime_of(text), None, "{text}");
         }
+    }
+
+    /// A neutral condition names a setting, as before, or a list of settings, and each of them
+    /// changes no price.
+    #[test]
+    fn a_neutral_condition_names_a_setting_or_a_list_of_settings() {
+        let snapshot = with_home(
+            "as_of = 2026-12-13\nneutral = { inference_geo = \"global\", speed = [\"standard\", \"normal\"] }\n\
+             [[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ninput = 3\n",
+        );
+        assert_eq!(snapshot.problems(), &[]);
+        let list = own(&snapshot);
+        let neutral: Vec<(&str, &str)> = list
+            .table
+            .neutral
+            .iter()
+            .map(|condition| (condition.name.as_str(), condition.setting.as_str()))
+            .collect();
+        assert_eq!(
+            neutral,
+            [
+                ("inference_geo", "global"),
+                ("speed", "normal"),
+                ("speed", "standard")
+            ]
+        );
+        for billing in [
+            under(&[("inference_geo", "global"), ("speed", "normal")]),
+            under(&[("speed", "standard")]),
+        ] {
+            assert_eq!(
+                list.table.cost(
+                    &model("m"),
+                    at("2026-06-01T00:00:00.000Z"),
+                    &million(TokenClass::Input {}),
+                    &billing
+                ),
+                Ok(dollars("3"))
+            );
+        }
+        // A setting alone reads as it always did.
+        let one = own(&with_home(
+            "as_of = 2026-12-13\nneutral = { speed = \"standard\" }\n",
+        ));
+        assert_eq!(
+            one.table.neutral,
+            [Condition {
+                name: ExternalId::try_from("speed".to_owned()).unwrap_or_else(|_| panic!("a name")),
+                setting: ExternalId::try_from("standard".to_owned())
+                    .unwrap_or_else(|_| panic!("a setting")),
+            }]
+        );
+    }
+
+    /// A list of no setting, and a setting listed twice, are `wrong_value` at their place, and the
+    /// problem names the file, its line and the first setting by its index in the list, and never
+    /// the name of the condition, which is a key of the file.
+    #[test]
+    fn a_neutral_list_names_one_setting_at_least_and_each_once() {
+        let snapshot = with_home(
+            "as_of = 2026-12-13\nneutral = { service_tier = [\"standard\", \"flex\", \"standard\"], speed = [] }\n",
+        );
+        assert_eq!(
+            said(&snapshot),
+            [(2, 49, Code::WrongValue), (2, 62, Code::WrongValue)]
+        );
+        let problems = snapshot.problems();
+        let twice = problems[0].to_string();
+        assert!(twice.contains("prices.toml:2:49:"), "{twice}");
+        assert!(
+            twice.contains("the setting at `[0]` of this list"),
+            "{twice}"
+        );
+        assert!(!twice.contains("service_tier"), "{twice}");
+        let empty = problems[1].to_string();
+        assert!(empty.contains("prices.toml:2:62:"), "{empty}");
+        assert!(empty.contains("one setting at least"), "{empty}");
+        // A table with such a list does not load, and the shipped one holds alone.
+        let shipped = of(&load(
+            &Kinds::new().with(PricesKind),
+            &[home()],
+            &Memory::new(),
+        ));
+        assert_eq!(of(&snapshot), shipped);
+        // A setting that is no text of a harness is refused at its place in the list.
+        let spaced =
+            with_home("as_of = 2026-12-13\nneutral = { speed = [\"standard\", \"a b\"] }\n");
+        assert_eq!(said(&spaced), [(2, 34, Code::WrongValue)]);
+    }
+
+    /// No problem of the kind repeats a key, a name or a value of the file. Every key that the file
+    /// chooses, and the values that a problem stands at, hold a marker, and each problem that the
+    /// kind and its reader give is provoked.
+    #[test]
+    fn no_problem_repeats_a_key_or_a_value_of_the_file() {
+        const MARKER: &str = "tok-SECRET-123";
+        // The problems of the kind: each `make` finds in one file.
+        let made = "as_of = 2026-12-13\n\
+            neutral = { \"tok-SECRET-123 x\" = \"a\", tok-SECRET-123 = [\"tok-SECRET-123\", \"tok-SECRET-123\", \"tok-SECRET-123 x\"], tok-SECRET-123-none = [] }\n\
+            [[model]]\nnames = []\n\
+            [[model]]\nnames = [\"tok-SECRET-123\", \"tok-SECRET-123 x\", \"tok-SECRET-123\"]\nwindow = 9007199254740992\n\
+            [[model.price]]\nfrom = 2026-01-01\n\
+            when = { tok-SECRET-123 = \"tok-SECRET-123\", \"tok-SECRET-123 x\" = \"a\", tok-SECRET-123-none = \"\" }\n\
+            prompt_above = 9007199254740992\ninput = 1\n\
+            cache_write = { \"tok-SECRET-123\" = 1, \"5m\" = 2 }\n\
+            [[model.price]]\nfrom = 2026-01-01\nwhen = { tok-SECRET-123 = \"tok-SECRET-123\" }\n\
+            [[model]]\nnames = [\"tok-SECRET-123-m\"]\n\
+            [[model.price]]\nfrom = 2026-01-01\nwhen = { tok-SECRET-123 = \"tok-SECRET-123\" }\ninput = 1\n\
+            [[model.price]]\nfrom = 2026-01-01\nwhen = { tok-SECRET-123 = \"tok-SECRET-123\" }\ninput = 2\n\
+            [[use]]\nunit = \"tok-SECRET-123 x\"\nfrom = 2026-01-01\nper_million = 1\n\
+            [[use]]\nunit = \"tok-SECRET-123\"\nfrom = 2026-01-01\nper_million = 1\n\
+            [[use]]\nunit = \"tok-SECRET-123\"\nfrom = 2026-01-01\nper_million = 2\n";
+        let snapshot = with_home(made);
+        // Each problem of `make`, at its place.
+        assert_eq!(
+            said(&snapshot),
+            [
+                (2, 75, Code::WrongValue),
+                (2, 93, Code::WrongValue),
+                (2, 13, Code::WrongValue),
+                (2, 114, Code::WrongValue),
+                (4, 1, Code::WrongValue),
+                (6, 28, Code::WrongValue),
+                (6, 48, Code::DuplicateName),
+                (7, 1, Code::WrongValue),
+                (10, 45, Code::WrongValue),
+                (10, 71, Code::WrongValue),
+                (11, 1, Code::WrongValue),
+                (13, 17, Code::WrongValue),
+                (14, 1, Code::MissingKey),
+                (23, 1, Code::Prices),
+                (28, 1, Code::WrongValue),
+                (35, 1, Code::Prices),
+            ]
+        );
+        for problem in snapshot.problems() {
+            let shown = problem.to_string();
+            assert!(!shown.contains(MARKER), "{shown}");
+        }
+        // The problems of the reader, one a file: a key that the kind does not know at each table,
+        // a value of the wrong type or no money at each key that the file chooses, a key that is
+        // missing, a date that is none and a key written twice.
+        let read = [
+            "as_of = 2026-12-13\ntok-SECRET-123 = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\ntok-SECRET-123 = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ntok-SECRET-123 = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\n[[use]]\nunit = \"u\"\nfrom = 2026-01-01\nper_million = 1\ntok-SECRET-123 = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\nneutral = { tok-SECRET-123 = 5 }\n",
+            "as_of = 2026-12-13\nneutral = { tok-SECRET-123 = [\"tok-SECRET-123\", 5] }\n",
+            "as_of = 2026-12-13\nneutral = { tok-SECRET-123 = { tok-SECRET-123 = \"tok-SECRET-123\" } }\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ninput = 1\nwhen = { tok-SECRET-123 = 5 }\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ncache_write = { tok-SECRET-123 = true }\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ninput = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ncache_write = { tok-SECRET-123 = \"tok-SECRET-123\" }\n",
+            "as_of = 2026-12-13\n[[use]]\nunit = \"u\"\nfrom = 2026-01-01\nper_million = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"tok-SECRET-123\", 5]\n",
+            "as_of = 2026-12-13\n[[model]]\nnames = [\"m\"]\n[[model.price]]\nfrom = 2026-01-01\ninput = [\"tok-SECRET-123\"]\n",
+            "neutral = { tok-SECRET-123 = \"tok-SECRET-123\" }\n",
+            "as_of = \"tok-SECRET-123\"\n",
+            "as_of = 2026-12-13\nneutral = { tok-SECRET-123 = \"a\", tok-SECRET-123 = \"b\" }\n",
+        ];
+        let mut codes = Vec::new();
+        for text in read {
+            let snapshot = with_home(text);
+            for problem in snapshot.problems() {
+                let shown = problem.to_string();
+                assert!(!shown.contains(MARKER), "{text}: {shown}");
+            }
+            codes.push(said(&snapshot));
+        }
+        assert_eq!(
+            codes,
+            [
+                [(2, 1, Code::UnknownKey)],
+                [(4, 1, Code::UnknownKey)],
+                [(6, 1, Code::UnknownKey)],
+                [(6, 1, Code::UnknownKey)],
+                [(2, 30, Code::WrongValue)],
+                [(2, 49, Code::WrongValue)],
+                [(2, 30, Code::WrongValue)],
+                [(7, 27, Code::WrongValue)],
+                [(6, 34, Code::WrongValue)],
+                [(6, 9, Code::WrongValue)],
+                [(6, 34, Code::WrongValue)],
+                [(5, 15, Code::WrongValue)],
+                [(3, 28, Code::WrongValue)],
+                [(6, 9, Code::WrongValue)],
+                [(1, 1, Code::MissingKey)],
+                [(1, 9, Code::WrongValue)],
+                [(2, 35, Code::Syntax)],
+            ]
+        );
+    }
+
+    /// Under the shipped table a request that telemetry writes under `speed=normal` costs what one
+    /// under `speed=standard` costs, for every model, class and time. The shipped table lists
+    /// these neutral settings and no other, so that no setting without rows of its own is priced
+    /// as standard.
+    #[test]
+    fn the_shipped_table_prices_speed_normal_as_standard() {
+        let snapshot = load(&Kinds::new().with(PricesKind), &[], &Memory::new());
+        let list = of(&snapshot).unwrap_or_else(|| panic!("the shipped table"));
+        let neutral: Vec<(&str, &str)> = list
+            .table
+            .neutral
+            .iter()
+            .map(|condition| (condition.name.as_str(), condition.setting.as_str()))
+            .collect();
+        assert_eq!(
+            neutral,
+            [
+                ("inference_geo", "global"),
+                ("service_tier", "standard"),
+                ("speed", "normal"),
+                ("speed", "standard")
+            ]
+        );
+        let standard = under(&[
+            ("inference_geo", "global"),
+            ("service_tier", "standard"),
+            ("speed", "standard"),
+        ]);
+        let normal = under(&[("speed", "normal")]);
+        let fast = under(&[("speed", "fast")]);
+        for spelling in list.windows.keys() {
+            for class in [
+                TokenClass::Input {},
+                TokenClass::Output {},
+                TokenClass::CacheRead {},
+                TokenClass::CacheWrite {
+                    lifetime: lifetime(60),
+                },
+            ] {
+                let cost = |billing: &Billing| {
+                    list.table.cost(
+                        &model(spelling),
+                        at("2026-12-13T00:00:00.000Z"),
+                        &million(class),
+                        billing,
+                    )
+                };
+                let priced = cost(&standard);
+                assert!(priced.is_ok(), "{spelling} {class:?}: {priced:?}");
+                assert_eq!(cost(&normal), priced, "{spelling} {class:?}");
+                assert_eq!(cost(&Billing::NONE), priced, "{spelling} {class:?}");
+                if spelling == "claude-opus-5-5" {
+                    assert_ne!(cost(&fast), priced, "{spelling} {class:?}");
+                }
+            }
+        }
+    }
+
+    /// A table of the home names its neutral settings in the same form, and they join the shipped
+    /// ones.
+    #[test]
+    fn the_neutral_settings_of_the_home_join_the_shipped_ones() {
+        let snapshot = with_home(
+            "as_of = 2026-12-14\nneutral = { inference_geo = [\"global\", \"anywhere\"] }\n",
+        );
+        assert_eq!(snapshot.problems(), &[]);
+        let list = of(&snapshot).unwrap_or_else(|| panic!("a table"));
+        let input = |billing: &Billing| {
+            list.table.cost(
+                &model("claude-opus-5-5"),
+                at("2026-12-14T00:00:00.000Z"),
+                &million(TokenClass::Input {}),
+                billing,
+            )
+        };
+        let joined = under(&[("inference_geo", "anywhere"), ("speed", "normal")]);
+        assert_eq!(input(&joined), Ok(dollars("4")));
+        assert_eq!(input(&Billing::NONE), Ok(dollars("4")));
+        assert!(input(&under(&[("inference_geo", "us")])).is_err());
     }
 
     #[test]

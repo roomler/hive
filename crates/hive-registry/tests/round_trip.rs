@@ -24,7 +24,9 @@ use hive_core::strategy::{dial, folder, handle, id, name};
 use hive_registry::file::{FilePath, Root};
 use hive_registry::format::{self, Format};
 use hive_registry::kind::{FileOf, Kind};
-use hive_registry::kinds::prices::{ModelEntry, PriceEntry, PricesFile, PricesKind, UseEntry};
+use hive_registry::kinds::prices::{
+    ModelEntry, NeutralSettings, PriceEntry, PricesFile, PricesKind, UseEntry,
+};
 use hive_registry::kinds::project::{
     Defaults, Limits, ProjectFile, ProjectKind, Tracker, TrackerKind, WorkspaceEntry,
 };
@@ -486,6 +488,25 @@ fn conditions() -> impl Strategy<Value = BTreeMap<String, String>> {
     prop::collection::btree_map(word(), word(), 0..3)
 }
 
+/// The neutral conditions as a file writes them: a setting, or a list of settings that is now
+/// and then empty or names a setting twice.
+fn neutral() -> impl Strategy<Value = BTreeMap<String, NeutralSettings>> {
+    let word = || {
+        one_of(vec![
+            "speed",
+            "normal",
+            "inference_geo",
+            "global",
+            "standard",
+        ])
+    };
+    let settings = prop_oneof![
+        word().prop_map(NeutralSettings::One),
+        prop::collection::vec(word(), 0..4).prop_map(NeutralSettings::List),
+    ];
+    prop::collection::btree_map(word(), settings, 0..3)
+}
+
 /// The prices of a model from a day as a file writes them, now and then with a lifetime that is
 /// none.
 fn price_entry() -> impl Strategy<Value = PriceEntry> {
@@ -541,7 +562,7 @@ fn a_price_table_round_trips() {
         });
     let fields = (
         day(),
-        conditions(),
+        neutral(),
         prop::collection::vec(model, 0..3),
         prop::collection::vec(unit, 0..3),
     )
