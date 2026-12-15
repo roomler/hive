@@ -256,7 +256,7 @@ hive/
     hive-vault/     handles, backends, brokered connections, the matcher for known values
     hive-kb/        indexing, relations and search
     hive-mcp/       the toolbelt
-    hive-api/       HTTP API and live stream
+    hive-api/       HTTP API, live stream, and the export of traces and metrics
     hive-tui/       terminal UI
     hive-testkit/   tests only: a scripted fake harness, golden logs, the scenario runner
     hive/           the binary
@@ -267,6 +267,8 @@ hive/
 
 `hive-registry` and `hive-testkit` were added with the [build plan](plan.md). Neither changes a decision: definitions need one loader below the router and the orchestrator, and the test kit is never linked into the release binary.
 
+The export of traces and metrics stands in `hive-api`, under `src/export/`: a module for each of its parts with the unit tests of that part, the tests of the exporter as a whole in `export/tests.rs`, and the tests against a collector on the loopback address in `tests/export/`.
+
 Candidate building blocks, all existing and maintained as of December 2026:
 
 | Need | Candidate | Note |
@@ -276,7 +278,7 @@ Candidate building blocks, all existing and maintained as of December 2026:
 | embedded database | SQLite through `rusqlite` or `sqlx` | mature. Its full-text index covers the first knowledge base |
 | MCP | `rmcp` | the official Rust SDK |
 | ACP | `agent-client-protocol` | the official crate. Protocol v1 is stable, v2 is a preview |
-| telemetry in and out | `opentelemetry` | widely used, not yet 1.0 |
+| telemetry in and out | none: OTLP over HTTP as JSON, written by hand | the `opentelemetry` crates are not yet 1.0, and their SDK reads the real clock and makes ids at random. The daemon takes in what a harness sends, and the export sends traces and metrics |
 | secrets | `keyring`, `age` | active |
 | matching patterns in text | `aho-corasick`, `regex` | mature. Many patterns in one pass over a text |
 | pseudo-terminal | `portable-pty` | only for harnesses with no structured interface |

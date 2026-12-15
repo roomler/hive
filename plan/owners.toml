@@ -341,7 +341,7 @@ B19 = ["crates/hive-router/src/rules/**", "crates/hive-router/src/shadow/**", "c
 
 B20 = ["crates/hive-analyse/src/detectors/**", "crates/hive-analyse/src/findings/**", "crates/hive-analyse/src/norms/**", "crates/hive/src/cli/detect/**"]
 
-B21 = ["crates/hive-api/src/export/**"]
+B21 = ["crates/hive-api/src/export/**", "crates/hive-api/tests/export/**"]
 
 B22 = [
   ".github/workflows/release.yml",
