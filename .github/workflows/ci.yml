@@ -214,7 +214,11 @@ jobs:
           && '[{"system":"linux-x86_64","runner":"ubuntu-24.04"},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"system":"windows-x86_64","runner":"windows-2025"},{"system":"macos-arm64","runner":"macos-26","shard":1,"shards":1}]'
           || '[{"system":"linux-x86_64","runner":"ubuntu-24.04"},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"system":"windows-x86_64","runner":"windows-2025"}]') }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # The one job of macOS builds and tests the whole workspace in one shard. In two of three tries
+    # of the change of the analyser of block B20 its build took 26 and 22 minutes, where it took 10
+    # to 11 otherwise, and a limit of 30 minutes left no time for the tests. Until the cause is
+    # found, the job of macOS has 60 minutes, which still stops a run that hangs.
+    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 60 || 30 }}
     steps:
       - name: Check out the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
