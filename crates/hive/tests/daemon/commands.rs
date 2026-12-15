@@ -292,6 +292,38 @@ fn start_is_done_when_the_daemon_answers_and_again_when_it_ran_already() {
     );
 }
 
+/// The first start on a new node: `hive daemon start` in a home that is not there yet, nor the
+/// folder above it, makes the home and starts the daemon in it, which answers.
+#[test]
+fn start_in_a_home_that_is_not_there_yet_makes_it_and_starts_the_daemon() {
+    let place = Home::new("start-new").expect("a folder of the test");
+    let home = Started {
+        folder: place.folder().join("not-yet").join("home"),
+        _home: place,
+    };
+    assert!(
+        !home.folder.exists(),
+        "the home is not there before the start"
+    );
+    let started = run(&home.folder, &["daemon", "start"]);
+    assert_eq!(
+        started.code(),
+        Some(0),
+        "start is done in a home that was not there: {started:?}"
+    );
+    assert!(home.folder.is_dir(), "the start made the home");
+    assert!(
+        answering(&home.folder).is_some(),
+        "the daemon started in the new home answers"
+    );
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "stop is done: {stopped:?}");
+    assert!(
+        !held(&home.folder),
+        "no daemon holds the home after the stop"
+    );
+}
+
 #[test]
 fn stop_waits_for_the_lock_of_the_home_and_is_done_where_none_runs() {
     let home = Started::new("stop");

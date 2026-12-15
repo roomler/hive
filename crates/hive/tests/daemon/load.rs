@@ -11,16 +11,37 @@
 //! hooks a second end within. It measures each with the one reader of the real clock that the test
 //! kit gives its own tests and those of other crates (`hive_testkit::runner::process::Deadline`,
 //! #277): a span is what is left of a deadline set at its start. It never waits for either, so a
-//! slow machine fails the test and a fast one waits for nothing. It reads no clock of its own.
+//! slow machine fails the test and a fast one waits for nothing. It reads no clock of its own. The
+//! one wait of real time is the look at the spool after the run (below), bounded by that deadline.
+//!
+//! Every fourth session of a connection keeps the stop of its last worker in the spool of the
+//! home, as the shim keeps a hook that it could not hand over, and each end of a session comes with
+//! a stamp, as the shim gives it, later than those before it. The end hands the hooks of the spool
+//! of its session to the store ahead of itself, where a pass of the drain did not take them first,
+//! and is answered once they are kept (`listen.rs`, The serving): the handing runs under the load
+//! of the run, and the answers of the ends hold the same budget as every other.
+//!
+//! The daemon holds an end within the budget of its shim, counted from its stamp as the shim counts
+//! it, and answers it `503 busy` where that budget ran out before what must come before it was
+//! kept, or where a hook ahead of it stays for a pass. The shim of block B12 has given up on such
+//! an end by then, and keeps it in the spool, where a pass takes it after the hooks ahead of it.
+//! So an end answered `503` is what the design means under load, and the test does with it what
+//! the shim does: it keeps the end in the spool under its stamp, and counts it among the late
+//! answers.
 //!
 //! # What holds on every machine
 //!
-//! Every hook is answered `200`, one answer for each on its connection. Every hook is in the log
-//! once, none missing and none twice: each start and each end of a session, and each start and
-//! each stop of a worker, under the ids that the harness gave. The test reads the log through the
-//! list of events, which gives nothing past the newest event that the views reflect, so the views
-//! have taken every event of the run. The daemon then ends by itself. The test holds all of it on
-//! every system and every runner.
+//! Every hook is answered, one answer for each on its connection: `200`, or `503` at an end of a
+//! session, which the test keeps in the spool as the shim does. Every hook is in the log once,
+//! none missing and none twice: each start and each end of a session, and each start and each stop
+//! of a worker, under the ids that the harness gave, those kept in the spool too, which are kept
+//! before the end of their session: the stop that a session kept in the spool comes before the end
+//! of that session in the log, whether the end handed it ahead of itself or a pass took both. The
+//! test reads the log once the passes of the drain have emptied the spool, which it looks at again
+//! after a short pause until it is empty, within [`WAIT`] on the kit's deadline, and reads it in its
+//! order through the list of events, which gives nothing past the newest event that the views
+//! reflect, so the views have taken every event of the run. The daemon then ends by itself. The
+//! test holds all of it on every system and every runner.
 //!
 //! # The budget, the machine and the disk
 //!
@@ -89,10 +110,14 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use hive::daemon::sources::pause;
+use hive::daemon::spool;
+use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
+use hive_core::time::Timestamp;
 use hive_testkit::runner::process::{Deadline, Ended};
 use hive_testkit::runner::server::{Daemon, Server};
 
-use super::live::every_event;
+use super::live::every_event_in_order;
 
 /// The wait of each step: the start and the stop of the daemon, and each read of a socket.
 const WAIT: Duration = Duration::from_secs(30);
@@ -114,6 +139,16 @@ const WORKERS: usize = 20;
 
 /// The hooks of one session: its start, a start and a stop of each worker, and its end.
 const SESSION_HOOKS: usize = 2 * WORKERS + 2;
+
+/// Every how many sessions of a connection one keeps the stop of its last worker in the spool.
+const SPOOLED_EVERY: usize = 4;
+
+/// The first time of the stamps of the run, the first millisecond of the year 2100: later than the
+/// clock of the daemon, so that the daemon counts the budget of each end from the moment that the
+/// end came, as a shim counts it from the start of its process, and the whole budget is left then.
+/// It still runs out where the end waits in the daemon past it, and the end is then answered `503`
+/// (the module doc).
+const STAMPED_FROM: i64 = 4_102_444_800_000;
 
 /// The budget of the round trip of a hook (block B12): 50 ms at the 99th percentile.
 const BUDGET: Duration = Duration::from_millis(50);
@@ -360,6 +395,26 @@ impl Hook {
         }
     }
 
+    /// Whether the `n`th hook of a connection is kept in the spool and not posted: the stop of the
+    /// last worker of every [`SPOOLED_EVERY`]th session.
+    fn spooled(n: usize) -> bool {
+        let (session, at) = (n / SESSION_HOOKS, n % SESSION_HOOKS);
+        session % SPOOLED_EVERY == SPOOLED_EVERY - 1 && at == SESSION_HOOKS - 2
+    }
+
+    /// The stamp of the `n`th hook of the connection `connection`, that of no other hook of the run,
+    /// later than the stamp of every hook before it on the connection.
+    fn stamp(connection: usize, n: usize) -> Stamp {
+        let at = i64::try_from(connection * EACH + n).expect("a count of hooks");
+        let mut seed = [0; SEED_BYTES];
+        seed[..8].copy_from_slice(&(connection as u64).to_be_bytes());
+        seed[8..].copy_from_slice(&(n as u64).to_be_bytes());
+        Stamp {
+            at: Timestamp::from_unix_millis(STAMPED_FROM + at).expect("a time"),
+            seed,
+        }
+    }
+
     /// The input of the hook, as Claude Code gives it.
     fn input(&self) -> String {
         match self {
@@ -419,9 +474,17 @@ impl Kept {
         }
     }
 
-    /// Posts one hook, and gives the status of its answer, which it reads whole.
-    fn post(&mut self, body: &str) -> u16 {
-        let request = format!("{}Content-Length: {}\r\n\r\n{body}", self.head, body.len());
+    /// Posts one hook, with `stamp` where it is given, and gives the status of its answer, which it
+    /// reads whole.
+    fn post(&mut self, body: &str, stamp: Option<&Stamp>) -> u16 {
+        let stamp = stamp.map_or_else(String::new, |stamp| {
+            format!("{STAMP}: {}\r\n", stamp.text())
+        });
+        let request = format!(
+            "{}{stamp}Content-Length: {}\r\n\r\n{body}",
+            self.head,
+            body.len()
+        );
         Self::ask(&self.stream, &mut self.answers, &request)
     }
 
@@ -471,11 +534,13 @@ impl Kept {
     }
 }
 
-/// What one connection saw: the answers that were not `200`, and the time of each answer.
+/// What one connection saw: the answers that were neither `200` nor the `503` of an end, the time
+/// of each answer `200`, and the time of each end answered `503`, which it kept in the spool.
 #[derive(Default)]
 struct Posted {
     refused: Vec<(String, u16)>,
     took: Vec<Duration>,
+    busy: Vec<Duration>,
 }
 
 /// What the log holds of the hooks of the run: how many times each session started, by the
@@ -545,6 +610,7 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
             let (go, going) = mpsc::channel::<()>();
             goes.push(go);
             let (token, ready, floored) = (token.clone(), ready.clone(), floored.clone());
+            let home = daemon.home().to_path_buf();
             thread::spawn(move || {
                 let mut kept = Kept::open(address, &token);
                 ready.send(()).expect("the test waits for the connection");
@@ -571,12 +637,52 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
                 let mut posted = Posted {
                     refused: Vec::new(),
                     took: Vec::with_capacity(EACH),
+                    busy: Vec::new(),
                 };
                 for n in 0..EACH {
-                    let input = Hook::of(connection, n).input();
+                    let hook = Hook::of(connection, n);
+                    let input = hook.input();
+                    let stamp = Hook::stamp(connection, n);
+                    if Hook::spooled(n) {
+                        // The shim could not hand the hook over, and keeps it in the spool.
+                        let spooled = spool::keep(
+                            &home,
+                            "claude-code",
+                            &stamp,
+                            input.as_bytes(),
+                            &spool::BOUND,
+                        );
+                        assert!(
+                            matches!(spooled, Ok(spool::Kept::File(_))),
+                            "the hook is kept in the spool: {spooled:?}"
+                        );
+                        continue;
+                    }
+                    let stamped = matches!(hook, Hook::End(_)).then_some(stamp);
                     let span = Span::start();
-                    let status = kept.post(&input);
-                    posted.took.push(span.took());
+                    let status = kept.post(&input, stamped.as_ref());
+                    let took = span.took();
+                    if status == 503
+                        && let Some(stamp) = &stamped
+                    {
+                        // The daemon gave up on the end within its budget, which is that of its
+                        // shim: the shim keeps the end in the spool under its stamp, and a pass
+                        // takes it after the hooks ahead of it. Its answer is late.
+                        let spooled = spool::keep(
+                            &home,
+                            "claude-code",
+                            stamp,
+                            input.as_bytes(),
+                            &spool::BOUND,
+                        );
+                        assert!(
+                            matches!(spooled, Ok(spool::Kept::File(_))),
+                            "the end answered 503 is kept in the spool: {spooled:?}"
+                        );
+                        posted.busy.push(took);
+                        continue;
+                    }
+                    posted.took.push(took);
                     if status != 200 {
                         posted.refused.push((input, status));
                     }
@@ -626,23 +732,51 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
         .iter()
         .flat_map(|posted| posted.took.iter().copied())
         .collect();
-    let over = took.iter().filter(|took| **took > late).count();
+    let busy: Vec<Duration> = posted
+        .iter()
+        .flat_map(|posted| posted.busy.iter().copied())
+        .collect();
+    // An end answered `503` is late, whatever its time: its shim gave up on it.
+    let slow = took.iter().filter(|took| **took > late).count();
+    let over = slow + busy.len();
+    let answered = took.len() + busy.len();
+    let lateness = format!(
+        "{over} of {answered} answers were late, where {OVER_MOST} may: {slow} came {after}, and {} ends of sessions were answered 503 and kept in the spool, as the shim keeps them",
+        busy.len()
+    );
     let numbers = format!(
-        "the answers of {} hooks: {}; the floor of the machine, {asked} requests of GET {FLOOR_ROUTE}: {floor}; {FLUSHES} flushes of the disk below the home: {flushed}; {over} of {HOOKS} answers came {after}, where {OVER_MOST} may; the run took {:.1} s, where {SECONDS} s may",
-        took.len(),
-        Spread::of(took),
+        "the answers of {answered} hooks, beside those kept in the spool: {}; the floor of the machine, {asked} requests of GET {FLOOR_ROUTE}: {floor}; {FLUSHES} flushes of the disk below the home: {flushed}; {lateness}; the run took {:.1} s, where {SECONDS} s may",
+        Spread::of([took, busy].concat()),
         run.as_secs_f64()
     );
     println!("{numbers}");
-    // What holds on every machine: every hook answered 200, every hook in the log once, which the
-    // list of events gives only once the views reflect it, and the daemon's own end.
+    // What holds on every machine: every hook answered 200, or 503 at an end, which the test kept
+    // in the spool, every hook in the log once, which the list of events gives only once the views
+    // reflect it, and the daemon's own end.
     let refused: Vec<&(String, u16)> = posted.iter().flat_map(|posted| &posted.refused).collect();
     assert!(
         refused.is_empty(),
-        "every hook is answered 200: {refused:?}; {numbers}"
+        "every hook is answered 200, or 503 at an end of a session: {refused:?}; {numbers}"
+    );
+    // The ends answered 503 wait in the spool for a pass of the drain, as may the hooks that an end
+    // handed and whose files it settles after its answer: the log holds every hook of the run once
+    // the passes have emptied the spool.
+    let emptied = Deadline::after(WAIT);
+    let left = loop {
+        let left = spool::waiting(daemon.home()).map(|hooks| hooks.len());
+        if matches!(left, Ok(0)) || emptied.passed() {
+            break left;
+        }
+        pause(Duration::from_millis(20));
+    };
+    assert!(
+        matches!(left, Ok(0)),
+        "the passes of the drain empty the spool within {WAIT:?}: {left:?} hooks left; {numbers}"
     );
     let mut held = Held::default();
-    for item in every_event(&daemon).values() {
+    // The place in the log of the end of each session, and of the stop of each worker.
+    let (mut ended_at, mut stopped_at) = (BTreeMap::new(), BTreeMap::new());
+    for (at, item) in every_event_in_order(&daemon).iter().enumerate() {
         let event = &item["event"];
         let worker = event["data"]["worker"]["harness_id"]
             .as_str()
@@ -652,9 +786,16 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
                 let session = event["data"]["harness_id"].as_str().unwrap_or_default();
                 count(&mut held.sessions, session.to_owned());
             }
-            (Some("session.ended"), _) => held.ends += 1,
+            (Some("session.ended"), _) => {
+                held.ends += 1;
+                let session = event["data"]["harness_id"].as_str().unwrap_or_default();
+                ended_at.insert(session.to_owned(), at);
+            }
             (Some("agent.started"), Some(worker)) => count(&mut held.workers, worker),
-            (Some("agent.finished"), Some(worker)) => count(&mut held.stops, worker),
+            (Some("agent.finished"), Some(worker)) => {
+                stopped_at.insert(worker.clone(), at);
+                count(&mut held.stops, worker);
+            }
             _ => {}
         }
     }
@@ -678,6 +819,26 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
         held.ends,
         posted.ends
     );
+    // The stop that a session kept in the spool comes before the end of that session in the log:
+    // the end handed it ahead of itself, where no pass took it first.
+    let mut kept_stops = 0;
+    let mut after_the_end = Vec::new();
+    for connection in 0..CONNECTIONS {
+        for n in (0..EACH).filter(|n| Hook::spooled(*n)) {
+            if let Hook::Stop(session, worker) = Hook::of(connection, n) {
+                kept_stops += 1;
+                let (stopped, ended) = (stopped_at.get(&worker), ended_at.get(&session));
+                if !matches!((stopped, ended), (Some(stopped), Some(ended)) if stopped < ended) {
+                    after_the_end.push(session);
+                }
+            }
+        }
+    }
+    assert!(
+        after_the_end.is_empty(),
+        "the stop kept in the spool comes before the end of its session in the log, but not in {} of {kept_stops} sessions: {after_the_end:?}; {numbers}",
+        after_the_end.len()
+    );
     let stopped = daemon
         .stop(WAIT)
         .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
@@ -692,19 +853,19 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
         Budget::Held => {
             assert!(
                 over <= OVER_MOST,
-                "more than {OVER_MOST} of {HOOKS} answers came late, so the 99th percentile is not within the budget; {numbers}"
+                "more than {OVER_MOST} of {answered} answers came late, so the 99th percentile is not within the budget; {numbers}"
             );
             assert!(
                 within,
                 "{HOOKS} hooks over {CONNECTIONS} kept connections were not answered within {SECONDS} s, at {RATE} a second; {numbers}"
             );
             println!(
-                "the budget held: {over} of {HOOKS} answers came {after}, where {OVER_MOST} may, and the run took {:.1} s, within {SECONDS} s",
+                "the budget held: {lateness}; and the run took {:.1} s, within {SECONDS} s",
                 run.as_secs_f64()
             );
         }
         Budget::Printed => println!(
-            "the budget is not held on a runner hosted by GitHub, where the answers wait on the durable commit of the store on the runner's disk; the nightly lane of budgets (block B23) and the real nodes (block B25) hold it. Every hook was answered and is in the log once. {over} of {HOOKS} answers came {after}, where {OVER_MOST} may, and the run took {:.1} s, where {SECONDS} s may",
+            "the budget is not held on a runner hosted by GitHub, where the answers wait on the durable commit of the store on the runner's disk; the nightly lane of budgets (block B23) and the real nodes (block B25) hold it. Every hook was answered and is in the log once. {lateness}; and the run took {:.1} s, where {SECONDS} s may",
             run.as_secs_f64()
         ),
     }

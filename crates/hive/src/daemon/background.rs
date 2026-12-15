@@ -5,7 +5,9 @@
 //! The process is started with no standard input, output or error of its parent, so that no pipe
 //! of a terminal or of a program that ran the command stays open in it (the note of B06 on #14),
 //! and it holds no handle of its parent. It works in its home, so that it holds no folder of the
-//! command line that started it.
+//! command line that started it. A process cannot be started in a folder that is not there, so the
+//! home is made first where it is missing, as the daemon makes it at its start (`listen.rs`, The
+//! start): the first start on a new node is a start in a home that is not there yet.
 //!
 //! - **macOS and Linux:** the child begins a session of its own (`setsid` between fork and exec),
 //!   so no terminal is its controlling terminal and no signal of a terminal reaches it. The
@@ -27,6 +29,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+
+use super::home::make_own_folder;
 
 /// A daemon that was started in the background.
 #[derive(Debug)]
@@ -52,10 +56,17 @@ pub fn program() -> io::Result<PathBuf> {
     std::env::current_exe()
 }
 
-/// Starts `program` as `hive daemon --detached` in `home`, detached as the module doc says. It does
-/// not wait for the daemon.
-#[cfg(windows)]
+/// Starts `program` as `hive daemon --detached` in `home`, detached as the module doc says, once the
+/// home is there: it makes the home where it is missing, for its user alone. It does not wait for
+/// the daemon.
 pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
+    make_own_folder(home)?;
+    spawned(program, home)
+}
+
+/// Starts `program` as `hive daemon --detached` in `home`, which is there.
+#[cfg(windows)]
+fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows_sys::Win32::System::Threading::{
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
@@ -301,14 +312,13 @@ fn detached(program: &Path, home: &Path) -> std::process::Command {
     command
 }
 
-/// Starts `program` as `hive daemon --detached` in `home`, detached as the module doc says. It does
-/// not wait for the daemon.
+/// Starts `program` as `hive daemon --detached` in `home`, which is there.
 #[cfg(unix)]
 #[allow(
     unsafe_code,
     reason = "setsid between fork and exec, which the standard library does not give: the one way that a child begins a session of its own"
 )]
-pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
+fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
     use std::os::unix::process::CommandExt as _;
 
     let mut command = detached(program, home);
@@ -332,7 +342,7 @@ pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
 
 /// A system with neither sessions nor the flags of Windows starts the daemon as a plain child.
 #[cfg(not(any(unix, windows)))]
-pub fn spawn_detached(program: &Path, home: &Path) -> io::Result<Spawned> {
+fn spawned(program: &Path, home: &Path) -> io::Result<Spawned> {
     let child = detached(program, home).spawn()?;
     Ok(Spawned {
         process: child.id(),
