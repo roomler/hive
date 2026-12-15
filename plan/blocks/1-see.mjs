@@ -204,7 +204,7 @@ export default [
     needs: ["B06. Joins with B09 and B14.", "A profile signed in by the person, for the one-day observation."],
     platforms: [
       "Windows: starting a process per hook is slow under endpoint protection, which is why the HTTP type comes first. Settings paths with spaces and non-ASCII characters. No dependence on an execution policy.",
-      "macOS: an unsigned binary started by another program is stopped by the system's quarantine. The release is signed (B22).",
+      "macOS: an unsigned binary started by another program is stopped by the system's quarantine. The release is signed (B60).",
       "Linux: servers with no desktop session. Nothing here may need one.",
       "WSL: a harness inside WSL has a Hive of its own until phase 4. Then it is a node.",
     ],
@@ -530,14 +530,14 @@ export default [
     goal: "One file per system that a person without admin rights can install, check and remove, from the first release.",
     tasks: [
       [1.5, "The release workflow: builds for Linux x86_64 and aarch64, Windows x86_64 and macOS arm64, archives, checksums, a build provenance attestation, a version scheme and a changelog made from merged tickets."],
-      [1, "Signing: a code signature on Windows, and a signature with notarisation on macOS, with the identities the person provides."],
+      [0.5, "Unsigned in phase 1: the notes of every release say per system that the binary is not signed and what the person sees there (SmartScreen and Smart App Control on Windows, Gatekeeper and quarantine on macOS). The archives carry a checksum and a build provenance attestation, the macOS binary carries a valid ad hoc signature, and the workflow keeps a named place for the signing step of B60."],
       [1.5, "`hive setup`: puts the binary in place for the user, adds it to the path, sets up the daemon's start at logon (B14) and the harness's hooks (B12). `hive setup --undo` leaves nothing behind."],
       [1.5, "`hive doctor`: the harness and whether its version is in the supported range, hooks installed and answering, the daemon and its token, the hook round trip, the database on a local disk, the clock, long paths, a proxy and the trust store. For each failure it says what to do. With `--json`."],
       [1, "Install checks on clean hosted runners of each system: install, doctor green, a scenario, undo, and a list of files before and after."],
       [1, "Upgrades: a newer version keeps the database and the settings. An older one refuses to start on a newer database, with a message."],
       [0.5, "The oldest supported version of each system, stated and tested on the oldest hosted image there is."],
     ],
-    out: ["Installer packages, services and updates by itself (B60)."],
+    out: ["Signing the binary, installer packages, services and updates by itself (B60)."],
     constraints: [
       "One binary, with modes (decision D3).",
       "Nothing in the install needs admin rights, a script interpreter or a compiler.",
@@ -554,14 +554,13 @@ export default [
       ["integration", "`hive doctor` against twenty seeded faults, each with its expected advice."],
       ["node", "The same through the test landscape (B25)."],
     ],
-    needs: ["B02. Joins with B12, B14, B15, B16 and B17, whose parts it ships.", "Signing identities for Windows and macOS, from the person."],
+    needs: ["B02. Joins with B12, B14, B15, B16 and B17, whose parts it ships.", "No signing identities: the person accepted unsigned builds for phase 1 in writing on 2026-12-14, \"i accept unsigned builds for phase 1\", which decides the person's line of the checklist. The identities are a need of B60."],
     platforms: [
       "Windows: an unsigned program that another program starts on every tool call is what endpoint protection stops first. Long paths are off by default, and `hive doctor` says so.",
       "macOS: a download is quarantined until it is notarised. Apple silicon only.",
       "Linux: built against an old enough glibc to run on the oldest supported distribution, on x86_64 and aarch64.",
     ],
     open: [
-      ["Which signing identities?", "The ones already used for Roomler's daemon, if the person agrees. A second set costs money and weeks."],
       ["Which system versions are the floor?", "Windows 10 22H2, macOS 14 on Apple silicon, and Linux with glibc 2.35. To be confirmed against what the person's nodes run."],
     ],
     refs: ["docs/testing.md (the three systems)", "docs/architecture.md, decisions D3 and D23"],
