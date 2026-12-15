@@ -1,0 +1,95 @@
+# The case `cost-near-miss` of the detectors of cost: six runs of one project, in which the last
+# comes just short of what each detector of cost looks for. The five before it are the history of
+# the project, so that the norms of the last stand on five runs.
+#
+# What each detector of cost does not find in the run `near-6`, at the kit's prices:
+# - coordinator-share: the coordinator is the largest line, $0.15 of the run's $0.61, and the run
+#   has four workers, but its share is 24.6 percent, short of 25;
+# - opening-block: two workers send a first request of 50,000 tokens, the least that counts, and two
+#   send 33,334: two large openings, one short of three;
+# - cold-start: the coordinator writes its context to the cache again after a pause of three
+#   minutes, while the five minutes that the first write lives have not passed, so the cache is
+#   warm;
+# - cost-above-norm: the coordinator spends $0.15 in its session, 1.875 times the median of the
+#   coordinators of the five runs before, $0.08, short of two times; each worker spends $0.115,
+#   below the median of the workers before it, $0.12;
+# - unpriced: every model of the log is priced;
+# - shadow-tier: no decision of the router is in the log.
+#
+# The five runs before it find nothing either: each coordinator spends less than either of its two
+# workers, no first request comes near 50,000 tokens, no request writes to the cache, and none of
+# them has five runs before it.
+scenario: 1
+name: six runs of one project, the last of which comes just short of each finding of cost
+clock: simulated
+seed: 23
+start: 2030-02-13T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - { id: near-1, project: shop, goal: Fix the first bug of the list., trigger: prompt }
+  - { id: near-2, project: shop, goal: Fix the second bug of the list., trigger: prompt }
+  - { id: near-3, project: shop, goal: Fix the third bug of the list., trigger: prompt }
+  - { id: near-4, project: shop, goal: Fix the fourth bug of the list., trigger: prompt }
+  - { id: near-5, project: shop, goal: Fix the fifth bug of the list., trigger: prompt }
+  - { id: near-6, project: shop, goal: Fix the sixth bug of the list., trigger: prompt }
+parts:
+  # A session of one turn of work, which then ends.
+  turn:
+    - prompt: "Fix your part of the bug."
+    - work: { requests: "${requests}", tools: "${requests}", usage: { input: "${input}", output: "${output}" }, over: "${over}" }
+    - stop
+    - end
+sessions:
+  # Each coordinator of the five runs before: three requests, $0.08.
+  - { id: lead-1, run: near-1, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 50000, output: 6000, over: 8m } } }] }
+  - { id: lead-2, run: near-2, starts: 30m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 50000, output: 6000, over: 8m } } }] }
+  - { id: lead-3, run: near-3, starts: 60m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 50000, output: 6000, over: 8m } } }] }
+  - { id: lead-4, run: near-4, starts: 90m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 50000, output: 6000, over: 8m } } }] }
+  - { id: lead-5, run: near-5, starts: 120m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 50000, output: 6000, over: 8m } } }] }
+  # Its two workers: four requests each, $0.10 in the first run and a cent more in each after it.
+  - { id: "help-1-${n}", parent: lead-1, count: 2, starts: 1m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 50000, output: 10000, over: 4m } } }] }
+  - { id: "help-2-${n}", parent: lead-2, count: 2, starts: 31m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 60000, output: 10000, over: 4m } } }] }
+  - { id: "help-3-${n}", parent: lead-3, count: 2, starts: 61m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 70000, output: 10000, over: 4m } } }] }
+  - { id: "help-4-${n}", parent: lead-4, count: 2, starts: 91m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 80000, output: 10000, over: 4m } } }] }
+  - { id: "help-5-${n}", parent: lead-5, count: 2, starts: 121m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 90000, output: 10000, over: 4m } } }] }
+  # The coordinator of the last run: $0.056 for its first write to the cache, $0.03775 for the work
+  # that reads it back, and $0.05625 for the second write, which finds the cache warm.
+  - id: lead-6
+    run: near-6
+    starts: 150m
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Fix the sixth bug of the list."
+      - usage: { input: 2000, cache_write: 40000, output: 800, takes: 20s }
+      - work: { requests: 2, tools: 2, usage: { input: 6000, cache_read: 80000, output: 4750 }, over: 3m }
+      - stop
+      - pause: 3m
+      - prompt: "And its test."
+      - usage: { input: 1500, cache_write: 41000, output: 700, takes: 20s }
+      - stop
+      - end
+  # Its four workers, $0.115 each: two whose first request sends 50,000 tokens, and two that send
+  # 33,334.
+  - { id: "wide-${n}", parent: lead-6, count: 2, starts: 151m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 100000, output: 3000, over: 3m } } }] }
+  - { id: "narrow-${n}", parent: lead-6, count: 2, starts: 151m, every: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 100000, output: 3000, over: 3m } } }] }
+hive:
+  - { when: "+0s", kind: run.started, run: near-1 }
+  - { when: lead-1.end, kind: run.ended, run: near-1, data: { outcome: met } }
+  - { when: "+30m", kind: run.started, run: near-2 }
+  - { when: lead-2.end, kind: run.ended, run: near-2, data: { outcome: met } }
+  - { when: "+60m", kind: run.started, run: near-3 }
+  - { when: lead-3.end, kind: run.ended, run: near-3, data: { outcome: met } }
+  - { when: "+90m", kind: run.started, run: near-4 }
+  - { when: lead-4.end, kind: run.ended, run: near-4, data: { outcome: met } }
+  - { when: "+120m", kind: run.started, run: near-5 }
+  - { when: lead-5.end, kind: run.ended, run: near-5, data: { outcome: met } }
+  - { when: "+150m", kind: run.started, run: near-6 }
+  - { when: lead-6.end, kind: run.ended, run: near-6, data: { outcome: met } }
+expect:
+  events: cost-near-miss                       # the golden log, in cost-near-miss/ beside this file
+  inbox: empty

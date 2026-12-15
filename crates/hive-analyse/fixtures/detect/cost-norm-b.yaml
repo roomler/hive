@@ -1,0 +1,82 @@
+# The case `cost-norm-b` of the detectors of cost: six runs of one project, in which the
+# coordinator of the last, a run that has not ended, costs far more in each of its sessions than
+# the coordinators before it.
+#
+# What each detector of cost finds here, at the kit's prices: cost-above-norm finds the coordinator
+# of the run `page-6`, which goes through two generations at $0.60 each. The coordinators of the
+# five runs before spend $0.20, $0.22, $0.18, $0.21 and $0.19 in their one session, so the norm of
+# a coordinator's session stands on five runs, with a median of $0.20 and a ninth decile of $0.22:
+# $1.20 in two sessions is three times the median of a session. The run `page-6` has no end, so its
+# facts are taken at its last event, after the end of each run before it. Each worker spends
+# $0.02, as the workers before it.
+#
+# What the other detectors of cost do not find: each run has one worker, so no coordinator's share
+# counts; one worker session is no large opening block of a run; no request writes to the cache;
+# every model is priced; no decision of the router is in the log.
+scenario: 1
+name: the coordinator of the sixth run of a project, which goes on, costs three times the coordinators before it
+clock: simulated
+seed: 25
+start: 2030-02-15T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: site
+runs:
+  - { id: page-1, project: site, goal: Write the first page of the guide., trigger: prompt }
+  - { id: page-2, project: site, goal: Write the second page of the guide., trigger: prompt }
+  - { id: page-3, project: site, goal: Write the third page of the guide., trigger: prompt }
+  - { id: page-4, project: site, goal: Write the fourth page of the guide., trigger: prompt }
+  - { id: page-5, project: site, goal: Write the fifth page of the guide., trigger: prompt }
+  - { id: page-6, project: site, goal: Write the sixth page of the guide., trigger: prompt }
+parts:
+  # A session of one turn of work, which then ends.
+  turn:
+    - prompt: "Write your part of the page."
+    - work: { requests: "${requests}", tools: "${requests}", usage: { input: "${input}", output: "${output}" }, over: "${over}" }
+    - stop
+    - end
+sessions:
+  # Each coordinator of the five runs before: three requests, $0.20, $0.22, $0.18, $0.21, $0.19.
+  - { id: lead-1, run: page-1, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 150000, output: 10000, over: 8m } } }] }
+  - { id: lead-2, run: page-2, starts: 20m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 170000, output: 10000, over: 8m } } }] }
+  - { id: lead-3, run: page-3, starts: 40m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 130000, output: 10000, over: 8m } } }] }
+  - { id: lead-4, run: page-4, starts: 60m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 160000, output: 10000, over: 8m } } }] }
+  - { id: lead-5, run: page-5, starts: 80m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 140000, output: 10000, over: 8m } } }] }
+  # The coordinator of the last run: two generations of three requests, $0.60 each.
+  - id: lead-6
+    run: page-6
+    starts: 100m
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Write the sixth page of the guide."
+      - work: { requests: 3, tools: 3, usage: { input: 550000, output: 10000 }, over: 6m }
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - work: { requests: 3, tools: 3, usage: { input: 550000, output: 10000 }, over: 6m }
+      - stop
+      - end
+  # Each worker: two requests, $0.02.
+  - { id: worker-1, parent: lead-1, starts: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 10000, output: 2000, over: 3m } } }] }
+  - { id: worker-2, parent: lead-2, starts: 21m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 10000, output: 2000, over: 3m } } }] }
+  - { id: worker-3, parent: lead-3, starts: 41m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 10000, output: 2000, over: 3m } } }] }
+  - { id: worker-4, parent: lead-4, starts: 61m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 10000, output: 2000, over: 3m } } }] }
+  - { id: worker-5, parent: lead-5, starts: 81m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 10000, output: 2000, over: 3m } } }] }
+  - { id: worker-6, parent: lead-6, starts: 101m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 2, input: 10000, output: 2000, over: 3m } } }] }
+hive:
+  - { when: "+0s", kind: run.started, run: page-1 }
+  - { when: lead-1.end, kind: run.ended, run: page-1, data: { outcome: met } }
+  - { when: "+20m", kind: run.started, run: page-2 }
+  - { when: lead-2.end, kind: run.ended, run: page-2, data: { outcome: met } }
+  - { when: "+40m", kind: run.started, run: page-3 }
+  - { when: lead-3.end, kind: run.ended, run: page-3, data: { outcome: met } }
+  - { when: "+60m", kind: run.started, run: page-4 }
+  - { when: lead-4.end, kind: run.ended, run: page-4, data: { outcome: met } }
+  - { when: "+80m", kind: run.started, run: page-5 }
+  - { when: lead-5.end, kind: run.ended, run: page-5, data: { outcome: met } }
+  - { when: "+100m", kind: run.started, run: page-6 }
+expect:
+  events: cost-norm-b                          # the golden log, in cost-norm-b/ beside this file
+  inbox: empty

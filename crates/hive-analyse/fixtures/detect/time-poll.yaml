@@ -1,0 +1,93 @@
+# The case `time-poll` of the detectors of the analyser: two workers wait on a third, and one of
+# them polls while it waits. The coordinator works the whole time, so the tree is never idle.
+#
+# The worker `poller` calls `gh pr checks` fifteen times, each a call of 40 seconds and a request
+# of 100 tokens of output: `kept-awake` finds fifteen polls. Its task stands blocked from 2m to
+# 12m, and the task of `waiter` from 3m to 16m, while `maker` runs from 1m to 17m: `workers-wait`
+# finds 23 minutes over two tasks. `tree-idle` finds nothing: the coordinator runs until its end.
+scenario: 1
+name: two workers wait on a third, and one of them polls while it waits
+clock: simulated
+seed: 22
+start: 2030-02-06T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: checkout
+    project: shop
+    goal: Move the checkout to the new payment client.
+    trigger: prompt
+parts:
+  # One poll: a call of the tool that reads the checks, and a short answer.
+  poll:
+    - tool: { name: Bash, input: "gh pr checks", takes: 40s }
+    - usage: { input: 2500, output: 100, takes: 2s }
+sessions:
+  - id: lead
+    run: checkout
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Move the checkout to the new payment client."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - wait: workers
+      - work: { requests: 1, tools: 1, usage: { input: 3000, output: 500 }, over: 1m }
+      - stop
+      - end
+  # Writes the new client from 1m to 17m.
+  - id: maker
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Write the new payment client."
+      - work: { requests: 8, tools: 8, usage: { input: 24000, output: 4000 }, over: 16m }
+      - stop
+      - end
+  # Waits for the checks of the client: fifteen polls from 1m05s to 11m35s.
+  - id: poller
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Merge the checkout once the checks of the client pass."
+      - usage: { input: 5000, output: 900, takes: 5s }
+      - part: { name: poll, times: 15 }
+      - tool: { name: Edit, input: "checkout.rs", takes: 5s }
+      - usage: { input: 4000, output: 800, takes: 5s }
+      - stop
+      - end
+  # Moves the tests: a minute of work, then 14 minutes without, then a minute more.
+  - id: waiter
+    parent: lead
+    surfaces: [hook_http]
+    starts: 2m
+    plays:
+      - prompt: "Move the tests of the checkout."
+      - work: { requests: 1, tools: 1, usage: { input: 3000, output: 500 }, over: 1m }
+      - stop
+      - pause: 14m
+      - prompt: "The client is there. Finish the tests."
+      - work: { requests: 1, tools: 1, usage: { input: 3000, output: 500 }, over: 1m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: checkout
+  - { when: "+0s", kind: task.created, run: checkout, data: { id: "${made:merge}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+0s", kind: task.created, run: checkout, data: { id: "${made:tests}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+2m", kind: task.updated, session: poller, data: { task: "${made:merge}", status: blocked, owner: "${agent}", checklist: null } }
+  - { when: "+3m", kind: task.updated, session: waiter, data: { task: "${made:tests}", status: blocked, owner: "${agent}", checklist: null } }
+  - { when: "+12m", kind: task.updated, session: lead, data: { task: "${made:merge}", status: done, owner: "${agent:poller}", checklist: null } }
+  - { when: "+16m", kind: task.updated, session: waiter, data: { task: "${made:tests}", status: doing, owner: "${agent}", checklist: null } }
+  - when: lead.end
+    kind: run.ended
+    run: checkout
+    data: { outcome: met }
+expect:
+  events: time-poll
+  inbox: empty

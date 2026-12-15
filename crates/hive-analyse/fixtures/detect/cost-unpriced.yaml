@@ -1,0 +1,55 @@
+# The case `cost-unpriced` of the detectors of cost: a run on two models that the price table does
+# not list, a coordinator on `mystery-model` and two workers on `model-without-a-price`.
+#
+# What each detector of cost finds here: unpriced finds one finding for each spelling, the
+# coordinator's four requests in one session and the workers' six in two. No request of the run
+# has a known cost, so no line is the largest and no sum of money stands: coordinator-share,
+# cold-start and cost-above-norm find nothing, and no first request comes near 50,000 tokens.
+scenario: 1
+name: a coordinator and two workers run on models that the price table does not list
+clock: simulated
+seed: 22
+start: 2030-02-12T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: unpriced
+    project: shop
+    goal: Write the notes of the release.
+    trigger: prompt
+sessions:
+  - id: lead
+    run: unpriced
+    model: mystery-model
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Write the notes of the release."
+      - work: { requests: 4, tools: 4, usage: { input: 8000, output: 1600 }, over: 6m }
+      - stop
+      - end
+  - id: "writer-${n}"
+    parent: lead
+    model: model-without-a-price
+    surfaces: [hook_http]
+    count: 2
+    starts: 1m
+    plays:
+      - prompt: "Write the notes of your half of the changes."
+      - work: { requests: 3, tools: 3, usage: { input: 9000, output: 1200 }, over: 3m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: unpriced
+  - when: lead.end
+    kind: run.ended
+    run: unpriced
+    data: { outcome: met }
+expect:
+  events: cost-unpriced                        # the golden log, in cost-unpriced/ beside this file
+  inbox: empty

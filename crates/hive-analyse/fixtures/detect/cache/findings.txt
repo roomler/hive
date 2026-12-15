@@ -1,0 +1,9 @@
+The findings on cache, run by run.
+
+run cache, not ended
+  cold-start · agent analyst
+    cold-start: cold starts 1, cost $0.06, rewritten 41,000 tokens, longest pause 10m 20s, pause 1, unpriced 0
+    rests on 1 event, names 1
+  tree-idle · agent analyst
+    tree-idle: idle 10m 0s, stretches 1, longest 10m 0s
+    rests on 1 event, names 1

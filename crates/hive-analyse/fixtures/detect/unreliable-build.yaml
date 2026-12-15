@@ -1,0 +1,140 @@
+# The case `unreliable-build` of the detectors of the analyser: a build that keeps failing, and a
+# worker whose node goes away. Every detector of reliability fires.
+#
+# The worker `builder` makes a request that fails and is retried, and two others that are retried:
+# `retries` finds three requests, three retried and one failed. Five of its ten builds fail, five of
+# the fifteen calls of Bash in the run: `tool-failures` finds Bash at a third. It rotates three
+# times, for its context, for the limit of its account and for its context again: `rotations` finds
+# three. The harness takes its first generation up again as Hive rotates it, so that generation is
+# live beside the later ones until the run ends: `two-live-sessions`. Its third generation says that
+# it kept the account of the second and runs on another: `account-moved`. The worker `tester` never
+# says how it ends, and Hive presumes it lost at 8m: `lost-sessions`.
+#
+# The kit's fake harness plays no failed request, so the case states the failure and the retries
+# under `hive:`.
+scenario: 1
+name: a build that keeps failing, and a worker whose node goes away
+clock: simulated
+seed: 24
+start: 2030-02-10T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+  accounts: [a, b]
+runs:
+  - id: build
+    project: shop
+    goal: Build the release of the shop.
+    trigger: prompt
+parts:
+  # One round of the build: a build that passes and one that fails.
+  round:
+    - usage: { input: 3000, output: 400, takes: 1m }
+    - tool: { name: Bash, input: "cargo build", takes: 30s }
+    - usage: { input: 3000, output: 400, takes: 1m }
+    - tool: { name: Bash, input: "cargo build", takes: 30s, fails: true }
+sessions:
+  - id: lead
+    run: build
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Build the release of the shop."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - wait: workers
+      - stop
+      - end
+  - id: builder
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Build the release."
+      - part: { name: round, times: 2 }
+      - stop
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - part: { name: round }
+      - rotate: { why: account_limit, from: handoff }
+      - prompt: "Go on from the handoff."
+      - part: { name: round }
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - part: { name: round }
+      - stop
+      - end
+  # Tests for three minutes, and is never heard from again.
+  - id: tester
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 2m
+    plays:
+      - prompt: "Test the release."
+      - work: { requests: 3, tools: 3, usage: { input: 9000, output: 1500 }, over: 3m }
+      - stop
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: build
+  - { when: builder.usage#1, kind: model_request.failed, session: builder, data: { harness_id: null, error: overloaded_error } }
+  - { when: builder.usage#1, kind: model_request.retried, session: builder, data: { harness_id: null, attempt: 2 } }
+  - { when: builder.usage#2, kind: model_request.retried, session: builder, data: { harness_id: null, attempt: 2 } }
+  - { when: builder.usage#3, kind: model_request.retried, session: builder, data: { harness_id: null, attempt: 2 } }
+  - { when: builder.stop#1, kind: session.resumed, session: builder, data: { rotation: null, placement: null } }
+  - { when: "+8m", kind: session.ended, session: tester, data: { cause: { kind: lost }, harness_id: null } }
+  - when: builder.prompt#1
+    kind: placement.decided
+    session: builder
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: default }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: made } }
+      level: enforce
+  - when: builder.prompt#2
+    kind: placement.decided
+    session: builder
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: kept }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  # The limit of account a is used up, so the third generation runs on b, and says that it kept
+  # the account all the same.
+  - when: builder.prompt#3
+    kind: placement.decided
+    session: builder
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:b}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: kept }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  - when: lead.end
+    kind: run.ended
+    run: build
+    data: { outcome: met }
+expect:
+  events: unreliable-build
+  inbox: empty

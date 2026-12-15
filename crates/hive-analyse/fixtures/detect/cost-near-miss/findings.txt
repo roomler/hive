@@ -1,0 +1,19 @@
+The findings on cost-near-miss, run by run.
+
+run near-1, ended
+  nothing found
+
+run near-2, ended
+  nothing found
+
+run near-3, ended
+  nothing found
+
+run near-4, ended
+  nothing found
+
+run near-5, ended
+  nothing found
+
+run near-6, ended
+  nothing found

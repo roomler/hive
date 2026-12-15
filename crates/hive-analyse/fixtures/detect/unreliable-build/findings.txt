@@ -1,0 +1,21 @@
+The findings on unreliable-build, run by run.
+
+run build, ended
+  account-moved · agent builder
+    account-moved: sessions 1
+    rests on 3 events, names 3
+  lost-sessions · agent tester
+    lost-sessions: lost 1, sessions 6
+    rests on 2 events, names 2
+  retries · agent builder
+    retries: requests 3, retried 3, failed 1, sessions 1
+    rests on 4 events, names 4
+  rotations · agent builder
+    rotations: rotations 3, span 12m 0s, context 2, account 1
+    rests on 3 events, names 3
+  tool-failures · agent builder · Bash
+    tool-failures (Bash): failures 5, calls 15, failure share 33.3 %
+    rests on 5 events, names 5
+  two-live-sessions · agent builder
+    two-live-sessions: overlap 9m 0s, sessions 4
+    rests on 5 events, names 5

@@ -1,0 +1,18 @@
+The findings on ep-7, run by run.
+
+run ep-7, not ended
+  coordinator-share · agent coordinator
+    coordinator-share: share 30.8 %, cost $70.42, cache read share 50.0 %, requests 664, compactions 6, peak context 111,351 tokens, unpriced 0
+    rests on 664 events, names 32
+  opening-block
+    opening-block: median opening 81,303 tokens, sessions 34, requests 2,351, resent 194,347,527 tokens, resent share 98.6 %
+    rests on 34 events, names 32
+  rotations · agent finish
+    rotations: rotations 9, span 2h 24m, context 9
+    rests on 9 events, names 9
+  rotations · agent voice
+    rotations: rotations 5, span 1h 59m, context 5
+    rests on 5 events, names 5
+  tree-idle · agent coordinator
+    tree-idle: idle 1h 31m, stretches 4, longest 40m 0s
+    rests on 5 events, names 5

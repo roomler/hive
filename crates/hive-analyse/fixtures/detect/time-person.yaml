@@ -1,0 +1,90 @@
+# The case `time-person` of the detectors of the analyser: a release in which the person is away
+# twice, and a worker polls the build while its task stands blocked. Every detector of time fires.
+#
+# The coordinator waits for its two workers until 15m, finishes its turn and waits 14 minutes for
+# the person. It goes on, asks the person a question at 31m and waits 6 minutes for the answer:
+# `tree-idle` finds 20 minutes in two stretches. The worker `watcher` calls `gh run view` twelve
+# times, each a call of 40 seconds and a request of 120 tokens of output: `kept-awake` finds twelve
+# polls. Its task stands blocked from 2m to 14m while the worker `builder` runs: `workers-wait`
+# finds 12 minutes.
+scenario: 1
+name: a coordinator waits for the person twice, and a worker polls the build while its task stands blocked
+clock: simulated
+seed: 21
+start: 2030-02-05T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: release
+    project: shop
+    goal: Ship the release of the cart.
+    trigger: prompt
+parts:
+  # One poll: a call of the tool that reads the build, and a short answer.
+  poll:
+    - tool: { name: Bash, input: "gh run view", takes: 40s }
+    - usage: { input: 3000, output: 120, takes: 2s }
+sessions:
+  - id: lead
+    run: release
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Ship the release of the cart."
+      - work: { requests: 3, tools: 3, usage: { input: 9000, output: 1500 }, over: 3m }
+      - wait: workers
+      - stop
+      - pause: 14m
+      - prompt: "Now publish the notes."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - question: "Which channel gets the notes?"
+      - pause: 6m
+      - work: { requests: 1, tools: 1, usage: { input: 3000, output: 500 }, over: 1m }
+      - stop
+      - end
+  # Builds the release from 1m to 15m.
+  - id: builder
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Build the release."
+      - work: { requests: 7, tools: 7, usage: { input: 21000, output: 3500 }, over: 14m }
+      - stop
+      - end
+  # Waits for the build: twelve polls from 1m05s to 9m29s.
+  - id: watcher
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Wait for the build, then tag the release."
+      - usage: { input: 5000, output: 900, takes: 5s }
+      - part: { name: poll, times: 12 }
+      - tool: { name: Edit, input: "release.toml", takes: 5s }
+      - usage: { input: 4000, output: 800, takes: 5s }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: release
+  - { when: "+0s", kind: task.created, run: release, data: { id: "${made:tag}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+2m", kind: task.updated, session: watcher, data: { task: "${made:tag}", status: blocked, owner: "${agent}", checklist: null } }
+  - { when: "+14m", kind: task.updated, session: lead, data: { task: "${made:tag}", status: done, owner: "${agent:watcher}", checklist: null } }
+  - when: lead.question
+    kind: needs_you.raised
+    session: lead
+  - when: "+37m"
+    kind: needs_you.answered
+    session: lead
+  - when: lead.end
+    kind: run.ended
+    run: release
+    data: { outcome: met }
+expect:
+  events: time-person
+  inbox: empty

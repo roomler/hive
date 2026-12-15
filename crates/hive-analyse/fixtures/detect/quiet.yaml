@@ -1,0 +1,59 @@
+# The case `quiet` of the detectors of the analyser: a short run in which nothing is out of the
+# ordinary, so that no detector finds anything in it. A coordinator works for six minutes, two
+# workers in sessions of their own work for three of them, and the run meets its goal.
+#
+# What each detector looks for and does not find here: the coordinator costs less than either
+# worker, 18 percent of the run at the kit's prices; no first request of a worker comes near
+# 50,000 tokens; no request writes to the cache, so none is cold; some session runs at every moment,
+# so the tree is never idle; no request follows a pause with a short answer, so none polls; no
+# task stands blocked; no request fails or is retried, and no tool fails; every session ends in its
+# first generation, and no agent has two sessions. The log holds no earlier run of its project, so
+# no norm stands, and no seam is joined.
+scenario: 1
+name: a coordinator and two workers do a short run in which no detector finds anything
+clock: simulated
+seed: 20
+start: 2030-02-04T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: quiet
+    project: shop
+    goal: Rename the field of the cart in the code and in its tests.
+    trigger: prompt
+sessions:
+  # Six requests and six tool calls, a request every minute: $0.017 at the kit's prices.
+  - id: lead
+    run: quiet
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Rename the field of the cart in the code and in its tests."
+      - work: { requests: 6, tools: 6, usage: { input: 8000, output: 1800 }, over: 6m }
+      - stop
+      - end
+  # Each worker: six requests of 4,000 tokens and eight tool calls in three minutes, $0.039.
+  - id: "worker-${n}"
+    parent: lead
+    surfaces: [hook_http]
+    count: 2
+    starts: 1m
+    plays:
+      - prompt: "Rename the field in your half of the files."
+      - work: { requests: 6, tools: 8, usage: { input: 24000, output: 3000 }, over: 3m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: quiet
+  - when: lead.end
+    kind: run.ended
+    run: quiet
+    data: { outcome: met }
+expect:
+  events: quiet                                # the golden log, in quiet/ beside this file
+  inbox: empty

@@ -1,0 +1,17 @@
+The findings on cost-heavy, run by run.
+
+run heavy, ended
+  cold-start · agent lead
+    cold-start: cold starts 1, cost $0.28, rewritten 41,000 tokens, longest pause 6m 50s, pause 1, unpriced 0
+    rests on 1 event, names 1
+  coordinator-share · agent lead
+    coordinator-share: share 80.1 %, cost $2.54, cache read share 23.2 %, requests 26, compactions 0, peak context 55,000 tokens, unpriced 0
+    rests on 26 events, names 26
+  opening-block
+    opening-block: median opening 63,000 tokens, sessions 3, requests 12, resent 756,000 tokens, resent share 80.0 %
+    rests on 3 events, names 3
+
+run odd, ended
+  unpriced · model-without-a-price
+    unpriced (model-without-a-price): requests 3, sessions 1
+    rests on 3 events, names 3

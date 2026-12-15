@@ -1,0 +1,21 @@
+The findings on unreliable-deploy, run by run.
+
+run deploy, ended
+  account-moved · agent deployer
+    account-moved: sessions 1
+    rests on 3 events, names 3
+  lost-sessions
+    lost-sessions: lost 2, sessions 7
+    rests on 4 events, names 4
+  retries · agent deployer
+    retries: requests 3, retried 4, failed 0, sessions 3
+    rests on 4 events, names 4
+  rotations · agent deployer
+    rotations: rotations 3, span 10m 0s, context 1, cache 2
+    rests on 3 events, names 3
+  tool-failures · agent deployer · WebFetch
+    tool-failures (WebFetch): failures 3, calls 6, failure share 50.0 %
+    rests on 3 events, names 3
+  two-live-sessions · agent deployer
+    two-live-sessions: overlap 7m 30s, sessions 3
+    rests on 4 events, names 4

@@ -1,0 +1,129 @@
+# The case `unreliable-deploy` of the detectors of the analyser: a deploy whose fetches fail, whose
+# deployer rotates three times, and two of whose checkers are lost. Every detector of reliability
+# fires, each on another shape than in the case `unreliable-build`.
+#
+# The worker `deployer` has three requests retried, one of them twice, in three of its generations:
+# `retries` finds three requests and four retries. Three of its six fetches of a page fail:
+# `tool-failures` finds WebFetch at 50 percent, and nothing of Bash, which never fails. It rotates
+# twice for its cache and once for its context: `rotations`. The harness takes its second generation
+# up again as Hive rotates it: `two-live-sessions`. Its second generation says that it kept the
+# account of the first and runs on another: `account-moved`. The two checkers never say how they
+# end, and Hive presumes both lost: `lost-sessions` finds two.
+#
+# The kit's fake harness plays no failed request, so the case states the retries under `hive:`.
+scenario: 1
+name: a deploy whose fetches fail, whose deployer rotates three times, and whose two checkers are lost
+clock: simulated
+seed: 25
+start: 2030-02-11T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+  accounts: [a, b]
+runs:
+  - id: deploy
+    project: shop
+    goal: Deploy the shop to the staging cluster.
+    trigger: prompt
+parts:
+  # One step of the deploy: a command that passes, and a fetch of the page of the staging site.
+  step:
+    - usage: { input: 4000, output: 500, takes: 1m }
+    - tool: { name: Bash, input: "kubectl apply", takes: 20s }
+    - usage: { input: 4000, output: 500, takes: 1m }
+    - tool: { name: WebFetch, input: "the page of the staging site", takes: 10s, fails: "${fails}" }
+sessions:
+  - id: lead
+    run: deploy
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Deploy the shop to the staging cluster."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - wait: workers
+      - stop
+      - end
+  - id: deployer
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Deploy the shop."
+      - part: { name: step, with: { fails: true } }
+      - rotate: { why: cache, from: pack }
+      - prompt: "Go on from the pack."
+      - part: { name: step, with: { fails: false } }
+      - part: { name: step, with: { fails: true } }
+      - stop
+      - rotate: { why: cache, from: pack }
+      - prompt: "Go on from the pack."
+      - part: { name: step, with: { fails: false } }
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - part: { name: step, with: { fails: true } }
+      - part: { name: step, with: { fails: false } }
+      - stop
+      - end
+  # Two checkers that watch the staging site for four minutes, and are never heard from again.
+  - id: "checker-${n}"
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 2
+    starts: 2m
+    every: 1m
+    plays:
+      - prompt: "Watch the staging site."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 4m }
+      - stop
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: deploy
+  - { when: deployer.usage#1, kind: model_request.retried, session: deployer, data: { harness_id: null, attempt: 2 } }
+  - { when: deployer.usage#1, kind: model_request.retried, session: deployer, data: { harness_id: null, attempt: 3 } }
+  - { when: deployer.usage#4, kind: model_request.retried, session: deployer, data: { harness_id: null, attempt: 2 } }
+  - { when: deployer.usage#7, kind: model_request.retried, session: deployer, data: { harness_id: null, attempt: 2 } }
+  - { when: deployer.stop#1, kind: session.resumed, session: deployer, data: { rotation: null, placement: null } }
+  - { when: "+9m", kind: session.ended, session: checker-1, data: { cause: { kind: lost }, harness_id: null } }
+  - { when: "+10m", kind: session.ended, session: checker-2, data: { cause: { kind: lost }, harness_id: null } }
+  - when: deployer.prompt#1
+    kind: placement.decided
+    session: deployer
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: default }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: made } }
+      level: enforce
+  # The second generation runs on b, and says that it kept the account of the first.
+  - when: deployer.prompt#2
+    kind: placement.decided
+    session: deployer
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:b}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: developer }, downgraded_from: null, account: { kind: kept }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  - when: lead.end
+    kind: run.ended
+    run: deploy
+    data: { outcome: met }
+expect:
+  events: unreliable-deploy
+  inbox: empty

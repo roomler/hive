@@ -1,0 +1,124 @@
+# The case `reliable-near` of the detectors of the analyser: the near miss of the detectors of
+# reliability. Each stops just short of what its detector looks for, so none of them fires.
+#
+# The worker `dev` has one failed request, retried once: `retries` needs three. Bash fails three
+# times in sixteen calls, under a fifth, and Read fails in both its calls, too few: `tool-failures`
+# needs three failures in a fifth of the calls at least. Hive presumes the worker `watcher` lost at
+# 5m, and the harness says at 7m that it closed: the end that the harness reported stands. The
+# coordinator rotates twice: `rotations` needs three. The harness takes its second generation up
+# again as Hive rotates it, and the run ends 40 seconds later: `two-live-sessions` needs a minute.
+# Its second generation says that it kept the account of the first, and runs on the same one.
+#
+# The kit's fake harness plays no failed request, so the case states the failure and the retry
+# under `hive:`.
+scenario: 1
+name: a run in which every detector of reliability stops just short of what it looks for
+clock: simulated
+seed: 26
+start: 2030-02-12T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+  accounts: [a, b]
+runs:
+  - id: rename
+    project: shop
+    goal: Rename the cart to the basket.
+    trigger: prompt
+parts:
+  # One call of a test, and a short answer.
+  test:
+    - tool: { name: Bash, input: "cargo test", takes: 10s, fails: "${fails}" }
+    - usage: { input: 2000, output: 300, takes: 10s }
+sessions:
+  - id: lead
+    run: rename
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Rename the cart to the basket."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - wait: workers
+      - stop
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - stop
+      - rotate: { why: context, from: handoff }
+      - prompt: "Go on from the handoff."
+      - usage: { input: 3000, output: 500, takes: 40s }
+      - stop
+      - end
+  - id: dev
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Rename the cart in the code."
+      - usage: { input: 3000, output: 400, takes: 20s }
+      - part: { name: test, times: 13, with: { fails: false } }
+      - part: { name: test, times: 3, with: { fails: true } }
+      - tool: { name: Read, input: "basket.rs", takes: 1s, fails: true }
+      - tool: { name: Read, input: "basket.rs", takes: 1s, fails: true }
+      - usage: { input: 3000, output: 400, takes: 20s }
+      - stop
+      - end
+  # Watches the tests, is presumed lost at 5m, and closes at 7m.
+  - id: watcher
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Watch the tests."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - stop
+      - pause: 4m
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: rename
+  - { when: dev.usage#1, kind: model_request.failed, session: dev, data: { harness_id: null, error: overloaded_error } }
+  - { when: dev.usage#1, kind: model_request.retried, session: dev, data: { harness_id: null, attempt: 2 } }
+  - { when: "+5m", kind: session.ended, session: watcher, data: { cause: { kind: lost }, harness_id: null } }
+  - { when: lead.stop#2, kind: session.resumed, session: lead, data: { rotation: null, placement: null } }
+  - when: lead.prompt#1
+    kind: placement.decided
+    session: lead
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: default }, tier: { kind: role, role: coordinator }, downgraded_from: null, account: { kind: priority }, node: { kind: fit }, workspace: { kind: project } }
+      level: enforce
+  - when: lead.prompt#2
+    kind: placement.decided
+    session: lead
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: high
+        account: { kind: listed, account: "${account:a}" }
+        reason: { harness: { kind: kept }, tier: { kind: role, role: coordinator }, downgraded_from: null, account: { kind: kept }, node: { kind: kept }, workspace: { kind: kept } }
+      level: enforce
+  - when: lead.end
+    kind: run.ended
+    run: rename
+    data: { outcome: met }
+expect:
+  events: reliable-near
+  inbox: empty

@@ -1,0 +1,9 @@
+The findings on export-214, run by run.
+
+run export-214, not ended
+  coordinator-share · agent coordinator
+    coordinator-share: share 33.2 %, cost $6.10, cache read share 50.7 %, requests 212, compactions 0, peak context 412,000 tokens, unpriced 0
+    rests on 212 events, names 32
+  opening-block
+    opening-block: median opening 58,960 tokens, sessions 6, requests 300, resent 18,584,565 tokens, resent share 98.0 %
+    rests on 6 events, names 6
