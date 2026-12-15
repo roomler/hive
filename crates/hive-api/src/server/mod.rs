@@ -12,14 +12,15 @@
 //! path, its query, its body, and then the route itself. The first step that refuses decides the
 //! answer.
 //!
-//! Every resource of phase 1 is served ([`SERVES`]) but one: the router, which this build answers
-//! `501 not_built` until the join with block B19, which builds it. `GET /v1/installation` names the
-//! resources served from that list and from nothing else. The views come from [`read::Views`],
-//! unnarrowed and in the order of each route, and the server filters, narrows and pages them itself
-//! (`lists.rs`). The events come from the store's reader (`events.rs`), the stream from
-//! `stream.rs`, and the two routes that change the door from `codes.rs`. A route of a resource that
-//! a build does not serve is answered `501 not_built` as soon as the door has found it, before its
-//! values, its query and its body, as a path under a reserved resource is.
+//! Every resource of phase 1 is served ([`SERVES`]) but those that it does not serve yet, which
+//! this build answers `501 not_built`: the router until the join with block B19, which builds it.
+//! `GET /v1/installation` names the resources served from that list and from nothing else. The
+//! views come from [`read::Views`], unnarrowed and in the order of each route, and the server
+//! filters, narrows and pages them itself (`lists.rs`). The events come from the store's reader
+//! (`events.rs`), the stream from `stream.rs`, and the two routes that change the door from
+//! `codes.rs`. A route of a resource that a build does not serve is answered `501 not_built` as
+//! soon as the door has found it, before its values, its query and its body, as a path under a
+//! reserved resource is.
 //!
 //! The routes of a later phase reach the server through the one list of the daemon
 //! (`hive::daemon::parts`): a crate that serves a resource gives a function that answers its
@@ -54,8 +55,8 @@ use crate::contract::{MAJOR, REVISION};
 
 use lists::{Order, Place, within};
 
-/// The resources that this build serves: every resource of phase 1 but the router
-/// ([`Resource::Router`]), which it serves from the join with block B19.
+/// The resources that this build serves, which are every resource of phase 1 but those that it
+/// does not serve yet: the router ([`Resource::Router`]) until the join with block B19.
 pub const SERVES: &[Resource] = &[
     Resource::Installation,
     Resource::Actor,
