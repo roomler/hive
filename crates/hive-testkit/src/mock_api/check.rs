@@ -121,8 +121,9 @@
 //! # Every wait is bounded
 //!
 //! A server of the real API runs this check as well, so the check ends whatever the server does.
-//! Each connection is held to the wait of the check, `CLIENT_WAIT` of `client.rs`, by the timeout
-//! of each read and the watch of the client: a server that never answers, that holds the
+//! Each connection, and each request anew on a connection that the check keeps, is held to the wait
+//! of the check, `CLIENT_WAIT` of `client.rs`, by the timeout of each read and the watch of the
+//! client: a server that never answers, that holds the
 //! connection after its answer, or whose stream never reaches `caught_up` fails at the end of that
 //! wait with what did not come, and one that sends a byte now and then within two ticks of the
 //! watch and the wait of one read after it (the module doc of `client.rs`, Every wait is bounded).
@@ -140,24 +141,41 @@
 //!
 //! # The connections of a run
 //!
-//! A run opens one connection for each request and each stream. Every request says
-//! `Connection: close`, and the check waits for the server's close after every answer, so the
-//! place that a closed connection keeps for minutes (`TIME_WAIT`) lies on the server's port. It
-//! ends every stream with a reset, which leaves no place waiting on either side. So a run leaves
-//! no ephemeral port of its machine waiting, however many it opens (the module doc of
-//! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
-//! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
-//! Against the mock it opens 8,666, of which 1,948 ask the path of the stream.
+//! A run asks 8,666 requests and streams of the mock, 1,948 of them on the path of the stream. It
+//! asks its requests over a connection that it keeps while the server keeps it (the module doc of
+//! `client.rs`, The connection that a check keeps), and opens a connection of its own for each
+//! stream, for each request whose case frames its body itself, for its first request, and for the
+//! request after each answer that ended its connection. Its first request, `GET /v1/installation`,
+//! says `Connection: close`, as each stream and each request whose case frames its body itself says
+//! it, so that a run holds a server to the close that a request asks for on a plain request as
+//! well: a server that keeps such a connection open stops the check there. It ends the connection
+//! that it keeps, and every stream, with a reset, which leaves no place waiting on either side, and
+//! waits for the server's close after an answer that ends a connection, so that the place that a
+//! closed connection keeps for minutes (`TIME_WAIT`) lies on the server's port. Either way a place
+//! in `TIME_WAIT` holds a port of the machine of both sides of the loopback, and a run that opened
+//! one connection for each request left thousands of them: several runs on one machine at once took
+//! every free port that it had.
 //!
-//! The bound stands a route above that count, at 8,792: a list that pages and narrows opens about
-//! as many as the route of the router, which opens 126 by a count of the requests of a run on its
-//! path and on the paths near it, 21 of them pages of the walks of its narrowed lists. The route of
-//! the findings opens 111, by what it adds to the count of a run, on a seed log that holds no
-//! finding, so that its walks are of one page. So the check can gain one such route before the
-//! test of the mock meets the bound, and the change that gives the check a route raises the bound
-//! by what that route opens, so that it keeps its margin. A change that makes the seed log longer
-//! raises it in the same way, by what the follower and the walks of the check open more on the
-//! longer log.
+//! Against a server of the seed log that keeps the contract, a run opens at most
+//! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below):
+//! one connection for each request and stream at the most, which a server that keeps no connection
+//! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
+//! holds what a run opens to the next. Against a server that keeps a connection wherever a request
+//! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
+//! stream that it asks again. Against the mock it opens 1,905, of which 1,876 ask the path of the
+//! stream.
+//!
+//! Each bound stands a route above its count. The first, 8,792, stands 126 above 8,666: a list that
+//! pages and narrows asks about as many as the route of the router, which asks 126 by a count of
+//! the requests of a run on its path and on the paths near it, 21 of them pages of the walks of its
+//! narrowed lists. The second, 2,031, stands the same 126 above 1,905: a route opens at most one
+//! connection for each request that it asks, where each of its answers ends its connection, though
+//! the route of the router opens 1 against the mock. The route of the findings asks 111 and opens
+//! 1, by what it adds to the counts of a run, on a seed log that holds no finding, so that its
+//! walks are of one page. So the check can gain one such route before the test of the mock meets a
+//! bound, and the change that gives the check a route raises each bound by what that route asks and
+//! opens, so that it keeps its margin. A change that makes the seed log longer raises them in the
+//! same way, by what the follower and the walks of the check ask and open more on the longer log.
 //!
 //! # The place of an ended stream
 //!
@@ -241,9 +259,17 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract, besides those that ask for a stream again (the module doc, "The
-/// connections of a run"). It stands a route above what a run opens against the mock, and each
-/// route that the check gains raises it by what that route opens.
+/// connections of a run"): one for each request and stream, which a server that keeps no
+/// connection takes. It stands a route above what a run asks of the mock, and each route that the
+/// check gains raises it by what that route asks.
 pub const RUN_CONNECTIONS_MOST: u64 = 8_792;
+
+/// The most connections that one run of the check opens against a server of the seed log that
+/// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
+/// besides those that ask for a stream again (the module doc, "The connections of a run"). It
+/// stands a route above what a run opens against the mock, and each route that the check gains
+/// raises it by what that route opens.
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_031;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -373,8 +399,13 @@ pub struct Asked {
     pub lefts: BTreeSet<&'static str>,
     /// How many times it asked for a stream again after a `503 busy` while it held fewer than
     /// [`STREAMS_MOST`] streams itself (the module doc, "The place of an ended stream"). Each is a
-    /// connection beyond [`RUN_CONNECTIONS_MOST`].
+    /// connection beyond [`RUN_CONNECTIONS_MOST`], and beyond [`KEPT_RUN_CONNECTIONS_MOST`].
     pub again: u64,
+    /// How many requests and streams it sent, each stream that it asked again among them: one
+    /// connection for each at the most, which a server that keeps no connection takes, and so
+    /// at most [`RUN_CONNECTIONS_MOST`] and [`Asked::again`] against a server of the seed log
+    /// that keeps the contract (the module doc, "The connections of a run").
+    pub sent: u64,
     /// The resources that the server does not name under `serves` of `GET /v1/installation`, by
     /// their names, as `"router"`: the check held each of their routes to `501 not_built` and asked
     /// none of their lists (the module doc, "A resource that the server does not serve yet"). A
@@ -479,6 +510,7 @@ fn run_within(
         params: check.narrowed_by,
         lefts: check.lefts,
         again: check.again,
+        sent: check.sent,
         unserved: check.left_out,
     };
     (failures, asked)
@@ -532,6 +564,9 @@ pub fn scrub(text: &str, token: &str) -> String {
 /// A check under way.
 struct Check {
     address: String,
+    /// The client of its requests, which keeps its connection where the server keeps it (the
+    /// module doc, The connections of a run).
+    client: client::Keeping,
     token: String,
     failures: Vec<Failure>,
     /// The names of the codes that its cases asked.
@@ -550,6 +585,11 @@ struct Check {
     holding: Holding,
     /// How many times it asked for a stream again after a `503 busy`.
     again: u64,
+    /// How many requests and streams it sent ([`Asked::sent`]).
+    sent: u64,
+    /// Whether its next request says `Connection: close`, on a connection of its own (the module
+    /// doc, "The connections of a run").
+    closing: bool,
     /// The proof key of the `api.json` of the server, which every answer is held to, or `None` where
     /// a test of one case asks without it.
     proof: Option<ProofKey>,
@@ -569,6 +609,7 @@ impl Check {
     fn new(address: &str, token: &str) -> Self {
         Self {
             address: address.to_owned(),
+            client: client::Keeping::new(address),
             token: token.to_owned(),
             failures: Vec::new(),
             asked: BTreeSet::new(),
@@ -579,6 +620,8 @@ impl Check {
             stopped: false,
             holding: Holding::default(),
             again: 0,
+            sent: 0,
+            closing: false,
             proof: None,
             nonces: 0,
             proof_failed: false,
@@ -1118,8 +1161,14 @@ impl Check {
             ));
         }
         let (headers, nonce) = self.with_nonce(headers);
-        let answer = client::ask_within(&self.address, method, target, &headers, body, self.wait)
-            .map_err(|why| {
+        self.sent += 1;
+        let asked = if std::mem::take(&mut self.closing) {
+            self.client
+                .ask_closing(method, target, &headers, body, self.wait)
+        } else {
+            self.client.ask(method, target, &headers, body, self.wait)
+        };
+        let answer = asked.map_err(|why| {
             if why.kind() == io::ErrorKind::TimedOut || client::gave_no_answer(&why) {
                 let said = format!("{method} {target}: {why}");
                 self.stall.set(&said);
@@ -1236,6 +1285,7 @@ impl Check {
                 return None;
             }
             let (sent, nonce) = self.with_nonce(&headers);
+            self.sent += 1;
             let opened = match client::open(&self.address, target, &sent, self.wait) {
                 Ok(opened) => opened,
                 Err(why) => {
@@ -1342,6 +1392,9 @@ impl Check {
     /// read, or where the server does not serve a resource that the check reads it by.
     fn resources(&mut self) -> bool {
         let place = "what the server serves, GET /v1/installation";
+        // The one plain request of a run that says `Connection: close` (the module doc, "The
+        // connections of a run").
+        self.closing = true;
         let Some((installation, _)) = self.get::<Installation>(place, "/v1/installation") else {
             return false;
         };
@@ -3066,10 +3119,16 @@ mod tests {
             api.token().as_str(),
             &api.proof().text(),
         );
+        assert!(
+            asked.sent <= RUN_CONNECTIONS_MOST + asked.again,
+            "one run of the check sends {} requests and streams, more than RUN_CONNECTIONS_MOST, {RUN_CONNECTIONS_MOST}, and the {} streams that it asked again, where a server that keeps no connection takes a connection for each: the check asks more for its cases (exchange and open in check.rs count each, Asked::sent), or the module doc of check.rs says why a run needs more",
+            asked.sent,
+            asked.again
+        );
         let opened = api.accepted();
         assert!(
-            opened <= RUN_CONNECTIONS_MOST + asked.again,
-            "one run of the check opens {opened} connections to the mock, more than RUN_CONNECTIONS_MOST, {RUN_CONNECTIONS_MOST}, and the {} streams that it asked again: the check asks fewer requests for its cases, or the module doc of check.rs says why a run needs more",
+            opened <= KEPT_RUN_CONNECTIONS_MOST + asked.again,
+            "one run of the check opens {opened} connections to the mock, more than KEPT_RUN_CONNECTIONS_MOST, {KEPT_RUN_CONNECTIONS_MOST}, and the {} streams that it asked again: the check asks its requests over the connection that it keeps while the mock keeps it (Keeping in mock_api/client.rs), and the mock keeps a connection wherever a request lets it (serve_one in mock_api/serve.rs). Else the check asks more for its cases, or the module doc of check.rs says why a run needs more",
             asked.again
         );
         let drained = api.drain();
@@ -3895,6 +3954,11 @@ mod tests {
         Slow,
         /// It answers as the mock does, and then holds the connection open.
         Holds,
+        /// It answers as the mock does, and holds open the connection of a plain request that says
+        /// `Connection: close`, one with no body or a body of its `Content-Length`, its answer
+        /// saying no `Connection: close`: it closes as asked only after a request that frames its
+        /// body in chunks, and after a stream.
+        IgnoresClose,
         /// Its streams never give `caught_up`: it passes every frame of the mock but that one.
         NoCaughtUp,
         /// The `next` of a page of events names the cursor that the page started after, so that
@@ -3961,8 +4025,17 @@ mod tests {
         }
     }
 
-    /// Takes one request of a client and answers it from the mock at `upstream`, as `how` says. A
+    /// Takes the requests of a client one after another and answers each from the mock at
+    /// `upstream`, as `how` says, until the client ends the connection or an answer ends it. A
     /// `Host` that names the wrong server, `own`, names the mock on its way there.
+    ///
+    /// It asks the mock over one connection while the mock keeps it, and a new one where the mock
+    /// closed it, and passes each answer on as the mock gave it, `Connection: close` among it, so
+    /// that a client keeps its connection to the wrong server as it would keep one to the mock (the
+    /// module doc of `client.rs`, The connection that a check keeps). An answer that says
+    /// `Connection: close` ends the connection of the client in stages, as the mock ends one. The
+    /// connection to the mock that the relay keeps at its end, and that of a stream that its client
+    /// ended, it ends with a reset, as the client ends the one that it keeps and a stream.
     ///
     /// The relay shares the socket of its client with the reader of that socket, and the socket
     /// of the mock with the thread that passes on what the client of a stream sends, each through
@@ -3971,14 +4044,110 @@ mod tests {
     /// alone: of a connection that it closes unanswered, and of one that it held after its answer.
     fn relay(socket: TcpStream, own: &str, upstream: std::net::SocketAddr, how: Wrong) {
         let socket = Arc::new(socket);
+        let _ = socket.set_nodelay(true);
         let mut client: &TcpStream = &socket;
         let mut reader = io::BufReader::new(Share(Arc::clone(&socket)));
+        // A client that waits is held until it closes: the wrong server reads on to the close.
+        let hold = |reader: &mut io::BufReader<Share>| {
+            let _ = io::copy(reader, &mut io::sink());
+        };
+        let mut kept: Option<Upstream> = None;
+        while let Some(request) = request_of(&mut reader, own, upstream) {
+            if matches!(how, Wrong::Silent) {
+                return hold(&mut reader);
+            }
+            if matches!(how, Wrong::Closes) {
+                return;
+            }
+            if matches!(how, Wrong::Slow) {
+                client::pause(SLOW);
+            }
+            let first = String::from_utf8_lossy(&request)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            let Some((mut up, head)) = asked_of_mock(kept.take(), upstream, &request) else {
+                return;
+            };
+            if head.to_ascii_lowercase().contains("text/event-stream") {
+                return passed_as_stream(up, &head, reader, client, how);
+            }
+            let mut answer = head.into_bytes();
+            let Ok(body) = body_after(&answer, first.starts_with("HEAD "), &mut up.answers) else {
+                return;
+            };
+            answer.extend_from_slice(&body);
+            let closes = says_close(&answer);
+            if closes {
+                // The mock closes the connection after this answer: the relay reads its close.
+                let _ = io::copy(&mut up.answers, &mut io::sink());
+            } else {
+                kept = Some(up);
+            }
+            if matches!(how, Wrong::Back) && first.starts_with("GET /v1/events?") {
+                answer = back(&answer, &first);
+            }
+            if matches!(how, Wrong::LeftsLast) && first.starts_with("GET /v1/events?") {
+                answer = lefts_last(&answer);
+            }
+            if matches!(how, Wrong::EmptyAllow)
+                && (first.starts_with("GET ") || first.starts_with("POST "))
+                && answer.starts_with(b"HTTP/1.1 405")
+            {
+                answer = empty_allow(&answer);
+            }
+            if matches!(how, Wrong::Holds) && !closes {
+                answer = closing(&answer);
+            }
+            let ignores =
+                matches!(how, Wrong::IgnoresClose) && says_close(&request) && !in_chunks(&request);
+            if ignores {
+                answer = unclosed(&answer);
+            }
+            if client.write_all(&answer).is_err() {
+                break;
+            }
+            if ignores {
+                // It holds the connection for a request that the client does not send.
+                continue;
+            }
+            if closes || matches!(how, Wrong::Holds) {
+                // A server that does not hold the connection closes it in stages, as the mock
+                // does: a body that it did not pass on, such as one in chunks, is read on to the
+                // client's close.
+                if !matches!(how, Wrong::Holds) {
+                    let _ = client.shutdown(std::net::Shutdown::Write);
+                }
+                hold(&mut reader);
+                break;
+            }
+        }
+        if let Some(up) = kept {
+            let _ = socket2::SockRef::from(&*up.socket).set_linger(Some(Wait::ZERO));
+        }
+    }
+
+    /// A connection of the wrong server to the mock, with the reader of its answers.
+    struct Upstream {
+        socket: Arc<TcpStream>,
+        answers: io::BufReader<Share>,
+    }
+
+    /// One request of the client of the wrong server, its head and the body that its
+    /// `Content-Length` gives, a `Host` that names the wrong server, `own`, naming the mock at
+    /// `upstream`. `None` where the client ended the connection, or a request did not read.
+    fn request_of(
+        reader: &mut io::BufReader<Share>,
+        own: &str,
+        upstream: std::net::SocketAddr,
+    ) -> Option<Vec<u8>> {
         let mut request = Vec::new();
         let mut length = 0;
         loop {
             let mut line = String::new();
             if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
+                return None;
             }
             if let Some((name, value)) = line.split_once(':') {
                 if name.eq_ignore_ascii_case("content-length") {
@@ -3994,115 +4163,194 @@ mod tests {
             }
         }
         let mut body = vec![0; length];
-        if reader.read_exact(&mut body).is_err() {
-            return;
-        }
+        reader.read_exact(&mut body).ok()?;
         request.extend_from_slice(&body);
-        // A client that waits is held until it closes: the wrong server reads on to the close.
-        let hold = |reader: &mut io::BufReader<Share>| {
-            let _ = io::copy(reader, &mut io::sink());
-        };
-        if matches!(how, Wrong::Silent) {
-            return hold(&mut reader);
-        }
-        if matches!(how, Wrong::Closes) {
-            return;
-        }
-        if matches!(how, Wrong::Slow) {
-            client::pause(SLOW);
-        }
-        let first = String::from_utf8_lossy(&request)
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        let Ok(up) = TcpStream::connect(upstream).map(Arc::new) else {
-            return;
-        };
-        if (&*up).write_all(&request).is_err() {
-            return;
-        }
-        if first.starts_with("GET /v1/events/live") {
-            // What the client sends on the stream goes to the mock, and its close as well, so that
-            // the stream of the mock ends as it would without the wrong server between them. The
-            // thread takes the reader of the client and a share of the socket of the mock.
-            let ending = Arc::clone(&up);
-            std::thread::spawn(move || {
-                let _ = io::copy(&mut reader, &mut &*ending);
-                let _ = ending.shutdown(std::net::Shutdown::Both);
-            });
-            let mut up = io::BufReader::new(Share(up));
-            let mut stream = false;
+        Some(request)
+    }
+
+    /// Sends `request` to the mock and reads the head of its answer: on the connection that the
+    /// relay kept, and on a new one where there is none or the mock closed the kept one before it
+    /// answered. Gives the connection and the head, or `None` where the mock gave no head.
+    fn asked_of_mock(
+        kept: Option<Upstream>,
+        upstream: std::net::SocketAddr,
+        request: &[u8],
+    ) -> Option<(Upstream, String)> {
+        for kept in kept.into_iter().map(Some).chain([None]) {
+            let mut up = match kept {
+                Some(up) => up,
+                None => {
+                    let socket = Arc::new(TcpStream::connect(upstream).ok()?);
+                    let _ = socket.set_nodelay(true);
+                    Upstream {
+                        answers: io::BufReader::new(Share(Arc::clone(&socket))),
+                        socket,
+                    }
+                }
+            };
+            if (&*up.socket).write_all(request).is_err() {
+                continue;
+            }
+            let mut head = String::new();
             loop {
                 let mut line = String::new();
-                if up.read_line(&mut line).unwrap_or(0) == 0
-                    || client.write_all(line.as_bytes()).is_err()
-                {
+                if up.answers.read_line(&mut line).unwrap_or(0) == 0 {
                     break;
                 }
-                stream |= line.to_ascii_lowercase().contains("text/event-stream");
+                head.push_str(&line);
                 if line == "\r\n" {
-                    if stream {
-                        let mut lefts = String::new();
-                        while let Ok(Some(frame)) = client::next_frame(&mut up) {
-                            if matches!(how, Wrong::LeftsLast | Wrong::StreamLeftsLast) {
-                                if matches!(
-                                    Frame::read(&frame),
-                                    Ok(Some(Frame::Event(EventItem::Left { .. })))
-                                ) {
-                                    lefts.push_str(&frame);
-                                    continue;
-                                }
-                                if frame.contains("event: caught_up")
-                                    && client.write_all(lefts.as_bytes()).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            let wanted = !(matches!(how, Wrong::NoCaughtUp)
-                                && frame.contains("event: caught_up"));
-                            if wanted && client.write_all(frame.as_bytes()).is_err() {
-                                break;
-                            }
-                        }
-                    } else {
-                        // A refusal passes as the mock gave it.
-                        let _ = io::copy(&mut up, &mut client);
+                    return Some((up, head));
+                }
+            }
+        }
+        None
+    }
+
+    /// The body of an answer of the mock whose head is `head`, read from `answers`: the bytes that
+    /// its `Content-Length` gives, none of an answer to `HEAD`, and else what comes up to the
+    /// close of the mock. The mock of these tests sends no answer in chunks.
+    fn body_after(
+        head: &[u8],
+        to_head: bool,
+        answers: &mut io::BufReader<Share>,
+    ) -> io::Result<Vec<u8>> {
+        let mut body = Vec::new();
+        if to_head {
+            return Ok(body);
+        }
+        let length = String::from_utf8_lossy(head).lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        });
+        match length {
+            Some(length) => {
+                body.resize(length, 0);
+                answers.read_exact(&mut body)?;
+            }
+            None => {
+                answers.read_to_end(&mut body)?;
+            }
+        }
+        Ok(body)
+    }
+
+    /// Whether the head of an answer says `Connection: close`.
+    fn says_close(answer: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(answer);
+        let head = text.split("\r\n\r\n").next().unwrap_or_default();
+        head.split("\r\n").any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("connection")
+                    && value.trim().eq_ignore_ascii_case("close")
+            })
+        })
+    }
+
+    /// Whether the head of a request frames its body in chunks: it names a `Transfer-Encoding`.
+    fn in_chunks(request: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(request);
+        let head = text.split("\r\n\r\n").next().unwrap_or_default();
+        head.split("\r\n").any(|line| {
+            line.split_once(':')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        })
+    }
+
+    /// An answer of the mock without its `Connection: close`, for a wrong server that then keeps
+    /// the connection open.
+    fn unclosed(answer: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(answer);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return answer.to_vec();
+        };
+        let head: Vec<&str> = head
+            .split("\r\n")
+            .filter(|line| {
+                !line.split_once(':').is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case("connection")
+                        && value.trim().eq_ignore_ascii_case("close")
+                })
+            })
+            .collect();
+        format!("{}\r\n\r\n{body}", head.join("\r\n")).into_bytes()
+    }
+
+    /// An answer of the mock that says `Connection: close` as well, for a wrong server that then
+    /// holds the connection.
+    fn closing(answer: &[u8]) -> Vec<u8> {
+        let text = String::from_utf8_lossy(answer);
+        let Some((head, body)) = text.split_once("\r\n\r\n") else {
+            return answer.to_vec();
+        };
+        format!("{head}\r\nConnection: close\r\n\r\n{body}").into_bytes()
+    }
+
+    /// How long the end of a stream that its client ended waits for the relay to stop passing it on,
+    /// which it does at the next frame or comment of the mock: far past the silence of the mocks of
+    /// these tests, 20 ms.
+    const STREAM_ENDS: Wait = Wait::from_secs(1);
+
+    /// Passes a stream of the mock on to its client from the head of its answer, `head`, each frame
+    /// as `how` says, and ends it for the client once the mock or the client ended it. What the
+    /// client sends on the stream goes to the mock, and its end as well, so that the stream of the
+    /// mock ends as it would without the wrong server between them: a thread takes the reader of
+    /// the client and a share of the socket of the mock, and once the client ended the stream it
+    /// ends the connection to the mock with a reset, as the client ends a stream. The reset goes
+    /// out when the relay lets go of its share at the next frame or comment of the mock, which the
+    /// thread waits for within [`STREAM_ENDS`], and else it shuts the connection down, which the
+    /// mock reads as the end of the stream as well.
+    fn passed_as_stream(
+        up: Upstream,
+        head: &str,
+        mut reader: io::BufReader<Share>,
+        mut client: &TcpStream,
+        how: Wrong,
+    ) {
+        // Dropped once the relay let go of its share of the socket of the mock, at the end.
+        let (passing, passed) = std::sync::mpsc::channel::<()>();
+        let ending = Arc::clone(&up.socket);
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut reader, &mut &*ending);
+            let _ = socket2::SockRef::from(&*ending).set_linger(Some(Wait::ZERO));
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                passed.recv_timeout(STREAM_ENDS)
+            {
+                let _ = ending.shutdown(std::net::Shutdown::Both);
+            }
+        });
+        let mut up = up.answers;
+        if client.write_all(head.as_bytes()).is_ok() {
+            let mut lefts = String::new();
+            while let Ok(Some(frame)) = client::next_frame(&mut up) {
+                if matches!(how, Wrong::LeftsLast | Wrong::StreamLeftsLast) {
+                    if matches!(
+                        Frame::read(&frame),
+                        Ok(Some(Frame::Event(EventItem::Left { .. })))
+                    ) {
+                        lefts.push_str(&frame);
+                        continue;
                     }
+                    if frame.contains("event: caught_up")
+                        && client.write_all(lefts.as_bytes()).is_err()
+                    {
+                        break;
+                    }
+                }
+                let wanted =
+                    !(matches!(how, Wrong::NoCaughtUp) && frame.contains("event: caught_up"));
+                if wanted && client.write_all(frame.as_bytes()).is_err() {
                     break;
                 }
             }
-            // Ends the stream for the client. The thread that reads the client ends with it: at
-            // once on Linux, where a shutdown ends the read under way, and on Windows when the
-            // client ends the connection in its turn.
-            let _ = client.shutdown(std::net::Shutdown::Both);
-            return;
         }
-        let mut answer = Vec::new();
-        if (&*up).read_to_end(&mut answer).is_err() {
-            return;
-        }
-        if matches!(how, Wrong::Back) && first.starts_with("GET /v1/events?") {
-            answer = back(&answer, &first);
-        }
-        if matches!(how, Wrong::LeftsLast) && first.starts_with("GET /v1/events?") {
-            answer = lefts_last(&answer);
-        }
-        if matches!(how, Wrong::EmptyAllow)
-            && (first.starts_with("GET ") || first.starts_with("POST "))
-            && answer.starts_with(b"HTTP/1.1 405")
-        {
-            answer = empty_allow(&answer);
-        }
-        if client.write_all(&answer).is_err() {
-            return;
-        }
-        // A server that does not hold the connection closes it in stages, as the mock does: a
-        // body that it did not pass on, such as one in chunks, is read on to the client's close.
-        if !matches!(how, Wrong::Holds) {
-            let _ = client.shutdown(std::net::Shutdown::Write);
-        }
-        hold(&mut reader);
+        // Ends the stream for the client. The thread that reads the client ends with it: at
+        // once on Linux, where a shutdown ends the read under way, and on Windows when the
+        // client ends the connection in its turn.
+        let _ = client.shutdown(std::net::Shutdown::Both);
+        drop(up);
+        drop(passing);
     }
 
     /// An answer of the mock to a page of events whose `next` names the cursor that the page
@@ -4374,6 +4622,16 @@ mod tests {
     #[test]
     fn the_check_ends_at_a_server_that_holds_the_connection_after_its_answer() {
         stopped_at(Wrong::Holds, "the close of the connection after the answer");
+    }
+
+    #[test]
+    fn the_check_ends_at_a_server_that_keeps_the_connection_of_a_plain_request_that_says_close() {
+        // The first request of a run, GET /v1/installation, says Connection: close, and is the
+        // one plain request that does: a server that keeps its connection open fails there.
+        stopped_at(
+            Wrong::IgnoresClose,
+            "GET /v1/installation: the close of the connection after the answer",
+        );
     }
 
     #[test]

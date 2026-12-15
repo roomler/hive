@@ -23,6 +23,9 @@
 //! - **A stream** does not end by itself, so the client ends it with a reset: it sets the linger of
 //!   the socket to zero and closes it, sends no byte and waits for nothing. A reset leaves no place
 //!   waiting on either side.
+//! - **A kept connection** ([`Keeping`], below) ends as a stream does, with a reset when the
+//!   client lets it go, or as a request does, with the server's close after an answer that says
+//!   `Connection: close`.
 //!
 //! Both are held by one type, [`Connection`]: it is the one owner of its socket, which the reader
 //! of a stream holds only weakly and the watch does not hold at all, and a connection dropped
@@ -78,6 +81,40 @@
 //! closed (the page on `SO_RCVTIMEO` of its sockets). Measured on a busy machine, it gave the
 //! error of a read that is still under way, 997, for 4 of 109,520 reads whose timeout ran out.
 //! [`ran_out`] takes that error for the timeout that it is.
+//!
+//! # The connection that a check keeps
+//!
+//! A place in `TIME_WAIT` lies on the machine of both sides of the loopback, and the check of a
+//! server asks thousands of requests: one connection for each made the ports in `TIME_WAIT` of
+//! the machine rise by as many with every run, and a machine that ran many runs at once had no
+//! free port left. So the check asks through a client that keeps its connection, [`Keeping`], as
+//! HTTP/1.1 lets a client do (RFC 9112, 9.3). Its requests do not say `Connection: close`, and it
+//! keeps the connection for the next request after an answer framed by its length or in chunks
+//! that does not say `Connection: close`. After an answer that says it, it waits for the server's
+//! close as after a request that says it. An answer framed by the close of the connection, and a
+//! stream, end it as they end it for [`ask_within`]. A request whose case frames its body itself,
+//! by a `Transfer-Encoding` of its own, is asked as [`ask_within`] asks it, on a connection of
+//! its own that says `Connection: close`, since its server may read its body otherwise than the
+//! case wants. So a check opens a connection for its first request, for each request after an
+//! answer that ended its connection, and for each stream.
+//!
+//! Before it asks on a kept connection, the client looks at what waits on it, without waiting: a
+//! close or a reset of the server is a connection that the server closed while it was kept, and
+//! the request goes on a new connection; a byte is more than the answer before it, which its
+//! framing ended, and fails the request with an error that names the request of that answer. So a
+//! server that sends more after an answer fails the check whenever the byte comes, with the
+//! answer that it followed, as it fails the proof of the nonce of the answer after it.
+//!
+//! A server may still close a kept connection while the client is about to ask on it (the module
+//! doc of `door.rs`, The request as a whole). So a request whose sending failed on a kept
+//! connection, which no server read whole, is asked again once, on a new connection. A request
+//! that was sent, and to which the connection closed or reset before any byte of an answer came,
+//! is asked again once on a new connection where its method is idempotent (RFC 9110, 9.2.2), as
+//! `GET`, and fails where it is not: the client never sends a `POST` twice, since a server may
+//! have acted on it. Every other failure stands, and so does each on a new connection, so a
+//! server that closes a connection unanswered fails as before. The watch holds each request on a
+//! kept connection to its wait anew, and a connection that the watch marked while it was kept is
+//! not asked on again.
 
 use std::io::{self, BufRead, Read, Write};
 use std::net::TcpStream;
@@ -180,6 +217,9 @@ pub(crate) fn send(
 /// bounds the connect. On Windows a connect to such a listener and one to a closed port both run
 /// longer than a wait of 300 ms, as measured, where Linux refuses the second at once. A busy
 /// machine may take longer than a millisecond for any connect.
+///
+/// The connection sends without delay (`TCP_NODELAY`), so that no part of a request waits on the
+/// acknowledgement of the part before it, which a server may hold back for up to 200 ms on Windows.
 fn connect_within(address: &str, wait: Wait) -> io::Result<TcpStream> {
     let wait = wait.max(Wait::from_millis(1));
     let mut failed = io::Error::new(
@@ -188,7 +228,10 @@ fn connect_within(address: &str, wait: Wait) -> io::Result<TcpStream> {
     );
     for each in std::net::ToSocketAddrs::to_socket_addrs(address)? {
         match TcpStream::connect_timeout(&each, wait) {
-            Ok(stream) => return Ok(stream),
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Err(error) => failed = waited(error, wait, "the connection"),
         }
     }
@@ -208,21 +251,42 @@ fn send_within(
     let mut stream = connect_within(address, wait)?;
     stream.set_read_timeout(Some(wait))?;
     stream.set_write_timeout(Some(wait))?;
+    stream.write_all(&request(method, target, headers, body, true))?;
+    stream.flush()?;
+    Ok(stream)
+}
+
+/// Whether the case of a request frames its body itself, by a `Transfer-Encoding` of its own.
+fn frames_itself(headers: &[(&str, String)]) -> bool {
+    headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+}
+
+/// The bytes of a request as it is given, with no header added but `Content-Length` where it has a
+/// body or is a `POST` and its case does not frame its body itself, and `Connection: close` where
+/// `close`: its head and its body, which the client sends in one write.
+fn request(
+    method: &str,
+    target: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+    close: bool,
+) -> Vec<u8> {
     let mut head = format!("{method} {target} HTTP/1.1\r\n");
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    let framed = headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"));
-    if !framed && (!body.is_empty() || method == "POST") {
+    if !frames_itself(headers) && (!body.is_empty() || method == "POST") {
         head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     }
-    head.push_str("Connection: close\r\n\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    Ok(stream)
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    let mut bytes = head.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
 }
 
 /// Sends one request and reads its whole answer by its framing, and then waits for the server to
@@ -262,13 +326,29 @@ pub(crate) fn ask_within(
 /// whichever bound ended the wait (the module doc, Every wait is bounded). Of a stream it reads
 /// the head alone.
 fn answer_from(reader: impl Read, method: &str, wait: Wait) -> io::Result<Answer> {
-    let mut reader = io::BufReader::new(reader);
-    let (status, headers) = read_head(&mut reader)
+    answer_on(&mut io::BufReader::new(reader), method, wait, false).map(|(answer, _)| answer)
+}
+
+/// Reads the answer to a request of `method` as [`answer_from`] does, from the buffered reader of
+/// its connection, and says whether the connection is kept for another request. Where `keeps`,
+/// and the answer is framed by its length or in chunks, or answers `HEAD`, and does not say
+/// `Connection: close`, it is kept, and the client waits for no close (the module doc, The
+/// connection that a check keeps). Else the client waits for the server's close, as after a request
+/// that says `Connection: close`. Of a stream it reads the head alone, and the connection is not
+/// kept.
+fn answer_on<R: Read>(
+    reader: &mut io::BufReader<R>,
+    method: &str,
+    wait: Wait,
+    keeps: bool,
+) -> io::Result<(Answer, bool)> {
+    let (status, headers) = read_head(reader)
         .map_err(|error| headless(waited(error, wait, "the head of the answer")))?;
     let mut body = Vec::new();
+    let mut kept = false;
     if !is_media(&headers, CONTENT_TYPE) {
         if method != "HEAD" {
-            body_of(&mut reader, &headers)
+            body_of(&mut *reader, &headers)
                 .and_then(|framed| framed.take(ANSWER_MOST + 1).read_to_end(&mut body))
                 .map_err(|error| waited(error, wait, "the body of the answer"))?;
             // A body past the bound is the client's own refusal and is said as such. Cut at the
@@ -280,19 +360,285 @@ fn answer_from(reader: impl Read, method: &str, wait: Wait) -> io::Result<Answer
                 ));
             }
         }
-        closes(&mut reader).map_err(|error| {
-            waited(
-                error,
-                wait,
-                "the close of the connection after the answer, which an HTTP/1.1 server makes once it answered a request that says Connection: close,",
-            )
-        })?;
+        let framed = method == "HEAD"
+            || !values(&headers, "content-length").is_empty()
+            || !values(&headers, "transfer-encoding").is_empty();
+        kept = keeps && framed && !says_close(&headers);
+        if !kept {
+            closes(reader).map_err(|error| {
+                waited(
+                    error,
+                    wait,
+                    "the close of the connection after the answer, which an HTTP/1.1 server makes once it answered a request that says Connection: close, or gave an answer that says so,",
+                )
+            })?;
+        }
     }
-    Ok(Answer {
-        status,
-        headers,
-        body,
+    Ok((
+        Answer {
+            status,
+            headers,
+            body,
+        },
+        kept,
+    ))
+}
+
+/// Whether the `Connection` of an answer says `close`, whatever its case, among other values or
+/// alone (RFC 9112, 9.6).
+fn says_close(headers: &[(String, String)]) -> bool {
+    values(headers, "connection").iter().any(|value| {
+        value
+            .split(',')
+            .any(|option| option.trim().eq_ignore_ascii_case("close"))
     })
+}
+
+/// A client of one server that keeps its connection across requests where the server keeps it,
+/// for the check of a server (the module doc, The connection that a check keeps). It ends the
+/// connection that it keeps with a reset when it is dropped.
+pub(crate) struct Keeping {
+    address: String,
+    kept: Option<Carrier>,
+}
+
+/// A connection that a [`Keeping`] client holds between two requests, with the reader of its
+/// answers, whose buffer holds no byte between them, and the request of the last answer on it.
+struct Carrier {
+    connection: Connection,
+    reader: io::BufReader<Kept>,
+    last: String,
+}
+
+/// Why a request on a connection was not answered.
+enum Unasked {
+    /// Its sending failed on a kept connection, so that no server read it whole: it is asked
+    /// again on a new connection, whatever its method.
+    Unsent,
+    /// It was sent on a kept connection, which the server ended before any byte of an answer came:
+    /// it is asked again on a new connection where its method is idempotent.
+    Closed,
+    /// Any other failure, which stands.
+    Failed(io::Error),
+}
+
+/// Whether a request of `method` may be sent again after a connection that carried it ended
+/// unanswered: the methods that RFC 9110, 9.2.2, calls idempotent. A `POST` is not among them.
+fn idempotent(method: &str) -> bool {
+    matches!(
+        method,
+        "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS" | "TRACE"
+    )
+}
+
+impl Keeping {
+    /// A client of the server at `address`, which holds no connection yet.
+    pub(crate) fn new(address: &str) -> Self {
+        Self {
+            address: address.to_owned(),
+            kept: None,
+        }
+    }
+
+    /// Asks as [`ask_within`] does, each connection that it opens held to `wait` by the watch and
+    /// each request on a kept connection held to `wait` anew, on the connection that it keeps where
+    /// it keeps one, and keeps the connection after the answer where the server keeps it. A
+    /// request that its case frames itself is asked by [`ask_within`].
+    pub(crate) fn ask(
+        &mut self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        wait: Wait,
+    ) -> io::Result<Answer> {
+        if frames_itself(headers) {
+            return ask_within(&self.address, method, target, headers, body, wait);
+        }
+        let request = request(method, target, headers, body, false);
+        let asked = format!("{method} {target}");
+        if let Some(held) = self.kept.take()
+            && held.again(wait)?
+        {
+            match held.ask(&request, method, &asked, wait, true) {
+                Ok((answer, kept)) => {
+                    self.kept = kept;
+                    return Ok(answer);
+                }
+                Err(Unasked::Failed(error)) => return Err(error),
+                Err(Unasked::Unsent) => {}
+                Err(Unasked::Closed) if idempotent(method) => {}
+                Err(Unasked::Closed) => {
+                    return Err(no_answer(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "the server closed the connection that the client kept after {asked} was sent on it, before the head of its answer, and the client does not send a {method} twice"
+                        ),
+                    )));
+                }
+            }
+        }
+        self.ask_anew(&request, method, &asked, wait)
+    }
+
+    /// Asks within the wait of the check as [`ask_within`] does, on a connection of its own that
+    /// says `Connection: close`, and keeps the connection that it keeps for the request after it.
+    pub(crate) fn ask_closing(
+        &self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        wait: Wait,
+    ) -> io::Result<Answer> {
+        ask_within(&self.address, method, target, headers, body, wait)
+    }
+
+    /// Sends `request` on a new connection and reads its answer, and keeps the connection where the
+    /// server keeps it.
+    fn ask_anew(
+        &mut self,
+        request: &[u8],
+        method: &str,
+        asked: &str,
+        wait: Wait,
+    ) -> io::Result<Answer> {
+        let socket = connect_within(&self.address, wait)
+            .and_then(|socket| {
+                socket.set_read_timeout(Some(wait))?;
+                socket.set_write_timeout(Some(wait))?;
+                Ok(socket)
+            })
+            .map_err(no_answer)?;
+        let connection = Connection::new(socket, wait);
+        let held = Carrier {
+            reader: io::BufReader::new(connection.reader()),
+            connection,
+            last: String::new(),
+        };
+        match held.ask(request, method, asked, wait, false) {
+            Ok((answer, kept)) => {
+                self.kept = kept;
+                Ok(answer)
+            }
+            Err(Unasked::Failed(error)) => Err(error),
+            Err(Unasked::Unsent | Unasked::Closed) => Err(no_answer(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the server closed the connection before the head of the answer",
+            ))),
+        }
+    }
+}
+
+/// What waits on a kept connection between two requests, as a look that does not wait sees it.
+enum Waiting {
+    /// Nothing: the connection can carry the next request.
+    Nothing,
+    /// The server closed or reset the connection.
+    Ended,
+    /// A byte, which no request asked for.
+    More,
+    /// The look could not be made: the connection is not asked on again.
+    Unknown,
+}
+
+impl Carrier {
+    /// Readies a kept connection for another request held to `wait`: the timeouts of its socket
+    /// and the watch anew. Says whether it can be asked on: not where the server closed it, a read
+    /// of it ran out, or the watch marked it while it was kept. A byte that waits on it is more than
+    /// the answer before it, and the error that names the request of that answer (the module doc,
+    /// The connection that a check keeps).
+    fn again(&self, wait: Wait) -> io::Result<bool> {
+        let socket = &self.connection.socket;
+        if self.connection.closed() || self.connection.over.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        match self.waiting() {
+            Waiting::Nothing => {}
+            Waiting::Ended => {
+                self.connection.closed.store(true, Ordering::SeqCst);
+                return Ok(false);
+            }
+            Waiting::Unknown => return Ok(false),
+            Waiting::More => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the server sent more after the answer to {}, beyond what its framing gives, on the connection that the client kept for the next request",
+                        self.last
+                    ),
+                ));
+            }
+        }
+        Ok(socket.set_read_timeout(Some(wait)).is_ok()
+            && socket.set_write_timeout(Some(wait)).is_ok()
+            && self.connection.watched.anew(wait))
+    }
+
+    /// Looks at what waits on the connection, without waiting: a look at its next byte with the
+    /// socket set not to block, which leaves the byte where it is.
+    fn waiting(&self) -> Waiting {
+        let socket = &*self.connection.socket;
+        if socket.set_nonblocking(true).is_err() {
+            return Waiting::Unknown;
+        }
+        let looked = socket.peek(&mut [0; 1]);
+        if socket.set_nonblocking(false).is_err() {
+            return Waiting::Unknown;
+        }
+        match looked {
+            Ok(0) => Waiting::Ended,
+            Ok(_) => Waiting::More,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Waiting::Nothing,
+            Err(error) if gone(&error) => Waiting::Ended,
+            Err(_) => Waiting::Unknown,
+        }
+    }
+
+    /// Sends `request` of `method`, which `asked` names, on the connection and reads its answer,
+    /// and gives the connection back where it is kept after it. On a connection that was kept
+    /// (`reused`), a sending that failed is [`Unasked::Unsent`], and a connection that ended before
+    /// any byte of an answer came is [`Unasked::Closed`]: the server closed it while it was kept.
+    fn ask(
+        mut self,
+        request: &[u8],
+        method: &str,
+        asked: &str,
+        wait: Wait,
+        reused: bool,
+    ) -> Result<(Answer, Option<Self>), Unasked> {
+        let sent = (&*self.connection.socket)
+            .write_all(request)
+            .and_then(|()| (&*self.connection.socket).flush());
+        if let Err(error) = sent {
+            return Err(if reused && !ran_out(&error) {
+                Unasked::Unsent
+            } else {
+                Unasked::Failed(no_answer(error))
+            });
+        }
+        if reused {
+            match self.reader.fill_buf() {
+                Ok([]) => return Err(Unasked::Closed),
+                Err(error) if gone(&error) => return Err(Unasked::Closed),
+                _ => {}
+            }
+        }
+        let (answer, kept) =
+            answer_on(&mut self.reader, method, wait, true).map_err(Unasked::Failed)?;
+        if !kept {
+            return Ok((answer, None));
+        }
+        // A byte after the answer that its framing gives, read with it, is more than that answer.
+        if !self.reader.buffer().is_empty() {
+            return Err(Unasked::Failed(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the server sends more after the answer that its framing gives",
+            )));
+        }
+        asked.clone_into(&mut self.last);
+        Ok((answer, Some(self)))
+    }
 }
 
 /// The error of a request to which the server gave no head at all: the request could not be sent,
@@ -657,11 +1003,19 @@ impl Watched {
     fn spent(&self) -> bool {
         self.spent.load(Ordering::SeqCst)
     }
+}
 
-    /// Starts the wait of the watch anew, with `wait`: a test lets it run out in the part of an
-    /// exchange that it holds, and not before.
-    fn anew(&self, wait: Wait) {
+impl Watched {
+    /// Starts the wait of the watch anew, with `wait`, where the watch has not marked the
+    /// connection, and says whether it had not: a connection that a client keeps is held to the
+    /// wait of each request anew, and a test lets the wait run out in the part of an exchange that
+    /// it holds, and not before. The watch marks under the same lock, so a mark comes before this
+    /// or counts from it.
+    fn anew(&self, wait: Wait) -> bool {
         let mut holding = the_watch().lock();
+        if self.spent.load(Ordering::SeqCst) {
+            return false;
+        }
         if let Some(held) = holding
             .held
             .iter_mut()
@@ -670,6 +1024,7 @@ impl Watched {
             held.ticks = 0;
             held.most = ticks(wait);
         }
+        true
     }
 }
 
@@ -1221,6 +1576,273 @@ mod tests {
         assert!(
             left_open(after),
             "the client ended the connection after the answer while the server still held it, its server read {after:?}: ask_within in mock_api/client.rs waits for the server to close after its answer, so that the TIME_WAIT of each request lies on the port of the server and not on an ephemeral port of the client (the module doc of client.rs, No port of the client's machine is left waiting)"
+        );
+    }
+
+    /// How a connection of a scripted server ends after its last answer.
+    #[derive(Clone, Copy)]
+    enum Last {
+        /// The server closes it, and reads nothing more of it.
+        Closes,
+        /// The server closes it in stages: it stops writing, reads on, and tells what the client
+        /// sent after the last answer or how the client ended it.
+        Ends,
+        /// The server reads on, and tells how the client ended it.
+        Reads,
+        /// The server reads one more head of a request, tells it as it tells each, and closes the
+        /// connection with no answer to it.
+        Unanswered,
+    }
+
+    /// Ends the server of a test when it is dropped, at the end of the test: a server that waits
+    /// for a connection stops waiting at its next look (`accepted`).
+    struct Ending(Arc<AtomicBool>);
+
+    impl Drop for Ending {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// How long a server of a test pauses between two looks for a connection.
+    const ACCEPT_PAUSE: Wait = Wait::from_millis(5);
+
+    /// How long a test waits for a server that waits for a connection to end once the test let go
+    /// of it: far past [`ACCEPT_PAUSE`], and far short of the bound of its wait, [`CLIENT_WAIT`].
+    const SERVER_ENDS: Wait = Wait::from_secs(10);
+
+    /// The next connection of `listener`, which does not block, as it comes within
+    /// [`CLIENT_WAIT`], or `None` where none came by then or the test that started the server
+    /// ended (`ended`), so that the thread of the server waits for no connection past its test.
+    /// The connection blocks, with the timeout of a read of [`CLIENT_WAIT`].
+    fn accepted(listener: &TcpListener, ended: &AtomicBool) -> Option<TcpStream> {
+        let deadline = crate::runner::process::Deadline::after(CLIENT_WAIT);
+        loop {
+            match listener.accept() {
+                Ok((connection, _)) => {
+                    connection.set_nonblocking(false).ok()?;
+                    connection.set_read_timeout(Some(CLIENT_WAIT)).ok()?;
+                    return Some(connection);
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && !ended.load(Ordering::SeqCst)
+                        && !deadline.passed() =>
+                {
+                    pause(ACCEPT_PAUSE);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// A listener of a test on a port that the system hands out, which does not block, its
+    /// address, and what ends the server that takes its connections.
+    fn listening() -> (TcpListener, String, Ending, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
+        listener
+            .set_nonblocking(true)
+            .expect("the listener of the test does not block");
+        let address = listener
+            .local_addr()
+            .expect("the address of the listener")
+            .to_string();
+        let ended = Arc::new(AtomicBool::new(false));
+        (listener, address, Ending(Arc::clone(&ended)), ended)
+    }
+
+    /// Reads one head of a request, up to its empty line, and says whether it came.
+    fn head_read(heads: &mut impl BufRead) -> bool {
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            if heads.read_line(&mut line).unwrap_or(0) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A server of a test that takes connections one after another, and on each reads one head of
+    /// a request after another and writes the next of its answers, up to the last, after which it
+    /// ends the connection as its `Last` says. It tells the number of the connection, from 1, of
+    /// each request that it read, and what came of a connection that it reads on after its last
+    /// answer. It ends when the [`Ending`] that it gives is dropped.
+    fn scripted(
+        connections: Vec<(Vec<&'static [u8]>, Last)>,
+    ) -> (String, mpsc::Receiver<usize>, mpsc::Receiver<After>, Ending) {
+        let (listener, address, ending, ended) = listening();
+        let (read, reads) = mpsc::channel();
+        let (told, tell) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (number, (answers, last)) in (1..).zip(connections) {
+                let Some(connection) = accepted(&listener, &ended) else {
+                    return;
+                };
+                let mut heads = io::BufReader::new(&connection);
+                for answer in answers {
+                    if !head_read(&mut heads) {
+                        return;
+                    }
+                    let _ = read.send(number);
+                    if (&connection).write_all(answer).is_err() {
+                        return;
+                    }
+                }
+                if let Last::Unanswered = last
+                    && head_read(&mut heads)
+                {
+                    let _ = read.send(number);
+                }
+                if let Last::Ends = last {
+                    let _ = connection.shutdown(std::net::Shutdown::Write);
+                }
+                if let Last::Ends | Last::Reads = last {
+                    let _ = told.send(heads.read(&mut [0; 1]).map_err(kind));
+                }
+            }
+        });
+        (address, reads, tell, ending)
+    }
+
+    #[test]
+    fn a_kept_connection_carries_the_next_request_until_the_server_ends_it() {
+        let length = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na";
+        let chunks = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\n\r\n";
+        let close = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\nc";
+        let last = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nd";
+        // The first connection keeps two answers and is closed by the server while the client
+        // keeps it; the second answer of its own says Connection: close, after which its server
+        // closes it in stages; the third is kept.
+        let (address, reads, tell, _ending) = scripted(vec![
+            (vec![&length[..], &chunks[..]], Last::Closes),
+            (vec![&close[..]], Last::Ends),
+            (vec![&last[..]], Last::Reads),
+        ]);
+        let mut client = Keeping::new(&address);
+        let mut bodies = Vec::new();
+        for _ in 0..4 {
+            let answer = client
+                .ask("GET", "/", &[], b"", Wait::from_secs(20))
+                .unwrap_or_else(|why| {
+                    panic!("the answers of a server that keeps a connection read: {why}")
+                });
+            bodies.push(String::from_utf8_lossy(&answer.body).into_owned());
+        }
+        let on: Vec<usize> = (0..4)
+            .map_while(|_| reads.recv_timeout(CLIENT_WAIT).ok())
+            .collect();
+        assert_eq!(
+            (bodies.join(""), on),
+            ("abcd".to_owned(), vec![1, 1, 2, 3]),
+            "the four requests of a client that keeps its connection are answered, and asked on the connections given, where the client asks on the connection that it keeps while the server keeps it, after an answer framed by its length and one in chunks, asks again on a new connection a request whose kept connection the server closed before it answered, and asks on a new connection after an answer that says Connection: close: Keeping::ask and Carrier::ask in mock_api/client.rs (the module doc of client.rs, The connection that a check keeps)"
+        );
+        let after = tell
+            .recv_timeout(CLIENT_WAIT)
+            .expect("the server of the test tells what came after its answer that says close");
+        assert_eq!(
+            after,
+            Ok(0),
+            "after an answer that says Connection: close, the server of the test read {after:?} on its connection, where the client asks nothing more on it and closes it once the server closed it: Ok(1) is a byte of the next request. answer_on in mock_api/client.rs keeps no connection after an answer that says close"
+        );
+        drop(client);
+        let after = tell
+            .recv_timeout(CLIENT_WAIT)
+            .expect("the server of the test tells how the client ended its kept connection");
+        assert_eq!(
+            after,
+            Err(io::ErrorKind::ConnectionReset),
+            "the client let go of the connection that it kept, and its server read {after:?}, where the client ends a kept connection with a reset, so that no port of its machine is left waiting: Ok(0) is a close in the usual way. Drop of Connection in mock_api/client.rs"
+        );
+    }
+
+    #[test]
+    fn a_get_is_sent_again_and_a_post_never_when_a_kept_connection_closes_after_it() {
+        let first = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na";
+        let again = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nb";
+        let twice = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nc";
+        // Each of the first two connections answers one request, keeps the connection, reads the
+        // request after it and closes unanswered: a GET on the first, a POST on the second. The
+        // third answers a POST sent twice.
+        let (address, reads, _tell, ending) = scripted(vec![
+            (vec![&first[..]], Last::Unanswered),
+            (vec![&again[..]], Last::Unanswered),
+            (vec![&twice[..]], Last::Closes),
+        ]);
+        let wait = Wait::from_secs(20);
+        let mut client = Keeping::new(&address);
+        let mut bodies = String::new();
+        for _ in 0..2 {
+            let answer = client
+                .ask("GET", "/", &[], b"", wait)
+                .unwrap_or_else(|why| panic!("a GET to a server that keeps a connection: {why}"));
+            bodies.push_str(&String::from_utf8_lossy(&answer.body));
+        }
+        let post = client.ask("POST", "/", &[], b"", wait);
+        // The server told each request that it read before it closed the connection after it, and
+        // the client saw that close before its ask ended.
+        let on: Vec<usize> = reads.try_iter().collect();
+        let refused = post
+            .as_ref()
+            .is_err_and(|why| gave_no_answer(why) && why.to_string().contains("POST /"));
+        assert!(
+            bodies == "ab" && refused && on == [1, 1, 2, 2],
+            "a GET whose kept connection the server closed after it read it is sent again on a new connection, and a POST is not: the client gave the bodies {bodies:?} where it gives \"ab\", the POST {:?} where it fails as a request to which the server gave no answer, naming it, and its server read the requests on the connections {on:?}, where they are [1, 1, 2, 2] and a POST sent twice reads 3: Keeping::ask and idempotent in mock_api/client.rs (the module doc of client.rs, The connection that a check keeps)",
+            post.map(|answer| String::from_utf8_lossy(&answer.body).into_owned())
+        );
+        // The server waits for a third connection, which does not come: it stops waiting once the
+        // test lets go of it, and the end of its thread ends the channel of what it read.
+        drop(ending);
+        let after = reads.recv_timeout(SERVER_ENDS);
+        assert_eq!(
+            after,
+            Err(mpsc::RecvTimeoutError::Disconnected),
+            "the server of the test, which waits for a connection that does not come, still runs {SERVER_ENDS:?} after its test let go of it: accepted in the tests of mock_api/client.rs looks at the Ending between two looks for a connection"
+        );
+    }
+
+    #[test]
+    fn a_byte_after_a_kept_answer_fails_the_next_request_on_it_and_names_the_answer_before() {
+        let (listener, address, _ending, ended) = listening();
+        let (go, gate) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Some(connection) = accepted(&listener, &ended) else {
+                return;
+            };
+            let mut heads = io::BufReader::new(&connection);
+            if !head_read(&mut heads)
+                || (&connection)
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na")
+                    .is_err()
+            {
+                return;
+            }
+            // The byte more comes once the client read the whole answer, and not with it.
+            if gate.recv_timeout(CLIENT_WAIT).is_ok() {
+                let _ = (&connection).write_all(b"x");
+            }
+            let _ = heads.read(&mut [0; 64]);
+        });
+        let wait = Wait::from_secs(20);
+        let mut client = Keeping::new(&address);
+        let first = client
+            .ask("GET", "/first", &[], b"", wait)
+            .unwrap_or_else(|why| panic!("the first answer of the server of the test: {why}"));
+        go.send(())
+            .expect("the server of the test waits for its gate");
+        // A read that leaves the byte where it is waits for it, within the timeout of the socket.
+        let arrived = client
+            .kept
+            .as_ref()
+            .map(|kept| kept.connection.socket.peek(&mut [0; 1]).map_err(kind));
+        let second = client.ask("GET", "/second", &[], b"", wait);
+        let named = second.as_ref().is_err_and(|why| {
+            why.kind() == io::ErrorKind::InvalidData && why.to_string().contains("GET /first")
+        });
+        assert!(
+            first.body == b"a" && arrived == Some(Ok(1)) && named,
+            "a byte that came on a kept connection after the answer to GET /first ({arrived:?} of it, where Some(Ok(1)) is the byte waiting on the connection that the client kept) fails the next request on it, GET /second, with an error that names GET /first, where it gave {:?}: Carrier::again and Carrier::waiting in mock_api/client.rs (the module doc of client.rs, The connection that a check keeps)",
+            second.map(|answer| String::from_utf8_lossy(&answer.body).into_owned())
         );
     }
 
