@@ -456,9 +456,10 @@ pub(crate) fn until<T>(
     }
 }
 
-/// What each system does, by the programs that it has.
+/// What each system does, by the programs that it has. The end of a group serves the program
+/// `hive-pty` as well (`crate::pty`).
 #[cfg(unix)]
-mod system {
+pub(crate) mod system {
     use std::io;
     use std::process::{Command, Stdio};
 
@@ -481,7 +482,7 @@ mod system {
     /// and waits until `by` for the group to have no member. While a process of the group runs,
     /// the system gives its id to no other process, so the signal, which goes out only where the
     /// group has a member, reaches the group of the program.
-    pub(super) fn end_group(id: u32, by: Deadline) -> io::Result<()> {
+    pub(crate) fn end_group(id: u32, by: Deadline) -> io::Result<()> {
         if !group_has_members(id)? {
             return Ok(());
         }
