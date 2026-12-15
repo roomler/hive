@@ -10,7 +10,7 @@
    "answer": {
     "api": {
      "major": 1,
-     "revision": 3
+     "revision": "$revision"
     },
     "build": "0.0.0",
     "node": "01b90730-8d80-7e56-91b0-ef9536369ca8",
