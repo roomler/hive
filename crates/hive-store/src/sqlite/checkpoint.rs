@@ -52,8 +52,11 @@
 //! each try, so that the connection that holds the lock runs and lets it go ([`tries_again`]).
 //! SQLite asks this busy handler only where another connection holds a lock that the call needs,
 //! and `BEGIN IMMEDIATE` meets it before the group wrote anything, so a try again repeats nothing
-//! of the group. No try waits for real time, and a lock that is held for longer, by another
-//! program that writes the file, still refuses the group once the tries ran out.
+//! of the group. No try sleeps or sets a timer: the tries are counted, not timed, and their time
+//! is the scheduler's, which runs the other threads between them. On an idle processor the tries
+//! take under a millisecond, and under heavy load up to about a second, so a lock that is held
+//! for longer, by another program that writes the file, holds the group that long and still
+//! refuses it once the tries ran out.
 //!
 //! # A read held open
 //!
@@ -105,8 +108,8 @@ pub(super) const TRIES: i32 = 100;
 
 /// Has the writer's connection try again, up to [`TRIES`] times, to take a lock that another
 /// connection holds, and yield its thread before each try (# The lock of the writer for a moment).
-/// It replaces the `busy_timeout` of 0, which refused the call at the first meeting, and waits for
-/// no real time either.
+/// It replaces the `busy_timeout` of 0, which refused the call at the first meeting. It neither
+/// sleeps nor sets a timer: the tries are counted, and their time is the scheduler's.
 pub(super) fn tries_again(connection: &mut Connection) -> rusqlite::Result<()> {
     connection.busy_handler(Some(|tries: i32| {
         #[cfg(test)]

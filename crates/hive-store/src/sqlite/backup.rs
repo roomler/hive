@@ -1,13 +1,15 @@
 //! The copy and the check of a database file, which `hive db backup` and `hive db check` run
 //! beside a daemon that writes.
 //!
-//! Both open the file on a connection that only reads, with no wait for a lock, so neither takes
-//! the lock of the writer, and neither waits on it. A copy is `VACUUM INTO` on that connection: it
-//! reads in one transaction, so it gives the store as it stood at one change, and it writes a new
-//! file, made empty first, which fails where a file of the name is there, so a copy never replaces
-//! a file. On Linux and macOS that file is its owner's alone from its making (mode 0600), as the
-//! home is, since it holds the whole log; on Windows it takes the rights of the folder it is made
-//! in. The command line moves the copy onto its name ([`backup`]). The check is
+//! Both open the file on a connection that writes nothing, with no wait for a lock, so neither
+//! takes the lock of the writer, and neither waits on it. The check leaves the folder of the file
+//! as it found it: where no writer has the store open, its connection removes at its close the
+//! journal and the index of it that it made ([`check`]). A copy is `VACUUM INTO` on a connection
+//! that only reads: it reads in one transaction, so it gives the store as it stood at one change,
+//! and it writes a new file, made empty first, which fails where a file of the name is there, so a
+//! copy never replaces a file. On Linux and macOS that file is its owner's alone from its making
+//! (mode 0600), as the home is, since it holds the whole log; on Windows it takes the rights of
+//! the folder it is made in. The command line moves the copy onto its name ([`backup`]). The check is
 //! `PRAGMA quick_check` or `PRAGMA integrity_check`, and the rules of Hive's schema besides
 //! ([`check`]), all in one transaction of reading.
 
@@ -150,11 +152,11 @@ pub struct Integrity {
     pub problems: Vec<String>,
 }
 
-/// Checks the database of a file, on a connection that only reads, in one transaction of
-/// reading. What the check finds wrong is in [`Integrity::problems`]; an error says that the file
-/// could not be checked at all.
+/// Checks the database of a file, on a connection that writes nothing, in one transaction of
+/// reading, and leaves the folder of the file as it found it (`checking`). What the check finds
+/// wrong is in [`Integrity::problems`]; an error says that the file could not be checked at all.
 pub fn check(file: &Path, depth: Depth) -> Result<Integrity, StoreError> {
-    let connection = reading(file)?;
+    let connection = checking(file)?;
     connection
         .execute_batch("BEGIN")
         .map_err(|error| failed(file, error))?;
@@ -313,19 +315,63 @@ pub fn cause(error: &StoreError) -> String {
 /// A connection that only reads the database of a file, with no wait for a lock, once the file is
 /// known to be a store of Hive.
 fn reading(file: &Path) -> Result<Connection, StoreError> {
+    opened(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+}
+
+/// The connection of a check, which writes nothing and leaves the folder of the file as it found
+/// it, once the file is known to be a store of Hive. A connection of SQLite to a database in the
+/// journal of write-ahead makes the journal and its index beside the file, `<file>-wal` and
+/// `<file>-shm`, where they are missing, and only the last connection of the database to close
+/// removes them, which a connection that only reads cannot do. The last to close copies the
+/// journal into the file first, so a connection that may write is opened only where no journal
+/// is there to copy.
+///
+/// - Where the journal is beside the file, a writer holds the store open, or held it until a
+///   moment ago, or one stopped without a close and left it for the next opening. The check reads
+///   on a connection that only reads, and the journal and its index stay, as the writer's. Of a
+///   daemon that closed after the look, the check makes them again and leaves them, and the next
+///   opening of the store takes them over.
+/// - Where the file is a symbolic link, the check reads on a connection that only reads too.
+///   SQLite on Linux and macOS follows the link and keeps the journal beside the file it leads
+///   to; on Windows it keeps it beside the link. A look beside the one could miss a journal
+///   beside the other, and the connection that only reads is right for both, as it leaves at
+///   most the files that the next opening takes over.
+/// - Where neither is so, no connection has the store open. The check reads on a connection that
+///   may write and writes nothing (`query_only`), so that SQLite removes at its close the journal
+///   and the index that it made, as it does at the close of the last connection of a store. A
+///   writer that opens the store meanwhile holds them then, and they stay, as its own.
+fn checking(file: &Path) -> Result<Connection, StoreError> {
+    let linked = std::fs::symlink_metadata(file).is_ok_and(|found| found.file_type().is_symlink());
+    let mut journal = file.as_os_str().to_owned();
+    journal.push("-wal");
+    match std::fs::symlink_metadata(PathBuf::from(journal)) {
+        Err(error) if !linked && error.kind() == io::ErrorKind::NotFound => {
+            opened(file, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        }
+        _ => reading(file),
+    }
+}
+
+/// A connection to the database of a file, opened with `flags`, with no wait for a lock, once the
+/// file is known to be a store of Hive. A connection that may write is set to write nothing.
+fn opened(file: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
     if !file.is_file() {
         return Err(StoreError::new(format!(
             "there is no database at {}",
             file.display()
         )));
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection =
-        Connection::open_with_flags(file, flags).map_err(|error| failed(file, error))?;
+    let connection = Connection::open_with_flags(file, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|error| failed(file, error))?;
     // rusqlite waits five seconds for a lock by default, which would be a wait for real time.
     connection
         .busy_timeout(Duration::ZERO)
         .map_err(|error| failed(file, error))?;
+    if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
+        connection
+            .execute_batch("PRAGMA query_only = ON")
+            .map_err(|error| failed(file, error))?;
+    }
     let application: i32 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
         .map_err(|error| failed(file, error))?;
