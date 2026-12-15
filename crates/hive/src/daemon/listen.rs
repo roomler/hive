@@ -8,6 +8,8 @@
 //!    already holds it: the start ends at once with an error that names the home, and the process
 //!    and the port of the first as its `daemon.json` says them, before it opens a store or binds a
 //!    port.
+//!    Under the lock it removes the files of the last readings of the status line that sessions
+//!    whose end never came left behind (`readings.rs`), and says how many stayed where any did.
 //! 2. It reads the node, the person and the project for unfiled work of the home, which the first
 //!    start drew and kept (`ids.rs`), and opens the store of the home (`hive_store::sqlite`). It
 //!    says once what the opening did: the migrations that ran, the check after a writer that did
@@ -17,7 +19,8 @@
 //!    the files have where they have any. The hub is built over the store with what the files
 //!    define, its projections follow the log from its beginning, and the store goes to its writer
 //!    thread (`keep.rs`). The hub takes the record of the hooks that the daemons of the home took
-//!    (`taken.rs`), and the start says where it does not read.
+//!    (`taken.rs`), and that of the inputs of the ends of turns of the sessions that stand
+//!    (`ends.rs`), and the start says where one does not read.
 //! 3. It binds `127.0.0.1` on the port of the start before, or on a drawn port, or on one that the
 //!    system picks (`kept.rs`), and says which and why.
 //! 4. It draws its token and its proof key, as every start does.
@@ -159,8 +162,30 @@
 //! Every [`CLOSE_EVERY`], on the timer of the daemon, the hub closes the runs that the ingest
 //! opened whose sessions all ended long enough ago (`Hub::close_runs`). The close is written at the
 //! time that its rule names, so the tick bounds only how late it is written. On the same tick the
-//! hub forgets the takes of hooks that cannot come again (`Hub::forget_takes`, `taken.rs`, How
-//! long).
+//! hub ends `lost` each session whose harness is gone without an end (`Hub::lose_gone`,
+//! `watch.rs`). It watches a session from a hook that names the process of its harness and that the
+//! system answers of, until the session ends, or a hook that comes after it in the order of the
+//! watch names another process that the system does not answer of, which it does only where the
+//! system does not say that the watched process runs (`watch.rs`, The order of the hooks). Where
+//! the system refused the question of that process, which the watch reads as gone, the session is
+//! watched no more, so that a late hook of a process that ended, taken after it, holds it as gone
+//! as a first hook does. Where the question failed, the session is held under that process as
+//! unanswered, with the time of the hook, which no tick finds gone, so that a late hook of a
+//! process that ended, fired before it, ends nothing, and it is watched again from the next hook
+//! that the system answers of and that comes after it in that order, or names that process. A
+//! session whose every hook after the last that the system answered of failed its question is so
+//! watched no more. It ends a watched session at the second tick in a row that finds its harness
+//! gone: the system says that the process is gone, or refuses an id that it answered of. So a
+//! watched session is shown as running at most two ticks after its harness went, and longer only
+//! where a question of the system fails at a tick, which then does not find the harness gone, so
+//! that the next two ticks that find it gone end the session; where the keeper does not take or
+//! keep the job of the tick, which the next tick hands over again; or where a hook moves the
+//! session, after a tick found it gone, to another process that is gone as well, as the late first
+//! hook of another process of the harness that ended too, so that the two ticks after that hook end
+//! it: the third tick that finds it gone, where the hook comes after the first. A session that the
+//! hub does not watch stays as it is until an end of it comes. The hub also forgets the takes of
+//! hooks that cannot come again and the inputs of the ends of turns of the sessions that ended
+//! (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How long).
 //!
 //! When the registry names its next scan, by the clock of the daemon, a task on the runtime scans
 //! the definition files on a thread that may block, and the hub takes what changed
@@ -285,6 +310,7 @@ use tokio::sync::{Notify, oneshot, watch};
 
 use super::defined::{Defined, Watching};
 use super::diagnostics::Diagnostics;
+use super::ends::Ends;
 use super::home::{
     NotOwn, make_own_folder, read_api_file, remove_api_file, rights_line, write_api_file,
 };
@@ -299,6 +325,7 @@ use super::lock::{HomeLock, NotTaken};
 use super::logs::{Rotating, Rotation, Stamped};
 use super::parts::{self, Part, With};
 use super::paths::Own;
+use super::readings;
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{STAMP, Stamp};
@@ -536,6 +563,10 @@ fn start_from(
 ) -> io::Result<Started> {
     make_own_folder(&config.home)?;
     let lock = HomeLock::take(&config.home).map_err(|not| second(&config.home, not))?;
+    // The files of the readings of sessions whose end never came (the module doc, The start).
+    if let Some(line) = readings::said(&config.home, readings::sweep(&config.home, clock.now())) {
+        diagnostics.say(line);
+    }
     let made = || draw(clock.as_ref(), entropy.as_ref()).map_err(io::Error::other);
     let home_ids = ids::kept(&config.home, made)?;
     let opened = SqliteStore::open(
@@ -627,6 +658,12 @@ fn start_from(
         said.say(line);
     }
     hub.record_takes(taken);
+    // The inputs of the ends of turns that the daemons of the home kept (`ends.rs`).
+    let (ends, lines) = Ends::open(&config.home);
+    for line in lines {
+        said.say(line);
+    }
+    hub.record_ends(ends);
     // A session that starts below a checkout has the registry add the checkout before its run is
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
@@ -1821,15 +1858,20 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
     }
 }
 
-/// The tick of the ends: every [`CLOSE_EVERY`], the hub closes the runs that are due, and the job
-/// of the close is waited for outside its lock, and then the hub forgets the takes that are due
-/// (the module doc, The serving). It runs until the runtime of the serving ends.
+/// The tick of the ends: every [`CLOSE_EVERY`], the hub closes the runs that are due, and then
+/// ends the sessions whose harness is gone, and the job of each is waited for outside its lock, and
+/// then forgets the takes that are due (the module doc, The serving). It runs until the runtime of
+/// the serving ends.
 async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
     loop {
         Deadline::after(CLOSE_EVERY).await;
         if let Some(Some(waiting)) = on_the_hub(&hub, Hub::close_runs).await {
             let kept = waiting.kept().await;
             let _ = on_the_hub(&hub, move |hub| hub.closed(kept)).await;
+        }
+        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::lose_gone).await {
+            let kept = waiting.kept().await;
+            let _ = on_the_hub(&hub, move |hub| hub.lost(kept)).await;
         }
         let _ = on_the_hub(&hub, Hub::forget_takes).await;
     }
@@ -6961,6 +7003,45 @@ mod tests {
             )
             .is_err(),
             "nothing listens at the port of the file"
+        );
+    }
+
+    /// A start removes the files of the last readings of the status line that were written more
+    /// than a week before it by its clock, and keeps the newer ones (`readings.rs`).
+    #[test]
+    fn a_start_sweeps_the_readings_written_more_than_a_week_before_it() {
+        let home = TestHome::new("sweep").expect("a home of the test");
+        let folder = home.folder().join(readings::READINGS).join(HARNESS);
+        std::fs::create_dir_all(&folder).expect("the folder of the readings is made");
+        // The time on the clock of the start of `started`.
+        let start = std::time::UNIX_EPOCH + Duration::from_millis(1_893_456_000_000);
+        let hour = Duration::from_secs(60 * 60);
+        for (name, written) in [
+            ("old", start - readings::KEPT - hour),
+            ("recent", start - readings::KEPT + hour),
+        ] {
+            let file = std::fs::File::create(folder.join(name)).expect("a file of a reading");
+            file.set_modified(written)
+                .expect("the time of the file is set");
+        }
+        let (diagnostics, queue) = Diagnostics::new();
+        let started = started_saying(&home, diagnostics);
+        stop(started).expect("the daemon stops");
+        let left: Vec<String> = std::fs::read_dir(&folder)
+            .expect("the folder of the readings stays")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(left, ["recent"]);
+        let said = queue.taken();
+        assert!(
+            !said.contains("readings"),
+            "a sweep that removed what it should says nothing: {said}"
         );
     }
 

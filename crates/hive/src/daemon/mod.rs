@@ -2,7 +2,8 @@
 //! the API and the web UI on the loopback address, and starts at logon.
 //!
 //! - [`home`]: the home directory, and the file that says where the API is.
-//! - [`sources`]: the system's clock and the system's randomness, the one place that reads them.
+//! - [`sources`]: the system's clock and the system's randomness, the one place that reads them,
+//!   and what the system says of a process.
 //! - [`lock`]: one daemon for a home, held by a lock of the system on a file of the home.
 //! - [`kept`]: the port of the last start, which the next start binds again.
 //! - [`ids`]: the node, the person and the project for unfiled work that the home keeps across
@@ -18,8 +19,15 @@
 //!   names its input.
 //! - [`taken`]: the inputs of hooks that the daemon took, by their stamps, so that each is taken
 //!   once.
+//! - [`ends`]: the inputs of the hooks that ended a turn, kept while their sessions stand, so that
+//!   an end is taken again after a hook of its turn that reaches the daemon after it.
+//! - [`open`]: the calls and the requests that stand open in each session, which an adapter
+//!   closes where its harness ends a turn.
+//! - [`watch`]: the process of the harness of each session, watched so that a session whose
+//!   harness is gone without an end ends `lost`.
 //! - [`spool`]: the hooks that the shim kept while no daemon answered, taken at the start and on a
 //!   tick while the daemon serves.
+//! - [`readings`]: the files of the last readings of the status line, which the start sweeps.
 //! - [`telemetry`]: the receiver of what a harness sends by OpenTelemetry.
 //! - [`live`]: the live stream on a connection.
 //! - [`ui`]: the web UI from inside the binary, and the dev server in the mode of development.
@@ -46,6 +54,7 @@ pub mod background;
 pub mod command;
 pub mod defined;
 pub mod diagnostics;
+pub mod ends;
 pub mod home;
 pub mod hub;
 pub mod ids;
@@ -56,8 +65,10 @@ pub mod listen;
 pub mod live;
 pub mod lock;
 pub mod logs;
+pub mod open;
 pub mod parts;
 pub mod paths;
+pub mod readings;
 #[cfg(windows)]
 pub mod session;
 pub mod sources;
@@ -66,3 +77,4 @@ pub mod stamp;
 pub mod taken;
 pub mod telemetry;
 pub mod ui;
+pub mod watch;
