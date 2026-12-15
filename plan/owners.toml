@@ -332,6 +332,7 @@ B17 = [
   "crates/hive/src/cli/open/**",
   "ui/tests/api/**",
   "ui/tests/kit/**",
+  "ui/tests/shell/**",
 ]
 
 B18 = ["ui/src/tabs/graph/**", "ui/tests/graph/**"]

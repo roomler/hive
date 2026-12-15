@@ -1,0 +1,63 @@
+/* The colours and the frame of the page, for a light and a dark scheme. Every pair of a text and
+   the surface it stands on holds a contrast of 4.5:1 at least, and a bar, a border that carries
+   meaning and the ring of the focus 3:1 (tests/shell/contrast.test.ts holds each pair named
+   there). A state is never said by its colour alone: its words stand beside it. The fonts are the
+   system's own. The frame reflows down to a width of 320 pixels, with nothing cut and no scrolling
+   sideways but inside a wide table. */
+:root {
+  color-scheme: light dark;
+  --text: #1b1f24;
+  --muted: #4d5560;
+  --surface: #ffffff;
+  --raised: #f3f5f7;
+  --line: #6b7480;
+  --focus: #0b5cad;
+  --warn-text: #7a4a00;
+  --alarm-text: #a1121b;
+  --font: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e7eaee;
+    --muted: #aab2bd;
+    --surface: #14171b;
+    --raised: #1d2127;
+    --line: #8a939e;
+    --focus: #6cb2ff;
+    --warn-text: #f0c060;
+    --alarm-text: #ff8a8f;
+  }
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--surface); color: var(--text); font: 15px/1.4 var(--font); overflow-wrap: anywhere; }
+a { color: var(--text); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+button { font: inherit; color: var(--text); background: var(--raised); border: 1px solid var(--line); border-radius: 4px; padding: 4px 10px; cursor: pointer; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+.skip { position: absolute; left: -9999px; }
+.skip:focus { left: 8px; top: 8px; z-index: 1; background: var(--raised); padding: 4px 8px; }
+
+/* The head: the name, then the project filter. */
+.head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 16px; background: var(--raised); border-bottom: 1px solid var(--line); }
+.head .name { font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+
+/* The links of the tabs: the current one by its weight and its bar as well as by aria-current. */
+.tabs { display: flex; flex-wrap: wrap; gap: 4px 20px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.tabs a { display: inline-block; padding: 8px 0 5px; text-decoration: none; border-bottom: 3px solid transparent; }
+.tabs a:hover { text-decoration: underline; }
+.tabs a[aria-current="page"] { font-weight: 700; border-bottom-color: var(--text); }
+
+main { display: block; padding: 8px 16px 16px; max-width: 100%; }
+main:focus { outline: none; }
+main:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
+.title { font-size: 1.25rem; margin: 8px 0 12px; }
+.title:focus { outline: none; }
+.title:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+
+/* The status line: what the live stream does, and what the address held that the page left out. */
+.live { margin: 0; padding: 4px 16px; min-height: 1.4em; color: var(--muted); border-top: 1px solid var(--line); }
+
+/* A page with a sentence alone: the door opening or closed, the daemon that does not answer. */
+.alone, .closed { padding: 16px; max-width: 40rem; }
+code { font-family: var(--mono); }

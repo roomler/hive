@@ -1,0 +1,39 @@
+// The routes that the page asks, by their id: the method and the path of each, held by the type
+// check to what the document says of that id. A route that the document gains needs no line here
+// until a tab of the page asks it. `agents.uses` and `events.list` stand here for the graph of
+// B18 before it is built, and no tab asks them yet.
+
+import type { Operations } from "./generated.ts";
+
+/** The id of a route of the document. */
+export type OperationId = keyof Operations;
+
+/** The method and the path of one route, as the document has them. */
+export interface Route<K extends OperationId> {
+  method: Operations[K]["method"];
+  path: Operations[K]["path"];
+}
+
+/** The routes that the page asks. */
+export const ROUTES = {
+  "installation.get": { method: "GET", path: "/v1/installation" },
+  "projects.list": { method: "GET", path: "/v1/projects" },
+  "nodes.list": { method: "GET", path: "/v1/nodes" },
+  "runs.list": { method: "GET", path: "/v1/runs" },
+  "runs.tree": { method: "GET", path: "/v1/runs/{run}/tree" },
+  "agents.uses": { method: "GET", path: "/v1/agents/{agent}/uses" },
+  "events.list": { method: "GET", path: "/v1/events" },
+  "sessions.list": { method: "GET", path: "/v1/sessions" },
+  "accounts.list": { method: "GET", path: "/v1/accounts" },
+  "cost.get": { method: "GET", path: "/v1/cost" },
+  "events.live": { method: "GET", path: "/v1/events/live" },
+  "open.redeem": { method: "POST", path: "/v1/open" },
+} as const satisfies { [K in OperationId]?: Route<K> };
+
+/** The id of a route that the page asks. */
+export type Asked = keyof typeof ROUTES;
+
+/** The id of a route that the page asks with `GET` and that answers one JSON body. */
+export type Read = {
+  [K in Asked]: Operations[K]["method"] extends "GET" ? (Operations[K]["stream"] extends false ? K : never) : never;
+}[Asked];
