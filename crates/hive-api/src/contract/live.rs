@@ -22,12 +22,18 @@
 //!
 //! # The shapes of an item
 //!
-//! An event that the server's build reads in full travels in the current version of its kind, as
-//! that build writes it, brought up by the kind's upcast, with the version that its text stated
-//! beside it: the version that it was stored in. A client needs the schema of one build only. An
-//! event that the build keeps unread, of a later version, of a kind that it does not know, or one
-//! that it cannot read in full, travels as the text that came, byte for byte, with what the text
-//! states of its envelope. Both are made by [`EventItem::of`] from the cursor, the text and the
+//! An event that the server's build reads in full travels as that build writes it, with the
+//! version that its text stated beside it: the version that it was stored in. The build writes an
+//! event in the lowest version of its kind that holds it, which is the current version for a kind
+//! that writes no older one, and brings an event that was stored in an older version than that up
+//! by the kind's upcast. The event fits the branch of `oneOf` of
+//! `crates/hive-core/schema/event.schema.json` for its kind and its version, and that branch names
+//! the schema of its data under `$defs`: by the stored name of the kind for its latest version, and
+//! by the stored name with `.v` and the number for an older version that the build still writes,
+//! as `docs/concepts/event.md` says under the stored form. A client needs the schema of one build
+//! only. An event that the build keeps unread, of a later version, of a kind that it does not know,
+//! or one that it cannot read in full, travels as the text that came, byte for byte, with what the
+//! text states of its envelope. Both are made by [`EventItem::of`] from the cursor, the text and the
 //! flag `again`, through the one reading of `hive-core` ([`ReadEvent::from_text_stated`]), so that
 //! both servers make an item alike. An item of the state `left` carries no event: it names the id
 //! of an event that has left a narrowed read, and is made by [`EventItem::left`].
@@ -224,9 +230,10 @@ pub const STREAMS_MOST: usize = 16;
 pub const REASON_MOST: usize = 1024;
 
 /// The text of an event that the server read in full, as its build writes it: the envelope and
-/// the data in the current version of its kind. Its schema in the document is the envelope of an
-/// event, `#/components/schemas/Event`, and the data of each kind is described by
-/// `crates/hive-core/schema/event.schema.json`.
+/// the data in the lowest version of its kind that holds it. Its schema in the document is the
+/// envelope of an event, `#/components/schemas/Event`, and the data of each kind in each version
+/// is described by `crates/hive-core/schema/event.schema.json`, through the branch of `oneOf` for
+/// the kind and the version.
 ///
 /// Serialised as the event itself. A client in Rust reads it with [`EventText::read`], through the
 /// one reading of `hive-core`, and never through serde.
@@ -284,7 +291,7 @@ pub fn envelope(generator: &mut SchemaGenerator) -> Schema {
     let or_null = |schema: Schema| json!({ "anyOf": [schema, { "type": "null" }] });
     json_schema!({
         "type": "object",
-        "description": "An event as the server's build writes it, in the current version of its kind. The data of each kind is described by crates/hive-core/schema/event.schema.json, under the stored name of the kind.",
+        "description": "An event as the server's build writes it, in the lowest version of its kind that holds it, which is the current version for a kind that writes no older one. The event fits the branch of oneOf in crates/hive-core/schema/event.schema.json for its kind and its version, which names the schema of its data under $defs: by the stored name of the kind for its latest version, and by the stored name with .v and the number for an older version that the build still writes.",
         "properties": {
             "id": generator.subschema_for::<EventId>(),
             "at": generator.subschema_for::<Timestamp>(),
@@ -397,7 +404,7 @@ fn unread_event(unread: &Unread) -> UnreadEvent {
 /// The text of the doc comment of [`EventItem`], which its schema in the document carries too.
 macro_rules! item_doc {
     () => {
-        "One event of the log, as a list gives it and as the stream frames it, with its cursor and the flag again. The state says its shape: read, an event that the server's build read, in the current version of its kind with the version it was stored in; unread, an event kept as the text that came, byte for byte, with what the text states; left, the id of an event that a narrowed read admitted at or before the cursor that the read started after and does not admit now, which a client drops; or other, a state of a later revision, of which a client reads the cursor and the flag. Within one read from a cursor each id comes at most once, at its last change. again is true where the id held an earlier place at or before the cursor that the read started after, since a later text under the same id took its place, and always on a left. A client keeps events by id, an item takes the place of the one of the same id that it took before, and a left drops it."
+        "One event of the log, as a list gives it and as the stream frames it, with its cursor and the flag again. The state says its shape: read, an event that the server's build read, in the lowest version of its kind that holds it, with the version it was stored in; unread, an event kept as the text that came, byte for byte, with what the text states; left, the id of an event that a narrowed read admitted at or before the cursor that the read started after and does not admit now, which a client drops; or other, a state of a later revision, of which a client reads the cursor and the flag. Within one read from a cursor each id comes at most once, at its last change. again is true where the id held an earlier place at or before the cursor that the read started after, since a later text under the same id took its place, and always on a left. A client keeps events by id, an item takes the place of the one of the same id that it took before, and a left drops it."
     };
 }
 
@@ -416,8 +423,8 @@ pub enum EventItem {
         /// Whether its id held an earlier place at or before the cursor that the read started
         /// after.
         again: bool,
-        /// The event, as the server's build writes it: brought up to the current version of its
-        /// kind by the kind's upcast.
+        /// The event, as the server's build writes it: in the lowest version of its kind that holds
+        /// it, brought up by the kind's upcast where it was stored in an older one.
         event: EventText,
         /// The version of its kind that its text stated: the version it was stored in, older than
         /// the event's `version` where the upcast brought it up, and equal to it otherwise.
@@ -459,9 +466,10 @@ impl EventItem {
     /// flag `again` that the store gives beside it, and what the text states of its envelope, by
     /// which a server narrows ([`Narrowing::admits`]). The text is read once, by
     /// [`ReadEvent::from_text_stated`]: an event that the build reads becomes
-    /// [`EventItem::Read`], written again in the current version of its kind with the version that
-    /// its text stated, and every other event [`EventItem::Unread`], with its text as it came. A
-    /// text that is no event, which a store never holds, is [`NotAnEvent`].
+    /// [`EventItem::Read`], written again as the build writes it, in the lowest version of its kind
+    /// that holds it, with the version that its text stated, and every other event
+    /// [`EventItem::Unread`], with its text as it came. A text that is no event, which a store
+    /// never holds, is [`NotAnEvent`].
     pub fn of(
         cursor: Cursor,
         text: Box<RawValue>,
@@ -655,7 +663,7 @@ impl JsonSchema for EventItem {
                 "event": generator.subschema_for::<EventText>(),
                 "stored_version": generator.subschema_for::<Version>(),
             }),
-            "An event that the server's build read in full, in the current version of its kind, with the version that its text stated, in which it was stored.",
+            "An event that the server's build read in full, in the lowest version of its kind that holds it, with the version that its text stated, in which it was stored.",
         );
         let unread = shape(
             state("unread"),
@@ -1078,6 +1086,177 @@ mod tests {
         Ok(())
     }
 
+    /// The branches of `oneOf` of the exported schema of `hive-core`: the kind, the version and the
+    /// reference of the data of each.
+    fn branches(root: &serde_json::Value) -> Vec<(String, u64, String)> {
+        root["oneOf"]
+            .as_array()
+            .expect("the exported schema has a branch of every kind")
+            .iter()
+            .map(|branch| {
+                let fits = &branch["properties"];
+                (
+                    fits["kind"]["const"]
+                        .as_str()
+                        .expect("a branch names its kind")
+                        .to_owned(),
+                    fits["version"]["const"]
+                        .as_u64()
+                        .expect("a branch names its version"),
+                    fits["data"]["$ref"]
+                        .as_str()
+                        .expect("a branch refers to its data")
+                        .to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// How many events of each kind the test of the versions draws.
+    const VERSION_DRAWS: usize = 64;
+
+    /// An event of every kind travels in the version that its build writes it in, the lowest of its
+    /// kind that holds it, and the exported schema of `hive-core` has a branch of `oneOf` for its
+    /// kind and that version, which names the schema of its data as the module doc says: under
+    /// `$defs` by the stored name of the kind for its latest version, and by the stored name with
+    /// `.v` and the number for an older one. Every branch is the branch of a drawn item, so every
+    /// version that the build writes of every kind travels.
+    #[test]
+    fn an_event_travels_in_the_version_that_its_build_writes_it_in_under_the_branch_of_its_data() {
+        use hive_core::strategy::{generators, runner_of};
+        use proptest::strategy::ValueTree;
+
+        let root = hive_core::schema::event().to_value();
+        let branches = branches(&root);
+        let mut travelled = std::collections::BTreeSet::new();
+        for generator in generators() {
+            let mut runner = runner_of(generator.name);
+            let events = event_of(generator.data);
+            for _ in 0..VERSION_DRAWS {
+                let event = events
+                    .new_tree(&mut runner)
+                    .expect("a draw of the generator of the kind")
+                    .current();
+                let (item, _) = EventItem::of(at("m1.7"), raw(&stored(&event)), false)
+                    .expect("a generated event is the text of an event");
+                let EventItem::Read { event: written, .. } = &item else {
+                    panic!(
+                        "an event of this build travels as {item:?}: EventItem::of in live.rs makes a read item of every event that hive-core reads in full"
+                    );
+                };
+                let value: serde_json::Value =
+                    serde_json::from_str(written.as_str()).expect("the event of an item is JSON");
+                let kind = value["kind"].as_str().expect("an event names its kind");
+                let version = value["version"]
+                    .as_u64()
+                    .expect("an event names its version");
+                assert_eq!(
+                    version,
+                    u64::from(event.data.version().get()),
+                    "an event travels in another version than the one that its build writes it in: EventItem::of in live.rs writes the read event as hive-core writes it"
+                );
+                let latest = branches
+                    .iter()
+                    .filter(|(name, ..)| name == kind)
+                    .map(|(_, version, _)| *version)
+                    .max()
+                    .unwrap_or_else(|| panic!("the exported schema has no branch of {kind}"));
+                let definition = if version == latest {
+                    kind.to_owned()
+                } else {
+                    format!("{kind}.v{version}")
+                };
+                let (_, _, data) = branches
+                    .iter()
+                    .find(|(name, of, _)| name == kind && *of == version)
+                    .unwrap_or_else(|| {
+                        panic!("{kind} travels in version {version}, which no branch of oneOf of the exported schema names")
+                    });
+                assert_eq!(
+                    data,
+                    &format!("#/$defs/{definition}"),
+                    "the branch of {kind} v{version} names another schema of its data than the module doc of live.rs says"
+                );
+                assert!(
+                    root["$defs"].get(&definition).is_some(),
+                    "the exported schema has no entry {definition} under $defs"
+                );
+                travelled.insert((kind.to_owned(), version));
+            }
+        }
+        let untravelled: Vec<String> = branches
+            .iter()
+            .filter(|(kind, version, _)| !travelled.contains(&(kind.clone(), *version)))
+            .map(|(kind, version, _)| format!("{kind} v{version}"))
+            .collect();
+        assert!(
+            untravelled.is_empty(),
+            "versions of the exported schema in which no drawn event travels: {untravelled:?}. The generator of the kind in hive-core draws each version that the build writes"
+        );
+    }
+
+    /// An event stored in an older version of its kind than the one that its build writes it in
+    /// travels in the build's version, brought up by the kind's upcast, under the branch of that
+    /// version, with the version that it was stored in as its `stored_version`. The stored texts
+    /// are the golden file of `hive-core` for version 1 of `analysis.finding_recorded`, which
+    /// this build writes in version 2.
+    #[test]
+    fn an_event_stored_in_an_older_version_travels_in_the_version_of_its_build() {
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("hive-core")
+            .join("golden")
+            .join("analysis.finding_recorded")
+            .join("v1.jsonl");
+        let texts = std::fs::read_to_string(&golden).expect("the golden file of hive-core");
+        let root = hive_core::schema::event().to_value();
+        let branches = branches(&root);
+        let (_, _, data) = branches
+            .iter()
+            .find(|(kind, version, _)| kind == "analysis.finding_recorded" && *version == 2)
+            .expect("the exported schema has a branch of analysis.finding_recorded v2");
+        assert_eq!(data, "#/$defs/analysis.finding_recorded");
+        let mut travelled = 0;
+        for text in texts.lines() {
+            let (item, stated) = EventItem::of(at("m1.7"), raw(text), false)
+                .expect("a stored text of hive-core is the text of an event");
+            assert_eq!(stated.version.map(Version::get), Some(1));
+            let EventItem::Read {
+                event: written,
+                stored_version,
+                ..
+            } = &item
+            else {
+                panic!(
+                    "an event stored in version 1 travels as {item:?}: EventItem::of in live.rs makes a read item of every event that hive-core reads, in whichever version it was stored"
+                );
+            };
+            assert_eq!(
+                stored_version.get(),
+                1,
+                "the stored_version of an item is not the version that its text was stored in: EventItem::of in live.rs takes it from Stated"
+            );
+            let value: serde_json::Value =
+                serde_json::from_str(written.as_str()).expect("the event of an item is JSON");
+            assert_eq!(value["kind"], "analysis.finding_recorded");
+            assert_eq!(
+                value["version"], 2,
+                "an event stored in version 1 travels in another version than the one that its build writes it in: EventItem::of in live.rs writes the read event as hive-core writes it, brought up by the upcast of its kind"
+            );
+            let ReadEvent::Read(event) = written.read().expect("the event of an item reads") else {
+                panic!("the event of a read item is one that this build reads in full");
+            };
+            assert_eq!(event.data.version().get(), 2);
+            reads_back(&item).expect("the item reads back as itself");
+            travelled += 1;
+        }
+        assert!(
+            travelled > 0,
+            "the golden file {} holds no event",
+            golden.display()
+        );
+    }
+
     proptest! {
         #![proptest_config(config())]
 
@@ -1094,7 +1273,7 @@ mod tests {
                 return Err(TestCaseError::fail(format!("an event of this build travels as {item:?}: EventItem::of in live.rs makes a read item of every event that hive-core reads in full")));
             };
             let current = serde_json::to_string(&event).expect("an event is written");
-            prop_assert_eq!(written.as_str(), current.as_str(), "an event travels as its stored text and not as this build writes it: EventItem::of in live.rs writes the read event again, in the current version of its kind, and never sends the text that the store holds");
+            prop_assert_eq!(written.as_str(), current.as_str(), "an event travels as its stored text and not as this build writes it: EventItem::of in live.rs writes the read event again, as this build writes it, and never sends the text that the store holds");
             prop_assert_eq!(written.read(), Ok(ReadEvent::Read(Box::new(event.clone()))));
             prop_assert_eq!(Some(*stored_version), stated.version, "the stored_version of an item is not the version that its text stated: EventItem::of in live.rs takes it from Stated");
             prop_assert_eq!(*stored_version, event.data.version());

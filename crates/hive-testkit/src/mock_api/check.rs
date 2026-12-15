@@ -211,11 +211,11 @@
 //!
 //! # A case that waits
 //!
-//! An event stored in an older version of its kind comes up to the current version, with the
-//! version that it was stored in beside it. No kind has a second version until the freeze, so no
-//! event of the seed log can show it, and the check has no case for it yet. The case
-//! `older_stored_version_comes_up_with_stored_version` joins the check with the first kind that
-//! has a second version, with an event of that kind in the seed log in its first version.
+//! An event stored in an older version of its kind than the lowest that holds it comes up to that
+//! version, with the version that it was stored in beside it. No event of the seed log is stored
+//! so, so the check has no case for it yet. The case
+//! `older_stored_version_comes_up_with_stored_version` joins the check with such an event in the
+//! seed log, of a kind that has a second version and no longer writes its first.
 
 use std::collections::BTreeSet;
 use std::fmt;
