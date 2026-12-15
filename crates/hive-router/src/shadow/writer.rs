@@ -1,4 +1,5 @@
-//! Which sessions wait for a shadow decision, and the events that decide them.
+//! Which sessions, and which workers hosted in them, wait for a shadow decision, and the events
+//! that decide them.
 //!
 //! The daemon calls [`Shadow::decide`] in the job that takes events, after the ingest and before
 //! the job commits, with the ledger caught up on what the job wrote: so a session's start and its
@@ -10,22 +11,24 @@
 //! as one of a project that the tree of the registry does not hold, is kept in memory too, so that
 //! no job makes its policy again, and it is asked again only after the files change, when the
 //! daemon calls [`Shadow::forget`] on a new snapshot (D16 of B19). It counts as undecided.
+//!
+//! A worker that a harness started inside a session is decided as a session is, once, when its
+//! start is taken, and the writer keeps it in memory in the same ways, under its session and its
+//! agent ([`Subject`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hive_core::id::SessionId;
-
 use super::decide::{Facts, ShadowEvent, decide};
-use super::ledger::Ledger;
+use super::ledger::{Ledger, Subject};
 use crate::contract::{NoPlacement, Policy, Router};
 use crate::rules::Rules;
 
-/// The writer's memory: the sessions the router refused, and why, and the sessions that have no
-/// policy.
+/// The writer's memory: the subjects the router refused, and why, and the subjects that have no
+/// policy, each a session or a worker hosted in one.
 #[derive(Clone, Debug, Default)]
 pub struct Shadow {
-    refused: BTreeMap<SessionId, NoPlacement>,
-    unplaced: BTreeSet<SessionId>,
+    refused: BTreeMap<Subject, NoPlacement>,
+    unplaced: BTreeSet<Subject>,
 }
 
 impl Shadow {
@@ -34,8 +37,9 @@ impl Shadow {
         Self::default()
     }
 
-    /// The events that decide every pending session of the ledger that the router does not refuse,
-    /// in the order of their session ids. `policy_of` gives the policy of a session's facts, the
+    /// The events that decide every pending subject of the ledger that the router does not refuse,
+    /// sessions and workers hosted in them alike, in the order of their session ids and then of
+    /// their agents. `policy_of` gives the policy of a session's facts, the
     /// one that the registry snapshot of its run gives its project from the checkout of its
     /// workspace as its own (D15 of B19), or `None` where there is none, and then the session
     /// waits. A refused session is not asked again, nor a session without a policy, and a refusal
@@ -47,22 +51,23 @@ impl Shadow {
         policy_of: &mut dyn FnMut(&Facts) -> Option<Policy>,
     ) -> Vec<ShadowEvent> {
         self.refused
-            .retain(|session, _| ledger.decision(*session).is_none());
+            .retain(|subject, _| ledger.decided(*subject).is_none());
         self.unplaced
-            .retain(|session| ledger.decision(*session).is_none());
+            .retain(|subject| ledger.decided(*subject).is_none());
         let mut decided = Vec::new();
         for facts in ledger.pending() {
-            if self.refused.contains_key(&facts.session) || self.unplaced.contains(&facts.session) {
+            let subject = (facts.session, facts.agent);
+            if self.refused.contains_key(&subject) || self.unplaced.contains(&subject) {
                 continue;
             }
             let Some(policy) = policy_of(&facts) else {
-                self.unplaced.insert(facts.session);
+                self.unplaced.insert(subject);
                 continue;
             };
             match decide(&Rules::new(policy), &facts) {
                 Ok(event) => decided.push(event),
                 Err(refused) => {
-                    self.refused.insert(facts.session, refused);
+                    self.refused.insert(subject, refused);
                 }
             }
         }
@@ -76,8 +81,9 @@ impl Shadow {
         self.unplaced.clear();
     }
 
-    /// The sessions refused, and why.
-    pub fn refused(&self) -> &BTreeMap<SessionId, NoPlacement> {
+    /// The subjects refused, and why: each a session with its own agent, or a worker hosted in a
+    /// session with that session.
+    pub fn refused(&self) -> &BTreeMap<Subject, NoPlacement> {
         &self.refused
     }
 }
@@ -163,7 +169,7 @@ mod tests {
         assert_eq!(shadow.decide(&ledger, &mut refusing), []);
         assert_eq!(asked, 1, "a refused session is not asked again: {WRITER}");
         assert_eq!(
-            shadow.refused().get(&session_id(1)),
+            shadow.refused().get(&(session_id(1), agent_id(1))),
             Some(&NoPlacement::NoHarness {
                 needs: Vec::new(),
                 tier: Tier::Standard
@@ -227,21 +233,19 @@ mod tests {
     }
 
     /// A worker that a harness starts in the session of another agent, as the native workers of
-    /// Claude Code are, has no session of its own and gets no decision yet
-    /// (`docs/concepts/router.md`, "Shadow mode"): the one decision is its host's, by the host's
-    /// own facts, and a rule on the kind of the worker decides nothing.
+    /// Claude Code are, has no session of its own and is decided once all the same, at its own
+    /// start, from the name that the harness reported for it (`docs/concepts/router.md`, "Shadow
+    /// mode"): the host is decided by its own facts, and the worker by the kind of its name, each
+    /// under its own agent in the session of the host.
     #[test]
-    fn a_worker_hosted_in_a_session_gets_no_decision_yet() {
+    fn a_worker_hosted_in_a_session_is_decided_once_at_its_start_from_its_reported_name() {
         let mut log = started();
         log.push(worker_started(11, (1, 1, 1), "worker-1", "Explore"));
-        let ledger = ledger_of(&log);
-        assert!(
-            ledger.agent(worker_of(1, "worker-1")).is_some(),
-            "the ledger holds the worker and its reported role"
-        );
+        let worker = worker_of(1, "worker-1");
         let mut explorers = standing();
         explorers.routes = vec![on_kind("explorers", "explore", Tier::Fast)];
-        let events = Shadow::new().decide(&ledger, &mut |_| Some(explorers.clone()));
+        let mut shadow = Shadow::new();
+        let events = shadow.decide(&ledger_of(&log), &mut |_| Some(explorers.clone()));
         let decided: Vec<_> = events
             .iter()
             .map(|event| {
@@ -255,13 +259,88 @@ mod tests {
             .collect();
         assert_eq!(
             decided,
-            [(
-                session_id(1),
-                agent_id(1),
-                Tier::Standard,
-                TierSource::Default {}
-            )],
-            "one decision, of the host by the default: {WRITER}"
+            [
+                (
+                    session_id(1),
+                    agent_id(1),
+                    Tier::Standard,
+                    TierSource::Default {}
+                ),
+                (
+                    session_id(1),
+                    worker,
+                    Tier::Fast,
+                    TierSource::Rule {
+                        rule: "explorers".parse().expect("a name of a rule"),
+                        project: None,
+                    }
+                ),
+            ],
+            "one decision of the host by the default, and one of the worker by its kind: {WRITER}"
+        );
+        assert_eq!(
+            events.iter().map(|event| event.at).collect::<Vec<_>>(),
+            [time(10), time(11)],
+            "each at its own start: {WRITER}"
+        );
+        log.extend(
+            events
+                .into_iter()
+                .zip([20, 21])
+                .map(|(event, id)| written(event, id)),
+        );
+        let ledger = ledger_of(&log);
+        assert_eq!(
+            shadow.decide(&ledger, &mut |_| Some(explorers.clone())),
+            [],
+            "the worker is decided once: {WRITER}"
+        );
+        assert_eq!(
+            ledger.decision(session_id(1)).map(|(id, _)| id),
+            Some(event_id(20)),
+            "the session's own decision is the host's: {WRITER}"
+        );
+        assert_eq!(
+            ledger
+                .workers(session_id(1))
+                .iter()
+                .map(|(agent, id, _)| (*agent, *id))
+                .collect::<Vec<_>>(),
+            [(worker, event_id(21))],
+            "the worker's decision stands beside it: {WRITER}"
+        );
+        assert_eq!(ledger.twice(), 0, "no subject is decided twice: {WRITER}");
+    }
+
+    /// A worker waits for the start of the session that hosts it, as a session waits for its
+    /// agent, and a worker whose start reports no name is decided by the default.
+    #[test]
+    fn a_worker_waits_for_the_session_that_hosts_it() {
+        let mut log = vec![
+            run_started(1, 0, 1, 1),
+            agent_started(2, 0, 1, 1, None),
+            worker_started(11, (1, 1, 1), "worker-1", "Explore"),
+        ];
+        let mut explorers = standing();
+        explorers.routes = vec![on_kind("explorers", "explore", Tier::Fast)];
+        assert_eq!(
+            Shadow::new().decide(&ledger_of(&log), &mut |_| Some(explorers.clone())),
+            [],
+            "no session hosts the worker yet: {WRITER}"
+        );
+        log.push(session_started(3, 10, (1, 1, 1), "cli", 1));
+        let subjects: Vec<_> = Shadow::new()
+            .decide(&ledger_of(&log), &mut |_| Some(explorers.clone()))
+            .into_iter()
+            .map(|event| (event.session, event.agent, event.decided.placement.tier))
+            .collect();
+        assert_eq!(
+            subjects,
+            [
+                (session_id(1), agent_id(1), Tier::Standard),
+                (session_id(1), worker_of(1, "worker-1"), Tier::Fast),
+            ],
+            "once the host started, both are decided: {WRITER}"
         );
     }
 

@@ -1,5 +1,5 @@
-//! A shadow decision: what the rules would have chosen for a session that Hive observes, from the
-//! facts of its start.
+//! A shadow decision: what the rules would have chosen for a session that Hive observes, or for a
+//! worker that a harness started inside such a session, from the facts of its start.
 //!
 //! The decision is made when the start of the session is taken, from what is known then, as the
 //! router decides a launch before it starts: so the report compares the session with what the
@@ -16,12 +16,14 @@ use hive_core::time::Timestamp;
 
 use crate::contract::{For, NoPlacement, Request, Router, State};
 
-/// What Hive knows of a session when its start is taken.
+/// What Hive knows of a session when its start is taken, or of a worker hosted in a session when
+/// the worker's start is taken: the session that hosts it, with the worker as the agent, the time
+/// of the worker's start and its role.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
-    /// The session.
+    /// The session, or the session that hosts the worker.
     pub session: SessionId,
-    /// Its agent.
+    /// Its agent, or the worker.
     pub agent: AgentId,
     /// Its run.
     pub run: RunId,

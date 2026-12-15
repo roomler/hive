@@ -5,25 +5,32 @@
 //! The item is made by its constructor, `RouterSessionView::new`, and never by its fields, so that
 //! this code builds unchanged as the view gains a member.
 //!
-//! - **The decision** is the first that the ledger holds for the session, by its time and then its
-//!   id, as its event holds it, with its level. Where it holds none and the writer of shadow mode
+//! - **The decision** is the first that the ledger holds for the session's own agent, the agent of
+//!   its start, by its time and then its id, as its event holds it, with its level, and never one
+//!   of a worker hosted in the session. Where it holds none and the writer of shadow mode
 //!   refused the session, because the policy has no dial of the
 //!   tier on the harness of the session, the item says `refused` with `no_dial`, that tier and the
 //!   harness of the session. Every other session reads as `undecided`.
 //! - **The measured cost** sums each request at the cost that the projection of cost priced it at,
 //!   with the requests whose cost is unknown counted beside it, as `sessions.list` sums them.
+//! - **The workers** are the decisions of the workers hosted in the session that the ledger holds,
+//!   each the first of its worker, in the order of their agents (D17 of B19).
 //! - **The prediction** prices each request of the session's own agent again at the model
-//!   decided, by the one function that prices ([`hive_router::shadow::predict`]) and with the
+//!   decided, and each request of a worker hosted in the session at the model of the worker's own
+//!   decision, by the one function that prices ([`hive_router::shadow::predict`]) and with the
 //!   table that the projection of cost priced the measured cost with, so that the two sides differ
-//!   in the model alone (D8 and D18 of B19). It is `null` where nothing is decided. A request of
-//!   a worker hosted in the session, which has no decision yet, is counted as not priced at the
-//!   model decided, and the saving leaves it out (D17 of B19).
+//!   in the model alone (D8 and D18 of B19). It is `null` where the session's own agent has no
+//!   decision. A request of a worker that has no decision is counted as not priced at the model
+//!   decided, and the saving leaves it out (D17 of B19).
 //! - **The drift** judges each request: the model that it asked for, as `Cost::asked` gives it,
 //!   against the one that answered. A request whose text the build does not read names no model
 //!   that answered, and is not judged.
 
+use std::collections::BTreeMap;
+
 use hive_api::contract::router::{
     ComparedCost, CostPrediction, DriftCounts, RouterDecision, RouterRefusal, RouterSessionView,
+    WorkerDecision,
 };
 use hive_api::contract::views::CostSum;
 use hive_core::cost::{CostError, Count, Money, PriceTable};
@@ -103,6 +110,11 @@ fn view_with(
         }
     };
     let decided = ledger.decision(session);
+    let workers = ledger.workers(session);
+    let models: BTreeMap<_, _> = workers
+        .iter()
+        .map(|(agent, _, decided)| (*agent, &decided.placement.model))
+        .collect();
     let decision = match (decided, refused) {
         (Some((event, decided)), _) => RouterDecision::Decided {
             event,
@@ -124,6 +136,7 @@ fn view_with(
                 prices,
                 &decided.placement.model,
                 facts.agent,
+                &models,
                 requests.iter().map(|asked| asked.request),
             );
             Ok::<_, CostError>(CostPrediction {
@@ -139,19 +152,27 @@ fn view_with(
             })
         })
         .transpose()?;
-    Ok(Some(RouterSessionView::new(
-        session,
-        facts.agent,
-        facts.run,
-        facts.project,
-        facts.role,
-        facts.started_at,
-        decision,
-        count_of(requests.len())?,
-        measured(requests)?,
-        prediction,
-        Some(drift_of(requests, spellings)?),
-    )))
+    Ok(Some(
+        RouterSessionView::new(
+            session,
+            facts.agent,
+            facts.run,
+            facts.project,
+            facts.role,
+            facts.started_at,
+            decision,
+            count_of(requests.len())?,
+            measured(requests)?,
+            prediction,
+            Some(drift_of(requests, spellings)?),
+        )
+        .with_workers(
+            workers
+                .into_iter()
+                .map(|(agent, event, decided)| WorkerDecision::new(agent, event, decided.clone()))
+                .collect(),
+        ),
+    ))
 }
 
 /// The measured cost of a session's requests: the sum of those whose cost is known, with the
@@ -600,13 +621,41 @@ mod tests {
         );
     }
 
+    /// The shadow decision of the worker `worker` hosted in the session, to the model `model`,
+    /// under the event `n`: a `placement.decided` of the session whose agent is the worker.
+    fn worker_decided(n: u16, worker: AgentId, model: &str) -> String {
+        let text = event(
+            n,
+            2,
+            "hive",
+            "placement.decided",
+            json!({
+                "level": "shadow",
+                "placement": {
+                    "harness": "hive-fake", "node": id(1), "workspace": id(4), "tier": "bulk",
+                    "model": model, "effort": null, "account": null,
+                    "reason": {
+                        "harness": null, "tier": { "kind": "rule", "rule": "explorers", "project": null },
+                        "downgraded_from": null, "account": null, "node": null, "workspace": null
+                    }
+                }
+            }),
+        );
+        text.replace(
+            &format!(r#""agent":"{}""#, id(20)),
+            &format!(r#""agent":"{worker}""#),
+        )
+    }
+
     /// A worker that the harness started in the session, as Claude Code starts its native
-    /// workers, has no decision of its own yet, and its requests stand in the session
-    /// (`docs/concepts/router.md`, "Shadow mode"): they are priced at no decided model, so they
-    /// count apart on the predicted side and the saving leaves them out, and the requests of the
-    /// session's own agent alone are priced at its decision.
+    /// workers, has a decision of its own, and its requests stand in the session
+    /// (`docs/concepts/router.md`, "Shadow mode"): the item gives the worker's decision beside the
+    /// session's, and prices the worker's requests at the worker's own decision and the requests of
+    /// the session's own agent at the session's. Before the worker is decided, its requests are
+    /// priced at no decided model, so they count apart on the predicted side and the saving leaves
+    /// them out.
     #[test]
-    fn the_requests_of_a_worker_hosted_in_the_session_are_priced_at_no_decided_model() {
+    fn the_requests_of_a_worker_hosted_in_the_session_are_priced_at_its_own_decision() {
         let prices = bench::prices(Timestamp::MIN);
         let (worker, started) = worker();
         let mut texts = log(true);
@@ -677,7 +726,58 @@ mod tests {
                     predicted: micros(at("haiku-5.5")),
                 },
             }),
-            "the host's request at the host's decision, and the worker's two at none"
+            "the host's request at the host's decision, and the worker's two at none while it has none"
+        );
+        assert_eq!(view.workers, [], "no worker is decided yet");
+
+        texts.push(worker_decided(113, worker, "sonnet-5.5"));
+        let view = view_of(
+            &ledger(&texts),
+            session(),
+            None,
+            &cost,
+            &Spellings::default(),
+        )
+        .expect("the sums fit")
+        .expect("the ledger knows the session");
+        let RouterDecision::Decided { event, .. } = &view.decision else {
+            panic!("the session is decided: {:?}", view.decision);
+        };
+        assert_eq!(
+            *event,
+            id(103).parse::<EventId>().expect("an id"),
+            "the session's own decision stays the host's"
+        );
+        assert_eq!(
+            view.workers
+                .iter()
+                .map(|decision| (
+                    decision.agent,
+                    decision.event,
+                    decision.decided.placement.model.clone()
+                ))
+                .collect::<Vec<_>>(),
+            [(
+                worker,
+                id(113).parse::<EventId>().expect("an id"),
+                model("sonnet-5.5")
+            )],
+            "the worker's decision stands beside the session's"
+        );
+        assert_eq!(
+            view.prediction,
+            Some(CostPrediction {
+                cost: CostSum {
+                    money: micros(at("haiku-5.5") + 2 * at("sonnet-5.5")),
+                    unpriced: count(0)
+                },
+                compared: ComparedCost {
+                    requests: count(3),
+                    measured: micros(at("opus-5.5") + 2 * at("haiku-5.5")),
+                    predicted: micros(at("haiku-5.5") + 2 * at("sonnet-5.5")),
+                },
+            }),
+            "the host's request at the host's decision, and the worker's two at the worker's"
         );
     }
 

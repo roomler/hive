@@ -22,6 +22,9 @@
 //! ...
 //! all                         35   $228.99    $201.40   $27.59
 //!
+//! One decision per session, and one per worker hosted in a session, whose
+//! requests count in that session at the worker's own decision. Workers decided:
+//! 0.
 //! Requests: 3,049. Not priced as they ran: 0. Not priced at the model decided:
 //! 0. Left out of the saving: 0.
 //! ...
@@ -249,6 +252,9 @@ pub struct Sums {
     pub unjudged: u64,
     /// Sessions whose rule is of a project off the run's line of the tree (B04's note on #19).
     pub off_line: u64,
+    /// Workers hosted in the sessions that the router decided, each once: their requests count in
+    /// the sessions that host them, priced at their own decisions.
+    pub workers: u64,
 }
 
 impl Sums {
@@ -303,6 +309,9 @@ impl Sums {
         if off_line {
             self.off_line = self.off_line.saturating_add(1);
         }
+        self.workers = self
+            .workers
+            .saturating_add(u64::try_from(view.workers.len()).unwrap_or(u64::MAX));
     }
 
     /// The requests that the saving leaves out: those not priced on both sides.
@@ -580,6 +589,10 @@ fn counts(report: &Report, tree: &Tree) -> Vec<String> {
         ));
     }
     sentences.push(format!(
+        "One decision per session, and one per worker hosted in a session, whose requests count in that session at the worker's own decision. Workers decided: {}.",
+        thousands(u128::from(total.workers)),
+    ));
+    sentences.push(format!(
         "Requests: {}. Not priced as they ran: {}. Not priced at the model decided: {}. Left out of the saving: {}.",
         thousands(u128::from(total.requests)),
         thousands(u128::from(total.measured_unpriced)),
@@ -685,6 +698,7 @@ pub fn saving(sums: &Sums) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hive_api::contract::router::WorkerDecision;
     use serde_json::{Value, json};
 
     use super::*;
@@ -893,6 +907,7 @@ mod tests {
         assert_eq!(
             counts,
             "Sessions without a decision: 1 undecided, 0 refused by the router. They count in the measured cost alone. \
+             One decision per session, and one per worker hosted in a session, whose requests count in that session at the worker's own decision. Workers decided: 0. \
              Requests: 37. Not priced as they ran: 0. Not priced at the model decided: 0. Left out of the saving: 2. \
              A saving marked * is over the requests of its row priced on both sides alone, which its measured and predicted cost are not. \
              Requests answered by another model than they asked for: 0. Not judged: 0."
@@ -1083,6 +1098,7 @@ mod tests {
                 drifted: 1,
                 unjudged: 10,
                 off_line: 0,
+                workers: 0,
             },
             "an unknown cost is counted apart and never as nothing, a session without a decision adds to no prediction, and the requests of a session whose drift is unknown are not judged"
         );
@@ -1091,6 +1107,7 @@ mod tests {
             counts,
             "Sessions without a decision: 1 undecided, 1 refused by the router, 1 of a kind that this build does not know. They count in the measured cost alone. \
              Decided sessions without a prediction, since the daemon does not hold their requests one by one: 1. \
+             One decision per session, and one per worker hosted in a session, whose requests count in that session at the worker's own decision. Workers decided: 0. \
              Requests: 23. Not priced as they ran: 1. Not priced at the model decided: 2. Left out of the saving: 16. \
              A saving marked * is over the requests of its row priced on both sides alone, which its measured and predicted cost are not. \
              Requests answered by another model than they asked for: 1. Not judged: 10."
@@ -1283,6 +1300,53 @@ mod tests {
                 _ => 1,
             })
             .sum()
+    }
+
+    /// The report says that the router decides once per session and once per worker hosted in a
+    /// session, and counts the workers decided; a worker adds to the decisions and never to the
+    /// sessions, whose requests and costs hold its own (`docs/concepts/router.md`, "Shadow mode").
+    #[test]
+    fn the_report_counts_the_workers_decided_in_their_sessions() {
+        let tree = tree();
+        let mut views = four();
+        let worker = |n: u16| -> WorkerDecision {
+            let RouterDecision::Decided { event, decided } =
+                serde_json::from_value(decided(json!({ "kind": "default" })))
+                    .expect("a decision of the tests reads")
+            else {
+                panic!("a decision of the tests is decided");
+            };
+            WorkerDecision::new(id(n).parse().expect("an id of the tests"), event, *decided)
+        };
+        views[0] = views[0]
+            .clone()
+            .with_workers(vec![worker(301), worker(302)]);
+        views[2] = views[2].clone().with_workers(vec![worker(303)]);
+        let report = group(&views, By::Rule, &tree);
+        assert_eq!(
+            (
+                report.total.sessions,
+                report.total.decided,
+                report.total.workers
+            ),
+            (4, 3, 3),
+            "three workers decided in two sessions, which stay four sessions"
+        );
+        assert_eq!(
+            report.total.requests,
+            group(&four(), By::Rule, &tree).total.requests,
+            "a worker's requests are the session's"
+        );
+        let (_, counts, _) = parts(&text(&report, &tree));
+        assert!(
+            counts.contains(
+                "One decision per session, and one per worker hosted in a session, whose requests count in that session at the worker's own decision. Workers decided: 3."
+            ),
+            "{counts}"
+        );
+        for line in text(&report, &tree).lines() {
+            assert!(terminal_columns(line) <= COLUMNS, "{line}");
+        }
     }
 
     /// A role reported in a wide script, and a rule off the line of a project whose path holds no

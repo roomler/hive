@@ -429,6 +429,31 @@ pub(crate) fn decided(
     })
 }
 
+/// A decision in shadow of the worker `harness_id` that a harness started natively in the session
+/// `session` of the run `run`, by the event `id` at `second`: a `placement.decided` of the session
+/// whose agent is the worker.
+pub(crate) fn worker_decided(
+    id: u8,
+    second: u64,
+    (run, session): (u8, u8),
+    harness_id: &str,
+    tier: Tier,
+) -> String {
+    text(EventFields {
+        run: Some(run_id(run)),
+        agent: Some(worker_of(session, harness_id)),
+        session: Some(session_id(session)),
+        ..fields(
+            id,
+            second,
+            Data::PlacementDecided(Decided {
+                placement: chosen(tier),
+                level: Level::Shadow,
+            }),
+        )
+    })
+}
+
 /// The text of a shadow decision as the writer writes it, under the event `id`, on the node 2.
 pub(crate) fn written(event: ShadowEvent, id: u8) -> String {
     text(event.fields(event_id(id), node_id(2)))

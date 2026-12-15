@@ -16,12 +16,12 @@
 //! measured cost of the sessions that the router placed (the open point of ticket #19).
 //!
 //! **A worker hosted in the session.** A worker that the harness started in the session of another
-//! agent, as the native workers of Claude Code are, has no decision of its own yet (D17 of B19):
-//! the kind `placement.decided` is about the session it is for, and the route shows one decision
-//! a session, so neither can carry a decision of a worker without a change of their contract. Its
-//! requests stand in the chain of the session under its own agent. [`of_session`] prices the
-//! requests of the session's own agent at the session's decision, and counts the worker's as not
-//! priced at a decided model, so that the saving leaves them out.
+//! agent, as the native workers of Claude Code are, is decided once at its own start (D17 of B19),
+//! under its own agent in the session that hosts it. Its requests stand in the chain of the session
+//! under its own agent. [`of_session`] prices the requests of the session's own agent at the
+//! session's decision and the requests of each decided worker at the worker's own, and counts the
+//! requests of a worker that has no decision as not priced at a decided model, so that the saving
+//! leaves them out.
 //!
 //! **Where a cost is unknown.** A request whose measured cost is unknown, or whose cost at the
 //! decided model is unknown (no row of that model, a condition that no row names, a text this
@@ -29,6 +29,8 @@
 //! over the requests priced on both sides alone, `compared`, with the two sums of those requests,
 //! and the requests left out are counted. Sums are exact whole micro-dollars in `u128`, and nothing
 //! is rounded but each request once, by the one function.
+
+use std::collections::BTreeMap;
 
 use hive_core::cost::{Billing, Money, PriceTable, TokenCounts};
 use hive_core::id::AgentId;
@@ -107,9 +109,9 @@ impl Prediction {
         self.add_priced(request, at_decided(prices, decided, request));
     }
 
-    /// Adds one request that no decided model prices, as one of a worker hosted in the session
-    /// ([`of_session`]): to the measured side by its measured cost, and counted apart on the
-    /// predicted side, so that it is never compared.
+    /// Adds one request that no decided model prices, as one of a worker hosted in the session that
+    /// has no decision ([`of_session`]): to the measured side by its measured cost, and counted apart
+    /// on the predicted side, so that it is never compared.
     pub fn add_undecided(&mut self, request: &RequestFacts<'_>) {
         self.add_priced(request, None);
     }
@@ -175,19 +177,25 @@ pub fn of<'a>(
     sums
 }
 
-/// The sums of a session's requests at the decision of its own agent `agent`: a request of that
-/// agent, or of no agent, is priced at the decided model, and a request of another agent, a
-/// worker hosted in the session, is priced at none and counted apart on the predicted side.
+/// The sums of a session's requests at the decisions of their agents: a request of the session's
+/// own agent `agent`, or of no agent, is priced at the model that the session's decision chose,
+/// `decided`; a request of a worker hosted in the session at the model that the worker's decision
+/// chose, as `workers` gives it; and a request of another agent, a worker with no decision, at
+/// none, counted apart on the predicted side.
 pub fn of_session<'a>(
     prices: &PriceTable,
     decided: &DialSetting,
     agent: AgentId,
+    workers: &BTreeMap<AgentId, &DialSetting>,
     requests: impl IntoIterator<Item = RequestFacts<'a>>,
 ) -> Prediction {
     let mut sums = Prediction::default();
     for request in requests {
         match request.agent {
-            Some(other) if other != agent => sums.add_undecided(&request),
+            Some(other) if other != agent => match workers.get(&other) {
+                Some(model) => sums.add(prices, model, &request),
+                None => sums.add_undecided(&request),
+            },
             _ => sums.add(prices, decided, &request),
         }
     }

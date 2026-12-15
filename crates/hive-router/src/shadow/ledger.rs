@@ -2,9 +2,11 @@
 //! decisions made.
 //!
 //! It reads four kinds: `run.started` (the project of a run), `agent.started` (the run, the name
-//! and the role of an agent), `session.started` (the harness and the workspace of a session, with
-//! the node and the time of its envelope) and `placement.decided` (the decisions of a session, at
-//! every level). An event that this build cannot read gives nothing.
+//! and the role of an agent, with the session that hosts it where a harness started it inside the
+//! session of another agent), `session.started` (the harness and the workspace of a session, with
+//! the node and the time of its envelope) and `placement.decided` (the decisions of a session and
+//! of the workers hosted in it, at every level). An event that this build cannot read gives
+//! nothing.
 //!
 //! **The order of arrival.** The ledger keeps everything by id in `BTreeMap`s, so its state
 //! depends on the set of events and never on their order (the rule of
@@ -15,18 +17,25 @@
 //! ledger takes no event in place of an earlier one of its id, so `catch_up` rebuilds it where an
 //! event comes again.
 //!
-//! **The decision of a session** is its first `placement.decided`, of any level, in the order of
+//! **A subject** is what one decision is for: a session with its own agent, or a worker hosted in
+//! a session with that session. A `placement.decided` is for the agent of its envelope in the
+//! session of its envelope, so the ledger keeps every decision under the pair of the two, and
+//! whether a pair is a session's own or a worker's follows from the start of the session.
+//!
+//! **The decision of a subject** is its first `placement.decided`, of any level, in the order of
 //! the route `router.sessions` of the API: the earliest by its time, and of those at one time the
 //! one whose id is the least, as the texts of two ids compare, which is the order of their bytes.
-//! A session with a decision of any level waits for no shadow decision: one that Hive placed at
-//! `enforce` was decided before it started. [`Ledger::twice`] counts the sessions with more than
+//! A subject with a decision of any level waits for no shadow decision: one that Hive placed at
+//! `enforce` was decided before it started. [`Ledger::twice`] counts the subjects with more than
 //! one decision at the level `shadow`, which no writer writes: a fault, which neither the route
 //! nor the report shows. The tests read the count, and the daemon's diagnostics are to name it
 //! where it rises above nothing, once the daemon keeps the ledger (D19 of B19).
 //!
 //! **A worker hosted in a session**, which a harness started inside the session of another agent,
-//! has an `agent.started` and no session of its own, so the ledger keeps its agent and nothing
-//! waits for its decision: it has none yet (D17 of B19).
+//! has an `agent.started` that names the session that hosts it, and no session of its own. It is
+//! decided once, at its own start, as a session is at its start (D17 of B19): it waits for its
+//! start, the start of its run and the start of the session that hosts it, whose harness, node and
+//! workspace it shares, and its role is the name that the harness reported for it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +44,7 @@ use hive_core::event::{Data, Event, EventId, ReadEvent};
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId, WorkspaceId};
 use hive_core::name::{AgentName, HarnessName};
 use hive_core::placement::{Placement, PlacementFields};
-use hive_core::spine::AgentRole;
+use hive_core::spine::{AgentRole, Hosting};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
 
@@ -61,7 +70,18 @@ pub struct AgentFacts {
     pub name: AgentName,
     /// Its role, where something gave it one.
     pub role: Option<AgentRole>,
+    /// The time of its start.
+    pub at: Timestamp,
+    /// The session that hosts it, where a harness started it inside the session of another agent:
+    /// the session that the harness reported it in, where it is hosted in a session
+    /// (`Hosting::InSession`). A worker with a session of its own is decided at that session's
+    /// start, and has none here.
+    pub host: Option<SessionId>,
 }
+
+/// What one decision is for: a session, with its own agent or with a worker hosted in it
+/// (the module doc).
+pub type Subject = (SessionId, AgentId);
 
 /// What the ledger keeps of a session's start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,12 +107,12 @@ pub struct Ledger {
     agents: BTreeMap<AgentId, (Point, AgentFacts)>,
     /// What the start of each session that stands says.
     starts: BTreeMap<SessionId, (Point, StartFacts)>,
-    /// Every decision of each session, by its point.
-    decisions: BTreeMap<SessionId, BTreeMap<Point, Decided>>,
-    /// The sessions whose start the ledger took and that have no decision, so that
-    /// [`Ledger::pending`] reads no other. It follows from the two maps above, whatever the order
-    /// of the events.
-    undecided: BTreeSet<SessionId>,
+    /// Every decision of each session, by the agent it is for and by its point.
+    decisions: BTreeMap<SessionId, BTreeMap<AgentId, BTreeMap<Point, Decided>>>,
+    /// The subjects whose start the ledger took and that have no decision, so that
+    /// [`Ledger::pending`] reads no other. It follows from the maps above, whatever the order of
+    /// the events.
+    undecided: BTreeSet<Subject>,
 }
 
 /// Keeps a fact under its key where no fact of an earlier point stands there.
@@ -100,6 +120,20 @@ fn keep<K: Ord, V>(facts: &mut BTreeMap<K, (Point, V)>, key: K, point: Point, fa
     if facts.get(&key).is_none_or(|(held, _)| point < *held) {
         facts.insert(key, (point, fact));
     }
+}
+
+/// A session as its start found it: its harness, its node and its workspace, observed, with no
+/// model, no effort and no account, since the decision reads none of them.
+fn found(start: &StartFacts) -> Placement {
+    Placement::new(PlacementFields::Observed {
+        harness: start.harness.clone(),
+        node: start.node,
+        workspace: start.workspace,
+        model: None,
+        effort: None,
+        account: None,
+    })
+    .unwrap_or_else(|broken| panic!("an observed placement keeps every rule: {broken}"))
 }
 
 impl Ledger {
@@ -115,15 +149,6 @@ impl Ledger {
         let (_, start) = self.starts.get(&session)?;
         let (_, agent) = self.agents.get(&start.agent)?;
         let (_, project) = self.runs.get(&agent.run)?;
-        let found = Placement::new(PlacementFields::Observed {
-            harness: start.harness.clone(),
-            node: start.node,
-            workspace: start.workspace,
-            model: None,
-            effort: None,
-            account: None,
-        })
-        .unwrap_or_else(|broken| panic!("an observed placement keeps every rule: {broken}"));
         Some(Facts {
             session,
             agent: start.agent,
@@ -131,26 +156,85 @@ impl Ledger {
             project: *project,
             started_at: start.at,
             role: agent.role.clone(),
-            found,
+            found: found(start),
         })
     }
 
-    /// The facts of every session whose start, agent and run are known and that has no decision,
-    /// in the order of their ids.
+    /// The facts of a worker hosted in a session, where its start, its run's start and the start
+    /// of the session that hosts it are all taken: the session is the host's, found as the host's
+    /// start found it, and the time and the role are the worker's own.
+    pub fn worker_facts(&self, worker: AgentId) -> Option<Facts> {
+        let (_, agent) = self.agents.get(&worker)?;
+        let session = agent.host?;
+        let (_, start) = self.starts.get(&session)?;
+        let (_, project) = self.runs.get(&agent.run)?;
+        Some(Facts {
+            session,
+            agent: worker,
+            run: agent.run,
+            project: *project,
+            started_at: agent.at,
+            role: agent.role.clone(),
+            found: found(start),
+        })
+    }
+
+    /// The facts of a subject: of the session, where the agent is the agent of its start, and of
+    /// a worker hosted in it otherwise.
+    pub fn subject_facts(&self, (session, agent): Subject) -> Option<Facts> {
+        match self.facts(session) {
+            Some(facts) if facts.agent == agent => Some(facts),
+            _ => self
+                .worker_facts(agent)
+                .filter(|facts| facts.session == session),
+        }
+    }
+
+    /// The facts of every subject whose facts are known and that has no decision, sessions and
+    /// workers hosted in them alike, in the order of their session ids and then of their agents.
     pub fn pending(&self) -> Vec<Facts> {
         self.undecided
             .iter()
-            .filter_map(|session| self.facts(*session))
+            .filter_map(|subject| self.subject_facts(*subject))
             .collect()
     }
 
-    /// The decision of a session that stands, with the id of its event: the first by its time and
+    /// The decision of a subject that stands, with the id of its event: the first by its time and
     /// then by its id.
-    pub fn decision(&self, session: SessionId) -> Option<(EventId, &Decided)> {
+    pub fn decided(&self, (session, agent): Subject) -> Option<(EventId, &Decided)> {
         self.decisions
             .get(&session)
+            .and_then(|agents| agents.get(&agent))
             .and_then(|decided| decided.iter().next())
             .map(|((_, id), decided)| (*id, decided))
+    }
+
+    /// The decision of a session that stands: the decision of the agent of its start, and never
+    /// one of a worker hosted in it. `None` where the ledger took no start of the session.
+    pub fn decision(&self, session: SessionId) -> Option<(EventId, &Decided)> {
+        let start = self.start(session)?;
+        self.decided((session, start.agent))
+    }
+
+    /// The decisions of the workers hosted in a session: for each agent other than the agent of
+    /// its start that a decision of the session is for, the first, in the order of the agents.
+    /// Empty where the ledger took no start of the session.
+    pub fn workers(&self, session: SessionId) -> Vec<(AgentId, EventId, &Decided)> {
+        let Some(start) = self.start(session) else {
+            return Vec::new();
+        };
+        self.decisions
+            .get(&session)
+            .into_iter()
+            .flat_map(|agents| agents.iter())
+            .filter(|(agent, _)| **agent != start.agent)
+            .filter_map(|(agent, decided)| {
+                decided
+                    .iter()
+                    .next()
+                    .map(|((_, id), decided)| (*agent, *id, decided))
+            })
+            .collect()
     }
 
     /// The sessions whose start the ledger took, in the order of their ids.
@@ -168,13 +252,14 @@ impl Ledger {
         self.agents.get(&agent).map(|(_, facts)| facts)
     }
 
-    /// The sessions with more than one decision at the level `shadow`: a fault, which no route
+    /// The subjects with more than one decision at the level `shadow`: a fault, which no route
     /// and no report carries. The tests read it, and the daemon's diagnostics are to name it where
     /// it rises above nothing (D19 of B19).
     pub fn twice(&self) -> u64 {
         let twice = self
             .decisions
             .values()
+            .flat_map(BTreeMap::values)
             .filter(|decided| {
                 decided
                     .values()
@@ -196,12 +281,22 @@ impl Ledger {
                 keep(&mut self.runs, run, point, started.project);
             }
             (Data::AgentStarted(started), Some(run), Some(agent), _) => {
+                let host = started
+                    .worker
+                    .as_ref()
+                    .filter(|_| started.hosting == Hosting::InSession)
+                    .map(|worker| worker.session);
                 let facts = AgentFacts {
                     run,
                     name: started.name.clone(),
                     role: started.role.clone(),
+                    at: event.at,
+                    host,
                 };
                 keep(&mut self.agents, agent, point, facts);
+                if let Some(session) = host {
+                    self.wait((session, agent));
+                }
             }
             (Data::SessionStarted(started), _, Some(agent), Some(session)) => {
                 let facts = StartFacts {
@@ -212,18 +307,25 @@ impl Ledger {
                     workspace: started.workspace,
                 };
                 keep(&mut self.starts, session, point, facts);
-                if !self.decisions.contains_key(&session) {
-                    self.undecided.insert(session);
-                }
+                self.wait((session, agent));
             }
-            (Data::PlacementDecided(decided), _, _, Some(session)) => {
+            (Data::PlacementDecided(decided), _, Some(agent), Some(session)) => {
                 self.decisions
                     .entry(session)
                     .or_default()
+                    .entry(agent)
+                    .or_default()
                     .insert(point, decided.clone());
-                self.undecided.remove(&session);
+                self.undecided.remove(&(session, agent));
             }
             _ => {}
+        }
+    }
+
+    /// Marks a subject whose start the ledger took as waiting, where it has no decision.
+    fn wait(&mut self, subject: Subject) {
+        if self.decided(subject).is_none() {
+            self.undecided.insert(subject);
         }
     }
 }
@@ -260,10 +362,14 @@ mod tests {
     use hive_core::spine::AgentRole;
     use hive_store::contract::suite::check_order_of_arrival;
 
+    use hive_core::id::{AgentId, SessionId};
+    use hive_core::time::Timestamp;
+
     use super::Ledger;
     use crate::shadow::world::{
         agent_id, agent_started, decided, event_id, harness, ledger_of, node_id, project_id, role,
-        run_id, run_started, session_id, session_started, store, time, workspace_id,
+        run_id, run_started, session_id, session_started, store, time, worker_decided, worker_of,
+        worker_started, workspace_id,
     };
 
     /// Where the rules of the ledger are stated.
@@ -394,10 +500,10 @@ mod tests {
         );
     }
 
-    /// The decision of a session is its first, by the time of the event and then by the text of its
+    /// The decision of a subject is its first, by the time of the event and then by the text of its
     /// id, as the route of the router names it, and only two decisions in shadow are a fault.
     #[test]
-    fn the_first_decision_of_a_session_is_the_earliest_then_the_least_id() {
+    fn the_first_decision_of_a_subject_is_the_earliest_then_the_least_id() {
         let log = [
             decided(30, 5, (1, 1, 1), Level::Shadow, Tier::Deep),
             decided(32, 4, (1, 1, 1), Level::Shadow, Tier::Fast),
@@ -408,7 +514,7 @@ mod tests {
         check_order_of_arrival(store, Ledger::default, Ledger::clone, &log);
         let ledger = ledger_of(&log);
         let (id, first) = ledger
-            .decision(session_id(1))
+            .decided((session_id(1), agent_id(1)))
             .expect("the session 1 is decided");
         assert_eq!(
             id,
@@ -421,7 +527,9 @@ mod tests {
             "the order of two ids is the order of their texts"
         );
         assert_eq!(
-            ledger.decision(session_id(2)).map(|(id, _)| id),
+            ledger
+                .decided((session_id(2), agent_id(1)))
+                .map(|(id, _)| id),
             Some(event_id(33)),
             "a decision of any level stands: {LEDGER}"
         );
@@ -430,7 +538,113 @@ mod tests {
             1,
             "a decision at enforce beside one in shadow is no fault: {LEDGER}"
         );
-        assert_eq!(ledger.decision(session_id(3)), None);
+        assert_eq!(ledger.decided((session_id(3), agent_id(1))), None);
+        assert_eq!(
+            ledger.decision(session_id(1)),
+            None,
+            "a session whose start the ledger did not take has no decision of its own: {LEDGER}"
+        );
+    }
+
+    /// A worker hosted in a session is a subject of its own: it waits for its start, the start of
+    /// its run and the start of the session that hosts it, in any order, and its decision stands
+    /// beside the session's and never as it, the first of its own by the time and then the id.
+    #[test]
+    fn a_worker_hosted_in_a_session_is_a_subject_of_its_own() {
+        let worker = worker_of(1, "worker-1");
+        let started = [
+            run_started(1, 0, 1, 1),
+            agent_started(2, 0, 1, 1, None),
+            session_started(3, 2, (1, 1, 1), "cli", 1),
+            worker_started(4, (1, 1, 1), "worker-1", "Explore"),
+        ];
+        let pending = |log: &[String]| -> Vec<(SessionId, AgentId, Timestamp)> {
+            ledger_of(log)
+                .pending()
+                .iter()
+                .map(|facts| (facts.session, facts.agent, facts.started_at))
+                .collect()
+        };
+        assert_eq!(
+            pending(&started[1..]),
+            [],
+            "neither waits without the start of their run: {LEDGER}"
+        );
+        let without_host = [started[0].clone(), started[1].clone(), started[3].clone()];
+        assert_eq!(
+            pending(&without_host),
+            [],
+            "a worker waits for the start of the session that hosts it: {LEDGER}"
+        );
+        let ledger = ledger_of(&started);
+        let facts = ledger
+            .worker_facts(worker)
+            .expect("the worker's facts are known");
+        assert_eq!(
+            (facts.session, facts.run, facts.project, facts.started_at),
+            (session_id(1), run_id(1), project_id(1), time(4)),
+            "a worker is decided in the session that hosts it, at its own start: {LEDGER}"
+        );
+        assert_eq!(facts.role, Some(reported("Explore")));
+        assert_eq!(facts.found.harness(), &harness("cli"));
+        assert_eq!(
+            pending(&started),
+            [
+                (session_id(1), agent_id(1), time(2)),
+                (session_id(1), worker, time(4))
+            ]
+        );
+
+        let mut log = started.to_vec();
+        log.extend([
+            decided(20, 2, (1, 1, 1), Level::Shadow, Tier::Standard),
+            worker_decided(22, 4, (1, 1), "worker-1", Tier::Fast),
+            worker_decided(21, 4, (1, 1), "worker-1", Tier::Bulk),
+        ]);
+        check_order_of_arrival(store, Ledger::default, Ledger::clone, &log);
+        let ledger = ledger_of(&log);
+        assert_eq!(ledger.pending(), [], "both are decided: {LEDGER}");
+        assert_eq!(
+            ledger.decision(session_id(1)).map(|(id, _)| id),
+            Some(event_id(20)),
+            "the session's own decision is that of the agent of its start: {LEDGER}"
+        );
+        let workers: Vec<_> = ledger
+            .workers(session_id(1))
+            .iter()
+            .map(|(agent, id, decided)| (*agent, *id, decided.placement.tier))
+            .collect();
+        assert_eq!(
+            workers,
+            [(worker, event_id(21), Tier::Bulk)],
+            "the worker's first decision, the least id of two at one time: {LEDGER}"
+        );
+        assert_eq!(
+            ledger.twice(),
+            1,
+            "the worker is decided twice in shadow, and the session once: {LEDGER}"
+        );
+
+        let mut early = started.to_vec();
+        early.extend([
+            worker_decided(21, 4, (1, 1), "worker-1", Tier::Bulk),
+            decided(20, 5, (1, 1, 1), Level::Shadow, Tier::Standard),
+        ]);
+        let ledger = ledger_of(&early);
+        assert_eq!(
+            ledger.decision(session_id(1)).map(|(id, _)| id),
+            Some(event_id(20)),
+            "a worker decided before the session's own agent leaves the decision of the session to that agent, and never gives it the worker's: {LEDGER}"
+        );
+        assert_eq!(
+            ledger
+                .workers(session_id(1))
+                .iter()
+                .map(|(agent, id, _)| (*agent, *id))
+                .collect::<Vec<_>>(),
+            [(worker, event_id(21))],
+            "the earlier decision is the worker's alone: {LEDGER}"
+        );
     }
 
     /// A session waits for the start of its agent and of its run, and is pending once both came,
