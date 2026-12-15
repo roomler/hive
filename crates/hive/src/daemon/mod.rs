@@ -14,7 +14,10 @@
 //! - [`paths`]: the paths of the daemon's own beside the routes of the API: the hooks, telemetry,
 //!   the stop and the pages of the web UI.
 //! - [`keep`]: the one writer of the store, which takes jobs from a queue of a bound.
-//! - [`stamp`]: the stamp of a hook, by which a hook taken twice gives the same events.
+//! - [`stamp`]: the stamp of a hook, from which the ids of what it makes are drawn, and which
+//!   names its input.
+//! - [`taken`]: the inputs of hooks that the daemon took, by their stamps, so that each is taken
+//!   once.
 //! - [`spool`]: the hooks that the shim kept while no daemon answered, taken at the start and on a
 //!   tick while the daemon serves.
 //! - [`telemetry`]: the receiver of what a harness sends by OpenTelemetry.
@@ -60,5 +63,6 @@ pub mod session;
 pub mod sources;
 pub mod spool;
 pub mod stamp;
+pub mod taken;
 pub mod telemetry;
 pub mod ui;

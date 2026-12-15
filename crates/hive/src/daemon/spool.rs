@@ -4,16 +4,17 @@
 //! The shim (block B12) writes one file for each hook that it could not hand over, into
 //! `<home>/spool/<harness>/`, readable by its owner only: the body of the hook as the harness gave
 //! it, under the name `<the text of its stamp>.hook`, written whole under another name first and
-//! then renamed, so that a file of that ending is always whole. The stamp in the name makes the
-//! events of a hook taken from the spool those that it would have given when it ran (`stamp.rs`).
+//! then renamed, so that a file of that ending is always whole. The stamp in the name draws the ids
+//! of a hook taken from the spool as it would have drawn them when it ran (`stamp.rs`), and names
+//! its input, which the daemon takes once (`taken.rs`).
 //!
 //! The daemon drains the spool on a thread of its own once it serves, and again on a tick for as
 //! long as it serves ([`drain`] is one pass), in the order of the stamps, so that new hooks are
 //! not held behind old ones: the ingest takes events whatever the order in which they come. A hook
 //! is taken through the keeper as a posted hook is, and its file is removed once its batch is
-//! kept. A daemon that ends between the two takes the file again at its next start, which gives
-//! the same events under the same ids. A file that does not read is moved to
-//! `<home>/spool/<harness>/unread/` and said once, never taken again and never lost.
+//! kept. A daemon that ends between the two finds the file again at its next start, and the record
+//! of the hooks taken keeps the hook from being taken twice (`taken.rs`). A file that does not read
+//! is moved to `<home>/spool/<harness>/unread/` and said once, never taken again and never lost.
 //!
 //! A file does not read where its name holds no stamp, or where what it holds does not read as the
 //! user's own file (an error of the kind `InvalidData`, the module doc of `home.rs`). A read that
@@ -45,8 +46,9 @@
 //! The answer to that hook waits for what must come before it, and not for the files of the spool:
 //! the jobs of the hooks handed and its own are kept in the order in which they were handed, and
 //! may share one commit, and the files are removed and the counts made again once the hook is
-//! answered ([`Handed::settle`]). A daemon that ends between the answer and the removal takes the
-//! files again, which gives the same events under the same ids.
+//! answered ([`Handed::settle`]). A daemon that ends between the answer and the removal finds the
+//! files again at its next start, and the record of the hooks taken keeps each from being taken
+//! twice (`taken.rs`).
 //!
 //! # The bound
 //!
