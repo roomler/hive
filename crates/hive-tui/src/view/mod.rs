@@ -1,0 +1,609 @@
+//! What the person looks at on the page: the selected row, which subtrees are open, and what is
+//! open over the page.
+//!
+//! The view holds no figures: it names rows by their ids, so a new page keeps the selection on the
+//! same item, or on the nearest row above it where the item left the page ([`View::keep`]). It
+//! keeps where each scrolled list starts on the screen ([`Scroll`]), so that moving the mark inside
+//! a list moves the mark, and the list scrolls only where the mark would leave it. A live
+//! run's subtree is open and an ended run's is closed until the person opens it. The inbox is a
+//! list in phase 1: it shows every item that needs the person, and Enter goes to the item's card.
+//! Answering is B38's.
+//!
+//! The keys ([`keys`]) act on what is open over the page first: a panel of an extension takes every
+//! key but Esc and Ctrl+C, the picker of projects takes the keys that move and choose, and the
+//! inbox the keys that move and Enter. A key that neither the view nor what is open over the page
+//! binds goes to the extensions ([`crate::extend`]), with the selected row, or with the item of
+//! the inbox where the inbox is open.
+
+pub mod keys;
+
+use core::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
+use hive_api::contract::query::ProjectSet;
+use hive_api::contract::views::ProjectView;
+use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
+
+use crate::draw::layout::NEEDS_MOST;
+use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
+use crate::load::Stale;
+use crate::page::{Page, RunBlock, RunState};
+use keys::{Command, Key};
+
+/// How many rows a key of a page moves the selection.
+pub const PAGE_ROWS: usize = 10;
+
+/// A row that the person can select.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Selected {
+    /// An item of the needs-you panel.
+    NeedsYou(SessionId),
+    /// The row of a run.
+    Run(RunId),
+    /// A card of a run's tree.
+    Card(RunId, AgentId),
+}
+
+impl Selected {
+    /// The run of the row, where it is a run or a card.
+    pub fn run(&self) -> Option<RunId> {
+        match self {
+            Self::NeedsYou(_) => None,
+            Self::Run(run) | Self::Card(run, _) => Some(*run),
+        }
+    }
+}
+
+/// What is open over the page.
+pub enum Overlay {
+    /// The details of a card: its time split into model, tools and waiting, its requests, its
+    /// tokens by class, and what it used (`agents.uses`).
+    Details(RunId, AgentId),
+    /// The inbox, with the selected item.
+    Inbox(usize),
+    /// The picker of projects.
+    Projects(Picker),
+    /// Every key and what it does.
+    Keys,
+    /// A panel of another block ([`crate::extend`]).
+    Panel(Box<dyn Panel>),
+}
+
+/// The picker of projects: the project tree, each with whether it is chosen.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Picker {
+    /// The projects in the order of their paths, each with its path.
+    pub rows: Vec<(ProjectId, String)>,
+    /// The chosen ones. None chosen stands for all.
+    pub chosen: BTreeSet<ProjectId>,
+    /// The selected row.
+    pub at: usize,
+}
+
+impl Picker {
+    /// The picker of these projects, with these chosen, on its first row.
+    pub fn of(projects: &[ProjectView], chosen: &ProjectSet) -> Self {
+        let mut rows: Vec<(ProjectId, String)> = projects
+            .iter()
+            .map(|view| (view.project.id, view.path.clone()))
+            .collect();
+        rows.sort_by(|one, other| one.1.cmp(&other.1).then(one.0.cmp(&other.0)));
+        Self {
+            rows,
+            chosen: chosen.0.clone(),
+            at: 0,
+        }
+    }
+}
+
+/// What a key did, for the cockpit to act on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// Nothing changed.
+    Nothing,
+    /// The view changed: draw again.
+    Redraw,
+    /// The view changed and needs answers that are not loaded: an ended run's tree, or a card's
+    /// uses. Draw again, and load.
+    Load(Stale),
+    /// The person chose these projects, all where the set is empty: load everything again,
+    /// connect the stream again, and remember the choice.
+    Narrow(ProjectSet),
+    /// An extension asks the API ([`crate::extend::Ask`]).
+    Ask(Ask),
+    /// Leave.
+    Quit,
+}
+
+/// Where each scrolled list starts on the screen: the first of its rows that the drawing showed
+/// last. The drawing keeps it, as the size of the screen decides how many rows a list shows.
+#[derive(Default, Debug)]
+pub struct Scroll {
+    /// NEEDS YOU.
+    pub needs: Cell<usize>,
+    /// RUNS.
+    pub runs: Cell<usize>,
+    /// The list that is open over the page, from its first row where it opens.
+    pub overlay: Cell<usize>,
+}
+
+impl Scroll {
+    /// The first row on the screen of a list of `count` rows in `room` rows, with the mark on the
+    /// row `selected`, from `kept`, where it started before: there where the mark stands inside
+    /// it, else just so far up or down that the mark stands at its edge, and never so far that rows
+    /// are left empty under the end of the list. It is kept in `kept` for the next frame.
+    pub fn start(kept: &Cell<usize>, selected: Option<usize>, count: usize, room: usize) -> usize {
+        let mut start = kept.get();
+        if let Some(at) = selected {
+            if at < start {
+                start = at;
+            } else if at >= start + room {
+                start = at + 1 - room;
+            }
+        }
+        let start = start.min(count.saturating_sub(room));
+        kept.set(start);
+        start
+    }
+}
+
+/// The view of the page.
+#[derive(Default)]
+pub struct View {
+    /// The selected row.
+    pub selected: Option<Selected>,
+    /// The subtrees that the person opened or closed, where that differs from the rule: live runs
+    /// open, ended runs closed, cards open.
+    pub folds: BTreeMap<Selected, bool>,
+    /// What is open over the page.
+    pub overlay: Option<Overlay>,
+    /// Where each scrolled list starts on the screen.
+    pub scroll: Scroll,
+    /// The projects that the person chose, none for all, from which the picker opens. The cockpit
+    /// sets them at its start ([`View::narrowed`]), and the picker changes them.
+    pub chosen: ProjectSet,
+}
+
+impl View {
+    /// The view of a new cockpit: nothing selected, every subtree as the rule says.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The view of a new cockpit narrowed to these projects.
+    pub fn narrowed(chosen: ProjectSet) -> Self {
+        Self {
+            chosen,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the picker of projects is open.
+    pub fn picking(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Projects(_)))
+    }
+
+    /// Whether the subtree of a run or a card is open: as the person left it, else open for a
+    /// live run and a card, and closed for an ended run.
+    pub fn is_open(&self, row: &Selected, page: &Page) -> bool {
+        if let Some(open) = self.folds.get(row) {
+            return *open;
+        }
+        match row {
+            Selected::Run(run) => block(page, *run)
+                .is_some_and(|block| !matches!(block.row.state, RunState::Ended(_))),
+            Selected::Card(..) => true,
+            Selected::NeedsYou(_) => false,
+        }
+    }
+
+    /// The rows that can be selected, from the top, after the folds: the items of the needs-you
+    /// panel that it shows, then each run with the cards of its open subtrees.
+    pub fn rows(&self, page: &Page) -> Vec<Selected> {
+        let mut rows: Vec<Selected> = page
+            .needs_you
+            .iter()
+            .take(usize::from(NEEDS_MOST))
+            .map(|item| Selected::NeedsYou(item.session))
+            .collect();
+        // The rows of the runs panel, in the order that the drawing draws them, by the same rule.
+        rows.extend(crate::draw::run_rows(page, self));
+        rows
+    }
+
+    /// Keeps the selection on the same item after a new page, or moves it to the nearest row above
+    /// where the item left the page.
+    pub fn keep(&mut self, before: &Page, page: &Page) {
+        if let Some(selected) = self.selected {
+            let now = self.rows(page);
+            if !now.contains(&selected) {
+                let then = self.rows(before);
+                let above = then
+                    .iter()
+                    .position(|row| *row == selected)
+                    .and_then(|at| then[..at].iter().rev().find(|row| now.contains(row)));
+                self.selected = above.or_else(|| now.first()).copied();
+            }
+        }
+        // A fold of a run that left the page is of no more use.
+        let runs: BTreeSet<RunId> = page.runs.iter().map(|block| block.run).collect();
+        self.folds
+            .retain(|row, _| row.run().is_none_or(|run| runs.contains(&run)));
+        if let Some(Overlay::Inbox(at)) = &mut self.overlay {
+            *at = (*at).min(page.needs_you.len().saturating_sub(1));
+        }
+    }
+
+    /// What a key does. A key that the view does not bind goes to each extension in turn, and the
+    /// first that takes it decides.
+    pub fn on_key(
+        &mut self,
+        key: Key,
+        page: &Page,
+        projects: &[ProjectView],
+        extensions: &[&dyn Extension],
+    ) -> Step {
+        let before = self.overlay.as_ref().map(core::mem::discriminant);
+        let step = self.on_key_now(key, page, projects, extensions);
+        // A list that opens over the page starts at its first row.
+        if self.overlay.as_ref().map(core::mem::discriminant) != before {
+            self.scroll.overlay.set(0);
+        }
+        step
+    }
+
+    /// What a key does, with what is open over the page.
+    fn on_key_now(
+        &mut self,
+        key: Key,
+        page: &Page,
+        projects: &[ProjectView],
+        extensions: &[&dyn Extension],
+    ) -> Step {
+        match self.overlay.take() {
+            Some(Overlay::Panel(panel)) => self.on_panel(panel, key),
+            Some(Overlay::Projects(picker)) => self.on_picker(picker, key),
+            Some(Overlay::Inbox(at)) => self.on_inbox(at, key, page, extensions),
+            Some(Overlay::Keys) => match keys::command(key, false) {
+                Some(Command::Quit) => Step::Quit,
+                Some(Command::Back | Command::Keys) => Step::Redraw,
+                _ => {
+                    self.overlay = Some(Overlay::Keys);
+                    Step::Nothing
+                }
+            },
+            Some(Overlay::Details(run, agent)) => match keys::command(key, false) {
+                Some(Command::Quit) => Step::Quit,
+                Some(Command::Back | Command::Details) => Step::Redraw,
+                Some(_) => {
+                    self.overlay = Some(Overlay::Details(run, agent));
+                    Step::Nothing
+                }
+                None => {
+                    self.overlay = Some(Overlay::Details(run, agent));
+                    self.extend(key, Some(Selected::Card(run, agent)), page, extensions)
+                }
+            },
+            None => match keys::command(key, false) {
+                Some(command) => self.on_page(command, page, projects),
+                None => self.extend(key, self.selected, page, extensions),
+            },
+        }
+    }
+
+    /// A key on the page, with nothing open over it.
+    fn on_page(&mut self, command: Command, page: &Page, projects: &[ProjectView]) -> Step {
+        let rows = self.rows(page);
+        let at = self
+            .selected
+            .and_then(|selected| rows.iter().position(|row| *row == selected));
+        match command {
+            Command::Quit => Step::Quit,
+            Command::Up => self.select(&rows, at.map_or(0, |at| at.saturating_sub(1))),
+            Command::Down => self.select(&rows, at.map_or(0, |at| at + 1)),
+            Command::Top => self.select(&rows, 0),
+            Command::Bottom => self.select(&rows, rows.len().saturating_sub(1)),
+            Command::PageUp => self.select(&rows, at.map_or(0, |at| at.saturating_sub(PAGE_ROWS))),
+            Command::PageDown => self.select(&rows, at.map_or(0, |at| at + PAGE_ROWS)),
+            Command::Open => match self.selected {
+                Some(Selected::NeedsYou(session)) => self.go_to_card(session, page),
+                Some(row) => self.open(row, &rows, at, page),
+                None => Step::Nothing,
+            },
+            Command::Close => match self.selected {
+                Some(row @ (Selected::Run(_) | Selected::Card(..))) => self.close(row, page),
+                _ => Step::Nothing,
+            },
+            Command::Details => match self.selected {
+                Some(Selected::NeedsYou(session)) => self.go_to_card(session, page),
+                Some(Selected::Card(run, agent)) => {
+                    self.overlay = Some(Overlay::Details(run, agent));
+                    Step::Load(Stale {
+                        uses: Some(agent),
+                        ..Stale::default()
+                    })
+                }
+                Some(row @ Selected::Run(_)) => self.open(row, &rows, at, page),
+                None => Step::Nothing,
+            },
+            Command::Inbox => {
+                self.overlay = Some(Overlay::Inbox(0));
+                Step::Redraw
+            }
+            Command::Projects => {
+                self.overlay = Some(Overlay::Projects(Picker::of(projects, &self.chosen)));
+                Step::Redraw
+            }
+            Command::Keys => {
+                self.overlay = Some(Overlay::Keys);
+                Step::Redraw
+            }
+            Command::Back | Command::Toggle | Command::All => Step::Nothing,
+        }
+    }
+
+    /// Selects the row at `at` of `rows`, or the last where `at` lies past them.
+    fn select(&mut self, rows: &[Selected], at: usize) -> Step {
+        let Some(row) = rows.get(at).or_else(|| rows.last()).copied() else {
+            return Step::Nothing;
+        };
+        if self.selected == Some(row) {
+            return Step::Nothing;
+        }
+        self.selected = Some(row);
+        Step::Redraw
+    }
+
+    /// Opens the subtree of a run or a card, or goes to its first child where it is open. An ended
+    /// run whose tree is not loaded asks for it.
+    fn open(&mut self, row: Selected, rows: &[Selected], at: Option<usize>, page: &Page) -> Step {
+        let children = children(page, row);
+        if !self.is_open(&row, page) {
+            self.folds.insert(row, true);
+            if let (Selected::Run(run), 0) = (row, children) {
+                return Step::Load(Stale {
+                    runs: BTreeSet::from([run]),
+                    ..Stale::default()
+                });
+            }
+            return Step::Redraw;
+        }
+        match (children, at) {
+            (0, _) | (_, None) => Step::Nothing,
+            (_, Some(at)) => self.select(rows, at + 1),
+        }
+    }
+
+    /// Closes the subtree of a run or a card, or goes to its parent where it is closed or has
+    /// none.
+    fn close(&mut self, row: Selected, page: &Page) -> Step {
+        let children = children(page, row);
+        if children > 0 && self.is_open(&row, page) {
+            self.folds.insert(row, false);
+            return Step::Redraw;
+        }
+        match row {
+            Selected::Card(run, agent) => {
+                self.selected = Some(
+                    parent_card(page, run, agent)
+                        .map_or(Selected::Run(run), |parent| Selected::Card(run, parent)),
+                );
+                Step::Redraw
+            }
+            _ => Step::Nothing,
+        }
+    }
+
+    /// Goes to the card of a needs-you item, opening its run and every card above it, or to the
+    /// run where its tree does not name the agent. A run whose tree is not loaded asks for it.
+    fn go_to_card(&mut self, session: SessionId, page: &Page) -> Step {
+        let Some(item) = page.needs_you.iter().find(|item| item.session == session) else {
+            return Step::Nothing;
+        };
+        let run = item.run;
+        let Some(found) = block(page, run) else {
+            return Step::Nothing;
+        };
+        self.folds.insert(Selected::Run(run), true);
+        let card = item
+            .agent
+            .filter(|agent| found.cards.iter().any(|card| card.branch.agent == *agent));
+        match card {
+            Some(agent) => {
+                let mut above = parent_card(page, run, agent);
+                while let Some(parent) = above {
+                    self.folds.insert(Selected::Card(run, parent), true);
+                    above = parent_card(page, run, parent);
+                }
+                self.selected = Some(Selected::Card(run, agent));
+                Step::Redraw
+            }
+            None => {
+                self.selected = Some(Selected::Run(run));
+                if found.cards.is_empty() {
+                    Step::Load(Stale {
+                        runs: BTreeSet::from([run]),
+                        ..Stale::default()
+                    })
+                } else {
+                    Step::Redraw
+                }
+            }
+        }
+    }
+
+    /// A key in the inbox: it moves over every item, and Enter goes to the item's card.
+    fn on_inbox(
+        &mut self,
+        at: usize,
+        key: Key,
+        page: &Page,
+        extensions: &[&dyn Extension],
+    ) -> Step {
+        let last = page.needs_you.len().saturating_sub(1);
+        let go = |to: usize, view: &mut Self| {
+            let to = to.min(last);
+            view.overlay = Some(Overlay::Inbox(to));
+            if to == at {
+                Step::Nothing
+            } else {
+                Step::Redraw
+            }
+        };
+        match keys::command(key, false) {
+            Some(Command::Quit) => Step::Quit,
+            Some(Command::Back | Command::Inbox) => Step::Redraw,
+            Some(Command::Up) => go(at.saturating_sub(1), self),
+            Some(Command::Down) => go(at + 1, self),
+            Some(Command::Top) => go(0, self),
+            Some(Command::Bottom) => go(last, self),
+            Some(Command::PageUp) => go(at.saturating_sub(PAGE_ROWS), self),
+            Some(Command::PageDown) => go(at + PAGE_ROWS, self),
+            Some(Command::Details | Command::Open) => match page.needs_you.get(at) {
+                Some(item) => match self.go_to_card(item.session, page) {
+                    Step::Nothing => Step::Redraw,
+                    step => step,
+                },
+                None => Step::Redraw,
+            },
+            Some(_) => {
+                self.overlay = Some(Overlay::Inbox(at));
+                Step::Nothing
+            }
+            None => {
+                self.overlay = Some(Overlay::Inbox(at));
+                let item = page
+                    .needs_you
+                    .get(at)
+                    .map(|item| Selected::NeedsYou(item.session));
+                self.extend(key, item, page, extensions)
+            }
+        }
+    }
+
+    /// A key in the picker: it moves, chooses, takes all, and Enter narrows to what is chosen.
+    fn on_picker(&mut self, mut picker: Picker, key: Key) -> Step {
+        let last = picker.rows.len().saturating_sub(1);
+        let at = picker.at;
+        let step = match keys::command(key, true) {
+            Some(Command::Quit) => return Step::Quit,
+            Some(Command::Back | Command::Projects) => return Step::Redraw,
+            Some(Command::Details) => {
+                let chosen = ProjectSet(picker.chosen);
+                if chosen == self.chosen {
+                    return Step::Redraw;
+                }
+                self.chosen = chosen.clone();
+                return Step::Narrow(chosen);
+            }
+            Some(Command::Up) => moved(&mut picker.at, at.saturating_sub(1)),
+            Some(Command::Down) => moved(&mut picker.at, (at + 1).min(last)),
+            Some(Command::Top) => moved(&mut picker.at, 0),
+            Some(Command::Bottom) => moved(&mut picker.at, last),
+            Some(Command::PageUp) => moved(&mut picker.at, at.saturating_sub(PAGE_ROWS)),
+            Some(Command::PageDown) => moved(&mut picker.at, (at + PAGE_ROWS).min(last)),
+            Some(Command::Toggle) => match picker.rows.get(picker.at) {
+                Some((id, _)) => {
+                    if !picker.chosen.remove(id) {
+                        picker.chosen.insert(*id);
+                    }
+                    Step::Redraw
+                }
+                None => Step::Nothing,
+            },
+            Some(Command::All) => {
+                if picker.chosen.is_empty() {
+                    Step::Nothing
+                } else {
+                    picker.chosen.clear();
+                    Step::Redraw
+                }
+            }
+            _ => Step::Nothing,
+        };
+        self.overlay = Some(Overlay::Projects(picker));
+        step
+    }
+
+    /// A key in a panel of an extension: Esc closes it, Ctrl+C quits, and the panel takes the
+    /// rest.
+    fn on_panel(&mut self, mut panel: Box<dyn Panel>, key: Key) -> Step {
+        match key {
+            Key::Esc => Step::Redraw,
+            Key::Ctrl('c') => Step::Quit,
+            _ => match panel.on_key(key) {
+                PanelStep::Stay => {
+                    self.overlay = Some(Overlay::Panel(panel));
+                    Step::Redraw
+                }
+                PanelStep::Close => Step::Redraw,
+                PanelStep::Ask(ask) => Step::Ask(ask),
+            },
+        }
+    }
+
+    /// A key that the view does not bind: the first extension that takes it decides.
+    fn extend(
+        &mut self,
+        key: Key,
+        selected: Option<Selected>,
+        page: &Page,
+        extensions: &[&dyn Extension],
+    ) -> Step {
+        for extension in extensions {
+            match extension.on_key(key, selected.as_ref(), page) {
+                Some(Reply::Ask(ask)) => return Step::Ask(ask),
+                Some(Reply::Open(panel)) => {
+                    self.overlay = Some(Overlay::Panel(panel));
+                    return Step::Redraw;
+                }
+                None => {}
+            }
+        }
+        Step::Nothing
+    }
+}
+
+/// Moves the selected row of a list to `to`.
+fn moved(at: &mut usize, to: usize) -> Step {
+    if *at == to {
+        Step::Nothing
+    } else {
+        *at = to;
+        Step::Redraw
+    }
+}
+
+/// The block of a run on the page.
+fn block(page: &Page, run: RunId) -> Option<&RunBlock> {
+    page.runs.iter().find(|block| block.run == run)
+}
+
+/// How many rows a row has under it: the cards of a run, or the children of a card.
+fn children(page: &Page, row: Selected) -> usize {
+    match row {
+        Selected::Run(run) => block(page, run).map_or(0, |block| block.cards.len()),
+        Selected::Card(run, agent) => block(page, run)
+            .and_then(|block| block.cards.iter().find(|card| card.branch.agent == agent))
+            .map_or(0, |card| {
+                usize::try_from(card.branch.children).unwrap_or(usize::MAX)
+            }),
+        Selected::NeedsYou(_) => 0,
+    }
+}
+
+/// The parent of a card: the nearest card above it that stands one level higher, or `None` for a
+/// root.
+fn parent_card(page: &Page, run: RunId, agent: AgentId) -> Option<AgentId> {
+    let cards = &block(page, run)?.cards;
+    let at = cards.iter().position(|card| card.branch.agent == agent)?;
+    let depth = cards[at].branch.depth.checked_sub(1)?;
+    cards[..at]
+        .iter()
+        .rev()
+        .find(|card| card.branch.depth == depth)
+        .map(|card| card.branch.agent)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

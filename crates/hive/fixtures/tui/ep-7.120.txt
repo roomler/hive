@@ -1,0 +1,656 @@
+== after 0 ==
+ HIVE  laptop, 0 nodes online, projects: all                                                           Mon 7 Jan  10:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (0 active) ----------------------------------------------------------------------------------------------------+
+| No run is live, and none ended today.                                                                                |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $0.00                                                    |
+|                                                           |                                                          |
+|                                                           | cold starts 0  $0.00                                     |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 638 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  11:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7           running  1h00m  $15.79  media  agents 1h38m  tasks 0/4                                              |
+|     coordinator  running  1h00m  $6.78   opus-5.5  g1  ctx 11%  #1  laptop  hive-fake  64 req                        |
+|     `- render-1  running  38m    $9.01   opus-5.5  g1  ctx 8%   #2  laptop  hive-fake  108 req                       |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $15.79   no tier 100%                                    |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 1915 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  12:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  2h00m  $44.85  media  agents 3h54m  tasks 0/4                                          |
+|     coordinator      running  2h00m  $13.57  opus-5.5  g1  ctx 11%  #1  laptop  hive-fake  128 req                   |
+|     |- render-1      done     41m    $9.84   opus-5.5  g1  ctx 8%   #2  laptop  hive-fake  118 req                   |
+|     |- pilot-review  done     16m    $8.41   opus-5.5  g1  ctx 7%   #3  laptop  hive-fake  119 req                   |
+|     |- render-2      done     41m    $9.84   opus-5.5  g1  ctx 8%   #4  laptop  hive-fake  118 req                   |
+|     `- render-3      running  16m    $3.17   opus-5.5  g1  ctx 8%   #5  laptop  hive-fake  38 req                    |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $44.85   no tier 100%                                    |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 2906 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  13:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  3h00m  $68.21  media  agents 6h02m  tasks 0/4                                          |
+|     coordinator      running  3h00m  $20.25  opus-5.5  g1  ctx 11%  #1   laptop  hive-fake  191 req                  |
+|     |- render-1      done     41m    $9.84   opus-5.5  g1  ctx 8%   #2   laptop  hive-fake  118 req                  |
+|     |- pilot-review  done     16m    $8.41   opus-5.5  g1  ctx 7%   #3   laptop  hive-fake  119 req                  |
+|     |- render-2      done     41m    $9.84   opus-5.5  g1  ctx 8%   #4   laptop  hive-fake  118 req                  |
+|     |- render-3      done     41m    $9.84   opus-5.5  g1  ctx 8%   #5   laptop  hive-fake  118 req                  |
+|     |- render-4      running  35m    $8.17   opus-5.5  g1  ctx 8%   #6   laptop  hive-fake  98 req                   |
+|     |- reader-4      running  2m     $0.45   opus-5.5  g1  ctx 9%   #7   laptop  hive-fake  5 req                    |
+|     |- reader-3      running  2m     $0.45   opus-5.5  g1  ctx 9%   #8   laptop  hive-fake  5 req                    |
+|     |- reader-1      running  2m     $0.45   opus-5.5  g1  ctx 9%   #9   laptop  hive-fake  5 req                    |
+|     `- reader-2      running  2m     $0.45   opus-5.5  g1  ctx 9%   #10  laptop  hive-fake  5 req                    |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $68.21   no tier 100%                                    |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 3980 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  14:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  4h00m  $91.12  media  agents 8h25m  tasks 2/4                                          |
+|     coordinator      running  4h00m  $23.65  opus-5.5  g1  ctx 11%  #1   laptop  hive-fake  223 req                  |
+|     |- render-1      done     41m    $9.84   opus-5.5  g1  ctx 8%   #2   laptop  hive-fake  118 req                  |
+|     |- pilot-review  done     16m    $8.41   opus-5.5  g1  ctx 7%   #3   laptop  hive-fake  119 req                  |
+|     |- render-2      done     41m    $9.84   opus-5.5  g1  ctx 8%   #4   laptop  hive-fake  118 req                  |
+|     |- render-3      done     41m    $9.84   opus-5.5  g1  ctx 8%   #5   laptop  hive-fake  118 req                  |
+|     |- render-4      done     41m    $9.92   opus-5.5  g1  ctx 8%   #6   laptop  hive-fake  119 req                  |
+|     |- reader-4      done     21m    $4.82   opus-5.5  g1  ctx 9%   #7   laptop  hive-fake  53 req                   |
+|     |- reader-3      done     21m    $4.91   opus-5.5  g1  ctx 9%   #8   laptop  hive-fake  54 req                   |
+|     |- reader-1      done     21m    $4.91   opus-5.5  g1  ctx 9%   #9   laptop  hive-fake  54 req                   |
+|     `- reader-2      done     21m    $4.91   opus-5.5  g1  ctx 9%   #10  laptop  hive-fake  54 req                   |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $91.12   no tier 100%                                    |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 4303 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  14:34
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running     4h34m  $97.72  media  agents 9h15m  tasks 2/4                                       |
+|     coordinator      running     4h34m  $27.46  opus-5.5    g1  ctx 11%  #1   laptop  hive-fake  259 req             |
+|     |- render-1      done        41m    $9.84   opus-5.5    g1  ctx 8%   #2   laptop  hive-fake  118 req             |
+|     |- pilot-review  done        16m    $8.41   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  119 req             |
+|     |- render-2      done        41m    $9.84   opus-5.5    g1  ctx 8%   #4   laptop  hive-fake  118 req             |
+|     |- render-3      done        41m    $9.84   opus-5.5    g1  ctx 8%   #5   laptop  hive-fake  118 req             |
+|     |- render-4      done        41m    $9.92   opus-5.5    g1  ctx 8%   #6   laptop  hive-fake  119 req             |
+|     |- reader-4      done        21m    $4.82   opus-5.5    g1  ctx 9%   #7   laptop  hive-fake  53 req              |
+|     |- reader-3      done        21m    $4.91   opus-5.5    g1  ctx 9%   #8   laptop  hive-fake  54 req              |
+|     |- reader-1      done        21m    $4.91   opus-5.5    g1  ctx 9%   #9   laptop  hive-fake  54 req              |
+|     |- reader-2      done        21m    $4.91   opus-5.5    g1  ctx 9%   #10  laptop  hive-fake  54 req              |
+|     `- finish        no session  16m    $2.78   sonnet-5.5  g1  ctx 7%   #11  laptop  hive-fake  62 req              |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $97.72   no tier 100%                                    |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 4734 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  15:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  5h00m  $105.14  media  agents 10h07m  tasks 2/4                                        |
+|     coordinator      running  5h00m  $30.43   opus-5.5    g1  ctx 11%  #1   laptop  hive-fake  287 req               |
+|     |- render-1      done     41m    $9.84    opus-5.5    g1  ctx 8%   #2   laptop  hive-fake  118 req               |
+|     |- pilot-review  done     16m    $8.41    opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  119 req               |
+|     |- render-2      done     41m    $9.84    opus-5.5    g1  ctx 8%   #4   laptop  hive-fake  118 req               |
+|     |- render-3      done     41m    $9.84    opus-5.5    g1  ctx 8%   #5   laptop  hive-fake  118 req               |
+|     |- render-4      done     41m    $9.92    opus-5.5    g1  ctx 8%   #6   laptop  hive-fake  119 req               |
+|     |- reader-4      done     21m    $4.82    opus-5.5    g1  ctx 9%   #7   laptop  hive-fake  53 req                |
+|     |- reader-3      done     21m    $4.91    opus-5.5    g1  ctx 9%   #8   laptop  hive-fake  54 req                |
+|     |- reader-1      done     21m    $4.91    opus-5.5    g1  ctx 9%   #9   laptop  hive-fake  54 req                |
+|     |- reader-2      done     21m    $4.91    opus-5.5    g1  ctx 9%   #10  laptop  hive-fake  54 req                |
+|     `- finish        running  42m    $7.23    sonnet-5.5  g3  ctx 7%   #11  laptop  hive-fake  161 req               |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $105.14   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 5699 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  16:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  6h00m  $121.15  media  agents 12h07m  tasks 2/4                                        |
+|     coordinator      running  6h00m  $36.05   opus-5.5    g1  ctx 11%  #1   laptop  hive-fake  340 req               |
+|     |- render-1      done     41m    $9.84    opus-5.5    g1  ctx 8%   #2   laptop  hive-fake  118 req               |
+|     |- pilot-review  done     16m    $8.41    opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  119 req               |
+|     |- render-2      done     41m    $9.84    opus-5.5    g1  ctx 8%   #4   laptop  hive-fake  118 req               |
+|     |- render-3      done     41m    $9.84    opus-5.5    g1  ctx 8%   #5   laptop  hive-fake  118 req               |
+|     |- render-4      done     41m    $9.92    opus-5.5    g1  ctx 8%   #6   laptop  hive-fake  119 req               |
+|     |- reader-4      done     21m    $4.82    opus-5.5    g1  ctx 9%   #7   laptop  hive-fake  53 req                |
+|     |- reader-3      done     21m    $4.91    opus-5.5    g1  ctx 9%   #8   laptop  hive-fake  54 req                |
+|     |- reader-1      done     21m    $4.91    opus-5.5    g1  ctx 9%   #9   laptop  hive-fake  54 req                |
+|     |- reader-2      done     21m    $4.91    opus-5.5    g1  ctx 9%   #10  laptop  hive-fake  54 req                |
+|     `- finish        running  1h42m  $17.61   sonnet-5.5  g7  ctx 7%   #11  laptop  hive-fake  392 req               |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $121.15   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 6386 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  16:42
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running     6h42m  $133.38  media  agents 13h31m  tasks 2/4                                     |
+|     coordinator      running     6h42m  $40.83   opus-5.5    g1  ctx 11%  #1   laptop  hive-fake  385 req            |
+|     |- render-1      done        41m    $9.84    opus-5.5    g1  ctx 8%   #2   laptop  hive-fake  118 req            |
+|     |- pilot-review  done        16m    $8.41    opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  119 req            |
+|     |- render-2      done        41m    $9.84    opus-5.5    g1  ctx 8%   #4   laptop  hive-fake  118 req            |
+|     |- render-3      done        41m    $9.84    opus-5.5    g1  ctx 8%   #5   laptop  hive-fake  118 req            |
+|     |- render-4      done        41m    $9.92    opus-5.5    g1  ctx 8%   #6   laptop  hive-fake  119 req            |
+|     |- reader-4      done        21m    $4.82    opus-5.5    g1  ctx 9%   #7   laptop  hive-fake  53 req             |
+|     |- reader-3      done        21m    $4.91    opus-5.5    g1  ctx 9%   #8   laptop  hive-fake  54 req             |
+|     |- reader-1      done        21m    $4.91    opus-5.5    g1  ctx 9%   #9   laptop  hive-fake  54 req             |
+|     |- reader-2      done        21m    $4.91    opus-5.5    g1  ctx 9%   #10  laptop  hive-fake  54 req             |
+|     `- finish        no session  2h24m  $25.08   sonnet-5.5  g9  ctx 7%   #11  laptop  hive-fake  558 req            |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $133.38   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 6692 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  17:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  7h00m  $138.64  media  agents 14h07m  tasks 3/4                                        |
+|     coordinator      running  7h00m  $42.84   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  404 req              |
+|     |- render-1      done     41m    $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req              |
+|     |- pilot-review  done     16m    $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req              |
+|     |- render-2      done     41m    $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req              |
+|     |- render-3      done     41m    $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req              |
+|     |- render-4      done     41m    $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req              |
+|     |- reader-4      done     21m    $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req               |
+|     |- reader-3      done     21m    $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req               |
+|     |- reader-1      done     21m    $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req               |
+|     |- reader-2      done     21m    $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req               |
+|     |- finish        done     2h41m  $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req              |
+|     `- texts         running  1m     $0.19    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  3 req                |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $138.64   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 7444 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  18:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  8h00m  $150.79  media  agents 15h46m  tasks 4/5                                        |
+|     coordinator      running  8h00m  $47.40   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  447 req              |
+|     |- render-1      done     41m    $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req              |
+|     |- pilot-review  done     16m    $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req              |
+|     |- render-2      done     41m    $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req              |
+|     |- render-3      done     41m    $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req              |
+|     |- render-4      done     41m    $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req              |
+|     |- reader-4      done     21m    $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req               |
+|     |- reader-3      done     21m    $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req               |
+|     |- reader-1      done     21m    $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req               |
+|     |- reader-2      done     21m    $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req               |
+|     |- finish        done     2h41m  $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req              |
+|     |- texts         done     14m    $2.98    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  47 req               |
+|     `- thumbnail     done     26m    $4.78    sonnet-5.5  g2   ctx 6%   #13  laptop  hive-fake  122 req              |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $150.79   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 8217 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  19:00
++- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
+|   1  coordinator  media/ep-7  idle for you 10m                                                                       |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               needs you    9h00m  $164.20  media  agents 17h30m  tasks 5/5                                    |
+|     coordinator      WAITING 10m  9h00m  $52.92   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  499 req          |
+|     |- render-1      done         41m    $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req          |
+|     |- pilot-review  done         16m    $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req          |
+|     |- render-2      done         41m    $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req          |
+|     |- render-3      done         41m    $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req          |
+|     |- render-4      done         41m    $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req          |
+|     |- reader-4      done         21m    $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req           |
+|     |- reader-3      done         21m    $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req           |
+|     |- reader-1      done         21m    $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req           |
+|     |- reader-2      done         21m    $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req           |
+|     |- finish        done         2h41m  $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req          |
+|     |- texts         done         14m    $2.98    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  47 req           |
+|     |- thumbnail     done         26m    $4.78    sonnet-5.5  g2   ctx 6%   #13  laptop  hive-fake  122 req          |
+|     `- second-pass   done         44m    $7.89    sonnet-5.5  g3   ctx 8%   #14  laptop  hive-fake  170 req          |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $164.20   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 8530 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  20:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  10h00m  $172.89  media  agents 18h53m  tasks 5/6                                       |
+|     coordinator      running  10h00m  $56.31   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  531 req             |
+|     |- render-1      done     41m     $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req             |
+|     |- pilot-review  done     16m     $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req             |
+|     |- render-2      done     41m     $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req             |
+|     |- render-3      done     41m     $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req             |
+|     |- render-4      done     41m     $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req             |
+|     |- reader-4      done     21m     $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req              |
+|     |- reader-3      done     21m     $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req              |
+|     |- reader-1      done     21m     $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req              |
+|     |- reader-2      done     21m     $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req              |
+|     |- finish        done     2h41m   $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req             |
+|     |- texts         done     14m     $2.98    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  47 req              |
+|     |- thumbnail     done     26m     $4.78    sonnet-5.5  g2   ctx 6%   #13  laptop  hive-fake  122 req             |
+|     |- second-pass   done     44m     $7.89    sonnet-5.5  g3   ctx 8%   #14  laptop  hive-fake  170 req             |
+|     `- voice         running  23m     $5.29    opus-5.5    g1   ctx 8%   #15  laptop  hive-fake  64 req              |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $172.89   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 9261 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  21:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  11h00m  $191.91  media  agents 20h53m  tasks 5/7                                       |
+|     coordinator      running  11h00m  $61.93   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  584 req             |
+|     |- render-1      done     41m     $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req             |
+|     |- pilot-review  done     16m     $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req             |
+|     |- render-2      done     41m     $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req             |
+|     |- render-3      done     41m     $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req             |
+|     |- render-4      done     41m     $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req             |
+|     |- reader-4      done     21m     $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req              |
+|     |- reader-3      done     21m     $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req              |
+|     |- reader-1      done     21m     $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req              |
+|     |- reader-2      done     21m     $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req              |
+|     |- finish        done     2h41m   $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req             |
+|     |- texts         done     14m     $2.98    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  47 req              |
+|     |- thumbnail     done     26m     $4.78    sonnet-5.5  g2   ctx 6%   #13  laptop  hive-fake  122 req             |
+|     |- second-pass   done     44m     $7.89    sonnet-5.5  g3   ctx 8%   #14  laptop  hive-fake  170 req             |
+|     |- voice         running  1h23m   $18.62   opus-5.5    g4   ctx 8%   #15  laptop  hive-fake  225 req             |
+|     `- reshoot       running  <1m     $0.06    opus-5.5    g1   ctx 7%   #16  laptop  hive-fake  1 req               |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $191.91   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 10709 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  22:00
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  12h00m  $226.23  media  agents 23h44m  tasks 7/8                                       |
+|     coordinator      running  12h00m  $67.66   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  638 req             |
+|     |- render-1      done     41m     $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req             |
+|     |- pilot-review  done     16m     $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req             |
+|     |- render-2      done     41m     $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req             |
+|     |- render-3      done     41m     $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req             |
+|     |- render-4      done     41m     $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req             |
+|     |- reader-4      done     21m     $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req              |
+|     |- reader-3      done     21m     $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req              |
+|     |- reader-1      done     21m     $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req              |
+|     |- reader-2      done     21m     $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req              |
+|     |- finish        done     2h41m   $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req             |
+|     |- texts         done     14m     $2.98    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  47 req              |
+|     |- thumbnail     done     26m     $4.78    sonnet-5.5  g2   ctx 6%   #13  laptop  hive-fake  122 req             |
+|     |- second-pass   done     44m     $7.89    sonnet-5.5  g3   ctx 8%   #14  laptop  hive-fake  170 req             |
+|     |- voice         done     2h22m   $32.53   opus-5.5    g6   ctx 8%   #15  laptop  hive-fake  393 req             |
+|     `- reshoot       done     52m     $14.74   opus-5.5    g3   ctx 7%   #16  laptop  hive-fake  220 req             |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $226.23   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 10789 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  22:25
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   ep-7               running  12h25m  $228.99  media  agents 24h09m  tasks 7/8                                       |
+|     coordinator      running  12h25m  $70.42   opus-5.5    g1   ctx 11%  #1   laptop  hive-fake  664 req             |
+|     |- render-1      done     41m     $9.84    opus-5.5    g1   ctx 8%   #2   laptop  hive-fake  118 req             |
+|     |- pilot-review  done     16m     $8.41    opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  119 req             |
+|     |- render-2      done     41m     $9.84    opus-5.5    g1   ctx 8%   #4   laptop  hive-fake  118 req             |
+|     |- render-3      done     41m     $9.84    opus-5.5    g1   ctx 8%   #5   laptop  hive-fake  118 req             |
+|     |- render-4      done     41m     $9.92    opus-5.5    g1   ctx 8%   #6   laptop  hive-fake  119 req             |
+|     |- reader-4      done     21m     $4.82    opus-5.5    g1   ctx 9%   #7   laptop  hive-fake  53 req              |
+|     |- reader-3      done     21m     $4.91    opus-5.5    g1   ctx 9%   #8   laptop  hive-fake  54 req              |
+|     |- reader-1      done     21m     $4.91    opus-5.5    g1   ctx 9%   #9   laptop  hive-fake  54 req              |
+|     |- reader-2      done     21m     $4.91    opus-5.5    g1   ctx 9%   #10  laptop  hive-fake  54 req              |
+|     |- finish        done     2h41m   $28.13   sonnet-5.5  g10  ctx 7%   #11  laptop  hive-fake  626 req             |
+|     |- texts         done     14m     $2.98    sonnet-5.5  g1   ctx 11%  #12  laptop  hive-fake  47 req              |
+|     |- thumbnail     done     26m     $4.78    sonnet-5.5  g2   ctx 6%   #13  laptop  hive-fake  122 req             |
+|     |- second-pass   done     44m     $7.89    sonnet-5.5  g3   ctx 8%   #14  laptop  hive-fake  170 req             |
+|     |- voice         done     2h22m   $32.53   opus-5.5    g6   ctx 8%   #15  laptop  hive-fake  393 req             |
+|     `- reshoot       done     52m     $14.74   opus-5.5    g3   ctx 7%   #16  laptop  hive-fake  220 req             |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| No account is known yet.                                  | $228.99   no tier 100%                                   |
+|                                                           |                                                          |
+|                                                           | cache hit 95%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit

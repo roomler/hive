@@ -308,7 +308,7 @@ B14 = [
 # B15 before those blocks. The open points of B31, B33 and B38 say how it is asked for.
 B15 = ["crates/hive/src/cli/**"]
 
-B16 = ["crates/hive-tui/**", "crates/hive/src/cli/tui/**"]
+B16 = ["crates/hive-tui/**", "crates/hive/src/cli/tui/**", "crates/hive/tests/tui/**", "crates/hive/fixtures/tui/**"]
 
 # B17 builds the web shell, so the frame of the web UI that B01 left empty is its own from then on,
 # and so is every other file at the top of ui/: `ui/*` is the settings of the tools of the web UI.

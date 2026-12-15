@@ -1,0 +1,210 @@
+//! The terminal, which the cockpit leaves as it found it, also after a crash.
+//!
+//! B16 drives the terminal with `crossterm`, as `ratatui::crossterm` gives it, so that one version
+//! is linked: raw mode, the alternate screen, the cursor, the keys and the size, on Windows
+//! Terminal and the old console (through the console's own calls where it has no sequences), the
+//! terminal of an editor, a multiplexer and a remote shell alike. Its parts are the [`Terminal`]
+//! that a frame is drawn on, [`key`], which takes a press or a repeat only, since Windows reports
+//! the release of a key as well, which would act a second time, and [`input`], which takes keys and
+//! sizes and passes over the mouse, focus and paste. The mouse is never captured.
+//!
+//! The order of entering is raw mode, the alternate screen, then the cursor hidden; restoring
+//! undoes all three in the opposite order, each tried where another failed. The [`Guard`] restores
+//! when it is dropped, at every return. A panic of any thread ends the cockpit: the panic [`hook`]
+//! restores before the message of the panic is printed, so the message stands on the terminal as
+//! it was found, and then ends the process with the code of a failure, so that no thread draws or
+//! reads a key on the terminal given back. In raw mode Ctrl+C arrives as a key, and quits as `q`
+//! does. A signal to end from outside is not caught in phase 1.
+//!
+//! The [`Terminal`] draws at the depth of colour that the environment asks for
+//! ([`crate::draw::colour::depth`]): plain text under `NO_COLOR` and `TERM=dumb`.
+
+use std::io::{self, Stdout};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::{cursor, execute, terminal};
+
+use crate::cockpit::Input;
+use crate::draw::colour::Depth;
+use crate::draw::{Screen, Shown};
+use crate::view::keys::Key;
+
+/// The start of the sequences that enter and leave the alternate screen: `h` enters, `l` leaves.
+pub const ALTERNATE: &[u8] = b"\x1b[?1049";
+
+/// The start of the sequences that show and hide the cursor: `h` shows, `l` hides.
+pub const CURSOR: &[u8] = b"\x1b[?25";
+
+/// Whether a [`Guard`] holds the terminal now, which the panic [`hook`] reads.
+static ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// The terminal as the cockpit set it. Dropping it restores the terminal.
+pub struct Guard {
+    entered: bool,
+}
+
+impl Guard {
+    /// Raw mode, the alternate screen, and the cursor hidden. Where a step fails, what was done
+    /// before it is restored.
+    pub fn enter() -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        // From here the guard restores whatever fails, as it is dropped on the way out.
+        let guard = Self { entered: true };
+        ENTERED.store(true, Ordering::SeqCst);
+        execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for Guard {
+    /// Restores the terminal, unless the panic [`hook`] already did: a panic drops the guard as it
+    /// unwinds, after the hook printed its message, which a second restoring would follow.
+    fn drop(&mut self) {
+        if self.entered {
+            self.entered = false;
+            if ENTERED.swap(false, Ordering::SeqCst) {
+                let _ = restore();
+            }
+        }
+    }
+}
+
+/// Restores the terminal: the cursor shown, the alternate screen left, raw mode off. Each step is
+/// tried where another failed, and a second call does no harm.
+pub fn restore() -> io::Result<()> {
+    let mut out = io::stdout();
+    let shown = execute!(out, cursor::Show);
+    let left = execute!(out, terminal::LeaveAlternateScreen);
+    let raw = terminal::disable_raw_mode();
+    shown.and(left).and(raw)
+}
+
+/// The code with which a panic ends the process: that of a panic that ends the main thread.
+pub const PANICKED: i32 = 101;
+
+/// Sets the panic hook of the cockpit, which ends the process at a panic of any thread. It holds
+/// the standard output, so that no other thread draws, restores the terminal where a [`Guard`]
+/// holds it, runs the hook that was set before, which prints the message of the panic, and ends
+/// the process with [`PANICKED`]. A panic before the guard is taken, as in a load at the start,
+/// prints as it would without the cockpit, and ends the process all the same: the cockpit does
+/// not go on without the thread that panicked.
+pub fn hook() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Another thread may hold the output in the middle of a frame: the hook waits for the end
+        // of its write, and from then holds the output to the end of the process. The lock is
+        // the thread's own a second time, so that `restore` writes through it.
+        let out = io::stdout();
+        let held = out.lock();
+        if ENTERED.swap(false, Ordering::SeqCst) {
+            let _ = restore();
+        }
+        before(info);
+        // The exit flushes the output and ends every thread with the process; the lock is held
+        // until then.
+        let _held = held;
+        std::process::exit(PANICKED);
+    }));
+}
+
+/// Whether the output of a program leaves the terminal as it was found: the last sequence of the
+/// alternate screen in it leaves it, and the last of the cursor shows it, or there is none. The
+/// smoke in a pseudo-terminal holds every exit of the cockpit to this.
+pub fn restored(output: &[u8]) -> bool {
+    last_mode(output, ALTERNATE) != Some(b'h') && last_mode(output, CURSOR) != Some(b'l')
+}
+
+/// The last `h` or `l` that follows `start` in `output`.
+fn last_mode(output: &[u8], start: &[u8]) -> Option<u8> {
+    output
+        .windows(start.len() + 1)
+        .rev()
+        .filter(|window| window.starts_with(start))
+        .filter_map(|window| window.last().copied())
+        .find(|mode| *mode == b'h' || *mode == b'l')
+}
+
+/// The key of a terminal's event: a press or a repeat, never a release, which Windows reports as
+/// well and which would act a second time. Control with a letter is [`Key::Ctrl`]; Control with
+/// Alt is AltGr on Windows, which types a character; Alt alone binds nothing.
+pub fn key(event: &KeyEvent) -> Option<Key> {
+    if event.kind == KeyEventKind::Release {
+        return None;
+    }
+    let control = event.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    let key = match event.code {
+        KeyCode::Up => Key::Up,
+        KeyCode::Down => Key::Down,
+        KeyCode::Left => Key::Left,
+        KeyCode::Right => Key::Right,
+        KeyCode::Enter => Key::Enter,
+        KeyCode::Esc => Key::Esc,
+        KeyCode::Tab => Key::Tab,
+        KeyCode::BackTab => Key::BackTab,
+        KeyCode::PageUp => Key::PageUp,
+        KeyCode::PageDown => Key::PageDown,
+        KeyCode::Home => Key::Home,
+        KeyCode::End => Key::End,
+        KeyCode::Char(_) if alt && !control => return None,
+        KeyCode::Char(letter) if control && !alt => Key::Ctrl(letter.to_ascii_lowercase()),
+        KeyCode::Char(' ') => Key::Space,
+        KeyCode::Char(letter) => Key::Char(letter),
+        _ => return None,
+    };
+    Some(key)
+}
+
+/// What a terminal's event brings to the cockpit: a key ([`key`]) or a new size. The mouse,
+/// focus and paste are passed over.
+pub fn input(event: Event) -> Option<Input> {
+    match event {
+        Event::Key(event) => key(&event).map(Input::Key),
+        Event::Resize(width, height) => Some(Input::Resize { width, height }),
+        _ => None,
+    }
+}
+
+/// Waits for the next event of the terminal, and gives what it brings to the cockpit ([`input`]),
+/// or nothing. The keys' thread of the binary calls it in turn.
+pub fn read() -> io::Result<Option<Input>> {
+    Ok(input(event::read()?))
+}
+
+/// The terminal of the process, drawn through ratatui on crossterm: each frame writes only the
+/// cells that changed since the last. A new size is taken at the next frame, which is then drawn
+/// whole.
+pub struct Terminal {
+    inner: ratatui::Terminal<CrosstermBackend<Stdout>>,
+    depth: Depth,
+}
+
+impl Terminal {
+    /// The terminal on standard output, with this much colour. A [`Guard`] holds it first.
+    pub fn new(depth: Depth) -> io::Result<Self> {
+        Ok(Self {
+            inner: ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?,
+            depth,
+        })
+    }
+}
+
+impl Screen for Terminal {
+    fn size(&mut self) -> io::Result<(u16, u16)> {
+        let size = self.inner.size()?;
+        Ok((size.width, size.height))
+    }
+
+    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<()> {
+        let depth = self.depth;
+        self.inner.draw(|frame| {
+            crate::draw::frame_in(frame, shown, depth);
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
