@@ -434,9 +434,8 @@ fn own(file: &Path, synced: bool) -> rusqlite::Result<Connection> {
         true => "PRAGMA synchronous = FULL; PRAGMA wal_autocheckpoint = 0;",
         false => "PRAGMA synchronous = OFF; PRAGMA wal_autocheckpoint = 0;",
     })?;
-    if synced && cfg!(target_os = "macos") {
-        // On macOS `fsync` leaves the data in the cache of the drive: `F_FULLFSYNC` flushes it.
-        connection.execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")?;
+    if synced {
+        super::flushed(&connection)?;
     }
     Ok(connection)
 }
