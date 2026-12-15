@@ -58,6 +58,7 @@ pub mod agent;
 pub mod analysis;
 pub mod artifact;
 mod id;
+pub mod import;
 mod kind;
 pub mod model_request;
 pub mod needs;
@@ -367,6 +368,8 @@ kinds! {
     SessionStatusRead(session::StatusRead),
     /// `skill.loaded`
     SkillLoaded(skill::Loaded),
+    /// `import.progressed`
+    ImportProgressed(import::Progressed),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -814,6 +817,10 @@ pub enum EventError {
     /// apart, or with a source of a mount on a system other than Linux or without a resolved
     /// folder.
     Workspace,
+    /// A progress of an import from a source other than Hive, with more whole lines than bytes,
+    /// with bytes and no whole line, or with a head where no whole line was read or none where one
+    /// was.
+    Import,
 }
 
 impl fmt::Display for EventError {
@@ -841,6 +848,9 @@ impl fmt::Display for EventError {
             ),
             Self::Workspace => f.write_str(
                 "only Hive records a workspace, with its checkout and its repository together or neither, and a source of a mount only on Linux beside a resolved folder",
+            ),
+            Self::Import => f.write_str(
+                "only Hive records how far an import read a transcript, with no more whole lines than bytes, bytes only with a whole line, and a head exactly where a whole line was read",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(

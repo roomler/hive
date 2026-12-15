@@ -15,6 +15,7 @@ use crate::account::Share;
 use crate::body::BodyRef;
 use crate::cost::{CacheLifetime, Count, Money};
 use crate::event::artifact::{ArtifactKindName, WorkspacePath};
+use crate::event::import::{Head, Resume};
 use crate::event::model_request::{Attempt, Status};
 use crate::event::schedule::OutputName;
 use crate::event::template::Point;
@@ -35,8 +36,9 @@ use crate::placement::{AccountRef, DialSetting};
 use crate::plan::{ConnectorName, InputName};
 use crate::spine::Generation;
 use crate::strategy::{
-    account_ref, body_ref, config, dial, event_id, external_id, folder, handle, id, name,
-    profile_key, reported_name, reported_text, runner_of, source, timestamp, tool_class,
+    account_ref, body_ref, config, dial, event_id, external_id, folder, handle, id, import_resume,
+    name, profile_key, reported_name, reported_text, runner_of, source, timestamp, tool_class,
+    transcript_head,
 };
 use crate::task::{ChecklistItemId, TaskId};
 use crate::time::Duration;
@@ -587,6 +589,31 @@ fn leaves() -> Vec<Leaf> {
             times('f', 17),
             times('f', 64),
         ]),
+        leaf::<Head>(
+            transcript_head().prop_map(String::from),
+            &[
+                "0000000000000000",
+                "0123456789abcdef",
+                "00000000",
+                "000000000000000",
+                "000000000000000g",
+                "A000000000000000",
+            ],
+        )
+        .and([
+            times('f', 15),
+            times('f', 16),
+            times('f', 17),
+            times('f', 64),
+        ]),
+        leaf::<Resume>(
+            import_resume().prop_map(String::from),
+            &[
+                "a", "Z", "0", "-", "_", ".", ":", "=", ",", "v1:l=1", "", " ", "a b", "/", "\\",
+                "~", "é", "a;b",
+            ],
+        )
+        .and([times('v', Resume::MOST), times('v', Resume::MOST + 1)]),
         leaf::<Timestamp>(
             timestamp().prop_map(String::from),
             &[

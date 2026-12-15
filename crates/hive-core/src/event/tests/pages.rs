@@ -1254,11 +1254,6 @@ const NOT_YET_SAID: &[NotYetSaid] = &[
         words: "What the harness reports as its plan, such as a plan-mode result or a task list",
     },
     NotYetSaid {
-        thing: "The pointer to a session's transcript",
-        page: "docs/concepts/session.md",
-        words: "Hive keeps a pointer to the transcript",
-    },
-    NotYetSaid {
         thing: "The event that created an entry that an agent or a person files in the knowledge base",
         page: "docs/concepts/knowledge-base.md",
         words: "for an entry that an agent or a person files an event",

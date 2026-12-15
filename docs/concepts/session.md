@@ -55,7 +55,7 @@ The transcript belongs to the harness. For Claude Code it is a JSONL file per se
 
 Hive therefore treats it in a specific way:
 
-- Hive keeps a pointer to the transcript, in an event of a kind that the block of the importer adds, and, if the person wants, a copy as a blob.
+- Hive keeps a pointer to the transcript, and, if the person wants, a copy as a blob. The pointer is the progress of its import, an event of the kind `import.progressed` ([Event](event.md#kinds)), which names the transcript by the harness's ids of its session and its worker and never by its file.
 - Hive never treats the transcript as its only source. Documented surfaces (the event stream of a session Hive started, hooks, telemetry) come first. See [Harness](harness.md).
 - A versioned importer reads transcripts for what the other surfaces do not carry, and for sessions that ran before Hive was installed. The importer is pinned to harness versions and tested against recorded fixtures.
 
