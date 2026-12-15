@@ -16,6 +16,11 @@
 //! (`-shm`) is not copied: the first opening after the last process stopped makes it again from
 //! the journal.
 //!
+//! The layer shows a test what a connection opened through it does on the index of the journal
+//! (`-shm`) as well: each barrier and each lock of it, on the thread of the test that asks
+//! ([`layer::on_the_index`]), which may hold the connection there. So a test of the writer
+//! (`checkpoint`) makes a connection read the head of the index while a commit writes it.
+//!
 //! The layer fails the sync of a folder of the bodies as well (D22.6), which a put on Linux and
 //! macOS runs after the move of its file onto its name. The blob store asks the layer before it
 //! syncs a folder, in a test build alone ([`folder_synced`]), and the layer fails the sync where
@@ -23,7 +28,6 @@
 //! test that runs beside it meets the failure.
 
 use core::cell::Cell;
-use core::time::Duration;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -47,8 +51,10 @@ use crate::contract::{BlobError, Blobs, Reader as _, Store as _, Writer as _};
     unsafe_code,
     reason = "a layer of files of SQLite is a table of functions of C that SQLite calls, and each passes the pointers that SQLite gives on to the layer of the system"
 )]
-mod layer {
+pub(super) mod layer {
+    use core::cell::RefCell;
     use core::ffi::{CStr, c_int};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
     use std::sync::{Once, OnceLock};
 
@@ -66,6 +72,85 @@ mod layer {
         methods: ffi::sqlite3_io_methods,
         synced: Option<Synced>,
     }
+
+    /// A lock or an unlock of slots of the index of the journal, as a layer of files of SQLite
+    /// gives it.
+    type Locks = unsafe extern "C" fn(*mut ffi::sqlite3_file, c_int, c_int, c_int) -> c_int;
+
+    /// A barrier of memory of the index of the journal, as a layer of files of SQLite gives it.
+    type Barrier = unsafe extern "C" fn(*mut ffi::sqlite3_file);
+
+    /// The methods of a database file opened through the layer: those that the layer of the
+    /// system gives it, with the lock and the barrier of the index of this layer, and the lock and
+    /// the barrier of the layer of the system.
+    struct Database {
+        /// Where the methods of the layer of the system stand, which those of a file must be for
+        /// the layer to replace them.
+        system: usize,
+        methods: ffi::sqlite3_io_methods,
+        locks: Option<Locks>,
+        barrier: Option<Barrier>,
+    }
+
+    /// What a connection opened through the layer does on the index of the journal, which a test
+    /// on the thread of the connection sees ([`on_the_index`]).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(in crate::sqlite) enum Index {
+        /// A barrier of memory, before it is passed: a connection that reads the head of the index
+        /// reads its first copy, passes a barrier, and reads its second copy.
+        Barrier,
+        /// A lock or an unlock of `n` slots from `offset`, with the flags `SQLITE_SHM_*`, once
+        /// the layer of the system gave the code `gave`.
+        Locks {
+            offset: c_int,
+            n: c_int,
+            flags: c_int,
+            gave: c_int,
+        },
+    }
+
+    /// What a test runs at each step of a connection on the index of the journal.
+    type Watch = Box<dyn FnMut(Index)>;
+
+    thread_local! {
+        /// What a test runs on this thread at each step of a connection on the index of the
+        /// journal ([`on_the_index`]).
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `watch` at each step on the index of the journal of a connection that was opened
+    /// through the layer and runs on this thread, until the guard that this gives is dropped. What
+    /// `watch` does holds the connection: a wait in it is a wait of the connection there.
+    pub(in crate::sqlite) fn on_the_index(watch: impl FnMut(Index) + 'static) -> Watching {
+        WATCH.with(|slot| *slot.borrow_mut() = Some(Box::new(watch)));
+        Watching
+    }
+
+    /// What [`on_the_index`] gives: its drop ends what the test set to run.
+    pub(in crate::sqlite) struct Watching;
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            let _ = WATCH.try_with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// Runs what the test of this thread set to run at a step on the index, where it set one. A
+    /// panic stops at this function, since SQLite, which called the layer, cannot unwind.
+    fn seen(index: Index) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _ = WATCH.try_with(|slot| {
+                if let Ok(mut watch) = slot.try_borrow_mut()
+                    && let Some(watch) = watch.as_mut()
+                {
+                    watch(index);
+                }
+            });
+        }));
+    }
+
+    /// The methods of every database file opened through the layer.
+    static DATABASE: OnceLock<Database> = OnceLock::new();
 
     /// The layer of the system, which SQLite takes by default.
     static SYSTEM: AtomicPtr<ffi::sqlite3_vfs> = AtomicPtr::new(core::ptr::null_mut());
@@ -133,13 +218,38 @@ mod layer {
             Some(open) => unsafe { open(system, name, file, flags, out) },
             None => return ffi::SQLITE_CANTOPEN,
         };
-        if opened != ffi::SQLITE_OK || flags & ffi::SQLITE_OPEN_WAL == 0 {
+        if opened != ffi::SQLITE_OK {
             return opened;
         }
         // SAFETY: the layer of the system opened the file and set its methods, which live as long
         // as the process.
         let methods = unsafe { (*file).pMethods };
         if methods.is_null() {
+            return opened;
+        }
+        if flags & ffi::SQLITE_OPEN_MAIN_DB != 0 {
+            let database = DATABASE.get_or_init(|| {
+                // SAFETY: as above: the methods that the layer of the system set.
+                let mut copy = unsafe { *methods };
+                let locks = copy.xShmLock;
+                let barrier = copy.xShmBarrier;
+                copy.xShmLock = locks.map(|_| -> Locks { lock });
+                copy.xShmBarrier = barrier.map(|_| -> Barrier { pass });
+                Database {
+                    system: methods.addr(),
+                    methods: copy,
+                    locks,
+                    barrier,
+                }
+            });
+            if database.system == methods.addr() {
+                // SAFETY: the methods are those of the layer of the system but for the lock and the
+                // barrier of the index, and live as long as the process.
+                unsafe { (*file).pMethods = &raw const database.methods };
+            }
+            return opened;
+        }
+        if flags & ffi::SQLITE_OPEN_WAL == 0 {
             return opened;
         }
         let journal = JOURNAL.get_or_init(|| {
@@ -153,6 +263,40 @@ mod layer {
         // long as the process.
         unsafe { (*file).pMethods = &raw const journal.methods };
         opened
+    }
+
+    /// Takes or lets go slots of the index of the journal through the layer of the system, and
+    /// shows the test of this thread what it gave.
+    unsafe extern "C" fn lock(
+        file: *mut ffi::sqlite3_file,
+        offset: c_int,
+        n: c_int,
+        flags: c_int,
+    ) -> c_int {
+        let gave = match DATABASE.get().and_then(|database| database.locks) {
+            // SAFETY: the file is a database file that the layer of the system opened, whose lock of
+            // the index this is.
+            Some(locks) => unsafe { locks(file, offset, n, flags) },
+            None => ffi::SQLITE_IOERR_SHMLOCK,
+        };
+        seen(Index::Locks {
+            offset,
+            n,
+            flags,
+            gave,
+        });
+        gave
+    }
+
+    /// Shows the test of this thread a barrier of the index of the journal, and passes it through
+    /// the layer of the system.
+    unsafe extern "C" fn pass(file: *mut ffi::sqlite3_file) {
+        seen(Index::Barrier);
+        if let Some(barrier) = DATABASE.get().and_then(|database| database.barrier) {
+            // SAFETY: the file is a database file that the layer of the system opened, whose
+            // barrier of the index this is.
+            unsafe { barrier(file) }
+        }
     }
 
     /// Fails the sync where a test asked for it, and gives it to the layer of the system
@@ -243,13 +387,26 @@ fn opened(home: &Home) -> SqliteStore {
     layer::register();
     let mut store = open(home).store;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let through = Connection::open_with_flags_and_vfs(&store.file, flags, layer::NAME)
+    let mut through = Connection::open_with_flags_and_vfs(&store.file, flags, layer::NAME)
         .expect("the file opens through the layer");
-    through.busy_timeout(Duration::ZERO).expect("no wait");
+    super::checkpoint::tries_again(&mut through).expect("the writer takes a lock again");
     set_up(&through, &store.file, true)
         .unwrap_or_else(|error| panic!("the connection is set up: {error}"));
     drop(core::mem::replace(&mut store.connection, through));
     store
+}
+
+/// A connection of a test to a database file, opened through the layer with `flags`, which waits
+/// for no lock: the test of the thread that runs it sees what it does on the index of the journal
+/// ([`layer::on_the_index`]).
+pub(super) fn through_the_layer(file: &Path, flags: OpenFlags) -> Connection {
+    layer::register();
+    let connection = Connection::open_with_flags_and_vfs(file, flags, layer::NAME)
+        .expect("the file opens through the layer");
+    connection
+        .busy_timeout(core::time::Duration::ZERO)
+        .expect("no wait");
+    connection
 }
 
 /// Commits the group that is open, with the sync of the journal failing, and holds that the
