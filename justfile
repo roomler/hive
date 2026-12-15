@@ -69,8 +69,9 @@ plan: docs-check
 # ignores, so it runs before the type check: the page is checked against the document as the change
 # holds it. The second type check, of tsconfig.node.json, is of what runs under Node: the generator,
 # the configuration of Vite and the tests. Node runs the generator and the tests from the checkout
-# by their files, and expands the pattern of the tests itself.
-[doc("The web UI: a clean install from the lock file that runs no script, the types of the API from its document, the type check of the page and of what runs under Node, the tests and the build.")]
+# by their files, and expands the pattern of the tests itself. A test of the build, *.built.ts,
+# reads what the build wrote in ui/dist, so those tests run after it. A run that finds none passes.
+[doc("The web UI: a clean install from the lock file that runs no script, the types of the API from its document, the type check of the page and of what runs under Node, the tests, the build and the tests of the build.")]
 [working-directory("ui")]
 ui:
     npm ci --ignore-scripts --no-audit --no-fund
@@ -79,6 +80,7 @@ ui:
     node node_modules/vue-tsc/bin/vue-tsc.js --noEmit -p tsconfig.node.json
     node --import ./tests/kit/setup.ts --test "tests/**/*.test.ts"
     node node_modules/vite/bin/vite.js build
+    node --import ./tests/kit/setup.ts --test "tests/**/*.built.ts"
 
 # Node expands the pattern itself, at any depth, and passes over every folder named node_modules.
 # The quotes keep `sh` from expanding it, and Node takes them off where `cmd.exe` hands them over.
