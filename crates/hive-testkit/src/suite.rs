@@ -102,7 +102,8 @@ pub struct Fixture {
     pub controls: bool,
 }
 
-/// The tests that hold a capability, or the reason why no test of the kit can.
+/// The tests that hold a capability, the reason why no test of the kit can, or the tests that a
+/// later block brings.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Line {
     /// Held by these tests, each by its name in `hive_adapter::suite` or in this module.
@@ -1829,18 +1830,15 @@ mod tests {
         );
     }
 
-    /// Whether a reason names a block of the plan by its id: `B` and two digits.
+    /// Whether a reason names a block by a word of the form of its id ([`is_a_block`]).
     fn names_a_block(reason: &str) -> bool {
         reason
             .split(|each: char| !each.is_ascii_alphanumeric())
-            .any(|word| {
-                word.len() == 3
-                    && word.starts_with('B')
-                    && word.bytes().skip(1).all(|each| each.is_ascii_digit())
-            })
+            .any(is_a_block)
     }
 
-    /// Whether a text is the id of a block of the plan: `B` and two digits.
+    /// Whether a text has the form of the id of a block: `B` and two digits. The form alone: a
+    /// block that the plan does not have, as `B99`, has it too.
     fn is_a_block(text: &str) -> bool {
         text.len() == 3
             && text.starts_with('B')
@@ -1848,7 +1846,8 @@ mod tests {
     }
 
     /// What is wrong with the form of a line, if anything: tests that it names, none or one twice;
-    /// a reason that names no block; or a wait for what is no block, or with nothing that rests.
+    /// a reason that names no block by the form of its id; or a wait for what has not that form,
+    /// or with nothing that rests.
     fn fault_of_form(capability: Capability, line: &Line) -> Option<String> {
         let twice = |tests: &[&str]| {
             let different: BTreeSet<&&str> = tests.iter().collect();
@@ -1860,7 +1859,7 @@ mod tests {
             }),
             Line::Elsewhere(reason) => (!names_a_block(reason)).then(|| {
                 format!(
-                    "the reason of {capability:?}, {reason:?}, names no block of the plan that holds the capability, as B32 names one"
+                    "the reason of {capability:?}, {reason:?}, holds no word of the form of the id of a block, as B32 is, to name the block that holds the capability"
                 )
             }),
             Line::Waits { tests, block, rest } => {
@@ -1870,7 +1869,7 @@ mod tests {
                     ))
                 } else if !is_a_block(block) {
                     Some(format!(
-                        "the line of {capability:?} waits for {block:?}, which is no id of a block of the plan, as B32 is one"
+                        "the line of {capability:?} waits for {block:?}, which is not of the form of the id of a block, as B32 is"
                     ))
                 } else {
                     rest.trim().is_empty().then(|| {
@@ -1958,22 +1957,21 @@ mod tests {
         let form = |line: &Line| fault_of_form(Capability::SteerMidTurn, line);
         let tests =
             |line: &Line| fault_of_tests(Capability::SteerMidTurn, line, a_test_of_the_suites);
-        assert_eq!((form(&held), tests(&held)), (None, None));
+        assert_eq!(
+            (form(&held), tests(&held)),
+            (None, None),
+            "a line that waits for B32 to bring a test that is not there yet, and says what rests until then, gives a fault of its form or of its tests, where it was to give none"
+        );
+        let not_a_block = "which is not of the form of the id of a block";
         for (line, fault) in [
             (waits(&[], "B32", "a rest"), "waits for no test"),
             (
                 waits(&["one", "one"], "B32", "a rest"),
                 "or for one test twice",
             ),
-            (
-                waits(to_come, "B321", "a rest"),
-                "which is no id of a block",
-            ),
-            (
-                waits(to_come, "the next", "a rest"),
-                "which is no id of a block",
-            ),
-            (waits(to_come, "b32", "a rest"), "which is no id of a block"),
+            (waits(to_come, "B321", "a rest"), not_a_block),
+            (waits(to_come, "the next", "a rest"), not_a_block),
+            (waits(to_come, "b32", "a rest"), not_a_block),
             (waits(to_come, "B32", " "), "says nothing of what rests"),
         ] {
             assert!(
@@ -1990,15 +1988,20 @@ mod tests {
         );
         assert!(
             tests(&there).is_some_and(|said| said.contains("the line holds it as Line::Tests")),
-            "{:?}",
+            "a line that waits for a test that is there already gives {:?}, where it was to give a fault that says that the line holds it as Line::Tests",
             tests(&there)
         );
         assert_eq!(
             tests(&Line::Tests(&[
                 "a_follow_up_reaches_the_harness_as_it_takes_one"
             ])),
-            None
+            None,
+            "a line of a test that is there gives a fault of its tests, where it was to give none"
         );
-        assert!(tests(&Line::Tests(to_come)).is_some_and(|said| said.contains("which is no test")));
+        assert!(
+            tests(&Line::Tests(to_come)).is_some_and(|said| said.contains("which is no test")),
+            "a line of a test that is not there yet, held as Line::Tests, gives {:?}, where it was to give a fault that says that it names what is no test",
+            tests(&Line::Tests(to_come))
+        );
     }
 }
