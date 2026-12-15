@@ -123,6 +123,14 @@ from = 2026-11-01
 per_million = "10000"
 ```
 
+## Predicted cost
+
+In [shadow mode](router.md#shadow-mode) the router decides a tier for every session at its start and changes nothing. The predicted cost of a session is the cost of its own requests, each priced at the model that the router decided instead of the model that answered: by the same table and the same calculation as its measured cost, at the time of the request, with its own token counts by class, its cache reads and writes and what it was billed under. The decision binds at the start of a session, so the whole session would have run on that model, and its cache is taken as it was. A worker that the harness started inside the session has no decision of its own yet, so its requests are priced at no model decided and counted apart, as below.
+
+A request whose cost is unknown as it ran, or at the model decided, such as a request whose event this build cannot read or one of a model that the table does not price, is counted apart on that side and never as nothing. A saving is stated only over the requests that are priced on both sides, and the requests that it leaves out are counted beside it. A row of the report that compares no request shows no predicted cost and no saving, which is no prediction of nothing, and a row that compares some requests and leaves others out marks its saving, since its measured and predicted cost stand over other requests.
+
+A prediction says what those requests would have cost, and not what the work would have cost. A cheaper tier may need more turns, and a failed check one more attempt. A model of another family counts the same text in other tokens, and another effort writes more or less output and thinking. None of these is in the counts of the session, so none is in the prediction, and every figure of it is shown with that said beside it.
+
 ## Reused, and what Hive adds
 
 | Already exists | Hive adds |

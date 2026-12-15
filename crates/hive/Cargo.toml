@@ -20,6 +20,7 @@ hive-api = { path = "../hive-api" }
 hive-claude = { path = "../hive-claude" }
 hive-core = { path = "../hive-core" }
 hive-registry = { path = "../hive-registry" }
+hive-router = { path = "../hive-router" }
 hive-rules = { path = "../hive-rules" }
 hive-store = { path = "../hive-store" }
 hive-tui = { path = "../hive-tui" }

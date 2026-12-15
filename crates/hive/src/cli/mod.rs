@@ -91,6 +91,7 @@ fn run_with(
         ["tui", rest @ ..] => tui::run(&home, rest, errors),
         ["open", rest @ ..] => open::run(&home, rest, output, errors),
         ["db", rest @ ..] => db::run(&home, rest, output, errors),
+        ["router", "report", rest @ ..] => router::run(&home, rest, output, errors),
         // The person's folder comes from where the default home is named, since that folder is
         // never a checkout.
         ["check", rest @ ..] => check::run(
