@@ -23,7 +23,7 @@
 //! | planted | every file but a scenario that plants on purpose, one under the folder `scenarios` of a crate (`crates/<crate>/scenarios/`) that holds no `scrubbed.json` | it holds a planted value, in any case, in hex or in base64 |
 //! | address | every file | it holds an address of mail or of the web outside the names kept for examples (`.test`, `.example`, `.invalid`, `localhost`, and `example.com`, `.net` and `.org`), or an address of the internet outside the ranges kept for documents and the loopback. An address of the web is held by the name that it reaches. An address of the internet is found anywhere: of version 4 any other, and of version 6 one of a range that is handed out, global (`2000::/3`), local (`fc00::/7`, `fe80::/9`) or carrying one of version 4 (`::ffff:0:0/96`, `64:ff9b::/96`), outside `2001:db8::/32` and `3fff::/20`. The rest of the space of version 6 is handed out to no one, and a drawn text such as `b::` falls there. A name of a host is found alone too: one that ends in `.com`, `.net` or `.org`, or in an ending that a network keeps for itself (`.local`, `.lan`, `.corp`, `.internal` and the like), written in small letters; one with no dot after an account and `@` (`someone@buildbox`), but a version of a package (`@latest`); and one at the head of a path of a Windows network (`\\fileserver\share`). So is the address of a network card, outside the range kept for documents |
 //! | key | every file | it holds a text with the form of a key of a known provider, of a token of the web (JWT), the head of a private key, a token of any form after `Bearer`, or a secret key of AWS: after its name, or alone as forty characters of base64 with the look of one drawn at random |
-//! | words | a scrubbed fixture | a value has not the form that the scrubber writes under the class that the fixture's rules give it: a text of a word outside the kit's list, a name outside its list of the sort, a kept text that is no word of a harness, an id with a letter after `f`, a path, a tool or a model with a part that is no invented word where the scrubber writes one, a time of no form of a time, a secret other than `<secret>`, or a number other than `0` where the scrubber writes `0`. A key that no rule names and that is no invented word fails it, a line that is no JSON fails it too, and so does every file of a fixture whose `scrubbed.json` does not read or is of another form |
+//! | words | a scrubbed fixture | a value has not the form that the scrubber writes under the class that the fixture's rules give it: a text of a word outside the kit's list that is no phrase that its rule names, a name outside its list of the sort, a kept text that is no word of a harness, an id with a letter after `f`, a path, a tool or a model with a part that is no invented word where the scrubber writes one, a time of no form of a time, a secret other than `<secret>`, or a number other than `0` where the scrubber writes `0`. A key that no rule names and that is no invented word fails it, a line that is no JSON fails it too, and so does every file of a fixture whose `scrubbed.json` does not read or is of another form |
 //! | own | every file, on a machine that has them | it holds a name that the machine gives of itself, of its user, its home folder or its host, or a name of the file that the person keeps outside the repository (`HIVE_OWN_NAMES`) ([`own_names`]). A stock name of an account of an image or a runner, as `node` or `runner`, and the name of the project are none of the person's, and are not looked for |
 //!
 //! The rule `own` finds nothing on a runner of CI, which has no name of the person's: there the
@@ -47,9 +47,9 @@ use regex::Regex;
 use crate::runner::process::until;
 
 use super::{
-    Class, Compiled, FILES, Json, Place, Rules, SCRUBBED, SCRUBBED_FORM, SECRET, ending_of,
-    findable, holds_name, is_drive, is_ending, is_home, is_name_of_a_model, is_word_of_a_harness,
-    planted, words,
+    Class, Compiled, FILES, Json, Place, SCRUBBED, SCRUBBED_FORM, SECRET, ending_of, findable,
+    holds_name, is_drive, is_ending, is_home, is_name_of_a_model, is_phrase_of_a_harness,
+    is_word_of_a_harness, planted, words,
 };
 
 /// The names of the fixture folders, compared without case.
@@ -857,7 +857,9 @@ fn words_outside(file: &Path, text: &str) -> BTreeSet<u64> {
 }
 
 /// The rules of the harness and of `recording.json` that a `scrubbed.json` of the form of this
-/// scrubber names.
+/// scrubber names. A rule is its path and the word of its class, and a rule of the class `text`
+/// may name, as a third item, the phrases that it keeps whole, each of the form of a phrase of a
+/// harness. A rule of any other form does not read.
 fn rules_of(scrubbed: &str) -> Option<(Compiled, Compiled)> {
     let value: serde_json::Value = serde_json::from_str(scrubbed).ok()?;
     if value.get("scrubbed")?.as_u64()? != SCRUBBED_FORM {
@@ -869,13 +871,28 @@ fn rules_of(scrubbed: &str) -> Option<(Compiled, Compiled)> {
             .as_array()?
             .iter()
             .map(|rule| {
-                Some((
-                    rule.get(0)?.as_str()?.to_owned(),
-                    Class::of_spelling(rule.get(1)?.as_str()?)?,
-                ))
+                let rule = rule
+                    .as_array()
+                    .filter(|rule| (2..=3).contains(&rule.len()))?;
+                let class = Class::of_spelling(rule[1].as_str()?)?;
+                let phrases = match rule.get(2) {
+                    None => Vec::new(),
+                    Some(phrases) if class == Class::Text => phrases
+                        .as_array()?
+                        .iter()
+                        .map(|phrase| {
+                            phrase
+                                .as_str()
+                                .filter(|phrase| is_phrase_of_a_harness(phrase))
+                                .map(str::to_owned)
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                    Some(_) => return None,
+                };
+                Some((rule[0].as_str()?, class, phrases))
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(Compiled::new(&Rules(rules)))
+        Some(Compiled::of(rules))
     };
     Some((read("rules")?, read("recording")?))
 }
@@ -904,7 +921,10 @@ pub(super) fn texts_outside(value: &Json, rules: &Compiled) -> Vec<String> {
                 path.pop();
             }
             Json::String(text) => {
-                if !text.is_empty() && !written_under(rules.class(path), text) {
+                if !text.is_empty()
+                    && !written_under(rules.class(path), text)
+                    && !rules.keeps_whole(path, text)
+                {
                     outside.push(quoted(text));
                 }
             }
@@ -962,7 +982,7 @@ fn written_under(class: Class, text: &str) -> bool {
             None => is_name_of_a_model(text),
         },
         Class::Name(sort) => words::is_name(sort, text),
-        Class::Text => invented_text(),
+        Class::Text | Class::Phrases(_) => invented_text(),
         Class::Time => {
             static WRITTEN: OnceLock<Regex> = OnceLock::new();
             let written = form(
@@ -1022,7 +1042,7 @@ mod tests {
     use crate::fake::dialect::Moment;
     use crate::fake::native::{HARNESS, LINE, Line};
     use crate::fake::script::Step;
-    use crate::scrub::{Report, Scrubber};
+    use crate::scrub::{Report, Rules, Scrubber};
 
     /// A folder of a test's own under the folder of temporary files, gone at its end.
     struct Scratch(PathBuf);
@@ -1644,7 +1664,7 @@ mod tests {
         .expect("the stream is written");
         let fixture = scratch.0.join("fixture");
         let own = vec!["someone".to_owned()];
-        Scrubber::new(super::super::Rules::native(), own.clone())
+        Scrubber::new(Rules::native(), own.clone())
             .folder(&recording, &fixture)
             .expect("the recording scrubs");
         for entry in fs::read_dir(&fixture).expect("the fixture is written") {
@@ -1700,6 +1720,54 @@ mod tests {
         for scrubbed in ["{".to_owned(), described(1)] {
             fs::write(named.join(SCRUBBED), scrubbed).expect("another scrubbed.json");
             assert_eq!(broken(&stream, lines[0], &[]), [(0, "words")]);
+        }
+    }
+
+    #[test]
+    fn a_kept_phrase_is_one_that_its_rule_names() {
+        let scratch = Scratch::new("phrases");
+        let described = |rules: &str| {
+            format!(
+                r#"{{"scrubbed": {SCRUBBED_FORM}, "rules": [{rules}], "recording": [], "replaced": {{}}, "kept": 0, "keys": 0}}"#
+            )
+        };
+        let named = r#"["[].waitingFor", "text", ["permission prompt", "input needed"]], ["[].state", "keep"], ["[].note", "text", []]"#;
+        fs::write(scratch.0.join(SCRUBBED), described(named)).expect("the fixture says how");
+        let lines = [
+            r#"[{"waitingFor":"permission prompt","state":"blocked"},{"waitingFor":"input needed"}]"#,
+            // Invented text, as the scrubber writes a text that the rule does not name.
+            r#"[{"waitingFor":"alder birch","state":"done","note":"alder"}]"#,
+            // A word that the rule does not name, which the scrubber replaces.
+            r#"[{"waitingFor":"worker"}]"#,
+            // A phrase that the rule does not name, or that is written otherwise.
+            r#"[{"waitingFor":"zorblax prompt"}]"#,
+            r#"[{"waitingFor":"permission  prompt"}]"#,
+            r#"[{"waitingFor":"Permission prompt"}]"#,
+            // A phrase under a rule that names none.
+            r#"[{"state":"permission prompt"}]"#,
+            // A phrase at a path that no rule names, under a key that is an invented word.
+            r#"{"alder":"permission prompt"}"#,
+        ];
+        let stream = scratch.0.join("stream.jsonl");
+        let text = lines.join("\n") + "\n";
+        assert_eq!(
+            broken(&stream, &text, &[]),
+            (3..=8).map(|line| (line, "words")).collect::<Vec<_>>()
+        );
+        // Rules whose phrases are no phrases of a harness, or that name phrases under a class
+        // other than `text`, do not read, and no file of the fixture passes.
+        for rules in [
+            r#"["[].waitingFor", "text", ["permission  prompt"]]"#,
+            r#"["[].waitingFor", "text", ["at /home/zorblax"]]"#,
+            r#"["[].waitingFor", "text", [""]]"#,
+            r#"["[].waitingFor", "text", "permission prompt"]"#,
+            r#"["[].waitingFor", "text", [7]]"#,
+            r#"["[].waitingFor", "keep", ["permission prompt"]]"#,
+            r#"["[].waitingFor", "text", ["permission prompt"], []]"#,
+            r#"["[].waitingFor"]"#,
+        ] {
+            fs::write(scratch.0.join(SCRUBBED), described(rules)).expect("another scrubbed.json");
+            assert_eq!(broken(&stream, lines[1], &[]), [(0, "words")], "{rules}");
         }
     }
 
@@ -1933,7 +2001,7 @@ mod tests {
             .expect("the stream is written");
         let fixture = scratch.0.join("fixture");
         let refused = matches!(
-            Scrubber::new(super::super::Rules::native(), Vec::new()).folder_in(
+            Scrubber::new(Rules::native(), Vec::new()).folder_in(
                 &recording,
                 &fixture,
                 |_: &str| None

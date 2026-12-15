@@ -35,6 +35,14 @@
 //! lets them name, has the form of a word and is kept: a harness that writes one needs a rule of
 //! the class of a name there.
 //!
+//! A field whose words a harness writes as a phrase of its own, words joined by spaces, as the list
+//! of background sessions of Claude Code says `permission prompt`, gets a rule that names each of
+//! those phrases ([`Class::Phrases`]). A text that is one of them, and has the form of a phrase of
+//! a harness ([`is_phrase_of_a_harness`]), is kept whole. The list is closed: every other text
+//! under the rule, a single word included, is replaced as a text ([`Class::Text`]), as where no rule
+//! names its key, so a word or a phrase that a new release adds, or a name that the field holds, is
+//! kept only once a rule names it.
+//!
 //! | Class | Replaced by |
 //! |---|---|
 //! | [`Class::Id`] | an id of the same form, made from the count of the ids seen: each digit a digit, each letter a letter from `a` to `f` in its case, every other character kept. The same id gives the same id everywhere in one recording, so that what referred to each other still does, and two ids stay two |
@@ -75,7 +83,8 @@
 //! recording that holds any other. It builds the whole fixture before it writes a byte of it, into
 //! a folder that does not exist yet. Each line of a file of lines gives one line, every line ends
 //! with a line feed, and [`SCRUBBED`] says how the fixture was made: by which rules, and with what
-//! report.
+//! report. A rule is written there as its path and the word of its class, and a rule of
+//! [`Class::Phrases`] as one of the class `text` with the list of its phrases as a third item.
 //!
 //! # Planted values
 //!
@@ -140,6 +149,11 @@ pub enum Class {
     /// One of a closed set of words of the harness, a number or a flag: kept, where a text has
     /// the form of a word of a harness.
     Keep,
+    /// One of a closed set of phrases of the harness's own: each phrase that the rule names is
+    /// kept whole where it has the form of a phrase of a harness ([`is_phrase_of_a_harness`]), and
+    /// every other text, a single word included, is replaced as [`Class::Text`] replaces it. In
+    /// [`SCRUBBED`] the rule is one of the class `text` that names its phrases.
+    Phrases(&'static [&'static str]),
     /// An id, which other values may refer to.
     Id,
     /// The path of a file or of a folder.
@@ -161,7 +175,8 @@ pub enum Class {
 }
 
 impl Class {
-    /// Every class.
+    /// Every class that its word names alone: a rule of [`Class::Phrases`] names its phrases
+    /// beside the word `text`.
     pub const ALL: &'static [Self] = &[
         Self::Keep,
         Self::Id,
@@ -189,7 +204,7 @@ impl Class {
             Self::Name(Sort::Node) => "node",
             Self::Name(Sort::Project) => "project",
             Self::Name(Sort::Account) => "account",
-            Self::Text => "text",
+            Self::Text | Self::Phrases(_) => "text",
             Self::Time => "time",
             Self::Secret => "secret",
         }
@@ -345,6 +360,9 @@ pub enum NotScrubbed {
     /// A rule keeps a text that has not the form of a word of a harness, with its file and line.
     /// The value itself is never written.
     NotAWord(String, u64),
+    /// A rule names a phrase that has not the form of a phrase of a harness, with the path of the
+    /// rule. The phrase itself is never written.
+    NotAPhrase(String),
 }
 
 impl fmt::Display for NotScrubbed {
@@ -355,6 +373,10 @@ impl fmt::Display for NotScrubbed {
             Self::NotAWord(file, line) => write!(
                 f,
                 "line {line} of {file} has a text under a rule that keeps it, and the text has not the form of a word of a harness: the field holds more than the rule knows, and needs a class that keeps only what is known"
+            ),
+            Self::NotAPhrase(path) => write!(
+                f,
+                "the rule of {path} names a phrase that has not the form of words of a harness joined by single spaces, which the check of a fixture would not read"
             ),
             Self::StillHolds(file, line) => write!(
                 f,
@@ -415,7 +437,9 @@ impl Scrubber {
     /// none of the names that the machine that runs the scrub gives of itself, nor those of the
     /// person's file outside the repository, which the scrub reads here whatever its caller gave
     /// ([`check::own_names`]): it fails where the output holds one, and where that file does not
-    /// read or lies inside the checkout that will hold the fixture.
+    /// read or lies inside the checkout that will hold the fixture. It refuses rules that name a
+    /// phrase that has not the form of a phrase of a harness ([`Class::Phrases`]), which the check
+    /// of a fixture would not read in its [`SCRUBBED`].
     pub fn folder(&mut self, recording: &Path, fixture: &Path) -> Result<Report, NotScrubbed> {
         self.folder_in(recording, fixture, |name| std::env::var(name).ok())
     }
@@ -428,6 +452,12 @@ impl Scrubber {
         fixture: &Path,
         var: impl Fn(&str) -> Option<String>,
     ) -> Result<Report, NotScrubbed> {
+        let unread = self.rules.0.iter().find(|(_, class)| {
+            matches!(class, Class::Phrases(phrases) if !phrases.iter().all(|phrase| is_phrase_of_a_harness(phrase)))
+        });
+        if let Some((path, _)) = unread {
+            return Err(NotScrubbed::NotAPhrase(path.clone()));
+        }
         if fixture.exists() {
             return Err(NotScrubbed::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -521,15 +551,26 @@ impl Scrubber {
     }
 
     /// The text of [`SCRUBBED`]: the version of its form, the rules of the harness and of
-    /// `recording.json`, one on each line, and the report.
+    /// `recording.json`, one on each line, and the report. A rule of [`Class::Phrases`] that names
+    /// a phrase writes them as its third item.
     fn scrubbed(&self, report: &Report) -> String {
         let rules = |rules: &Rules| {
             rules
                 .0
                 .iter()
                 .map(|(path, class)| {
+                    let phrases = match class {
+                        Class::Phrases(phrases) if !phrases.is_empty() => {
+                            let quoted = phrases
+                                .iter()
+                                .map(|phrase| serde_json::Value::from(*phrase).to_string())
+                                .collect::<Vec<_>>();
+                            format!(", [{}]", quoted.join(", "))
+                        }
+                        _ => String::new(),
+                    };
                     format!(
-                        "    [{}, \"{}\"]",
+                        "    [{}, \"{}\"{phrases}]",
                         serde_json::Value::String(path.clone()),
                         class.spelling()
                     )
@@ -613,7 +654,9 @@ impl Seen {
                     report.replaced_one(class);
                 }
             },
-            Json::String(text) if text.is_empty() => report.kept += 1,
+            Json::String(text) if text.is_empty() || rules.keeps_whole(path, text) => {
+                report.kept += 1;
+            }
             Json::String(text) => {
                 let class = rules.class(path);
                 let written = self.string(text, class).ok_or(NoWord)?;
@@ -707,7 +750,7 @@ impl Seen {
                 let next = of_sort.len() as u64;
                 words::name(sort, *of_sort.entry(text.to_owned()).or_insert(next))
             }
-            Class::Text => invented_text(text),
+            Class::Text | Class::Phrases(_) => invented_text(text),
             Class::Time => self.moved_text(text).unwrap_or_else(|| invented_text(text)),
             Class::Secret => SECRET.to_owned(),
         })
@@ -931,6 +974,13 @@ pub fn is_word_of_a_harness(text: &str) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Whether a text has the form of a phrase of a harness: words of a harness joined by single
+/// spaces, 64 characters at most, as Claude Code writes `permission prompt`. A text of this form
+/// holds no separator of a path, no `@`, and no space at its ends or beside another.
+pub fn is_phrase_of_a_harness(text: &str) -> bool {
+    text.len() <= 64 && text.split(' ').all(is_word_of_a_harness)
 }
 
 /// Whether a text has the form of the name of a model: a word of a harness, alone or with a
@@ -1241,27 +1291,63 @@ enum Pattern {
     Item,
 }
 
+/// One rule made ready to name paths: its steps, its class, and the phrases that it keeps whole.
+/// A rule of [`Class::Phrases`] is one of [`Class::Text`] here, with its phrases, as
+/// [`SCRUBBED`] writes it.
+#[derive(Clone, Debug)]
+struct Made {
+    steps: Vec<Pattern>,
+    class: Class,
+    phrases: Vec<String>,
+}
+
 /// Rules made ready to name paths.
 #[derive(Clone, Debug)]
-pub(crate) struct Compiled(Vec<(Vec<Pattern>, Class)>);
+pub(crate) struct Compiled(Vec<Made>);
 
 impl Compiled {
     pub(crate) fn new(rules: &Rules) -> Self {
+        Self::of(rules.0.iter().map(|(path, class)| match class {
+            Class::Phrases(phrases) => (
+                path.as_str(),
+                Class::Text,
+                phrases.iter().map(|phrase| (*phrase).to_owned()).collect(),
+            ),
+            class => (path.as_str(), *class, Vec::new()),
+        }))
+    }
+
+    /// Rules of a path, a class and the phrases that each keeps whole, as [`SCRUBBED`] names them.
+    pub(crate) fn of<'a>(rules: impl IntoIterator<Item = (&'a str, Class, Vec<String>)>) -> Self {
         Self(
             rules
-                .0
-                .iter()
-                .map(|(path, class)| (pattern(path), *class))
+                .into_iter()
+                .map(|(path, class, phrases)| Made {
+                    steps: pattern(path),
+                    class,
+                    phrases,
+                })
                 .collect(),
         )
     }
 
+    /// The first rule that names a path, if one does.
+    fn first(&self, path: &[Place]) -> Option<&Made> {
+        self.0.iter().find(|made| fits(&made.steps, path))
+    }
+
     /// The class that the first rule that names a path gives it, if a rule names it.
     pub(crate) fn named(&self, path: &[Place]) -> Option<Class> {
-        self.0
-            .iter()
-            .find(|(pattern, _)| fits(pattern, path))
-            .map(|(_, class)| *class)
+        self.first(path).map(|made| made.class)
+    }
+
+    /// Whether the first rule that names a path keeps a text there whole: one of the phrases that
+    /// the rule names, with the form of a phrase of a harness.
+    pub(crate) fn keeps_whole(&self, path: &[Place], text: &str) -> bool {
+        is_phrase_of_a_harness(text)
+            && self
+                .first(path)
+                .is_some_and(|made| made.phrases.iter().any(|phrase| phrase == text))
     }
 
     /// The class of the value at a path: a text where no rule names it.
@@ -1273,16 +1359,16 @@ impl Compiled {
     /// key, after steps that name `path`. A `*` names no key.
     pub(crate) fn names_key(&self, path: &[Place], key: &str) -> bool {
         let depth = path.len();
-        self.0.iter().any(|(pattern, _)| {
-            matches!(pattern.get(depth), Some(Pattern::Key(name)) if name == key)
-                && fits(&pattern[..depth], path)
+        self.0.iter().any(|Made { steps, .. }| {
+            matches!(steps.get(depth), Some(Pattern::Key(name)) if name == key)
+                && fits(&steps[..depth], path)
         })
     }
 
     /// Whether a rule names `key` as it is anywhere.
     fn names_anywhere(&self, key: &str) -> bool {
-        self.0.iter().any(|(pattern, _)| {
-            pattern
+        self.0.iter().any(|Made { steps, .. }| {
+            steps
                 .iter()
                 .any(|step| matches!(step, Pattern::Key(name) if name == key))
         })
@@ -1510,10 +1596,11 @@ mod tests {
 
     /// What a class keeps of a text that is not empty: the whole text under a rule that keeps it,
     /// the parts of a tool's name and the model's own name that are known, and nothing under
-    /// every other class.
+    /// every other class. [`leaves`] gives a text that its rule keeps whole as a phrase the class
+    /// `Phrases`.
     fn kept_part(class: Option<Class>, text: &str) -> &str {
         match class {
-            Some(Class::Keep) => text,
+            Some(Class::Keep | Class::Phrases(_)) => text,
             Some(Class::Tool) if !text.contains("__") => text,
             Some(Class::Model) => text.rsplit('/').next().unwrap_or(text),
             _ => "",
@@ -1656,7 +1743,8 @@ mod tests {
     }
 
     /// Every value inside a value that is no list and no object, with its path written as a rule
-    /// writes it and the class that a rule names it with.
+    /// writes it and the class that a rule names it with: `Phrases` for a text that its rule keeps
+    /// whole as one of its phrases.
     fn leaves<'a>(value: &'a Json, rules: &Compiled) -> Vec<(String, Option<Class>, &'a Json)> {
         fn walk<'a>(
             value: &'a Json,
@@ -1692,7 +1780,13 @@ mod tests {
                             Place::Item => written.push_str("[]"),
                         }
                     }
-                    found.push((written, rules.named(path), leaf));
+                    let named = match leaf {
+                        Json::String(text) if rules.keeps_whole(path, text) => {
+                            Some(Class::Phrases(&[]))
+                        }
+                        _ => rules.named(path),
+                    };
+                    found.push((written, named, leaf));
                 }
             }
         }
@@ -1711,10 +1805,15 @@ mod tests {
         .boxed()
     }
 
-    /// A text as a recording holds one: words, a path of each system, a time, an id, or any
-    /// characters.
+    /// The phrases that a drawn rule of [`Class::Phrases`] names: two of the form of a phrase of a
+    /// harness, and one that has not it, which no rule keeps.
+    const DRAWN_PHRASES: &[&str] = &["alder birch", "permission prompt", "home of  zorblax"];
+
+    /// A text as a recording holds one: words, a path of each system, a time, an id, a phrase that
+    /// a rule may name, or any characters.
     fn text() -> BoxedStrategy<String> {
         prop_oneof![
+            prop::sample::select(DRAWN_PHRASES).prop_map(str::to_owned),
             "[a-zA-Z0-9 ,.:_-]{0,20}",
             "(/[a-z.]{1,6}){1,4}",
             "[A-Z]:(\\\\[a-zA-Z ]{1,6}){1,3}",
@@ -1772,9 +1871,11 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(".")
         });
-        vec((path, prop::sample::select(Class::ALL)), 0..10)
-            .prop_map(Rules)
-            .boxed()
+        let class = prop_oneof![
+            9 => prop::sample::select(Class::ALL),
+            1 => Just(Class::Phrases(DRAWN_PHRASES)),
+        ];
+        vec((path, class), 0..10).prop_map(Rules).boxed()
     }
 
     /// A text that holds a planted value: as it is, in capitals, as the name of a folder or of a
@@ -2501,6 +2602,154 @@ mod tests {
         );
         assert!(!error.to_string().contains("zorblax"), "{error}");
         assert!(!fixture.exists(), "a refused recording writes no fixture");
+    }
+
+    /// Phrases that the list of background sessions of Claude Code writes for what a session waits
+    /// for.
+    const WAITING: &[&str] = &["permission prompt", "input needed"];
+
+    #[test]
+    fn a_phrase_that_its_rule_names_is_kept_whole_and_no_other() {
+        // The list of background sessions of Claude Code 2.1.347 says that a session waits for a
+        // permission with the phrase `permission prompt`.
+        let rules = || {
+            Rules(vec![
+                ("[].waitingFor".to_owned(), Class::Phrases(WAITING)),
+                ("[].state".to_owned(), Class::Keep),
+                // Only the first rule that names a path decides what is kept there.
+                ("[].state".to_owned(), Class::Phrases(WAITING)),
+                (
+                    "[].odd".to_owned(),
+                    Class::Phrases(&["permission  prompt", "at /home/zorblax", " input"]),
+                ),
+            ])
+        };
+        let scrub =
+            |line: &str| Scrubber::new(rules(), Vec::new()).line(line, &mut Report::default());
+        for line in [
+            r#"[{"waitingFor":"permission prompt","state":"blocked"}]"#,
+            r#"[{"waitingFor":"input needed"},{"waitingFor":""}]"#,
+        ] {
+            assert_eq!(scrub(line).expect("the line scrubs"), line);
+        }
+        for (key, text) in [
+            // A phrase that the rule does not name, or that is written otherwise.
+            ("waitingFor", "zorblax prompt"),
+            ("waitingFor", "permission prompt "),
+            ("waitingFor", "Permission prompt"),
+            // A named phrase that has not the form of a phrase of a harness.
+            ("odd", "permission  prompt"),
+            ("odd", "at /home/zorblax"),
+            ("odd", " input"),
+        ] {
+            let line = Value::Array(vec![serde_json::json!({ key: text })]).to_string();
+            let scrubbed: Value =
+                serde_json::from_str(&scrub(&line).expect("the line scrubs")).expect("JSON");
+            let written = scrubbed[0][key].as_str().expect("a text");
+            assert!(
+                written != text && written.split_whitespace().all(words::is_word),
+                "{text:?} under {key} is replaced as a text: {written:?}"
+            );
+        }
+        // A phrase under a rule that keeps words, which the rule after it names.
+        let error = scrub(r#"[{"state":"permission prompt"}]"#)
+            .expect_err("a text that its first rule does not keep fails");
+        assert!(
+            matches!(&error, NotScrubbed::NotAWord(file, 1) if file.is_empty()),
+            "{error:?}"
+        );
+        // A named phrase at a path that no rule names is a text.
+        let replaced = scrub(r#"{"waitingFor":"permission prompt"}"#).expect("the line scrubs");
+        assert!(!replaced.contains("prompt"), "{replaced}");
+
+        // A fixture names the phrases of its rule in its scrubbed.json, and the check of the
+        // fixtures holds its lines to them.
+        let scratch = Scratch::new("phrases");
+        let recording = scratch.0.join("recording");
+        fs::create_dir_all(&recording).expect("a recording folder is made");
+        fs::write(
+            recording.join("recording.json"),
+            r#"{"harness":"claude-code","system":"windows"}"#,
+        )
+        .expect("the recording is described");
+        let listed = r#"[{"waitingFor":"permission prompt","state":"blocked"},{"waitingFor":"input needed","state":"blocked"}]"#;
+        let unnamed = r#"[{"waitingFor":"worker","state":"blocked"}]"#;
+        fs::write(
+            recording.join("stream.jsonl"),
+            format!("{listed}\n{unnamed}\n"),
+        )
+        .expect("the list is written");
+        let named = || {
+            Rules(vec![
+                ("[].waitingFor".to_owned(), Class::Phrases(WAITING)),
+                ("[].state".to_owned(), Class::Keep),
+            ])
+        };
+        let fixture = scratch.0.join("fixture");
+        Scrubber::new(named(), Vec::new())
+            .folder(&recording, &fixture)
+            .expect("the recording scrubs");
+        let scrubbed = fs::read_to_string(fixture.join(SCRUBBED)).expect("scrubbed.json reads");
+        assert!(
+            scrubbed.contains(
+                r#"    ["[].waitingFor", "text", ["permission prompt", "input needed"]],
+    ["[].state", "keep"]
+"#
+            ),
+            "{scrubbed}"
+        );
+        let stream = fs::read_to_string(fixture.join("stream.jsonl")).expect("the list reads");
+        let mut written = stream.lines();
+        assert_eq!(written.next(), Some(listed));
+        let replaced = written.next().expect("a second line");
+        assert!(!replaced.contains("worker"), "{replaced}");
+        for entry in fs::read_dir(&fixture).expect("the fixture is written") {
+            let file = entry.expect("a file of the fixture").path();
+            let bytes = fs::read(&file).expect("a file reads");
+            let findings = check::check(&file, &bytes, Some(Path::new("")), &[]);
+            assert!(findings.is_empty(), "{}: {findings:?}", file.display());
+        }
+
+        // Rules that name a phrase of no form of a phrase write no fixture, since the check would
+        // not read them.
+        let refused = scratch.0.join("refused");
+        let error = Scrubber::new(rules(), Vec::new())
+            .folder(&recording, &refused)
+            .expect_err("a phrase of no form fails the scrub of a folder");
+        assert!(
+            matches!(&error, NotScrubbed::NotAPhrase(path) if path == "[].odd"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("the rule of [].odd names a phrase that has not the form"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("zorblax"), "{error}");
+        assert!(!refused.exists());
+    }
+
+    #[test]
+    fn a_word_that_a_rule_of_phrases_does_not_name_is_replaced() {
+        let rules = Rules(vec![("[].waitingFor".to_owned(), Class::Phrases(WAITING))]);
+        let mut report = Report::default();
+        let scrubbed = Scrubber::new(rules, Vec::new())
+            .line(
+                r#"[{"waitingFor":"worker"},{"waitingFor":"permission"}]"#,
+                &mut report,
+            )
+            .expect("the line scrubs");
+        let scrubbed: Value = serde_json::from_str(&scrubbed).expect("JSON");
+        for (at, word) in ["worker", "permission"].into_iter().enumerate() {
+            let written = scrubbed[at]["waitingFor"].as_str().expect("a text");
+            assert!(
+                written != word && words::is_word(written),
+                "{word} is replaced by an invented word: {written}"
+            );
+        }
+        assert_eq!(report.kept, 0, "{report:?}");
+        assert_eq!(report.replaced.get(&Class::Text), Some(&2), "{report:?}");
     }
 
     #[test]
