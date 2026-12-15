@@ -1,0 +1,246 @@
+# The sample run `forty`: a live run of forty agents three levels deep, for the execution graph,
+# which holds forty cards and a worker of ten generations on a screen 1440 pixels wide
+# (docs/concepts/run.md, The execution graph). No page shows it, and every name, text and count
+# of it is invented.
+#
+# A coordinator starts five leads and two workers of its own, and each lead starts its workers:
+# forty agents. The lead of the legend and its five workers finished in the first two hours, a
+# finished subtree beside four leads whose workers still run when the log ends, so that the run is
+# live: it has no end. The workers of the tiles all finished under a lead that still runs. The
+# worker `glyphs` goes through ten generations, rotated six times for its context, twice for a
+# cache gone cold in a pause and once for the limit of its account, and its tenth still runs.
+# The coordinator compacts twice, each lead and the reviewer once.
+#
+# What no event of this log carries: a skill that an agent loaded. A load stands in a turn of a
+# session, and an event that a scenario states under `hive:` stands in none, which the bench
+# refuses for `skill.loaded` (TooShallow); no play of the fake harness loads a skill.
+scenario: 1
+name: a live run of forty agents three levels deep, one of them through ten generations
+clock: simulated
+seed: 40
+start: 2030-01-09T09:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: city-map
+runs:
+  - id: forty
+    project: city-map
+    goal: Move the map of the city to the new renderer.
+    trigger: prompt
+parts:
+  # One generation of `glyphs` that is not its last: it works, Hive rotates it for the reason that
+  # `why` gives, and the next generation is briefed from a handoff.
+  generation:
+    - work: { requests: 10, tools: 8, usage: { input: 52000, cache_read: 610000, output: 14000 }, over: 14m }
+    - rotate: { why: "${why}", from: handoff }
+    - prompt: "Go on from the handoff."
+  # A generation whose cache goes cold in a pause before Hive rotates it.
+  cold:
+    - work: { requests: 10, tools: 8, usage: { input: 52000, cache_read: 610000, output: 14000 }, over: 14m }
+    - pause: 12m
+    - rotate: { why: cache, from: handoff }
+    - prompt: "Go on from the handoff."
+  # A generation that reaches the limit of its account.
+  limited:
+    - work: { requests: 10, tools: 8, usage: { input: 52000, cache_read: 610000, output: 14000 }, over: 14m }
+    - limit: { window: five_hour, used_percent: 100, resets_in: 2h }
+    - rotate: { why: account_limit, from: pack }
+    - prompt: "Go on from the pack."
+sessions:
+  # The coordinator: two compactions, one follow-up, and its last turn still runs.
+  - id: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Move the map of the city to the new renderer."
+      - work: { requests: 40, tools: 30, usage: { input: 240000, cache_read: 3200000, output: 56000 }, over: 40m }
+      - compact
+      - work: { requests: 50, tools: 40, usage: { input: 300000, cache_read: 4100000, output: 70000 }, over: 1h30m }
+      - compact
+      - stop
+      - pause: 20m
+      - prompt: "The legend is done. Go on with the roads and the labels."
+      - work: { requests: 30, tools: 30, usage: { input: 180000, cache_read: 2500000, output: 42000 }, over: 1h20m }
+  # The leads. Each compacts once, and all but the lead of the legend still work at the end.
+  - id: lead-tiles
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 30m
+    plays:
+      - prompt: "Lead the tiles: split the city into its sheets."
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 1h }
+      - compact
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 2h }
+  - id: lead-fonts
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 35m
+    plays:
+      - prompt: "Lead the fonts: the faces and the glyphs of the map."
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 1h }
+      - compact
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 2h10m }
+  - id: lead-roads
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 40m
+    plays:
+      - prompt: "Lead the roads: their widths, their names and their bridges."
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 1h }
+      - compact
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 2h }
+  - id: lead-labels
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 45m
+    plays:
+      - prompt: "Lead the labels: place them so that none covers another."
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 1h }
+      - compact
+      - work: { requests: 20, tools: 15, usage: { input: 110000, cache_read: 1500000, output: 26000 }, over: 2h5m }
+  # The finished subtree: the lead of the legend hands out the symbols, is told when its five
+  # workers are done, checks the legend and ends.
+  - id: lead-legend
+    parent: coordinator
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 30m
+    plays:
+      - prompt: "Lead the legend: its symbols and its scale."
+      - work: { requests: 15, tools: 10, usage: { input: 80000, cache_read: 1100000, output: 19000 }, over: 20m }
+      - stop
+      - pause: 40m
+      - prompt: "Your five workers are done. Check the legend."
+      - work: { requests: 10, tools: 5, usage: { input: 50000, cache_read: 700000, output: 12000 }, over: 10m }
+      - compact
+      - stop
+      - end
+  # The coordinator's own workers: a survey that finished, and a review that still runs.
+  - id: survey
+    parent: coordinator
+    model: haiku-5.5
+    surfaces: [hook_http]
+    starts: 5m
+    plays:
+      - prompt: "Survey the old renderer and list what it draws."
+      - work: { requests: 20, tools: 20, usage: { input: 60000, cache_read: 900000, output: 15000 }, over: 25m }
+      - stop
+      - end
+  - id: review
+    parent: coordinator
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 3h
+    plays:
+      - prompt: "Review the sheets that the tiles made."
+      - work: { requests: 20, tools: 20, usage: { input: 90000, cache_read: 1200000, output: 21000 }, over: 30m }
+      - compact
+      - work: { requests: 10, tools: 10, usage: { input: 45000, cache_read: 600000, output: 10000 }, over: 30m }
+  # The workers of the leads, the third level. The tiles finished.
+  - id: "tile-${n}"
+    parent: lead-tiles
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 8
+    starts: 40m
+    every: 12m
+    plays:
+      - prompt: "Render your sheet of the city."
+      - work: { requests: 12, tools: 10, usage: { input: 50000, cache_read: 700000, output: 12000 }, over: 50m }
+      - stop
+      - end
+  - id: "font-${n}"
+    parent: lead-fonts
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 5
+    starts: 50m
+    every: 15m
+    plays:
+      - prompt: "Set your face of the map in the new renderer."
+      - work: { requests: 12, tools: 10, usage: { input: 50000, cache_read: 700000, output: 12000 }, over: 2h20m }
+  # The worker of ten generations.
+  - id: glyphs
+    parent: lead-fonts
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 50m
+    plays:
+      - prompt: "Draw every glyph of the map again."
+      - part: { name: generation, times: 2, with: { why: context } }
+      - part: { name: cold }
+      - part: { name: generation, with: { why: context } }
+      - part: { name: limited }
+      - part: { name: generation, with: { why: context } }
+      - part: { name: cold }
+      - part: { name: generation, times: 2, with: { why: context } }
+      - work: { requests: 10, tools: 8, usage: { input: 52000, cache_read: 610000, output: 14000 }, over: 20m }
+  - id: "road-${n}"
+    parent: lead-roads
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 7
+    starts: 55m
+    every: 10m
+    plays:
+      - prompt: "Draw your district of the roads."
+      - work: { requests: 12, tools: 10, usage: { input: 50000, cache_read: 700000, output: 12000 }, over: 2h }
+  - id: "label-${n}"
+    parent: lead-labels
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 6
+    starts: 1h
+    every: 10m
+    plays:
+      - prompt: "Place the labels of your district."
+      - work: { requests: 12, tools: 10, usage: { input: 50000, cache_read: 700000, output: 12000 }, over: 2h }
+  - id: "legend-${n}"
+    parent: lead-legend
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 5
+    starts: 40m
+    every: 5m
+    plays:
+      - prompt: "Draw your symbols of the legend."
+      - work: { requests: 12, tools: 10, usage: { input: 50000, cache_read: 700000, output: 12000 }, over: 30m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: forty
+  # Each agent that finished said that it is done, and the check behind it held.
+  - { when: survey.end, kind: agent.finished, session: survey, data: { outcome: done } }
+  - { when: legend-1.end, kind: agent.finished, session: legend-1, data: { outcome: done } }
+  - { when: legend-2.end, kind: agent.finished, session: legend-2, data: { outcome: done } }
+  - { when: legend-3.end, kind: agent.finished, session: legend-3, data: { outcome: done } }
+  - { when: legend-4.end, kind: agent.finished, session: legend-4, data: { outcome: done } }
+  - { when: legend-5.end, kind: agent.finished, session: legend-5, data: { outcome: done } }
+  - { when: lead-legend.end, kind: agent.finished, session: lead-legend, data: { outcome: done } }
+  - { when: tile-1.end, kind: agent.finished, session: tile-1, data: { outcome: done } }
+  - { when: tile-2.end, kind: agent.finished, session: tile-2, data: { outcome: done } }
+  - { when: tile-3.end, kind: agent.finished, session: tile-3, data: { outcome: done } }
+  - { when: tile-4.end, kind: agent.finished, session: tile-4, data: { outcome: done } }
+  - { when: tile-5.end, kind: agent.finished, session: tile-5, data: { outcome: done } }
+  - { when: tile-6.end, kind: agent.finished, session: tile-6, data: { outcome: done } }
+  - { when: tile-7.end, kind: agent.finished, session: tile-7, data: { outcome: done } }
+  - { when: tile-8.end, kind: agent.finished, session: tile-8, data: { outcome: done } }
+checkpoints:
+  - "+1h"
+  - glyphs.rotate#1
+  - lead-legend.end                            # the subtree of the legend has finished
+  - "+2h"
+  - "+3h"
+  - glyphs.rotate#9
+expect:
+  events: forty
+  inbox: empty
