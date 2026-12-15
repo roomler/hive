@@ -14,13 +14,19 @@
 //!   the kit ends when its standard input ends or when its connection to the conductor ends. What
 //!   still runs is ended by the system: `kill` with the group on the systems that have it, and
 //!   `taskkill /T /F` on Windows, each started as a program, since the workspace denies unsafe
-//!   code and the standard library ends one process and not a group. One start of that program
-//!   ends every program that an end finds running ([`Group::end_all`]): a start takes seconds on a
-//!   loaded machine, and a start for each program would spend the one bound of the end once for
-//!   each. Where the system has process groups, the group is ended as well where the program ended
-//!   by itself, since a process that it started may outlive it, and the end waits until the group
-//!   has no member. A system that has no program `kill` fails the end, and is never read as a
-//!   group with no member.
+//!   code and the standard library ends one process and not a group, and each waited for within
+//!   a part of [`KILLED_WAIT`], killed after it and reaped (`status_within`). A program that
+//!   still runs at the end of [`KILLED_WAIT`], as where that call did not end, is ended by the
+//!   kit itself, the one process that the standard library ends, and the end fails and says so:
+//!   what it started may still run. So does an end on Windows where the program ended and the
+//!   call was cut at its bound, which may have ended the program and not yet what it started.
+//!   Each call of the system has what is left of the one bound of the end. One start of the
+//!   program of the system ends every program that an end finds running ([`Group::end_all`]): a
+//!   start takes seconds on a loaded machine, and a start for each program would spend the one
+//!   bound of the end once for each. Where the system has process groups, the group is ended as
+//!   well where the program ended by itself, since a process that it started may outlive it, and
+//!   the end waits until the group has no member. A system that has no program `kill` fails the
+//!   end, and is never read as a group with no member.
 //! - **Knowing.** [`Group::left`] gives the processes of the group that still run: each program
 //!   that has not ended, each group that still has a member where the system has groups, and the
 //!   files under `running/` of an installed fake harness that the group watches
@@ -140,19 +146,39 @@ impl Proc {
     /// Waits until `killed_by` for the end of the program, which still ran at the end of its wait
     /// and which the system was then asked to end with its tree, and its group before the reap:
     /// it was not reaped, so its id was still its own. `refused` is why the system said that it
-    /// failed, where it did.
+    /// failed, where it did. A program that still runs then, as where the call of the system did
+    /// not end within its bound, is ended by the kit itself and waited for within [`REAP_WAIT`],
+    /// and the end fails and says so: the kit ends the program, and not what it started. A
+    /// program that ended is held to what the system says of what it started
+    /// (`system::tree_ended`): on Windows, where the call of the system was cut at its bound, it
+    /// may have ended the program and not yet what the program started, and the end fails.
     fn killed(&mut self, killed_by: Deadline, refused: Option<&io::Error>) -> io::Result<Ended> {
         if self.exit_by(killed_by)?.is_none() {
+            let asked =
+                refused.map_or_else(|| "it took the request".to_owned(), ToString::to_string);
+            let own = match self.child.kill() {
+                Ok(()) => match until(REAP_WAIT, TICK, || self.child.try_wait().transpose()) {
+                    Some(Ok(_)) => "the kit then ended the program itself".to_owned(),
+                    Some(Err(why)) => format!(
+                        "the kit then ended the program itself, and the system did not say whether it ended: {why}"
+                    ),
+                    None => format!(
+                        "the kit then ended the program itself, and it did not end within {REAP_WAIT:?}"
+                    ),
+                },
+                Err(why) => format!("the kit then failed to end the program itself: {why}"),
+            };
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!(
-                    "the program {} did not end within the {KILLED_WAIT:?} after its wait that the end gives the system, which was asked to end it ({})",
+                    "the program {} did not end within the {KILLED_WAIT:?} after its wait that the end gives the system, which was asked to end it ({asked}): {own}, and what it started may still run",
                     self.name,
-                    refused.map_or_else(|| "it took the request".to_owned(), ToString::to_string)
                 ),
             ));
         }
-        system::gone(self.child.id(), killed_by).map_err(|why| self.what_it_started(why))?;
+        system::gone(self.child.id(), killed_by)
+            .and_then(|()| system::tree_ended(refused))
+            .map_err(|why| self.what_it_started(why))?;
         self.ended = Some(Ended::Killed);
         Ok(Ended::Killed)
     }
@@ -175,7 +201,7 @@ impl Proc {
     fn runs(&mut self) -> io::Result<bool> {
         match self.child.try_wait() {
             Ok(Some(_)) if self.ended.is_some() => Ok(false),
-            Ok(Some(_)) => system::group_has_members(self.child.id()),
+            Ok(Some(_)) => system::group_has_members(self.child.id(), SYSTEM_WAIT),
             Ok(None) | Err(_) => Ok(true),
         }
     }
@@ -189,8 +215,41 @@ pub(crate) const TICK: Duration = Duration::from_millis(5);
 /// How long the runner gives the system, after the wait of an end, to end what still runs then:
 /// the one start of the system's program that ends them all, and their ends. It is far past what
 /// a system takes, and bounded, so that a program that does not end fails the test and does not
-/// hang it.
+/// hang it. It holds the call of the system (`SYSTEM_WAIT` at the most) and one kill of the kit
+/// after it. The kit waits up to [`REAP_WAIT`] for each program that it kills itself, one after
+/// another, and a look of the system at a program that it ended, where `kill` hangs, runs as long
+/// past the deadline before it is cut, so that an end returns within its wait, this bound and one
+/// [`REAP_WAIT`] for each program that it ends, whatever the system did: within its wait and this
+/// bound where it ends one. A caller that counts the bound of an end of several programs counts
+/// the [`REAP_WAIT`] of each.
 pub const KILLED_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the kit waits for the end of a program that it killed itself: the program of the
+/// system that did not end within its part of [`KILLED_WAIT`], or a program that still ran at the
+/// end of [`KILLED_WAIT`]. The system ends such a program at once, and the wait reaps it, so that
+/// it stays no zombie on Unix until the test ends.
+pub const REAP_WAIT: Duration = Duration::from_secs(1);
+
+/// The most that the program of the system that ends what still runs, `kill` or `taskkill`, has
+/// to end: [`KILLED_WAIT`] but for a [`REAP_WAIT`] for its own kill and one for the kit's kill of
+/// a program that still runs after it. An end gives it what is left of that until the deadline
+/// of the end (`system_wait`), which is all of it where the call comes at the end of the wait.
+const SYSTEM_WAIT: Duration = KILLED_WAIT.saturating_sub(REAP_WAIT.saturating_mul(2));
+
+/// What an end whose deadline is `killed_by` gives the call of the system: what is left until
+/// that deadline but for the [`REAP_WAIT`] of the call's own kill, so that the call returns by
+/// it, and [`SYSTEM_WAIT`] at the most. An end of several programs, where one ended by itself and
+/// the look at its group took the time, so asks the system within the one bound of the end, and
+/// not within a fresh bound after it.
+fn system_wait(killed_by: Deadline) -> Duration {
+    killed_by.left().saturating_sub(REAP_WAIT).min(SYSTEM_WAIT)
+}
+
+/// The deadline of the end of a program that was given `wait` from now to end by itself: the
+/// end of [`KILLED_WAIT`] after it, but for the [`REAP_WAIT`] of a kill of the kit.
+fn killed_by(wait: Duration) -> Deadline {
+    Deadline::after(wait.saturating_add(KILLED_WAIT).saturating_sub(REAP_WAIT))
+}
 
 impl Group {
     /// A group with no process.
@@ -254,17 +313,18 @@ impl Group {
             )
         })?;
         let ends_by = Deadline::after(wait);
-        let killed_by = Deadline::after(wait.saturating_add(KILLED_WAIT));
+        let killed_by = killed_by(wait);
         if let Some(ended) = proc.ends_by_itself(ends_by, killed_by)? {
             return Ok(ended);
         }
-        let asked = system::end_trees(&[proc.id()]);
+        let asked = system::end_trees(&[proc.id()], system_wait(killed_by));
         proc.killed(killed_by, asked.as_ref().err())
     }
 
     /// Ends every program of the group, the last started first, within one bound for them all: one
     /// deadline, `wait` from the call, for the programs to end by themselves, and [`KILLED_WAIT`]
-    /// after it for the system to end what still runs. It closes the input of one program at a
+    /// after it for the system to end what still runs, with a [`REAP_WAIT`] for each program that
+    /// it ends. It closes the input of one program at a
     /// time, as [`Group::end`] does, and waits until that deadline for its end before it closes the
     /// input of the program started before it, so that a program that started later, which may
     /// lean on one that started before, ends while what it leans on still runs. A program started
@@ -282,15 +342,15 @@ impl Group {
     }
 
     /// Ends every program of the group as [`Group::end_all`] says, with `end_trees` as the call
-    /// that has the system end what still runs: the system's own, or one of a test that looks at
-    /// the call and makes it.
+    /// that has the system end what still runs, within the wait that it is given: the system's
+    /// own, or one of a test that looks at the call and makes it.
     fn end_all_with(
         &mut self,
         wait: Duration,
-        end_trees: impl FnOnce(&[u32]) -> io::Result<()>,
+        end_trees: impl FnOnce(&[u32], Duration) -> io::Result<()>,
     ) -> Vec<(String, io::Result<Ended>)> {
         let ends_by = Deadline::after(wait);
-        let killed_by = Deadline::after(wait.saturating_add(KILLED_WAIT));
+        let killed_by = killed_by(wait);
         let ends: Vec<(&mut Proc, Option<io::Result<Ended>>)> = self
             .started
             .iter_mut()
@@ -308,7 +368,7 @@ impl Group {
         let asked = if running.is_empty() {
             Ok(())
         } else {
-            end_trees(&running)
+            end_trees(&running, system_wait(killed_by))
         };
         ends.into_iter()
             .map(|(proc, ended)| {
@@ -435,6 +495,37 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// Runs a program of the system, `kill` or `taskkill`, with nothing on its input and its outputs,
+/// and gives its status once it ended, within `wait`. One that has not ended by then is killed
+/// and reaped within [`REAP_WAIT`], so that it stays no zombie, and the error names it: the call
+/// returns within `wait` and that [`REAP_WAIT`]. Such a program ends in a moment, and in seconds
+/// on a loaded machine, and a wait for its end with no bound would hang the end that started it,
+/// and the test with it, where the system did not let it end.
+pub(crate) fn status_within(command: &mut Command, wait: Duration) -> io::Result<ExitStatus> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    if let Some(status) = until(wait, TICK, || child.try_wait().transpose()) {
+        return status;
+    }
+    let _ = child.kill();
+    let reaped = until(REAP_WAIT, TICK, || child.try_wait().transpose());
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "the program {} of the system did not end within {wait:?}, and was killed{}",
+            command.get_program().to_string_lossy(),
+            match reaped {
+                Some(Ok(_)) => String::new(),
+                Some(Err(why)) => format!(", and the system did not say whether it ended: {why}"),
+                None => format!(", and did not end within {REAP_WAIT:?}"),
+            }
+        ),
+    ))
+}
+
 /// Looks at `ready` until it gives a value, with a pause of `every` between two looks, and gives
 /// up once `wait` has passed. The last look comes after the deadline, so that what came during the
 /// last pause is taken.
@@ -461,9 +552,9 @@ pub(crate) fn until<T>(
 #[cfg(unix)]
 pub(crate) mod system {
     use std::io;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    use super::{Deadline, TICK, until};
+    use super::{Deadline, TICK, status_within, until};
 
     /// Starts the program as the leader of a process group of its own, whose id is its own.
     pub(super) fn own_group(command: &mut Command) {
@@ -474,29 +565,36 @@ pub(crate) mod system {
     /// Ends the groups of the programs `ids`, each of which leads its own, with `SIGKILL`, in one
     /// call of `kill`: no program of them is reaped yet, so each id is still its own and its
     /// group's (the module doc, The id of a group).
-    pub(super) fn end_trees(ids: &[u32]) -> io::Result<()> {
-        signal(ids, "KILL").map(drop)
+    pub(super) fn end_trees(ids: &[u32], wait: std::time::Duration) -> io::Result<()> {
+        signal(ids, "KILL", wait).map(drop)
     }
 
     /// Ends what is left of the group of the program `id`, which ended by itself and was reaped,
     /// and waits until `by` for the group to have no member. While a process of the group runs,
     /// the system gives its id to no other process, so the signal, which goes out only where the
-    /// group has a member, reaches the group of the program.
+    /// group has a member, reaches the group of the program. Each call of `kill` has what is left
+    /// until `by`.
     pub(crate) fn end_group(id: u32, by: Deadline) -> io::Result<()> {
-        if !group_has_members(id)? {
+        if !group_has_members(id, by.left())? {
             return Ok(());
         }
-        signal(&[id], "KILL")?;
+        signal(&[id], "KILL", by.left())?;
         gone(id, by)
     }
 
     /// Waits until `by` for the group of the program `id` to have no member, and sends it nothing:
-    /// a member that was killed counts until the system has reaped it.
+    /// a member that was killed counts until the system has reaped it. Each look asks within what
+    /// is left until `by`, so that the wait ends at `by`, and not a bound of a call after it.
     pub(super) fn gone(id: u32, by: Deadline) -> io::Result<()> {
-        let looked = until(by.left(), TICK, || match group_has_members(id) {
+        let looked = until(by.left(), TICK, || match group_has_members(id, by.left()) {
             Ok(true) => None,
             Ok(false) => Some(Ok(())),
-            Err(why) => Some(Err(why)),
+            Err(why) => Some(Err(io::Error::new(
+                why.kind(),
+                format!(
+                    "the system did not say, within the bound of the end, whether the group {id} still has a member: {why}"
+                ),
+            ))),
         });
         looked.unwrap_or_else(|| {
             Err(io::Error::new(
@@ -508,23 +606,30 @@ pub(crate) mod system {
         })
     }
 
+    /// Nothing more of how the call of `kill` went: `gone` looked at the group of a program that
+    /// it was seen to end, whatever the call said, and the group had no member.
+    pub(super) fn tree_ended(_: Option<&io::Error>) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Whether the group of the program `id` has a member: whether the signal 0, which tests and
-    /// sends nothing, reaches one. A system with no program `kill` fails here, and never says no.
-    pub(super) fn group_has_members(id: u32) -> io::Result<bool> {
-        signal(&[id], "0")
+    /// sends nothing, reaches one, asked within `wait`. A system with no program `kill` fails
+    /// here, and never says no.
+    pub(super) fn group_has_members(id: u32, wait: std::time::Duration) -> io::Result<bool> {
+        signal(&[id], "0", wait)
     }
 
     /// Sends a signal to the groups `ids` with one call of the program `kill`, and says whether it
     /// reached a process of each: `kill -s <signal> -- -<id> ...` names a group by its id with a
-    /// minus, and signals each group that has a member where another has none.
-    fn signal(ids: &[u32], signal: &str) -> io::Result<bool> {
-        let status = Command::new("kill")
-            .args(["-s", signal, "--"])
-            .args(ids.iter().map(|id| format!("-{id}")))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
+    /// minus, and signals each group that has a member where another has none. The call ends
+    /// within `wait`, or is killed and reaped and fails ([`status_within`]).
+    fn signal(ids: &[u32], signal: &str, wait: std::time::Duration) -> io::Result<bool> {
+        let status = status_within(
+            Command::new("kill")
+                .args(["-s", signal, "--"])
+                .args(ids.iter().map(|id| format!("-{id}"))),
+            wait,
+        )?;
         Ok(status.success())
     }
 }
@@ -533,9 +638,9 @@ pub(crate) mod system {
 #[cfg(windows)]
 mod system {
     use std::io;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    use super::Deadline;
+    use super::{Deadline, status_within};
 
     /// `CREATE_NEW_PROCESS_GROUP`: the program leads a console group of its own, which a key of
     /// the console that stops the test does not reach.
@@ -549,20 +654,16 @@ mod system {
 
     /// Ends the programs `ids`, each with every process whose parent is one of them, in one call
     /// of `taskkill /T /F`: it ends each one that runs, also where another of them has ended, and
-    /// then says that it failed. The runner holds the programs, so their ids are not given again
-    /// until the runner lets them go.
-    pub(super) fn end_trees(ids: &[u32]) -> io::Result<()> {
+    /// then says that it failed. The call ends within `wait`, or is killed and fails
+    /// ([`status_within`]). The runner holds the programs, so their ids are not given again until
+    /// the runner lets them go.
+    pub(super) fn end_trees(ids: &[u32], wait: std::time::Duration) -> io::Result<()> {
         let mut args = vec!["/T".to_owned(), "/F".to_owned()];
         for id in ids {
             args.push("/PID".to_owned());
             args.push(id.to_string());
         }
-        let status = Command::new("taskkill")
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
+        let status = status_within(Command::new("taskkill").args(&args), wait)?;
         if status.success() {
             Ok(())
         } else {
@@ -579,19 +680,41 @@ mod system {
         Ok(())
     }
 
-    /// Nothing to wait for: `taskkill /T /F` ended the tree of the program before its reap.
+    /// Nothing to wait for: `taskkill /T /F` ended the tree of the program before its reap, where
+    /// it ended (`tree_ended`).
     pub(super) fn gone(_: u32, _: Deadline) -> io::Result<()> {
         Ok(())
     }
 
+    /// Whether `taskkill /T /F` ended the tree of a program that it was seen to end, by how the
+    /// call went: `refused` is why it failed, where it did. A call that was cut at its bound, a
+    /// refusal of the kind `TimedOut` ([`status_within`]), may have ended the program and not yet
+    /// what the program started, which Windows does not name once its parent is gone (the module
+    /// doc), so the end fails. A call that ended and said that it failed, as where one of its
+    /// programs had ended before, ended each one that ran with its tree.
+    pub(super) fn tree_ended(refused: Option<&io::Error>) -> io::Result<()> {
+        match refused {
+            Some(why) if why.kind() == io::ErrorKind::TimedOut => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the call of the system did not end ({why}), and what the program started may still run"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// No group to ask: Windows says nothing of the processes of a program that ended.
-    pub(super) fn group_has_members(_: u32) -> io::Result<bool> {
+    pub(super) fn group_has_members(_: u32, _: std::time::Duration) -> io::Result<bool> {
         Ok(false)
     }
 }
 
+/// The tests of the layer, and the helper programs and leashes that the tests of the crate share:
+/// a program that ignores its input and runs until its test lets it go stands for any program
+/// that does not end.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn a_wait_until_gives_what_came_and_gives_up_at_its_deadline() {
         use super::{Deadline, until};
@@ -657,11 +780,11 @@ mod tests {
     /// How long a test waits for the leash of a helper, and gives a helper that ends at the end of
     /// its input to end: far past what a system takes to start a program or to end one, and
     /// bounded, so that a test fails and never hangs.
-    const LEASH_WAIT: Duration = Duration::from_secs(30);
+    pub(crate) const LEASH_WAIT: Duration = Duration::from_secs(30);
 
     /// A helper program: this test executable, which runs [`helper`] alone in the role `role`, and
     /// holds a leash to the listener of its test at `leash`.
-    fn helper_program(role: &str, leash: SocketAddr) -> Command {
+    pub(crate) fn helper_program(role: &str, leash: SocketAddr) -> Command {
         let mut command =
             Command::new(std::env::current_exe().expect("the path of the test executable"));
         command
@@ -730,13 +853,13 @@ mod tests {
 
     /// The leashes of the helpers of one test: each helper holds one, and a leash that ends tells
     /// that its helper is gone.
-    struct Leashes {
+    pub(crate) struct Leashes {
         listener: TcpListener,
         held: Vec<(String, BufReader<TcpStream>)>,
     }
 
     impl Leashes {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("a listener of the test");
             listener
                 .set_nonblocking(true)
@@ -747,7 +870,7 @@ mod tests {
             }
         }
 
-        fn at(&self) -> SocketAddr {
+        pub(crate) fn at(&self) -> SocketAddr {
             self.listener
                 .local_addr()
                 .expect("the address of the leashes")
@@ -755,7 +878,7 @@ mod tests {
 
         /// Takes the leashes of `count` more helpers, within [`LEASH_WAIT`] each, by the real
         /// clock ([`until`]).
-        fn take(&mut self, count: usize) {
+        pub(crate) fn take(&mut self, count: usize) {
             for _ in 0..count {
                 let taken = until(LEASH_WAIT, TICK, || match self.listener.accept() {
                     Ok((stream, _)) => Some(stream),
@@ -783,6 +906,15 @@ mod tests {
             }
         }
 
+        /// The ids of the processes of the helpers, as each said it, in the order they came.
+        #[cfg(unix)]
+        fn ids(&self) -> Vec<u32> {
+            self.held
+                .iter()
+                .filter_map(|(said, _)| said.split(' ').nth(1)?.parse().ok())
+                .collect()
+        }
+
         /// The roles that the helpers said, sorted.
         fn roles(&self) -> Vec<&str> {
             let mut roles: Vec<&str> = self
@@ -795,7 +927,7 @@ mod tests {
         }
 
         /// Holds every helper of the test to be gone: its leash ends within [`LEASH_WAIT`].
-        fn all_gone(&mut self, what: &str) {
+        pub(crate) fn all_gone(&mut self, what: &str) {
             for (said, reader) in &mut self.held {
                 let read = reader.read(&mut [0; 1]);
                 let gone = match &read {
@@ -859,6 +991,219 @@ mod tests {
             Ended::Exit(3),
             "a program that ended gives how it ended again"
         );
+    }
+
+    /// A program of the system that does not end is killed at the end of its wait, and the call
+    /// says so: the end of a group waits for `kill` or `taskkill` within a bound, and a call
+    /// that waited for the program's status with none hangs on one that the system did not let
+    /// end. A helper that stays stands for it. Where the system has zombies, the program is
+    /// reaped as well: one that was not stays a process that the system names until the test
+    /// ends.
+    #[test]
+    fn a_program_of_the_system_that_does_not_end_is_killed_within_its_wait() {
+        let mut leashes = Leashes::new();
+        let mut stays = helper_program("stays", leashes.at());
+        let (tell, told) = mpsc::channel();
+        let ending = std::thread::spawn(move || {
+            let _ = tell.send(status_within(&mut stays, WAIT));
+        });
+        leashes.take(1);
+        let ran = told.recv_timeout(WAIT + LEASH_WAIT).unwrap_or_else(|why| {
+            panic!(
+                "status_within did not return within {:?}, its wait of {WAIT:?} and a bound for its kill ({why})",
+                WAIT + LEASH_WAIT
+            )
+        });
+        ending.join().expect("the thread that ran the program");
+        match ran {
+            Err(error) => assert!(
+                error.kind() == io::ErrorKind::TimedOut
+                    && error
+                        .to_string()
+                        .contains(&format!("did not end within {WAIT:?}, and was killed")),
+                "a program that does not end did not fail with its wait: {error}"
+            ),
+            Ok(status) => panic!("a program that does not end gave the status {status}"),
+        }
+        leashes.all_gone("its kill at the end of its wait");
+        #[cfg(unix)]
+        for id in leashes.ids() {
+            let named = status_within(
+                Command::new("kill").args(["-0", "--", &id.to_string()]),
+                LEASH_WAIT,
+            )
+            .unwrap_or_else(|why| panic!("kill -0 {id} did not end: {why}"));
+            assert!(
+                !named.success(),
+                "the program {id} that status_within killed at the end of its wait is still a process of the system, a zombie that it did not reap"
+            );
+        }
+    }
+
+    /// A program that still runs after the call of the system that was to end it failed, as
+    /// where that call did not end within its bound, is ended by the kit itself within
+    /// [`KILLED_WAIT`]: the end fails and says so, and the program is gone while its group is
+    /// still held, where once only the drop of the group tried again. A call that gives the error
+    /// of a `taskkill` killed at the end of its wait, and ends nothing, stands for one that does
+    /// not end.
+    #[test]
+    fn a_program_is_ended_by_the_kit_where_the_call_of_the_system_does_not_end() {
+        let mut leashes = Leashes::new();
+        let mut group = Group::new();
+        group
+            .start("stays", helper_program("stays", leashes.at()))
+            .expect("a helper starts");
+        leashes.take(1);
+        let (tell, told) = mpsc::channel();
+        let ending = std::thread::spawn(move || {
+            let ended = group.end_all_with(WAIT, |_, _| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the program taskkill of the system did not end within {SYSTEM_WAIT:?}, and was killed"
+                    ),
+                ))
+            });
+            let _ = tell.send(ended);
+            group
+        });
+        let bound = WAIT + KILLED_WAIT + LEASH_WAIT;
+        let ended = told.recv_timeout(bound).unwrap_or_else(|why| {
+            panic!(
+                "Group::end_all did not return within {bound:?}, its wait of {WAIT:?}, the {KILLED_WAIT:?} of its end and a bound ({why})"
+            )
+        });
+        let group = ending.join().expect("the thread that ended the group");
+        match ended.as_slice() {
+            [(name, Err(error))] => assert!(
+                name == "stays"
+                    && error.kind() == io::ErrorKind::TimedOut
+                    && error.to_string().contains(&format!(
+                        "did not end within {SYSTEM_WAIT:?}, and was killed): the kit then ended the program itself, and what it started may still run"
+                    )),
+                "the end of a program whose call of the system did not end did not say that the kit ended it: {name}: {error}"
+            ),
+            other => panic!(
+                "the end of a program whose call of the system did not end gave {other:?}, where it fails and says that the kit ended the program"
+            ),
+        }
+        leashes.all_gone("the end by the kit itself, with its group still held");
+        drop(group);
+    }
+
+    /// Ends the one process `id`, and not what it started, as a call of the system that was cut
+    /// at its bound may have done: `taskkill /F` without `/T`, or `kill` of the process alone
+    /// where the system has groups.
+    fn end_the_program_alone(id: u32) {
+        let id = id.to_string();
+        let mut command = if cfg!(windows) {
+            let mut taskkill = Command::new("taskkill");
+            taskkill.args(["/F", "/PID", &id]);
+            taskkill
+        } else {
+            let mut kill = Command::new("kill");
+            kill.args(["-s", "KILL", "--", &id]);
+            kill
+        };
+        let status = status_within(&mut command, LEASH_WAIT)
+            .unwrap_or_else(|why| panic!("the end of the program {id} alone did not end: {why}"));
+        assert!(
+            status.success(),
+            "the end of the program {id} alone ended with {status}"
+        );
+    }
+
+    /// A program that the call of the system ended fails its end where that call was cut at its
+    /// bound, since what the program started may still run: on Windows, a `taskkill /T /F` killed
+    /// at its bound may have ended the program and not yet its tree, which Windows does not name
+    /// once its parent is gone, and the end passed while what the program started ran on. A call
+    /// that ends the program alone and then gives the error of a call cut at its bound stands for
+    /// it. Where the system has groups, the group of the program still has a member, and the end
+    /// fails at the end of its bound as well.
+    #[test]
+    fn an_end_whose_call_of_the_system_was_cut_fails_where_the_program_ended() {
+        let mut leashes = Leashes::new();
+        let mut group = Group::new();
+        group
+            .start(
+                "parent",
+                helper_program("starts-one-that-stays", leashes.at()),
+            )
+            .expect("a helper starts");
+        leashes.take(2);
+        let (tell, told) = mpsc::channel();
+        let ending = std::thread::spawn(move || {
+            let ended = group.end_all_with(WAIT, |running, _| {
+                for id in running {
+                    end_the_program_alone(*id);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the program taskkill of the system did not end within {SYSTEM_WAIT:?}, and was killed"
+                    ),
+                ))
+            });
+            let _ = tell.send(ended);
+            group
+        });
+        let bound = WAIT + KILLED_WAIT + LEASH_WAIT;
+        let ended = told.recv_timeout(bound).unwrap_or_else(|why| {
+            panic!(
+                "Group::end_all did not return within {bound:?}, its wait of {WAIT:?}, the {KILLED_WAIT:?} of its end and a bound ({why})"
+            )
+        });
+        let group = ending.join().expect("the thread that ended the group");
+        match ended.as_slice() {
+            [(name, Err(error))] => assert!(
+                name == "parent"
+                    && error.kind() == io::ErrorKind::TimedOut
+                    && error
+                        .to_string()
+                        .starts_with("what the program parent started: "),
+                "the end of a program whose call of the system was cut did not fail on what the program started: {name}: {error}"
+            ),
+            other => panic!(
+                "the end of a program whose call of the system was cut at its bound gave {other:?}, where it fails: what the program started may still run"
+            ),
+        }
+        // The helper that the program started ends with its leash, where nothing ended it.
+        drop(group);
+        drop(leashes);
+    }
+
+    /// A call of the system that ended and said that it failed, as `taskkill` does where one of
+    /// its programs had ended before, ended each program that ran with what it started, and the
+    /// end of a program that it ended passes. The system's own call, and the error of such a
+    /// status after it, stand for it.
+    #[test]
+    fn an_end_whose_call_of_the_system_said_it_failed_passes_where_the_program_ended() {
+        let mut leashes = Leashes::new();
+        let mut group = Group::new();
+        group
+            .start(
+                "parent",
+                helper_program("starts-one-that-stays", leashes.at()),
+            )
+            .expect("a helper starts");
+        leashes.take(2);
+        let ended: Vec<(String, Ended)> = group
+            .end_all_with(WAIT, |running, wait| {
+                system::end_trees(running, wait)?;
+                Err(io::Error::other(
+                    "the call of the system ended with a status that says that one of its programs had ended before",
+                ))
+            })
+            .into_iter()
+            .map(|(name, ended)| (name, ended.expect("the program ends")))
+            .collect();
+        assert_eq!(
+            ended,
+            [("parent".to_owned(), Ended::Killed)],
+            "a call of the system that ended and said that it failed ended the program with what it started"
+        );
+        leashes.all_gone("the end of the program that started it");
+        assert_eq!(group.left(), Vec::<String>::new(), "nothing is left");
     }
 
     #[test]
@@ -925,9 +1270,9 @@ mod tests {
         );
         let mut asked = Vec::new();
         let ended: Vec<(String, Ended)> = group
-            .end_all_with(WAIT, |running| {
+            .end_all_with(WAIT, |running, wait| {
                 asked.push(running.to_vec());
-                system::end_trees(running)
+                system::end_trees(running, wait)
             })
             .into_iter()
             .map(|(name, ended)| (name, ended.expect("each program of the group ends")))
@@ -975,9 +1320,9 @@ mod tests {
         let (tell, told) = mpsc::channel();
         let ending = std::thread::spawn(move || {
             let mut asked = Vec::new();
-            let ended = group.end_all_with(ONE_WAIT, |running| {
+            let ended = group.end_all_with(ONE_WAIT, |running, wait| {
                 asked.push((running.len(), two_waits.passed()));
-                system::end_trees(running)
+                system::end_trees(running, wait)
             });
             let _ = tell.send((ended, asked));
             group

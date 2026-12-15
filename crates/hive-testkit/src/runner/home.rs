@@ -13,8 +13,12 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// The longest word in the name of a home.
 const WORD_MOST: usize = 32;
 
-/// How long a drop tries to remove a home, by the real clock, and the pause between two tries.
-const REMOVE_WAIT: Duration = Duration::from_secs(1);
+/// How long a drop tries to remove a home, by the real clock: a bound of the end of a test that
+/// its caller counts, as the live play of the skeleton counts the homes of its play and of its
+/// daemon.
+pub const REMOVE_WAIT: Duration = Duration::from_secs(1);
+
+/// The pause between two tries to remove a home.
 const TRY_PAUSE: Duration = Duration::from_millis(50);
 
 /// A folder of one test, made empty under the temporary folder of the system and removed when the

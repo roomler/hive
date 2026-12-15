@@ -63,6 +63,8 @@
 //! environment or its settings file does not read.
 
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -71,6 +73,7 @@ use std::time::Duration;
 
 use super::carry::Ends;
 use super::engine::{Surface, Surfaces};
+use crate::runner::process::{Ended, Group};
 
 /// The name of the program.
 pub const PROGRAM: &str = "hive-fake-harness";
@@ -245,14 +248,61 @@ pub fn end_wait(var: &dyn Fn(&str) -> Option<String>) -> Result<Option<Duration>
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct NotBuilt(pub String);
 
+/// The most that a test that nextest runs waits for the build of the program ([`program`]), and
+/// so the most that it waits for the program. Built into a target folder of its own, the program
+/// is built with every crate that it needs, which takes minutes on a loaded machine, and seconds
+/// once that folder holds a build. A build that has not ended within this bound is ended with
+/// what it started, and the test fails with the command that builds the program, well before
+/// nextest stops it after three minutes (`.config/nextest.toml`), which says nothing of what it
+/// waited for. Cargo keeps what it finished, so the next build goes on from there.
+pub const BUILD_WAIT: Duration = Duration::from_secs(100);
+
+/// The most that a test that nextest does not run waits for the build of the program, as under
+/// a plain `cargo test`: no runner stops such a test, so the build takes as long as it takes on
+/// a loaded machine, and only a build that does not end reaches this bound.
+pub const BUILD_WAIT_OUTSIDE_NEXTEST: Duration = Duration::from_secs(30 * 60);
+
+/// The variable that nextest sets in every test that it runs, to the id of its run.
+const NEXTEST_RUN: &str = "NEXTEST_RUN_ID";
+
+/// The bound of the build of the program in this run of the tests: [`BUILD_WAIT`] where nextest
+/// runs them, which stops a test after three minutes, and [`BUILD_WAIT_OUTSIDE_NEXTEST`] where
+/// it does not.
+pub fn build_wait() -> Duration {
+    build_wait_of(&|name| std::env::var_os(name))
+}
+
+/// The bound of the build, given the variables: nextest names its run in [`NEXTEST_RUN`].
+fn build_wait_of(var: &dyn Fn(&str) -> Option<OsString>) -> Duration {
+    if var(NEXTEST_RUN).is_some() {
+        BUILD_WAIT
+    } else {
+        BUILD_WAIT_OUTSIDE_NEXTEST
+    }
+}
+
+/// The file in the target folder of the build of the program that holds what cargo wrote on its
+/// standard error.
+const BUILD_ERR: &str = "build.err";
+
+/// The most lines of the standard error of a build that its failure shows, from its end.
+const BUILD_ERR_LINES: usize = 20;
+
 /// The program, for a test of any crate. It looks, in this order, at the variable
 /// [`PROGRAM_VAR`], at the variable that cargo or nextest sets for the integration tests of this
 /// crate, and beside the running test, in each of the six folders above it, which holds the
 /// program where cargo puts a test three or five folders below it. Where none holds it, it builds
 /// the program once with the cargo that runs the test, offline, into a target folder of its own
-/// under the target folder of the test, so that it never waits on the lock of the build that runs
-/// the test. A test that does not get the program fails with the command that builds it, and never
-/// passes without it.
+/// under the target folder of the test, within the bound of [`build_wait`], and says so on
+/// standard error first. A test that does not get the program fails with the command that builds
+/// it, and never passes without it.
+///
+/// A run that builds the tests of another crate and not those of this one, as `cargo test -p hive`,
+/// has no program beside its tests, and a build in a test is a build of every crate that the
+/// program needs: the features of a build of this crate alone are not those of the run, so no
+/// crate that the run built serves it. Such a run builds the tests of this crate beside, or
+/// builds the program first with the command that the failure names, or names it in
+/// [`PROGRAM_VAR`]. CI chooses this crate with `hive` for that (`tools/ci/crates.mjs`).
 ///
 /// Cargo builds the program with the tests of this crate because the crate has an integration
 /// test, and not where it builds the tests of the library alone: so a program beside a test may be
@@ -367,8 +417,9 @@ fn as_new_as_the_sources(program: &Path, workspace: &Path) -> bool {
         .all(|file| made(file).is_none_or(|changed| changed <= built))
 }
 
-/// Builds the program with this cargo into a target folder of its own under `target`, and gives
-/// its path, or the command and why it did not build.
+/// Builds the program with this cargo into a target folder of its own under `target`, within
+/// the bound of this run ([`build_wait`]), and gives its path, or the command and why it did not
+/// build.
 fn build(cargo: &OsStr, target: &Path) -> Result<PathBuf, String> {
     let own = target.join(PROGRAM);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
@@ -378,28 +429,60 @@ fn build(cargo: &OsStr, target: &Path) -> Result<PathBuf, String> {
         Path::new(cargo).display(),
         manifest.display()
     );
-    let output = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    command
         .args(["build", "--offline", "--locked", "-p", "hive-testkit"])
         .args(["--bin", PROGRAM, "--manifest-path"])
         .arg(&manifest)
-        .env("CARGO_TARGET_DIR", &own)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("{shown}: it did not start: {error}"))?;
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
-        let tail: Vec<&str> = said.lines().rev().take(20).collect();
-        return Err(format!(
-            "{shown}: it failed, {}:\n{}",
-            output.status,
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-        ));
+        .env("CARGO_TARGET_DIR", &own);
+    // A test that waits for a build says so, as a runner that stops it shows what it wrote.
+    let wait = build_wait();
+    let _ = writeln!(
+        io::stderr(),
+        "hive-testkit: the program {PROGRAM} is not beside the test, nor named by {PROGRAM_VAR}: it is built, within {wait:?}: {shown}"
+    );
+    build_with(command, &own, wait).map_err(|why| format!("{shown}: {why}"))
+}
+
+/// Runs `command`, a build of the program into the target folder `own`, within `wait`, and gives
+/// the program that it built, or why it did not. Its standard error goes to a file of that folder,
+/// and not to a pipe: a pipe is read to its end once every process that holds it has ended, and a
+/// process that cargo starts may outlive it. A build that has not ended within `wait` is ended
+/// with what it started, as the process layer ends a program ([`Group::end`]).
+fn build_with(command: Command, own: &Path, wait: Duration) -> Result<PathBuf, String> {
+    fs::create_dir_all(own)
+        .map_err(|error| format!("its target folder {} was not made: {error}", own.display()))?;
+    let said = own.join(BUILD_ERR);
+    let errors =
+        File::create(&said).map_err(|error| format!("{} was not made: {error}", said.display()))?;
+    let mut group = Group::new();
+    let at = group
+        .start_with("cargo", command, Stdio::null(), errors.into())
+        .map_err(|error| format!("it did not start: {error}"))?;
+    let ended = group.end(at, wait);
+    let tail = || {
+        let text = fs::read_to_string(&said).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().rev().take(BUILD_ERR_LINES).collect();
+        lines.into_iter().rev().collect::<Vec<_>>().join("\n")
+    };
+    match ended {
+        Ok(Ended::Exit(0)) => {}
+        Ok(Ended::Exit(code)) => {
+            return Err(format!("it failed with the exit code {code}:\n{}", tail()));
+        }
+        Ok(Ended::Killed) => {
+            return Err(format!(
+                "it did not end within {wait:?}, and was ended with what it started. Cargo keeps what it finished, and a run of this command before the tests spares them the wait. What it wrote last:\n{}",
+                tail()
+            ));
+        }
+        Err(error) => return Err(format!("it did not end: {error}")),
     }
     let built = own.join("debug").join(file());
     if built.is_file() {
         Ok(built)
     } else {
-        Err(format!("{shown}: it built no {}", built.display()))
+        Err(format!("it built no {}", built.display()))
     }
 }
 
@@ -951,7 +1034,8 @@ mod tests {
     use crate::fake::script::example::{START_MS, every_step, script, tool};
     use crate::fake::script::{Awaited, Script, Step, ToolEnd, Usage};
     use crate::runner::conductor::{Ask, Grant};
-    use crate::runner::process::until;
+    use crate::runner::process::tests::{LEASH_WAIT, Leashes, helper_program};
+    use crate::runner::process::{KILLED_WAIT, until};
 
     /// The session of the scripts of these tests.
     const SESSION: &str = "coordinator";
@@ -2916,6 +3000,75 @@ mod tests {
             played(&["--version"], &[], &[]),
             (vec!["hive-fake\n".to_owned()], 0),
             "the program that the test got does not run"
+        );
+    }
+
+    /// The wait that [`a_build_that_does_not_end_is_ended_within_its_wait`] gives its build: short,
+    /// since the test waits it out.
+    const BUILD_TEST_WAIT: Duration = Duration::from_secs(1);
+
+    /// A build of the program that does not end is ended at the end of its wait, with what it
+    /// started, and fails with its wait and with the command that builds the program, where a read
+    /// of its output to the end, as the build once was, waits for as long as it runs. A helper
+    /// that ignores its input and stays until its test lets it go stands for cargo.
+    #[test]
+    fn a_build_that_does_not_end_is_ended_within_its_wait() {
+        let scratch = Scratch::new();
+        let own = scratch.path().join(PROGRAM);
+        let mut leashes = Leashes::new();
+        let cargo = helper_program("stays", leashes.at());
+        let (tell, told) = mpsc::channel();
+        let building = {
+            let own = own.clone();
+            thread::spawn(move || {
+                let _ = tell.send(build_with(cargo, &own, BUILD_TEST_WAIT));
+            })
+        };
+        leashes.take(1);
+        let bound = BUILD_TEST_WAIT + KILLED_WAIT + LEASH_WAIT;
+        let built = told.recv_timeout(bound).unwrap_or_else(|why| {
+            panic!(
+                "the build did not return within {bound:?}, its wait of {BUILD_TEST_WAIT:?} and the bounds of its end ({why})"
+            )
+        });
+        building.join().expect("the thread of the build");
+        match built {
+            Err(why) => assert!(
+                why.contains(&format!("it did not end within {BUILD_TEST_WAIT:?}")),
+                "a build that does not end did not fail with its wait: {why}"
+            ),
+            Ok(path) => panic!(
+                "a build that does not end gave the program {}",
+                path.display()
+            ),
+        }
+        assert!(
+            own.join(BUILD_ERR).is_file(),
+            "the build wrote its standard error into no file of its target folder"
+        );
+        leashes.all_gone("the end of the build at its wait");
+    }
+
+    /// The build of the program in a test is bound to [`BUILD_WAIT`] where nextest runs the test,
+    /// which it stops after three minutes, and to a long bound where it does not, as under a
+    /// plain `cargo test`, so that a run without the program builds it as long as that takes.
+    #[test]
+    fn the_build_is_bound_under_nextest_and_takes_its_time_outside_it() {
+        let nextest = |name: &str| (name == NEXTEST_RUN).then(|| OsString::from("a-run"));
+        assert_eq!(
+            build_wait_of(&nextest),
+            BUILD_WAIT,
+            "where nextest runs the test, the build is bound to BUILD_WAIT, under the three minutes after which nextest stops it"
+        );
+        assert_eq!(
+            build_wait_of(&|_| None),
+            BUILD_WAIT_OUTSIDE_NEXTEST,
+            "where nextest does not run the test, the build has the long bound"
+        );
+        assert!(
+            BUILD_WAIT < Duration::from_secs(180)
+                && BUILD_WAIT_OUTSIDE_NEXTEST >= Duration::from_secs(30 * 60),
+            "the bound under nextest, {BUILD_WAIT:?}, is under its stop of three minutes, and the bound outside it, {BUILD_WAIT_OUTSIDE_NEXTEST:?}, is half an hour or more"
         );
     }
 
