@@ -9,9 +9,11 @@
 //!
 //! A scan of a registry behind a lock, as the daemon keeps it (`Registry::scan_shared`), whose
 //! listing is held, as on a share that does not answer, holds no reader of the registry and no
-//! checkout that a session adds, and two scans at once are counted once. Those files are in
-//! memory: their listing waits until the test lets it go, and the test waits for each other thread
-//! within [`WAIT`], on a channel.
+//! checkout that a session adds, and two scans at once are counted once. A checkout that is added
+//! to it (`Registry::add_repository_shared`) lists no folder of the home, and while its own
+//! listing is held, it holds no reader and no scan, and a second add of it adds nothing. Those
+//! files are in memory: their listing waits until the test lets it go, and the test waits for each
+//! other thread within [`WAIT`], on a channel.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -22,7 +24,7 @@ use hive_registry::file::{Disk, Files, Item, Memory, Scope, Stamp};
 use hive_registry::format::Format;
 use hive_registry::kind::{FileOf, Kind, Kinds, Layout, Pattern};
 use hive_registry::problem::{Code, Problem};
-use hive_registry::registry::{Changed, FileChange, Registry};
+use hive_registry::registry::{Changed, FileChange, Registry, Snapshot};
 use hive_registry::version::{SCAN_EVERY_MS, VERIFY_EVERY, version_of};
 use hive_testkit::runner::home::Home;
 use schemars::JsonSchema;
@@ -383,17 +385,20 @@ fn a_read_that_failed_is_tried_again_at_the_next_scan() {
 /// only a failure reaches.
 const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Files in memory whose next listing, once the test holds it, waits until the test lets it go, as
-/// a listing of a share that does not answer: it says that it is held, and goes on once the test
-/// sends on its channel or drops it. Every other listing goes on at once.
+/// Files in memory whose next listing, or the next listing of a folder at or below a folder, once
+/// the test holds it, waits until the test lets it go, as a listing of a share that does not
+/// answer: it says that it is held, and goes on once the test sends on its channel or drops it.
+/// Every other listing goes on at once.
 #[derive(Default)]
 struct Slow {
     memory: Memory,
     hold: Mutex<Option<Hold>>,
 }
 
-/// A listing that is held: the channel on which it says so, and the one that lets it go.
+/// A listing that is held: the folder at or below which it is, where it is not the next one, the
+/// channel on which it says so, and the one that lets it go.
 struct Hold {
+    below: Option<PathBuf>,
     held: mpsc::Sender<()>,
     go: mpsc::Receiver<()>,
 }
@@ -402,16 +407,37 @@ impl Slow {
     /// Holds the next listing, and gives the channel on which it says that it is held and the one
     /// that lets it go.
     fn hold_next(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        self.hold(None)
+    }
+
+    /// Holds the next listing of a folder at or below `folder`, as [`Slow::hold_next`] does.
+    fn hold_below(&self, folder: &Path) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        self.hold(Some(folder.to_owned()))
+    }
+
+    fn hold(&self, below: Option<PathBuf>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
         let (held, is_held) = mpsc::channel();
         let (go, goes) = mpsc::channel();
-        *locked(&self.hold) = Some(Hold { held, go: goes });
+        *locked(&self.hold) = Some(Hold {
+            below,
+            held,
+            go: goes,
+        });
         (is_held, go)
     }
 }
 
 impl Files for Slow {
     fn items(&self, folder: &Path) -> std::io::Result<Vec<Item>> {
-        let hold = locked(&self.hold).take();
+        let hold = {
+            let mut hold = locked(&self.hold);
+            let holds = hold.as_ref().is_some_and(|hold| {
+                hold.below
+                    .as_ref()
+                    .is_none_or(|below| folder.starts_with(below))
+            });
+            if holds { hold.take() } else { None }
+        };
         if let Some(hold) = hold {
             let _ = hold.held.send(());
             let _ = hold.go.recv();
@@ -653,4 +679,179 @@ fn two_scans_at_once_are_counted_once_and_leave_the_full_reading_its_turn() {
     });
     assert_eq!(changed.files.len(), 1);
     assert_eq!(titles_of(&changed.snapshot), ["PLAN"]);
+}
+
+/// A home with a note, `plan`, beside a checkout that no root names yet, `work/app`, with a note,
+/// `app`, in its `.hive/`: the files in memory, the checkout, the clock, and a registry over the
+/// home behind a lock, loaded, with the snapshot that the load gave. The home holds a file that no
+/// kind reads, `notes/stray.txt`, so that what was said of it is said again by every snapshot:
+/// a checkout that is added takes it over, and the next scan, which says it too, finds it unchanged.
+fn a_home_beside_a_checkout() -> (
+    Slow,
+    PathBuf,
+    SimulatedClock,
+    Mutex<Registry>,
+    Arc<Snapshot>,
+) {
+    let home = PathBuf::from("home");
+    let checkout = Path::new("work").join("app");
+    let files = Slow::default();
+    files
+        .memory
+        .write(&note(&home, "plan"), b"title = \"plan\"\n");
+    files
+        .memory
+        .write(&home.join("notes").join("stray.txt"), b"");
+    files.memory.write(
+        &checkout.join(".hive").join("notes").join("app.toml"),
+        b"title = \"app\"\n",
+    );
+    let clock = SimulatedClock::new(
+        Timestamp::from_unix_millis(1_767_225_600_000).unwrap_or_else(|error| panic!("{error:?}")),
+    );
+    let registry = Mutex::new(Registry::new(Kinds::new().with(NoteKind), &home));
+    let loaded = locked(&registry).load(&files, clock.now());
+    (files, checkout, clock, registry, loaded)
+}
+
+/// A checkout that a session starts in is added with no listing of the home: while the next
+/// listing of a folder of the home is held, as on a share that does not answer, the checkout is
+/// added at once, with its notes and the home's, and the home is never listed.
+#[test]
+fn a_checkout_is_added_with_no_listing_of_the_home() {
+    let (files, checkout, _clock, registry, _loaded) = a_home_beside_a_checkout();
+    let (held, go) = files.hold_below(Path::new("home"));
+    let (registry, files, added_at) = (&registry, &files, &checkout);
+    let added = std::thread::scope(|scope| {
+        let (said, added) = mpsc::channel();
+        scope.spawn(move || {
+            let _ = said.send(Registry::add_repository_shared(registry, added_at, files));
+        });
+        let added = added.recv_timeout(WAIT);
+        drop(go);
+        added.unwrap_or_else(|_| {
+            panic!("a checkout waited to be added for a listing of the home that was held")
+        })
+    });
+    assert!(
+        held.try_recv().is_err(),
+        "adding a checkout lists no folder of the home"
+    );
+    assert!(added.new, "the checkout is made a root");
+    assert_eq!(titles_of(&added.snapshot), ["plan", "app"]);
+    assert!(Arc::ptr_eq(&locked(registry).current(), &added.snapshot));
+    assert_eq!(locked(registry).repositories(), [checkout]);
+}
+
+/// A checkout whose own listing is held, as on a share that does not answer, holds no reader of
+/// the registry and no scan: while it waits, a run takes the snapshot that stands, and a scan
+/// finds a note of the home that changed and swaps it in. The scan put it in first, so it stands:
+/// once the listing goes on, the checkout is added to the snapshot of the scan, and the next scan,
+/// which reads the checkout too, finds nothing new.
+#[test]
+fn a_checkout_held_in_its_listing_holds_no_reader_and_no_scan() {
+    let (files, checkout, clock, registry, loaded) = a_home_beside_a_checkout();
+    let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
+    files
+        .memory
+        .write(&note(Path::new("home"), "plan"), b"title = \"the plan\"\n");
+    let at = clock.advance(every);
+    let (held, go) = files.hold_below(&checkout);
+    let (registry, files, added_at) = (&registry, &files, &checkout);
+    let (added, scanned) = std::thread::scope(|scope| {
+        let adding =
+            scope.spawn(move || Registry::add_repository_shared(registry, added_at, files));
+        let listed = held.recv_timeout(WAIT);
+        let (said, read) = mpsc::channel();
+        if listed.is_ok() {
+            scope.spawn(move || {
+                let current = locked(registry).current();
+                let scanned = Registry::scan_shared(registry, files, at);
+                let _ = said.send((current, scanned));
+            });
+        }
+        let read = read.recv_timeout(WAIT);
+        drop(go);
+        listed.unwrap_or_else(|_| panic!("the checkout is listed within {WAIT:?}"));
+        let (current, scanned) = read.unwrap_or_else(|_| {
+            panic!(
+                "a reader of the registry, or a scan, waited for a checkout whose listing was held"
+            )
+        });
+        assert!(
+            Arc::ptr_eq(&current, &loaded),
+            "a run that starts while the checkout waits takes the snapshot that stands"
+        );
+        let added = adding
+            .join()
+            .unwrap_or_else(|_| panic!("the checkout is added once its listing goes on"));
+        (added, scanned)
+    });
+    let scanned = scanned.unwrap_or_else(|| panic!("the scan finds the note that changed"));
+    assert_eq!(
+        titles_of(&scanned.snapshot),
+        ["the plan"],
+        "the scan read the roots before the checkout"
+    );
+    assert!(added.new, "the checkout is made a root");
+    assert_eq!(
+        titles_of(&added.snapshot),
+        ["the plan", "app"],
+        "what the scan put in first stands, and the checkout is added to it"
+    );
+    assert!(Arc::ptr_eq(&locked(registry).current(), &added.snapshot));
+    assert_eq!(locked(registry).repositories(), [checkout]);
+    assert_eq!(
+        titles_of(&loaded),
+        ["plan"],
+        "the snapshot that a run took never changes under it"
+    );
+    let next = Registry::scan_shared(registry, files, clock.advance(every));
+    assert!(
+        next.is_none(),
+        "the snapshot with the checkout is the one that a scan of every root makes: {next:?}"
+    );
+}
+
+/// Two sessions that start in one checkout at once add it once: the first is held in the listing
+/// of the checkout, the second adds it meanwhile, and the first then finds it a root, adds
+/// nothing, and gives the snapshot that the second put in first, which stands.
+#[test]
+fn a_checkout_that_another_add_made_a_root_first_is_added_once() {
+    let (files, checkout, _clock, registry, _loaded) = a_home_beside_a_checkout();
+    let (held, go) = files.hold_below(&checkout);
+    let (registry, files, added_at) = (&registry, &files, &checkout);
+    let (first, second) = std::thread::scope(|scope| {
+        let adding =
+            scope.spawn(move || Registry::add_repository_shared(registry, added_at, files));
+        let listed = held.recv_timeout(WAIT);
+        let (said, added) = mpsc::channel();
+        if listed.is_ok() {
+            scope.spawn(move || {
+                let _ = said.send(Registry::add_repository_shared(registry, added_at, files));
+            });
+        }
+        let second = added.recv_timeout(WAIT);
+        drop(go);
+        listed.unwrap_or_else(|_| panic!("the checkout is listed within {WAIT:?}"));
+        let second = second.unwrap_or_else(|_| {
+            panic!("a second session waited to add a checkout whose listing was held for the first")
+        });
+        let first = adding
+            .join()
+            .unwrap_or_else(|_| panic!("the first add ends once its listing goes on"));
+        (first, second)
+    });
+    assert!(second.new, "the second session made the checkout a root");
+    assert!(
+        !first.new,
+        "the first found the checkout a root by its end, and added nothing"
+    );
+    assert!(
+        Arc::ptr_eq(&first.snapshot, &second.snapshot),
+        "what the second put in first stands"
+    );
+    assert!(Arc::ptr_eq(&locked(registry).current(), &second.snapshot));
+    assert_eq!(locked(registry).repositories(), [checkout]);
+    assert_eq!(titles_of(&first.snapshot), ["plan", "app"]);
 }

@@ -1,7 +1,8 @@
-//! The loading of roots into a snapshot, in parts that a scan uses again: the roots with the kept
-//! projects of the home ([`roots_of`]), the files of one root and what is said of the rest
-//! ([`list`]), the reading of one file ([`read`]), and the snapshot of what was read, with the
-//! checks across files ([`assemble`]).
+//! The loading of roots into a snapshot, in parts that a scan and a checkout that is added use
+//! again: the roots with the kept projects of the home ([`roots_of`]), the files of one root and
+//! what is said of the rest ([`list`]), the reading of one file ([`read`]) and of every file of
+//! one root ([`read_root`]), and the snapshot of what was read, with the checks across files
+//! ([`assemble`]).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -31,24 +32,37 @@ pub(super) fn load(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> Snapshot
     let (mut read_files, refused) = shipped(kinds);
     said.extend(refused);
     for root in &roots {
-        let listing = list(kinds, root, files);
-        said.extend(listing.said);
-        for listed in listing.files {
-            let Some(kind) = kinds.built().get(listed.kind) else {
-                continue;
-            };
-            let origin = Origin::Root(root.clone());
-            let bytes = read_listed(files, root, &listed);
-            read_files.push(Arc::new(read(
-                kind.as_ref(),
-                origin,
-                listed.path,
-                listed.stamp,
-                bytes,
-            )));
-        }
+        let (of_root, said_of_root) = read_root(kinds, root, files);
+        said.extend(said_of_root);
+        read_files.extend(of_root);
     }
     assemble(kinds, roots, read_files, said)
+}
+
+/// The files of one root that kinds read, each read, and what is said of the others and of the
+/// walk.
+pub(crate) fn read_root(
+    kinds: &Kinds,
+    root: &Root,
+    files: &dyn Files,
+) -> (Vec<Arc<FileState>>, Vec<Said>) {
+    let listing = list(kinds, root, files);
+    let mut read_files = Vec::new();
+    for listed in listing.files {
+        let Some(kind) = kinds.built().get(listed.kind) else {
+            continue;
+        };
+        let origin = Origin::Root(root.clone());
+        let bytes = read_listed(files, root, &listed);
+        read_files.push(Arc::new(read(
+            kind.as_ref(),
+            origin,
+            listed.path,
+            listed.stamp,
+            bytes,
+        )));
+    }
+    (read_files, listing.said)
 }
 
 /// A problem of a file that no kind read, or of a folder, with where it stands in the order of a
@@ -144,9 +158,15 @@ pub(crate) fn roots_of(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> (Vec
             said.extend(stops);
         }
     }
-    let mut all: Vec<Root> = all.into_iter().collect();
+    (in_order(all), said)
+}
+
+/// Roots in the order of a snapshot: the home, then the kept projects and the repositories by
+/// their folder.
+pub(crate) fn in_order(roots: BTreeSet<Root>) -> Vec<Root> {
+    let mut all: Vec<Root> = roots.into_iter().collect();
     all.sort_by_key(|root| rank(&Origin::Root(root.clone())));
-    (all, said)
+    all
 }
 
 /// The folders of the projects that the person keeps in a home: each folder below
@@ -573,7 +593,8 @@ pub(crate) fn read(
 
 /// The snapshot of the files that were read and what was said of the others (the module doc of
 /// `crate::registry`, steps 4 and 5): the files and the problems in the order of a snapshot, then
-/// the problems of every kind's checks across files, in the order of the kinds.
+/// the problems of every kind's checks across files, in the order of the kinds. The snapshot keeps
+/// what was said, for a checkout that is added later (`scan::with_root`).
 pub(crate) fn assemble(
     kinds: &Kinds,
     roots: Vec<Root>,
@@ -589,10 +610,12 @@ pub(crate) fn assemble(
                 .iter()
                 .map(move |problem| (key.clone(), problem.clone()))
         })
-        .chain(
-            said.into_iter()
-                .map(|said| (order(&said.origin, said.path.as_ref()), said.problem)),
-        )
+        .chain(said.iter().map(|said| {
+            (
+                order(&said.origin, said.path.as_ref()),
+                said.problem.clone(),
+            )
+        }))
         .collect();
     // A stable sort: the problems of one file stay in the order its reader found them.
     problems.sort_by(|one, other| one.0.cmp(&other.0));
@@ -600,6 +623,7 @@ pub(crate) fn assemble(
         files: read_files,
         problems: problems.into_iter().map(|(_, problem)| problem).collect(),
         roots,
+        said,
     };
     let mut across = Vec::new();
     for kind in kinds.built() {
