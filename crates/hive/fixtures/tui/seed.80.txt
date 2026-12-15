@@ -1,0 +1,123 @@
+== after 0 ==
+ HIVE  laptop, 0 nodes online, projects: all                   Sun 6 Dec  09:00
++- NEEDS YOU (0) --------------------------------------------------------------+
+| Nothing needs you.                                                           |
++- RUNS (0 active) ------------------------------------------------------------+
+| No run is live, and none ended today.                                        |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| a  no limit read yet                  | $0.00                                |
+| b  no limit read yet                  |                                      |
+|                                       | cold starts 0  $0.00                 |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 17 ==
+ HIVE  laptop, 1 node online, projects: all                    Sun 6 Dec  09:25
++- NEEDS YOU (1) --------------------------------------------------------------+
+|   1  editor-1  media/ep-7  waiting 5m  cold in 50m                           |
++- RUNS (1 active) ------------------------------------------------------------+
+|   ep-7           needs you   25m  $0.51  media  agents 36m                   |
+|     coordinator  running     23m  $0.42  claude~us-4-5  g1  warm 40m  ctx 6% |
+|     `- editor-1  WAITING 5m  13m  $0.09  claude~et-4-5  g1  warm 50m  ctx 3% |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| a  5h 46%  wk 70%                     | $0.51   no tier 100%                 |
+| b  no limit read yet                  |                                      |
+|                                       | cache hit 0%  cold starts 2  $0.51   |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 51 ==
+ HIVE  laptop, 2 nodes online, projects: all                   Sun 6 Dec  10:00
++- NEEDS YOU (2) --------------------------------------------------------------+
+|   1  editor-1     media/ep-7  waiting 40m      cold in 15m                   |
+|   2  coordinator  media/ep-7  idle for you 5m  cold in 5m                    |
++- RUNS (1 active) ------------------------------------------------------------+
+|   ep-7         needs you (2)  1h00m  $0.51              media  agents 1h46m  |
+|     coor~ator  WAITING 5m     58m    $0.42              g1  warm 5m   ctx 1% |
+|     ~editor-1  WAITING 40m    48m    $0.09              g1  warm 15m  ctx 3% |
+|   promo-3      met            12m    $0.00              me~/clips  agents 6m |
+|   trailer-2    met            13m    $0.00 +1 unpriced  m~/clips  agents 10m |
+|   teaser-1     stopped        18m    $0.00              m~/clips  agents <1m |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| a  5h 46%  wk 70%                     | $0.51 +1 unpriced   no tier 100%     |
+| b  no limit read yet                  |                                      |
+|                                       | cache hit 0%  cold starts 2  $0.51   |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit

@@ -88,6 +88,7 @@ fn run_with(
     };
     match words {
         ["tree"] | ["tree", _] => tree::run(&home, words.get(1).copied(), output, errors),
+        ["tui", rest @ ..] => tui::run(&home, rest, errors),
         ["db", rest @ ..] => db::run(&home, rest, output, errors),
         // The person's folder comes from where the default home is named, since that folder is
         // never a checkout.

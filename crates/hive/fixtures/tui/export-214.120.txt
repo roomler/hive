@@ -1,0 +1,328 @@
+== after 0 ==
+ HIVE  laptop, 0 nodes online, projects: all                                                           Fri 4 Jan  19:02
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (0 active) ----------------------------------------------------------------------------------------------------+
+| No run is live, and none ended today.                                                                                |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a  no limit read yet                                      | $0.00                                                    |
+| b  no limit read yet                                      |                                                          |
+| c  no limit read yet                                      | cold starts 0  $0.00                                     |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 731 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  19:32
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        running  30m  $2.74  shop-backend  agents 58m  tasks 1/6                                         |
+|     coordinator     running  30m  $0.93  deep       a  g1  ctx 2%  #1  laptop  hive-fake   34 req                    |
+|     |- developer-1  running  22m  $1.46  standard   a  g1  ctx 5%  #2  laptop  hive-fake   44 req                    |
+|     `- researcher   done     6m   $0.35  haiku-5.5                 #3  laptop  in-session  11 req                    |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a  no limit read yet                                      | $2.74   standard 53%   deep 34%   no tier 13%            |
+| b  no limit read yet                                      |                                                          |
+| c  no limit read yet                                      | cache hit 91%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 1547 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  20:02
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        running  1h00m  $6.44  shop-backend  agents 2h12m  tasks 3/6                                     |
+|     coordinator     running  1h00m  $1.61  deep       a  g1  ctx 2%  #1  laptop  hive-fake   59 req                  |
+|     |- developer-1  done     47m    $3.19  standard   a  g1  ctx 5%  #2  laptop  hive-fake   96 req                  |
+|     |- researcher   done     6m     $0.35  haiku-5.5                 #3  laptop  in-session  11 req                  |
+|     `- developer-2  running  19m    $1.28  standard   a  g1  ctx 5%  #4  laptop  hive-fake   38 req                  |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a  no limit read yet                                      | $6.44   standard 70%   deep 25%   no tier 5%             |
+| b  no limit read yet                                      |                                                          |
+| c  no limit read yet                                      | cache hit 93%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 2221 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  20:32
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        running  1h30m  $7.95  shop-backend  agents 3h12m  tasks 3/6                                     |
+|     coordinator     running  1h30m  $2.71  deep       a  g1  ctx 2%  #1  laptop  hive-fake   99 req                  |
+|     |- developer-1  done     47m    $3.19  standard   a  g1  ctx 5%  #2  laptop  hive-fake   96 req                  |
+|     |- researcher   done     6m     $0.35  haiku-5.5                 #3  laptop  in-session  11 req                  |
+|     `- developer-2  running  49m    $1.68  standard   a  g1  ctx 5%  #4  laptop  hive-fake   50 req                  |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a  no limit read yet                                      | $7.95   standard 62%   deep 34%   no tier 4%             |
+| b  no limit read yet                                      |                                                          |
+| c  no limit read yet                                      | cache hit 93%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 2940 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  21:02
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        running  2h00m  $10.14  shop-backend  agents 4h12m  tasks 4/6                                    |
+|     coordinator     running  2h00m  $3.56   deep       a  g2  ctx 2%  #1  laptop  hive-fake   130 req                |
+|     |- developer-1  done     47m    $3.19   standard   a  g1  ctx 5%  #2  laptop  hive-fake   96 req                 |
+|     |- researcher   done     6m     $0.35   haiku-5.5                 #3  laptop  in-session  11 req                 |
+|     `- developer-2  running  1h19m  $3.03   standard   a  g2  ctx 5%  #4  laptop  hive-fake   90 req                 |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a  no limit read yet                                      | $10.14   standard 61%   deep 35%   no tier 4%            |
+| b  no limit read yet                                      |                                                          |
+| c  no limit read yet                                      | cache hit 94%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 3442 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  21:32
++- NEEDS YOU (0) ------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                   |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        running  2h30m  $13.39  shop-backend  agents 5h34m  tasks 4/6                                    |
+|     coordinator     running  2h30m  $4.22   deep       a  g2  ctx 2%  #1  laptop  hive-fake      154 req             |
+|     |- developer-1  done     47m    $3.19   standard   a  g1  ctx 5%  #2  laptop  hive-fake      96 req              |
+|     |- researcher   done     6m     $0.35   haiku-5.5                 #3  laptop  in-session     11 req              |
+|     |- developer-2  running  1h49m  $4.31   standard   b  g3  ctx 5%  #4  laptop  hive-fake      128 req             |
+|     `- reviewer     running  22m    $1.31   deep       c  g1  ctx 7%  #5  laptop  hive-fake-two  19 req              |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a         no limit read yet                               | $13.39   standard 56%   deep 41%   no tier 3%            |
+| b         no limit read yet                               |                                                          |
+| c         no limit read yet                               |                                                          |
+| 6f415836  5h [########] 100% full                         | cache hit 94%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 3820 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  22:02
++- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
+|   1  reviewer  shop-backend/export-214  waiting <1m                                                                  |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        needs you    3h00m  $17.62  shop-backend  agents 7h04m  tasks 4/6                                |
+|     coordinator     running      3h00m  $5.32   deep       a  g2  ctx 2%  #1  laptop  hive-fake      194 req         |
+|     |- developer-1  done         47m    $3.19   standard   a  g1  ctx 5%  #2  laptop  hive-fake      96 req          |
+|     |- researcher   done         6m     $0.35   haiku-5.5                 #3  laptop  in-session     11 req          |
+|     |- developer-2  running      2h19m  $4.74   standard   b  g3  ctx 5%  #4  laptop  hive-fake      141 req         |
+|     `- reviewer     WAITING <1m  52m    $4.00   deep       c  g1  ctx 7%  #5  laptop  hive-fake-two  58 req          |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a         no limit read yet                               | $17.62   deep 53%   standard 45%   no tier 2%            |
+| b         no limit read yet                               |                                                          |
+| c         no limit read yet                               |                                                          |
+| 6f415836  5h [########] 100% full                         | cache hit 94%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 4332 ==
+ HIVE  laptop, 1 node online, projects: all                                                            Fri 4 Jan  22:14
++- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
+|   1  reviewer  shop-backend/export-214  waiting 12m                                                                  |
++- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
+|   export-214        needs you    3h12m  $18.39  shop-backend  agents 7h40m  tasks 4/6                                |
+|     coordinator     running      3h12m  $6.10   deep       a  g2  ctx 41%  #1  laptop  hive-fake      212 req        |
+|     |- developer-1  done         47m    $3.19   standard   a  g1  ctx 5%   #2  laptop  hive-fake      96 req         |
+|     |- researcher   done         6m     $0.35   haiku-5.5                  #3  laptop  in-session     11 req         |
+|     |- developer-2  running      2h31m  $4.74   standard   b  g3  ctx 5%   #4  laptop  hive-fake      141 req        |
+|     `- reviewer     WAITING 12m  1h04m  $4.00   deep       c  g1  ctx 7%   #5  laptop  hive-fake-two  58 req         |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
+|                                                                                                                      |
++- LIMITS --------------------------------------------------+- TODAY --------------------------------------------------+
+| a         no limit read yet                               | $18.39   deep 55%   standard 43%   no tier 2%            |
+| b         no limit read yet                               |                                                          |
+| c         no limit read yet                               |                                                          |
+| 6f415836  5h [########] 100% full                         | cache hit 94%  cold starts 0  $0.00                      |
++-----------------------------------------------------------+----------------------------------------------------------+
+ j k  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit

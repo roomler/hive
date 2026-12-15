@@ -1,0 +1,287 @@
+== after 0 ==
+ HIVE  laptop, 0 nodes online, projects: all                   Wed 9 Jan  10:00
++- NEEDS YOU (0) --------------------------------------------------------------+
+| Nothing needs you.                                                           |
++- RUNS (0 active) ------------------------------------------------------------+
+| No run is live, and none ended today.                                        |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.00                                |
+|                                       |                                      |
+|                                       | cold starts 0  $0.00                 |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 10 ==
+ HIVE  laptop, 1 node online, projects: all                    Wed 9 Jan  10:00
++- NEEDS YOU (0) --------------------------------------------------------------+
+| Nothing needs you.                                                           |
++- RUNS (1 active) ------------------------------------------------------------+
+|   cache      running  <1m  $0.05  research  agents <1m                       |
+|     analyst  running  <1m  $0.05  fake-model  g1  warm 5m  ctx 21%  #1       |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.05   no tier 100%                 |
+|                                       |                                      |
+|                                       | cache hit 0%  cold starts 1  $0.05   |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 13 ==
+ HIVE  laptop, 1 node online, projects: all                    Wed 9 Jan  10:02
++- NEEDS YOU (0) --------------------------------------------------------------+
+| Nothing needs you.                                                           |
++- RUNS (1 active) ------------------------------------------------------------+
+|   cache      running  2m  $0.06  research  agents 2m                         |
+|     analyst  running  2m  $0.06  fake-model  g1  warm 5m  ctx 20%  #1  2 req |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.06   no tier 100%                 |
+|                                       |                                      |
+|                                       | cache hit 48%  cold starts 1  $0.05  |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 14 ==
+ HIVE  laptop, 1 node online, projects: all                    Wed 9 Jan  10:10
++- NEEDS YOU (1) --------------------------------------------------------------+
+|   1  analyst  research/cache  idle for you 7m                                |
++- RUNS (1 active) ------------------------------------------------------------+
+|   cache      needs you   10m  $0.06  research  agents 10m                    |
+|     analyst  WAITING 7m  10m  $0.06  fake-model  g1  cold  ctx 20%  #1       |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.06   no tier 100%                 |
+|                                       |                                      |
+|                                       | cache hit 48%  cold starts 1  $0.05  |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 18 ==
+ HIVE  laptop, 1 node online, projects: all                    Wed 9 Jan  10:12
++- NEEDS YOU (0) --------------------------------------------------------------+
+| Nothing needs you.                                                           |
++- RUNS (1 active) ------------------------------------------------------------+
+|   cache      running  12m  $0.12  research  agents 12m                       |
+|     analyst  running  12m  $0.12  fake-model  g1  warm 5m  ctx 21%  #1       |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.12   no tier 100%                 |
+|                                       |                                      |
+|                                       | cache hit 31%  cold starts 2  $0.11  |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 19 ==
+ HIVE  laptop, 1 node online, projects: all                    Wed 9 Jan  10:12
++- NEEDS YOU (0) --------------------------------------------------------------+
+| Nothing needs you.                                                           |
++- RUNS (1 active) ------------------------------------------------------------+
+|   cache      running  12m  $0.12  research  agents 12m                       |
+|     analyst  running  12m  $0.12  fake-model  g1  warm 5m  ctx 21%  #1       |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.12   no tier 100%                 |
+|                                       |                                      |
+|                                       | cache hit 31%  cold starts 2  $0.11  |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
+== after 20 ==
+ HIVE  laptop, 1 node online, projects: all                    Wed 9 Jan  10:12
++- NEEDS YOU (1) --------------------------------------------------------------+
+|   1  analyst  research/cache  idle for you <1m  cold in 5m                   |
++- RUNS (1 active) ------------------------------------------------------------+
+|   cache      needs you    12m  $0.12  research  agents 12m                   |
+|     analyst  WAITING <1m  12m  $0.12  fake-model  g1  warm 5m  ctx 21%  #1   |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| No account is known yet.              | $0.12   no tier 100%                 |
+|                                       |                                      |
+|                                       | cache hit 31%  cold starts 2  $0.11  |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
