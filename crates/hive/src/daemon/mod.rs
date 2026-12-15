@@ -1,20 +1,64 @@
-//! The daemon: one process for a home, which takes what the harnesses say, keeps the log, and
-//! serves the API on the loopback address.
+//! The daemon: one process for a home, which takes what the harnesses say, keeps the log, serves
+//! the API and the web UI on the loopback address, and starts at logon.
 //!
 //! - [`home`]: the home directory, and the file that says where the API is.
 //! - [`sources`]: the system's clock and the system's randomness, the one place that reads them.
+//! - [`lock`]: one daemon for a home, held by a lock of the system on a file of the home.
+//! - [`kept`]: the port of the last start, which the next start binds again.
+//! - [`ids`]: the node, the person and the project for unfiled work that the home keeps across
+//!   its starts.
+//! - [`logs`]: the log files of the home, which rotate.
 //! - [`hub`]: the daemon without a socket: one request in, one answer out.
+//! - [`defined`]: what the definition files of the person define (block B11), loaded at the start
+//!   and scanned on the clock of the daemon.
+//! - [`paths`]: the paths of the daemon's own beside the routes of the API: the hooks, telemetry,
+//!   the stop and the pages of the web UI.
+//! - [`keep`]: the one writer of the store, which takes jobs from a queue of a bound.
+//! - [`stamp`]: the stamp of a hook, by which a hook taken twice gives the same events.
+//! - [`spool`]: the hooks that the shim kept while no daemon answered, taken at the start and on a
+//!   tick while the daemon serves.
+//! - [`telemetry`]: the receiver of what a harness sends by OpenTelemetry.
+//! - [`live`]: the live stream on a connection.
+//! - [`ui`]: the web UI from inside the binary, and the dev server in the mode of development.
+//! - [`assets`]: which files of the built web UI the build embeds, and their types.
 //! - [`listen`]: the socket, the start and the clean stop.
+//! - `session`: on Windows, the window by which the daemon learns of the end of the session of its
+//!   user, and stops cleanly before it lets the session end.
 //! - [`diagnostics`]: the writer of what the daemon says on its standard error while it serves,
 //!   which no request waits on.
+//! - [`command`]: `hive daemon` and its commands: start, stop, restart, status, install and
+//!   uninstall.
+//! - [`background`]: the start of a daemon that outlives the command that started it.
+//! - [`install`]: the start at logon on the three systems.
+//! - [`parts`]: the one list of the parts that run in the daemon and of the crates that serve
+//!   resources of the API.
 //!
-//! The walking skeleton runs in the foreground: `hive daemon` serves until it is interrupted, or
-//! with `--until-stdin-ends` until its standard input ends, which is how a program that started it
-//! stops it on every system. Block B14 adds the lock of the home, the start in the background, the
-//! stop from another command line and the start at logon.
+//! `hive daemon` runs in the foreground: it serves until it is interrupted, or with
+//! `--until-stdin-ends` until its standard input ends, which is how a program that started it
+//! stops it on every system. `hive daemon start` starts it in the background and `stop` stops it
+//! from another command line. `install` starts it at logon.
 
+pub mod assets;
+pub mod background;
+pub mod command;
+pub mod defined;
 pub mod diagnostics;
 pub mod home;
 pub mod hub;
+pub mod ids;
+pub mod install;
+pub mod keep;
+pub mod kept;
 pub mod listen;
+pub mod live;
+pub mod lock;
+pub mod logs;
+pub mod parts;
+pub mod paths;
+#[cfg(windows)]
+pub mod session;
 pub mod sources;
+pub mod spool;
+pub mod stamp;
+pub mod telemetry;
+pub mod ui;

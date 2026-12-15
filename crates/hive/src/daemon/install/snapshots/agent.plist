@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "<the type of a property list>">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>hive-daemon-eaa6d2d8</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Hive.app/Contents/MacOS/hive</string>
+    <string>daemon</string>
+    <string>--detached</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HIVE_HOME</key>
+    <string>/Users/dev/Work &amp; Play/hive home</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>

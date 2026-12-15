@@ -23,6 +23,17 @@
 //! the rights that its folder hands down: a home outside the user's profile, in a folder that every
 //! user of the computer reads, gives them no token. The move keeps the rights of the file.
 //!
+//! Every other file of the home that holds a secret is written the same way ([`write_own_file`]),
+//! and a file of its name that was there gives up its rights with its place: on Windows one that
+//! is marked read-only loses the mark first, since the system refuses to replace it.
+//!
+//! A file that the daemon keeps, `ids.json` and the files of the spool among them, reaches the
+//! disk whole before it takes its name: its bytes are synced before the move, and the folder after
+//! it, so that a loss of power leaves the old file or the new one, and never an empty one under the
+//! name. On Windows the folder is opened as a folder is opened for its entries
+//! (`FILE_FLAG_BACKUP_SEMANTICS`) and flushed; a file system that flushes no folder, as one of a
+//! network may be, keeps the move as it keeps every other.
+//!
 //! # The readers
 //!
 //! The proof of an answer shows that it comes from the program that `api.json` names, so whoever
@@ -31,7 +42,17 @@
 //! the daemon is stopped, and be sent the input of every hook. So a reader takes the file only
 //! where it is the user's own, as OpenSSH takes its own files. It opens the file without following
 //! a link and without waiting on it (`O_NOFOLLOW` and `O_NONBLOCK` on the systems that have file
-//! modes, `FILE_FLAG_OPEN_REPARSE_POINT` on Windows), and judges what it opened:
+//! modes, `FILE_OPEN_REPARSE_POINT` on Windows), and judges what it opened.
+//!
+//! On Windows an open waits for the break of an oplock that another program holds on the file,
+//! and the open of the Win32 calls has no flag that ends that wait: a user who may write into the
+//! home could hold every hook at its open until the harness gives up. So the reader opens the file
+//! through `NtCreateFile` with `FILE_COMPLETE_IF_OPLOCKED`, and a file under such an oplock, whose
+//! open the system completes at once with `STATUS_OPLOCK_BREAK_IN_PROGRESS`, is closed unread and
+//! refused as `WouldBlock`: the shim spools its hook, and a client says that the file is held.
+//! Nothing waits for time.
+//!
+//! What the reader judges of what it opened:
 //!
 //! - it is a plain file and no link, so no FIFO, folder or device;
 //! - its owner is the user that reads it, or root on the systems that have file modes, or SYSTEM
@@ -44,6 +65,15 @@
 //! the user's own ([`NotOwn`]), as it takes a home without the file, or a file whose port no one
 //! listens on. The daemon reads its own file so once it has written it, and does not serve behind a
 //! file that its clients refuse (the module doc of `listen.rs`, The start).
+//!
+//! # A home that others may write
+//!
+//! The readers judge the file and not the home, so a home that others may write still serves, but
+//! another user could put a file of their own there while the daemon is stopped, or hold its open.
+//! The daemon says so once at its start ([`others_may_write`], [`rights_line`]): on the systems
+//! that have file modes where the home's group or others may write it, or its owner is another user
+//! than the daemon's and root; on Windows where its owner is none of the user, SYSTEM and the
+//! Administrators, or an ACE of its DACL that applies to it lets another principal write into it.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -118,17 +148,150 @@ pub fn here() -> Option<PathBuf> {
 
 /// Writes `api.json` into the home, which it makes where it is missing (the module doc, The home).
 pub fn write_api_file(home: &Path, file: &ApiFile) -> io::Result<()> {
-    make_home(home)?;
-    let beside = home.join(format!("{API_FILE}.new"));
     let text = serde_json::to_vec(file).map_err(io::Error::other)?;
-    // A file that an earlier start left beside keeps the rights it has, so it goes first, and the
-    // file is created where none is: a file that comes back in between fails the start.
+    write_own_file(home, API_FILE, &text).map(|_| ())
+}
+
+/// Writes the file `name` of the home, which it makes where it is missing, as `api.json` is
+/// written: beside its place, readable by its owner alone, and moved onto its place, which a file
+/// of that name gives up whatever rights it had (the module doc, The file). It gives the path of
+/// the file. A `name` that is not one plain name of a file, as one with a separator, `.`, `..`, a
+/// colon or nothing in it, is refused as `InvalidInput`, and nothing is written.
+///
+/// It is the way of the daemon for every file of the home that holds a secret, for callers outside
+/// the daemon too: `hive open` writes the page with the code that opens the web UI once by it
+/// (block B17).
+pub fn write_own_file(home: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    if !is_plain_name(name) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{name:?} is no plain name of a file of the home"),
+        ));
+    }
+    make_home(home)?;
+    let beside = home.join(format!("{name}.new"));
+    let place = home.join(name);
+    // A file that an earlier write left beside keeps the rights it has, so it goes first, and the
+    // file is created where none is: a file that comes back in between fails the write.
     match fs::remove_file(&beside) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    io::Write::write_all(&mut created(&beside)?, &text)?;
-    fs::rename(&beside, home.join(API_FILE))
+    written_whole(&beside, bytes)?;
+    moved(&beside, &place)?;
+    noted(Step::Moved);
+    synced_folder(&place)?;
+    Ok(place)
+}
+
+/// Whether `name` is one plain name of a file: not empty, not `.` or `..`, and without a separator
+/// of any system, a colon, which names a stream of a file on Windows, or a zero.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
+}
+
+/// Writes `bytes` into the file `path`, which is not there, readable by its owner alone, and
+/// syncs them to the disk, so that the file is whole before it is moved onto its place (the module
+/// doc, The file).
+fn written_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = created(path)?;
+    io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()?;
+    noted(Step::FileSynced);
+    Ok(())
+}
+
+/// A step of a write of a file of the home that reaches the disk whole (the module doc, The file).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Step {
+    /// The bytes of the file beside its place reached the disk.
+    FileSynced,
+    /// The file was moved onto its place.
+    Moved,
+    /// The folder of the place reached the disk.
+    FolderSynced,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The steps of the writes of this thread, in their order, which a test reads.
+    static STEPS: std::cell::RefCell<Vec<Step>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes `step` where a test runs, so that it sees the order of the steps; nothing otherwise.
+fn noted(step: Step) {
+    #[cfg(test)]
+    STEPS.with(|steps| steps.borrow_mut().push(step));
+    #[cfg(not(test))]
+    let _ = step;
+}
+
+/// Syncs the folder of `path` to the disk, so that the move of a file onto `path` outlasts a loss
+/// of power (the module doc, The file). A file system that flushes no folder is no error.
+fn synced_folder(path: &Path) -> io::Result<()> {
+    let folder = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match folder_of(folder).and_then(|folder| folder.sync_all()) {
+        Err(error) if flushes_no_folder(&error) => Ok(()),
+        Err(error) => Err(error),
+        Ok(()) => {
+            noted(Step::FolderSynced);
+            Ok(())
+        }
+    }
+}
+
+/// The folder `folder`, opened so that it may be synced.
+#[cfg(unix)]
+fn folder_of(folder: &Path) -> io::Result<fs::File> {
+    fs::File::open(folder)
+}
+
+/// The folder `folder`, opened for its entries, as a folder of Windows is opened to be flushed.
+#[cfg(windows)]
+fn folder_of(folder: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+}
+
+/// A system with no way to sync a folder has none to give.
+#[cfg(not(any(unix, windows)))]
+fn folder_of(_folder: &Path) -> io::Result<fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Whether `error` is that of a file system that syncs no folder, which keeps the move as it keeps
+/// every other: on Unix one that refuses the sync of a folder (`EINVAL`), and on Windows one that
+/// has no flush of a folder (`ERROR_INVALID_FUNCTION`).
+fn flushes_no_folder(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported
+        || (cfg!(unix) && error.raw_os_error() == Some(22))
+        || (cfg!(windows) && error.raw_os_error() == Some(1))
+}
+
+/// Moves the file `from` onto `to`, which a file there gives up. On Windows a file that is marked
+/// read-only refuses to be replaced, so the mark goes and the move is made again.
+fn moved(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::rename(from, to) {
+        Err(error) if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied => {
+            let mut permissions = fs::metadata(to)
+                .map_err(|_| io::Error::from(error.kind()))?
+                .permissions();
+            #[allow(
+                clippy::permissions_set_readonly_false,
+                reason = "a file that is replaced, on Windows"
+            )]
+            permissions.set_readonly(false);
+            fs::set_permissions(to, permissions)?;
+            fs::rename(from, to)
+        }
+        other => other,
+    }
 }
 
 /// Makes the home where it is missing, for its user alone, and the folders above it that are
@@ -172,7 +335,7 @@ fn created(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(windows)]
-use rights::{created, made};
+use rights::{created, made, opened};
 
 /// Reads `api.json` of the home where it is the user's own (the module doc, The readers). A file
 /// that is not is the error [`NotOwn`], and a home without the file the error `NotFound` of the
@@ -198,6 +361,7 @@ pub fn read_api_file(home: &Path) -> io::Result<ApiFile> {
 /// Opens the file at `path` to read it, without following a link and without waiting on it (the
 /// module doc, The readers). A link that the system refuses to open so is the error
 /// [`NotOwn::Link`].
+#[cfg(not(windows))]
 fn opened(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -205,11 +369,6 @@ fn opened(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let opened = options.open(path);
     // Linux and macOS refuse to open a link under O_NOFOLLOW with ELOOP, the BSDs with EMLINK.
@@ -278,6 +437,88 @@ pub fn remove_api_file(home: &Path) -> io::Result<()> {
     }
 }
 
+/// Makes a folder of the home where it is missing, for its user alone, as the home is made (the
+/// module doc, The home): the folder of the logs and those of the spool.
+pub(crate) fn make_own_folder(path: &Path) -> io::Result<()> {
+    make_home(path)
+}
+
+/// Writes a file of the home other than `api.json` as `api.json` is written (the module doc, The
+/// file): whole beside its place under the name `<name>.new`, readable by its owner alone, synced
+/// to the disk, moved onto its place, and its folder synced after the move. The folder of the file
+/// is there.
+pub(crate) fn write_own(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the path of a file names no file",
+        )
+    })?;
+    let mut beside = name.to_os_string();
+    beside.push(".new");
+    let beside = path.with_file_name(beside);
+    match fs::remove_file(&beside) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    written_whole(&beside, bytes)?;
+    fs::rename(&beside, path)?;
+    noted(Step::Moved);
+    synced_folder(path)
+}
+
+/// Reads a file of the home other than `api.json`, at most `most` bytes, where it is the user's own
+/// as a reader takes `api.json` (the module doc, The readers).
+pub(crate) fn read_own(path: &Path, most: usize) -> io::Result<Vec<u8>> {
+    let file = opened(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_type().is_symlink() {
+        return Err(NotOwn::Link.into());
+    }
+    if !metadata.is_file() {
+        return Err(NotOwn::NotAFile.into());
+    }
+    judged(&file, &metadata)?;
+    let mut bytes = Vec::new();
+    file.take(most as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > most {
+        return Err(NotOwn::TooLarge.into());
+    }
+    Ok(bytes)
+}
+
+/// Whether others may write into the home (the module doc, A home that others may write).
+#[cfg(unix)]
+pub fn others_may_write(home: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::metadata(home)?;
+    Ok(!is_own(metadata.uid(), user::effective()) || metadata.mode() & 0o022 != 0)
+}
+
+/// Whether others may write into the home (the module doc, A home that others may write).
+#[cfg(windows)]
+pub fn others_may_write(home: &Path) -> io::Result<bool> {
+    rights::others_may_write(home)
+}
+
+/// A system with neither file modes nor DACLs says nothing of who may write.
+#[cfg(not(any(unix, windows)))]
+pub fn others_may_write(_home: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// The line that the daemon says once at its start where others may write into its home, or `None`
+/// where they may not, or where the rights of the home do not read (the module doc, A home that
+/// others may write).
+pub fn rights_line(home: &Path) -> Option<String> {
+    others_may_write(home).ok()?.then(|| {
+        format!(
+            "hive daemon: others may write into the home {}: another user could put an api.json of their own there while the daemon is stopped, or hold its open. Make the home writable by its user alone.",
+            home.display()
+        )
+    })
+}
+
 /// The rights of the home and of `api.json` on Windows (the module doc): a protected DACL that
 /// names their owner and SYSTEM alone, and the judgement of a reader of the owner and the DACL of
 /// `api.json`. The standard library makes a file or a folder with the rights that its folder hands
@@ -285,7 +526,7 @@ pub fn remove_api_file(home: &Path) -> io::Result<()> {
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "the calls of Windows that make the home and api.json with a DACL of their own and read the owner and the DACL of api.json, which the standard library does not give"
+    reason = "the calls of Windows that make the home and api.json with a DACL of their own, open api.json without a wait on an oplock, and read the owner and the DACL of api.json and of the home, which the standard library does not give"
 )]
 mod rights {
     use std::ffi::c_void;
@@ -296,8 +537,15 @@ mod rights {
     use std::path::Path;
     use std::ptr;
 
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
     use windows_sys::Win32::Foundation::{
         ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_OPLOCK_BREAK_IN_PROGRESS,
+        UNICODE_STRING,
     };
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
@@ -315,6 +563,11 @@ mod rights {
         CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
         FILE_ATTRIBUTE_NORMAL, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     use windows_sys::Win32::System::SystemServices::{
         ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
         ACCESS_DENIED_CALLBACK_ACE_TYPE, ACCESS_DENIED_CALLBACK_OBJECT_ACE_TYPE,
@@ -532,6 +785,107 @@ mod rights {
 
     /// Judges the owner and the DACL of the open file `file` (the module doc, The readers).
     pub(super) fn judged(file: &File) -> io::Result<()> {
+        judge(file)?.map_err(io::Error::from)
+    }
+
+    /// Whether others may write into the folder `home`: its owner is none of those that may own
+    /// `api.json`, or its DACL lets another write (the module doc, A home that others may write).
+    pub(super) fn others_may_write(home: &Path) -> io::Result<bool> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // A folder is opened with the flag of a backup, and only to read its rights.
+        let folder = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(home)?;
+        Ok(judge(&folder)?.is_err())
+    }
+
+    /// Opens the file at `path` to read it, without following a link and without waiting on an
+    /// oplock that another program holds on it (the module doc, The readers): a file under such an
+    /// oplock is closed unread and refused as `WouldBlock`.
+    pub(super) fn opened(path: &Path) -> io::Result<File> {
+        let name = nt_name(path)?;
+        let length = u16::try_from(name.len() * 2).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path of api.json is longer than the system takes",
+            )
+        })?;
+        let unicode = UNICODE_STRING {
+            Length: length,
+            MaximumLength: length,
+            Buffer: name.as_ptr().cast_mut(),
+        };
+        let attributes = OBJECT_ATTRIBUTES {
+            Length: u32::try_from(size_of::<OBJECT_ATTRIBUTES>()).map_err(io::Error::other)?,
+            RootDirectory: ptr::null_mut(),
+            ObjectName: &raw const unicode,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: ptr::null(),
+            SecurityQualityOfService: ptr::null(),
+        };
+        let mut handle: HANDLE = ptr::null_mut();
+        let mut status_block = IO_STATUS_BLOCK::default();
+        // SAFETY: the name and the attributes live through the call, which writes the handle that
+        // it opened into `handle` and its status into `status_block`. The handle is synchronous,
+        // as `File` takes one.
+        let status = unsafe {
+            NtCreateFile(
+                &raw mut handle,
+                FILE_GENERIC_READ,
+                &raw const attributes,
+                &raw mut status_block,
+                ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED,
+                ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            // SAFETY: the call maps a status to the error of the Win32 calls and reads nothing
+            // else.
+            let error = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(error.cast_signed()));
+        }
+        // SAFETY: the status is a success, so the handle is a file that the call opened and that
+        // nothing else owns.
+        let file = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
+        if status == STATUS_OPLOCK_BREAK_IN_PROGRESS {
+            drop(file);
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "another program holds the file api.json under an oplock",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// The name of `path` in the space of names of the system, which `NtCreateFile` takes:
+    /// `\??\C:\...` for a path of a drive, `\??\UNC\server\share\...` for a share, and a path that
+    /// names the space of the system or of devices, `\\?\` or `\\.\`, under `\??\` as it is.
+    fn nt_name(path: &Path) -> io::Result<Vec<u16>> {
+        let absolute: Vec<u16> = std::path::absolute(path)?
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        let text = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let (prefix, rest) =
+            if absolute.starts_with(&text(r"\\?\")) || absolute.starts_with(&text(r"\\.\")) {
+                (text(r"\??\"), &absolute[4..])
+            } else if absolute.starts_with(&text(r"\\")) {
+                (text(r"\??\UNC\"), &absolute[2..])
+            } else {
+                (text(r"\??\"), &absolute[..])
+            };
+        Ok(prefix.into_iter().chain(rest.iter().copied()).collect())
+    }
+
+    /// Judges the owner and the DACL of the open file or folder `file`: `Ok(Err(why))` where they
+    /// let another change it (the module doc, The readers).
+    fn judge(file: &File) -> io::Result<Result<(), NotOwn>> {
         let own = own()?;
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -556,13 +910,13 @@ mod rights {
         }
         let _descriptor = Local(descriptor);
         if owner.is_null() || !is_own(owner, &own) {
-            return Err(NotOwn::Owner.into());
+            return Ok(Err(NotOwn::Owner));
         }
         // A DACL that is null lets everyone do all.
         if dacl.is_null() || written(dacl, &own)? {
-            return Err(NotOwn::Writable.into());
+            return Ok(Err(NotOwn::Writable));
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// Whether `sid`, a whole SID, is one of `own`.
@@ -643,6 +997,107 @@ pub(crate) mod testing {
             path,
             &format!("D:P(A;;FA;;;{})(A;;FA;;;SY)(A;;FW;;;BU)", acl::user_text()),
         );
+    }
+
+    /// An oplock that another program holds on a file, as a scanner or a user who may write into
+    /// the home holds one, for the tests on Windows.
+    #[cfg(windows)]
+    #[allow(
+        unsafe_code,
+        reason = "the calls of Windows that open a file for overlapped work and ask for an oplock on it, which the standard library does not give"
+    )]
+    pub(crate) mod oplock {
+        use std::fs::File;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use std::os::windows::io::AsRawHandle as _;
+        use std::path::Path;
+        use std::ptr;
+
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+        use windows_sys::Win32::System::IO::{
+            CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
+        };
+        use windows_sys::Win32::System::Ioctl::{
+            FSCTL_REQUEST_OPLOCK, OPLOCK_LEVEL_CACHE_HANDLE, OPLOCK_LEVEL_CACHE_READ,
+            OPLOCK_LEVEL_CACHE_WRITE, REQUEST_OPLOCK_CURRENT_VERSION, REQUEST_OPLOCK_INPUT_BUFFER,
+            REQUEST_OPLOCK_INPUT_FLAG_REQUEST, REQUEST_OPLOCK_OUTPUT_BUFFER,
+        };
+
+        /// An oplock of reading, writing and the handle on a file: any open of it by another
+        /// breaks it. It is let go when it drops.
+        pub(crate) struct Held {
+            file: File,
+            /// What the request of the oplock writes when it completes, which lives until then.
+            overlapped: Box<OVERLAPPED>,
+            output: Box<REQUEST_OPLOCK_OUTPUT_BUFFER>,
+        }
+
+        /// Takes an oplock on the file at `path`, which no other handle holds open.
+        pub(crate) fn hold(path: &Path) -> Held {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(path)
+                .unwrap_or_else(|why| panic!("{} opens: {why}", path.display()));
+            let input = REQUEST_OPLOCK_INPUT_BUFFER {
+                StructureVersion: u16::try_from(REQUEST_OPLOCK_CURRENT_VERSION)
+                    .expect("the version is a number of 16 bits"),
+                StructureLength: u16::try_from(size_of::<REQUEST_OPLOCK_INPUT_BUFFER>())
+                    .expect("the size is a number of 16 bits"),
+                RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ
+                    | OPLOCK_LEVEL_CACHE_WRITE
+                    | OPLOCK_LEVEL_CACHE_HANDLE,
+                Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
+            };
+            let mut held = Held {
+                file,
+                overlapped: Box::default(),
+                output: Box::default(),
+            };
+            let size = |bytes: usize| u32::try_from(bytes).expect("a size of 32 bits");
+            // SAFETY: the handle is open for overlapped work; the input lives through the call,
+            // and the output and the overlapped live in `held` until its drop has cancelled the
+            // request and seen it complete.
+            let asked = unsafe {
+                DeviceIoControl(
+                    held.file.as_raw_handle(),
+                    FSCTL_REQUEST_OPLOCK,
+                    (&raw const input).cast(),
+                    size(size_of::<REQUEST_OPLOCK_INPUT_BUFFER>()),
+                    (&raw mut *held.output).cast(),
+                    size(size_of::<REQUEST_OPLOCK_OUTPUT_BUFFER>()),
+                    ptr::null_mut(),
+                    &raw mut *held.overlapped,
+                )
+            };
+            // SAFETY: the call reads the last error of this thread and nothing else.
+            let error = unsafe { GetLastError() };
+            assert!(
+                asked == 0 && error == ERROR_IO_PENDING,
+                "the oplock on {} is granted, which a pending request says: {}",
+                path.display(),
+                std::io::Error::from_raw_os_error(error.cast_signed())
+            );
+            held
+        }
+
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let mut moved = 0_u32;
+                // SAFETY: the request was made on this handle with this overlapped, which lives
+                // until the second call has seen it complete, whether broken or cancelled.
+                unsafe {
+                    CancelIoEx(self.file.as_raw_handle(), &raw const *self.overlapped);
+                    GetOverlappedResult(
+                        self.file.as_raw_handle(),
+                        &raw const *self.overlapped,
+                        &raw mut moved,
+                        1,
+                    );
+                }
+            }
+        }
     }
 
     /// The FIFOs of the tests.
@@ -947,6 +1402,38 @@ mod tests {
     use super::testing::acl;
     use super::*;
 
+    /// A file that the daemon keeps reaches the disk whole before it takes its name, and the folder
+    /// that names it after: the bytes are synced, the file is moved, and its folder is synced, in
+    /// that order, by `write_own` and `write_own_file` alike, so that a loss of power leaves the
+    /// old file or the whole new one. The file systems of the test flush a folder, so the sync of
+    /// the folder is seen on each.
+    #[test]
+    fn a_kept_file_is_synced_before_its_move_and_its_folder_after() {
+        let test = Home::new("synced").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        make_home(&home).expect("the home is made");
+        STEPS.with(|steps| steps.borrow_mut().clear());
+        write_own(&home.join("kept.json"), b"{\"one\":1}").expect("the file is written");
+        write_own(&home.join("kept.json"), b"{\"two\":2}").expect("the file is written again");
+        write_own_file(&home, "ids.json", b"{}").expect("the file is written");
+        let steps = STEPS.with(|steps| steps.take());
+        let once = [Step::FileSynced, Step::Moved, Step::FolderSynced];
+        assert_eq!(
+            steps,
+            once.repeat(3),
+            "each write syncs, moves and syncs its folder"
+        );
+        assert_eq!(
+            fs::read(home.join("kept.json")).ok().as_deref(),
+            Some(&b"{\"two\":2}"[..]),
+            "the second write replaced the first"
+        );
+        assert!(
+            !home.join("kept.json.new").exists(),
+            "no file is left beside its place"
+        );
+    }
+
     /// The file of a test.
     fn api_file() -> ApiFile {
         ApiFile {
@@ -1077,8 +1564,7 @@ mod tests {
     #[test]
     fn on_windows_api_json_names_its_owner_and_system_alone_wherever_the_home_lies() {
         let test = Home::new("rights").expect("a folder of the test");
-        // The home of the review: a folder that every user of the computer reads, as a home under
-        // C:\ does.
+        // A home in a folder that every user of the computer reads, as a home under C:\ is.
         let home = test.folder().join("shared");
         acl::read_by_every_user(&home);
         write_api_file(&home, &api_file()).expect("api.json is written");
@@ -1430,6 +1916,233 @@ mod tests {
                 Err(NotOwn::Link),
                 "a link named api.json is not followed, even to the daemon's own file (the module doc, The readers)"
             );
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_an_api_json_under_an_oplock_is_refused_at_once() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let test = Home::new("oplock").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        write_api_file(&home, &api_file()).expect("api.json is written");
+        let held = super::testing::oplock::hold(&home.join(API_FILE));
+        let (judged, judge) = mpsc::channel();
+        let reading = home.clone();
+        std::thread::spawn(move || {
+            let _ = judged.send(read_api_file(&reading).map_err(|error| error.kind()));
+        });
+        // A channel timeout, far past what an open takes: only an open that waits on the oplock
+        // reaches it.
+        let wait = Duration::from_secs(30);
+        let read = judge.recv_timeout(wait);
+        // The reader that waited, where the rule is broken, ends once the oplock goes.
+        drop(held);
+        assert_eq!(
+            read,
+            Ok(Err(io::ErrorKind::WouldBlock)),
+            "an api.json under an oplock that another program holds is refused at once as held, and its open does not wait for the break (the module doc, The readers)"
+        );
+        assert_eq!(
+            read_api_file(&home).expect("api.json reads once the oplock is gone"),
+            api_file()
+        );
+    }
+
+    #[test]
+    fn a_home_that_others_may_write_is_said_once_its_rights_let_them() {
+        let test = Home::new("rights").expect("a folder of the test");
+        let own = test.folder().join("own");
+        write_api_file(&own, &api_file()).expect("the home is made");
+        assert!(
+            !others_may_write(&own).expect("the rights of the home read"),
+            "a home that Hive made is its user's alone"
+        );
+        assert_eq!(rights_line(&own), None, "nothing is said of such a home");
+        let open = test.folder().join("open");
+        fs::create_dir(&open).expect("a home is made");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&open, fs::Permissions::from_mode(0o777))
+                .expect("others may write into the home");
+        }
+        #[cfg(windows)]
+        acl::set_dacl(
+            &open,
+            &format!(
+                "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)(A;OICI;FW;;;BU)",
+                acl::user_text()
+            ),
+        );
+        assert!(
+            others_may_write(&open).expect("the rights of the home read"),
+            "a home into which the users of the computer may write"
+        );
+        let line = rights_line(&open).expect("a line is said of such a home");
+        assert!(
+            line.contains(&open.display().to_string()),
+            "the line names the home: {line}"
+        );
+        // The readers judge the file, so such a home still serves.
+        write_api_file(&open, &api_file()).expect("api.json is written");
+        assert_eq!(read_api_file(&open).expect("api.json reads"), api_file());
+    }
+    /// The rights of a file of the home that only its owner may read, as the test of `api.json`
+    /// holds them: the mode `0600`, or on Windows a protected DACL of its owner and SYSTEM alone.
+    fn is_owners_alone(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(path)
+                .unwrap_or_else(|why| panic!("{} is there: {why}", path.display()))
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "only its owner reads {}",
+                path.display()
+            );
+        }
+        #[cfg(windows)]
+        {
+            let dacl = acl::dacl_of(path);
+            assert!(
+                dacl.protected
+                    && dacl.others.is_empty()
+                    && dacl.owned_by_the_user
+                    && dacl.names_the_owner
+                    && dacl.names_system,
+                "{} is owned by its user, and its protected DACL names that owner and SYSTEM alone: {dacl:?}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_home_is_written_whole_for_its_owner_alone() {
+        let test = Home::new("own").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        let written = write_own_file(&home, "open.html", b"<p>one</p>")
+            .expect("the file is written, and its home made");
+        assert_eq!(written, home.join("open.html"));
+        assert_eq!(fs::read(&written).expect("the file reads"), b"<p>one</p>");
+        assert!(
+            !home.join("open.html.new").exists(),
+            "the file written beside its place is moved onto it"
+        );
+        is_owners_alone(&written);
+    }
+
+    #[test]
+    fn a_file_of_the_home_that_was_open_to_others_is_not_after_the_write() {
+        let test = Home::new("reopen").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        fs::create_dir_all(&home).expect("the home is made");
+        let place = home.join("open.html");
+        fs::write(&place, "an earlier page").expect("a file of the name is there");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&place, fs::Permissions::from_mode(0o666))
+                .expect("every user may read and write the file");
+        }
+        #[cfg(windows)]
+        {
+            acl::set_dacl(
+                &place,
+                &format!("D:P(A;;FA;;;{})(A;;FA;;;SY)(A;;FA;;;BU)", acl::user_text()),
+            );
+            let mut permissions = fs::metadata(&place).expect("the file").permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&place, permissions).expect("the file is marked read-only");
+        }
+        write_own_file(&home, "open.html", b"<p>two</p>")
+            .expect("a file of the name is replaced, whatever its rights");
+        assert_eq!(fs::read(&place).expect("the file reads"), b"<p>two</p>");
+        is_owners_alone(&place);
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_home_or_names_no_file_is_refused() {
+        let test = Home::new("names").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        for name in [
+            "",
+            ".",
+            "..",
+            "../open.html",
+            "..\\open.html",
+            "inner/open.html",
+            "inner\\open.html",
+            "/open.html",
+            "C:open.html",
+            "open.html:stream",
+            "open\0.html",
+        ] {
+            let refused = write_own_file(&home, name, b"secret")
+                .expect_err("a name that is not one plain name is refused");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        assert!(
+            !home.exists() && !test.folder().join("open.html").exists(),
+            "nothing is written, and no home is made, for a name that is refused"
+        );
+    }
+
+    /// The variable that runs [`on_unix_a_file_of_the_home_is_its_owners_alone_under_every_umask`]
+    /// as the child that writes, with the umask that it names in octal, into the home of
+    /// [`OWN_HOME`].
+    #[cfg(unix)]
+    const OWN_UMASK: &str = "HIVE_TEST_OWN_UMASK";
+    #[cfg(unix)]
+    const OWN_HOME: &str = "HIVE_TEST_OWN_HOME";
+
+    /// A umask is the process's own, so each runs in a child of the test, a run of this test alone,
+    /// and no other test of the process writes under it.
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_a_file_of_the_home_is_its_owners_alone_under_every_umask() {
+        const NAME: &str =
+            "daemon::home::tests::on_unix_a_file_of_the_home_is_its_owners_alone_under_every_umask";
+        if let (Some(umask), Some(home)) = (std::env::var_os(OWN_UMASK), std::env::var_os(OWN_HOME))
+        {
+            let umask = libc::mode_t::from_str_radix(&umask.to_string_lossy(), 8)
+                .expect("a umask in octal");
+            // SAFETY: umask only sets the mask of this process, which runs this test alone.
+            #[allow(
+                unsafe_code,
+                reason = "the umask of the child that runs this test alone"
+            )]
+            unsafe {
+                libc::umask(umask);
+            }
+            write_own_file(Path::new(&home), "open.html", b"<p>one</p>")
+                .expect("the file is written");
+            return;
+        }
+        for umask in ["022", "000"] {
+            let test = Home::new("umask").expect("a folder of the test");
+            let home = test.folder().join("hive");
+            let mut child = std::process::Command::new(std::env::current_exe().expect("the test"))
+                .args([NAME, "--exact", "--test-threads=1"])
+                .env(OWN_UMASK, umask)
+                .env(OWN_HOME, &home)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("the child of the test starts");
+            let (ended, end) = mpsc::channel();
+            let waited = std::thread::spawn(move || {
+                let _ = ended.send(child.wait());
+            });
+            let status = end
+                .recv_timeout(WAIT)
+                .expect("the child of the test ends within the wait")
+                .expect("the child of the test is waited for");
+            let _ = waited.join();
+            assert!(status.success(), "the child wrote under the umask {umask}");
+            is_owners_alone(&home.join("open.html"));
         }
     }
 }

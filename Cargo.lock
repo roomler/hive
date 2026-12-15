@@ -300,6 +300,7 @@ name = "hive"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "futures-core",
  "getrandom",
  "hive-adapter",
  "hive-api",
@@ -310,8 +311,11 @@ dependencies = [
  "hive-store",
  "hive-testkit",
  "libc",
+ "proptest",
+ "serde",
  "serde_json",
  "tokio",
+ "uuid",
  "windows-sys",
 ]
 

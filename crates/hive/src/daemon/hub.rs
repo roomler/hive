@@ -6,17 +6,39 @@
 //! - **A hook**, `POST /hooks/<harness>`, with the harness's own input as its body. The adapter of
 //!   that harness reads it into events, the ingest appends them, the projections catch up, and
 //!   the answer is what the harness reads as the answer to its hook. The path is no route of the
-//!   API: its body and its answer are the harness's own, and no client of the API asks it. After
-//!   the door it is answered in the order of a route: the path, where a harness that no adapter
-//!   reads is `404 not_found` whatever the method, and a method other than `POST` is `405` with
+//!   API: its body and its answer are the harness's own, and no client of the API asks it. It
+//!   takes the token of `api.json` alone, and the credential of a page is refused
+//!   `403 token_needed` (the module doc of `paths.rs`). After the door and that rule it is
+//!   answered in the order of a route: the path, where a harness that no adapter reads is
+//!   `404 not_found` whatever the method, and a method other than `POST` is `405` with
 //!   `Allow: POST`; the query, which a hook does not take (`400 bad_parameter`); and the body, of
-//!   at most [`HOOK_MOST`] bytes (`413 body_too_large`).
+//!   at most [`HOOK_MOST`] bytes (`413 body_too_large`). The ingest that refuses what a hook gives
+//!   in a way that the same input always gives refuses it `400 bad_body`, so that neither its
+//!   shim nor the drain of the spool hands it over again, and a fault of the store is `500`.
 //! - **A route of the API**, which the server of `hive-api` answers from the projections.
 //!
-//! A hook is answered after its events are in the log and in the tree, so a read that follows the
-//! answer sees them. The hub is held by one lock, which makes it the one writer of the store. The
-//! walking skeleton writes to the store in memory: nothing outlives the daemon until block B08
-//! brings the database.
+//! A hook is answered after its events are in the log and in the projections, so a read that
+//! follows the answer sees them. The hub is held by one lock. It writes the store that it was made
+//! with itself, or, once the daemon handed that store to the writer thread of the store on SQLite
+//! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and the
+//! events of a body of telemetry, go to that thread as one job, and the hub gives the wait for its
+//! answer ([`Served::Waits`]), which the socket waits for outside the lock of the hub: so the hooks
+//! in flight share one commit. The job observes the input and hands what the adapter made of it to
+//! the ingest, in the order in which the hooks came, both over the tree as the writer sees it: what
+//! the commits and the jobs before it in its group wrote. So a hook sees the start of its session
+//! that another hook of its group took, and the ingest opens the run of a new session once. Once
+//! the job is kept, the hub answers the request under its lock again ([`Hub::answer_kept`]). The
+//! projections follow the log with one cursor (`hive_store::log::follow`): the tree and the
+//! activity of the run tree, and cost, time and limits, caught up after each commit and before the
+//! answer. The tree of the writer is kept apart from them, on the thread of the keeper: it holds
+//! what a group wrote before its commit, which no reader sees yet, and it follows the writer's own
+//! view again where a group is rolled back.
+//!
+//! The made ids of a hook are drawn from its stamp: the observation and the ingest draw from the
+//! one clock and source of randomness of the stamp (`stamp.rs`), so a hook that comes again under
+//! its stamp, sent again by the shim or drained from the spool, writes what it wrote the first
+//! time. The hub closes a run that the ingest opened once its sessions ended long enough ago, on
+//! the tick of the socket ([`Hub::close_runs`]).
 //!
 //! A reading that an adapter skipped, with why, is said on the daemon's standard error, one line
 //! for each, and nothing of the input with it but the name of a point. The hub hands its lines to
@@ -27,31 +49,61 @@
 //! same: a harness goes on whatever Hive could not read, and the person sees what Hive did not
 //! take.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, VecDeque};
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hive_adapter::{Adapter, Cx, Input, Known, ObserveError, Skipped, Tree as SessionTree};
+use hive_adapter::{
+    Adapter, Cx, Input, Known, ObserveError, Observed, Skipped, Tested, Tree as SessionTree,
+};
 use hive_api::contract::cursor::Cursor;
-use hive_api::contract::door::{Asked, Door, admit, headers};
+use hive_api::contract::door::{Admitted, Asked, Door, Token, admit, headers};
 use hive_api::contract::error::{ErrorCode, Problem};
-use hive_api::contract::routes::Method;
-use hive_api::server::{self, Answer, InstallationFacts, State};
+use hive_api::contract::live::{CONTENT_TYPE, Frame};
+use hive_api::contract::routes::{Method, ROUTES, Takes};
+use hive_api::server::events::Listing;
+use hive_api::server::read::{Projected, Views, World};
+use hive_api::server::stream::{Next, Stream};
+use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
 use hive_core::clock::{Clock, Entropy};
+use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::Source;
-use hive_core::id::{ExternalId, ProjectId, ReportedName, SessionId};
+use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
-use hive_rules::contract::Answer as RuleAnswer;
-use hive_store::contract::{Position, Reader, Store, catch_up};
-use hive_store::ingest::Ingest;
+use hive_core::time::{Duration, Timestamp};
+use hive_rules::contract::{Answer as RuleAnswer, Ask};
+use hive_store::contract::{Position, Reader, Store, StoreError, catch_up};
+use hive_store::ingest::attribute::{Declarations, NoDeclarations};
+use hive_store::ingest::door::Open;
+use hive_store::ingest::places::Disk;
+use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
+use hive_store::log::follow::{Followers, Twice};
+use hive_store::projections::cost::Cost;
+use hive_store::projections::cost::day::Zone;
+use hive_store::projections::limits::Limits;
+use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::activity::Activity;
+use hive_store::projections::tree::decisions::Decisions;
+use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
+use super::keep::{Busy, Keeper};
+use super::live::{Growth, OwnReader, Place, Places, Watch};
+use super::paths::{Own, installation_only};
+use super::stamp::{Sources, Stamp, StampClock, StampEntropy};
+use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
+use super::{parts, ui};
 
 /// The path under which a hook is posted, before the name of its harness.
-pub const HOOKS: &str = "/hooks/";
+pub use super::paths::HOOKS;
 
 /// The most bytes of the input of a hook that the daemon reads.
 pub const HOOK_MOST: usize = 8 * 1024 * 1024;
+
+/// The most points that the hub says once, each with its harness. Past it the oldest gives way,
+/// and is said again when it comes again (the note of B07 on #14).
+pub const SAID_MOST: usize = 1024;
 
 /// The name of the project that the home keeps for a folder that no project declares.
 pub const UNFILED: &str = "unfiled";
@@ -73,10 +125,19 @@ pub struct Request<'a> {
 
 /// The daemon of one home, over one store.
 pub struct Hub<S: Store> {
-    store: S,
+    /// Where the hub writes: its store, or the keeper that owns the store.
+    writes: Writes<S>,
+    /// The reader of the hub, through which its projections follow the log and the server reads it.
     reader: S::Reader,
-    tree: Tree,
-    reached: Option<Position>,
+    /// The reader apart, on which the log is read with no lock of the hub held: the pages of the
+    /// list of the events, and the projections rebuilt by a new price table, so that no request
+    /// waits for a read of the whole log. No call of the hub reads on it.
+    apart: Arc<dyn Reader + Send + Sync>,
+    /// The projections, which follow the log with one cursor.
+    followers: Arc<Mutex<Followers>>,
+    /// The tree as the writer sees it, which the jobs of the ingest read on the thread of the
+    /// keeper (the module doc).
+    viewed: Arc<Mutex<Viewed>>,
     ingest: Ingest,
     projects: Vec<Project>,
     adapters: Vec<Arc<dyn Adapter>>,
@@ -87,7 +148,446 @@ pub struct Hub<S: Store> {
     /// Where each reading that an adapter skipped is said: the writer of diagnostics.
     diagnostics: Diagnostics,
     /// The points that an adapter does not read that the hub said, each with its harness.
-    said: BTreeSet<(String, ReportedName)>,
+    said: Said,
+    /// The credential that the paths of the daemon's own take.
+    own: OwnPaths,
+    /// What the files of the person say.
+    world: World,
+    /// The folders that declare a project, as the snapshot of the registry that stands says them
+    /// (`defined.rs`): each job of the ingest takes those that stand when it is handed off.
+    declarations: Arc<dyn Declarations>,
+    /// The checkouts of the registry, which add the checkout of a session that starts below one
+    /// before its run is filed (`Hub::watch_checkouts`), where the daemon watches the files.
+    checkouts: Option<Arc<dyn Checkouts>>,
+    /// The origin of the dev server of the web UI, in the mode of development.
+    dev: Option<String>,
+    /// Views that stand in for the projections.
+    stand_in: Option<Arc<dyn Views + Send + Sync>>,
+    /// The receivers of telemetry, one for each harness (`parts::receivers`).
+    receivers: Vec<Arc<dyn Receiver>>,
+    /// The files of the web UI that it serves: those of the build (`ui::ASSETS`).
+    assets: &'static [ui::Asset],
+    /// The places of the live streams (`live.rs`).
+    places: Places,
+    /// The newest position of the log, which wakes the live streams, and their end at the stop.
+    growth: Growth,
+}
+
+/// What the daemon gives its hub beside the parts of the walking skeleton, which a test of block
+/// B07 builds as they are (`tests/skeleton.rs`).
+#[derive(Clone, Default)]
+pub struct Given {
+    /// The token of `api.json`: the one credential that a path of the daemon's own takes
+    /// (`paths::installation_only`). A hub without it refuses each such path
+    /// `403 token_needed`.
+    pub token: Option<Token>,
+    /// What the files of the person say (block B11).
+    pub world: World,
+    /// The price table of the registry (block B11), by which cost prices each request, or `None`
+    /// for a table that prices nothing, so that every request stays unpriced until the registry
+    /// gives one ([`Hub::define`]).
+    pub prices: Option<PriceTable>,
+    /// The folders that declare a project (block B11, `defined.rs`), by which the ingest files the
+    /// run of a session that the person started, or `None` for none: every such run is then filed
+    /// under the project of the home for unfiled work.
+    pub declarations: Option<Arc<dyn Declarations>>,
+    /// The origin of the dev server of the web UI, in the mode of development (`--dev`).
+    pub dev: Option<String>,
+    /// Views that stand in for the projections: the golden views of a checkpoint, in the test of
+    /// the examples before the joins with blocks B09 and B10 (`tests/daemon/examples.rs`). The
+    /// events still come from the store.
+    pub stand_in: Option<Arc<dyn Views + Send + Sync>>,
+}
+
+/// Where the hub writes (the module doc).
+enum Writes<S> {
+    /// The store that the hub was made with, which it writes itself, under its lock.
+    Own(S),
+    /// The keeper to which the hub handed its store: each write is a job of its thread.
+    Kept(Arc<dyn Hands<S>>),
+    /// The store went to a keeper that did not start, and the hub writes nothing.
+    Gone,
+}
+
+/// How a job of the hub reads the store as the writer sees it ([`Keeper::own_view`]).
+type Viewing<S> = fn(&S, &mut dyn FnMut(&dyn Reader));
+
+/// A write of the hub as a job of a keeper: it gets the writer and the way to read the writer's own
+/// view, and its error drops what it wrote.
+type Write<S> = Box<dyn FnOnce(&mut S, Viewing<S>) -> Result<(), StoreError> + Send>;
+
+/// The answer to a write, called once what it wrote is kept, or with why it is not.
+type Written = Box<dyn FnOnce(Result<(), StoreError>) + Send>;
+
+/// A keeper as the hub holds it: whatever its type, it runs the writes of the hub
+/// ([`Keeper::try_run`]).
+trait Hands<S>: Send + Sync {
+    /// Queues `write`, and calls `written` once what it wrote is kept. A full queue is
+    /// [`Busy::Full`] at once.
+    fn hand(&self, write: Write<S>, written: Written) -> Result<(), Busy>;
+}
+
+impl<K: Keeper> Hands<K::Writer> for K {
+    fn hand(&self, write: Write<K::Writer>, written: Written) -> Result<(), Busy> {
+        self.try_run(move |writer| write(writer, K::own_view), written)
+    }
+}
+
+/// The own view of a store that the hub writes itself: a reader of it, which sees every append
+/// that returned, since no group of a keeper is open on it.
+fn read_own<S: Store>(store: &S, read: &mut dyn FnMut(&dyn Reader)) {
+    read(&store.reader());
+}
+
+/// The tree as the writer sees it: what the commits and the jobs before the job that reads it in
+/// its open group wrote. It starts from the tree of the projections of the hub, and each job of the
+/// ingest catches it up through the writer's own view before it reads it. Where a group is rolled
+/// back, its position names a change that the store no longer holds, and the next catch up builds
+/// it again from the log (`hive_store::contract::catch_up`).
+#[derive(Default)]
+struct Viewed {
+    tree: Tree,
+    at: Option<Position>,
+}
+
+impl Viewed {
+    /// Takes what the writer holds after the position of the tree, through its own view. Where the
+    /// store fails, the tree starts again from the beginning of the log at the next catch up.
+    fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
+        let mut caught = Ok(None);
+        let (tree, at) = (&mut self.tree, self.at);
+        view(writer, &mut |reader| {
+            caught = catch_up(tree, reader, at.as_ref());
+        });
+        match caught {
+            Ok(reached) => {
+                self.at = reached;
+                Ok(())
+            }
+            Err(error) => {
+                *self = Self::default();
+                Err(error)
+            }
+        }
+    }
+}
+
+/// What the job of a request gave beside what it wrote, with which the hub answers the request once
+/// the job is kept ([`Hub::answer_kept`]).
+enum Took {
+    /// A hook: its adapter, the name of its harness, and what the adapter made of it, or why the
+    /// adapter did not take it, in which case the job wrote nothing.
+    Hook {
+        adapter: Arc<dyn Adapter>,
+        harness: String,
+        observed: Result<Box<Read>, ObserveError>,
+    },
+    /// A body of telemetry, of this content type.
+    Telemetry { content_type: String },
+    /// The close of the runs whose sessions ended ([`Hub::close_runs`]).
+    Closed,
+}
+
+/// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
+/// what waits for the answer of the rules, with the token of the tested version.
+struct Read {
+    skipped: Vec<Skipped>,
+    ask: Option<Ask>,
+    tested: Option<Tested>,
+}
+
+/// The job of a request that the writer of the store runs, as the hub handed it over. The socket
+/// waits for it outside the lock of the hub ([`Waiting::kept`]), so that the requests in flight
+/// share one commit, and hands what it gave back to the hub ([`Hub::answer_kept`]).
+#[derive(Debug)]
+pub struct Waiting(oneshot::Receiver<Result<Took, StoreError>>);
+
+/// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
+/// not.
+pub struct Kept(Result<Took, NotWritten>);
+
+impl Waiting {
+    /// Waits for the answer of the job, on the runtime of the socket.
+    pub async fn kept(self) -> Kept {
+        Kept(given(self.0.await))
+    }
+
+    /// Waits for the answer of the job on a thread that may block, outside the runtime: the drain
+    /// of the spool, and a test without a socket.
+    pub fn kept_now(self) -> Kept {
+        Kept(given(self.0.blocking_recv()))
+    }
+}
+
+/// What the answer of a job says: a job that panicked dropped its answer without a call.
+fn given(
+    answered: Result<Result<Took, StoreError>, oneshot::error::RecvError>,
+) -> Result<Took, NotWritten> {
+    match answered {
+        Ok(Ok(took)) => Ok(took),
+        Ok(Err(error)) => Err(NotWritten::Store(error)),
+        Err(_) => Err(NotWritten::Lost),
+    }
+}
+
+impl std::fmt::Debug for Took {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Hook { .. } => "Hook",
+            Self::Telemetry { .. } => "Telemetry",
+            Self::Closed => "Closed",
+        })
+    }
+}
+
+/// The clock and the source of randomness of a take, which the job of the keeper owns: those of
+/// the stamp of a hook, the same instance that its observation drew from (`stamp.rs`), or the
+/// daemon's own.
+enum Taking {
+    /// Those of the stamp.
+    Stamped(StampClock, StampEntropy),
+    /// The daemon's own.
+    Daemon(Arc<dyn Clock>, Arc<dyn Entropy>),
+}
+
+impl Taking {
+    /// Those of `stamp`, or the daemon's own, `clock` and `entropy`, for a request without one.
+    fn of(stamp: Option<Stamp>, clock: &Arc<dyn Clock>, entropy: &Arc<dyn Entropy>) -> Self {
+        match Sources::of(stamp, clock.as_ref(), entropy.as_ref()) {
+            Sources::Stamped(clock, entropy) => Self::Stamped(clock, entropy),
+            Sources::Daemon(..) => Self::Daemon(Arc::clone(clock), Arc::clone(entropy)),
+        }
+    }
+
+    /// The clock and the source of randomness.
+    fn sources(&self) -> (&dyn Clock, &dyn Entropy) {
+        match self {
+            Self::Stamped(clock, entropy) => (clock, entropy),
+            Self::Daemon(clock, entropy) => (clock.as_ref(), entropy.as_ref()),
+        }
+    }
+
+    /// What the ingest reads from outside the log with these: the door that each text passes,
+    /// which is open until block B30, the file system of this node, and `declarations`, the folders
+    /// that declare a project as they stood when the job was handed off.
+    fn around<'a>(&'a self, declarations: &'a dyn Declarations) -> Around<'a> {
+        let (clock, entropy) = self.sources();
+        Around {
+            clock,
+            entropy,
+            door: &Open,
+            places: &Disk,
+            declarations,
+        }
+    }
+}
+
+/// The ingest's own sessions of an observation, field for field.
+fn seen_of(seen: hive_adapter::Seen) -> SeenSession {
+    SeenSession {
+        session: seen.session,
+        harness_id: seen.harness_id,
+        folder: seen.folder,
+    }
+}
+
+/// The checkouts of the person, as the registry of the definition files keeps them (`defined.rs`):
+/// where a session starts in a folder below a checkout, the registry adds the checkout as a root
+/// before the run of the session is filed, so that the run is filed by what the `.hive/` of the
+/// checkout declares (B11's `Registry::add_repository`).
+pub trait Checkouts: Send + Sync {
+    /// The folders that declare a project once the checkout that holds `folder`, a folder of the
+    /// node of the home, is a root of the registry, or `None` where no checkout holds it.
+    fn below(&self, folder: &hive_core::place::Folder) -> Option<Arc<dyn Declarations>>;
+}
+
+/// The folders that declare a project for the job of a hook whose observation starts sessions:
+/// those that `checkouts` gives once the checkout of the folder of each session that the log has
+/// not started, a folder of the node `node`, is a root of the registry, the last that it gives;
+/// `None` where no such session starts below a checkout. A session that the log started has its
+/// run filed already.
+fn declared_below(
+    checkouts: &dyn Checkouts,
+    seen: &[SeenSession],
+    tree: &Tree,
+    node: NodeId,
+) -> Option<Arc<dyn Declarations>> {
+    seen.iter()
+        .filter(|seen| !tree.started(seen.session))
+        .filter_map(|seen| {
+            let (folder, workspace) = seen.folder.as_ref()?;
+            (*workspace == folder.workspace(node)).then_some(folder)
+        })
+        // Every folder is asked about: the snapshot of the last answer holds every checkout added.
+        .fold(None, |declared, folder| {
+            checkouts.below(folder).or(declared)
+        })
+}
+
+/// The error of a job of the ingest whose batch was not taken: that of the store, or that of the
+/// ingest, said as one of the store, since nothing of the batch was appended either way. A refusal
+/// that the same input always gives keeps its kind as the cause ([`Refused`]), so that the request
+/// is answered as one that a client may not send again, and not as a fault of the store.
+fn not_taken(not: NotTaken) -> StoreError {
+    match not {
+        NotTaken::Store(error) => error,
+        NotTaken::Event(_) => StoreError::new(Refused::Event),
+        NotTaken::NoName(_) => StoreError::new(Refused::NoName),
+        _ => StoreError::new("the ingest did not take the events of the observation"),
+    }
+}
+
+/// Why the ingest refused a batch in a way that the same input always gives: the events of a hook
+/// or of a body of telemetry that comes again, from its shim or from the spool, are refused again.
+/// A request so refused is `400 bad_body`, and a drain of the spool moves its file aside
+/// (`spool.rs`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refused {
+    /// An event that the ingest composed breaks a rule of its kind.
+    Event,
+    /// Other runs of the project hold every name that the ingest gives the run that it opens.
+    NoName,
+}
+
+impl Refused {
+    /// The refusal that the store error of a job holds as its cause, where it holds one.
+    fn of(error: &StoreError) -> Option<Self> {
+        std::error::Error::source(error)?
+            .downcast_ref::<Self>()
+            .copied()
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Event => {
+                "an event that the ingest composed of the input breaks a rule of its kind"
+            }
+            Self::NoName => {
+                "other runs of the project hold every name that the run of the input could take"
+            }
+        })
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The projections made again by a new price table, to rebuild from the log on the reader apart of
+/// the hub with no lock held ([`Hub::defined`]).
+pub struct Rebuild {
+    followers: Followers,
+    reader: Arc<dyn Reader + Send + Sync>,
+}
+
+impl Rebuild {
+    /// Rebuilds the projections from the log. A failure leaves them without a position, and the
+    /// catch up of [`Hub::rebuilt`] rebuilds them.
+    pub fn run(mut self) -> Rebuilt {
+        let _ = self.followers.rebuild(self.reader.as_ref());
+        Rebuilt(self.followers)
+    }
+}
+
+/// The projections that a [`Rebuild`] rebuilt, for [`Hub::rebuilt`].
+pub struct Rebuilt(Followers);
+
+/// A reader of its own for one live stream on its way from the writer of the store
+/// ([`Hub::open_reader`]).
+#[derive(Debug)]
+pub struct Opening<R>(oneshot::Receiver<Result<R, StoreError>>);
+
+impl<R> Opening<R> {
+    /// Waits for the reader on the runtime of the socket, outside the lock of the hub: the reader,
+    /// or why it did not open, and [`NotWritten::Lost`] where the job of the keeper panicked.
+    pub async fn opened(self) -> Result<R, NotWritten> {
+        match self.0.await {
+            Ok(Ok(reader)) => Ok(reader),
+            Ok(Err(error)) => Err(NotWritten::Store(error)),
+            Err(_) => Err(NotWritten::Lost),
+        }
+    }
+}
+
+/// Why a job of the hub on the writer of the store gave nothing: a write that was not kept, or a
+/// reader of a stream that did not open.
+#[derive(Debug)]
+pub enum NotWritten {
+    /// The store refused it, or did not keep what it wrote.
+    Store(StoreError),
+    /// The keeper took no job: its queue is full, or it stopped.
+    Busy(Busy),
+    /// The job of the keeper panicked, and its answer went with it, or the store went to a keeper
+    /// that did not start.
+    Lost,
+}
+
+impl std::fmt::Display for NotWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "the store did not keep it: {error}"),
+            Self::Busy(busy) => write!(f, "{busy}"),
+            Self::Lost => f.write_str("the job of the writer was lost"),
+        }
+    }
+}
+
+/// The one credential that the paths of the daemon's own take: the token of `api.json`, and never
+/// the credential of a page (the module doc of `paths.rs`).
+enum OwnPaths {
+    /// The token that the daemon gave its hub ([`Given::token`]), or none, and a hub given none
+    /// refuses every such path `403 token_needed`.
+    Given(Option<Token>),
+    /// The token of the door, as the door judges it for a route that takes the token of `api.json`
+    /// alone: the hub of the walking skeleton ([`Hub::new`]), whose door holds the one token that
+    /// it was made with, and which is given no other.
+    OfTheDoor,
+}
+
+/// What the hub answers a request with.
+#[derive(Debug)]
+pub enum Served {
+    /// An answer whole.
+    Whole(Answer),
+    /// A file of the web UI, sent from the binary with the headers of a page
+    /// (`ui::PAGE_HEADERS`).
+    Asset(&'static ui::Asset),
+    /// The live stream, which the daemon drives on its connection (`live.rs`).
+    Stream(Stream),
+    /// The list of the events, whose page the daemon reads on the reader apart of the hub with no
+    /// lock held, the views lent under the lock for each judgement alone ([`Hub::reader_apart`]).
+    List(Listing),
+    /// The answer to `POST /daemon/stop`, after which the daemon stops.
+    Stop(Answer),
+    /// The answer to a hook or to a body of telemetry, once its job on the writer of the store is
+    /// kept: the socket waits for it outside the lock of the hub, and hands it back to
+    /// [`Hub::answer_kept`].
+    Waits(Waiting),
+}
+
+/// The points said once, at most [`SAID_MOST`], the oldest giving way.
+#[derive(Default)]
+struct Said {
+    points: BTreeSet<(String, ReportedName)>,
+    order: VecDeque<(String, ReportedName)>,
+}
+
+impl Said {
+    /// Whether the point of a harness is said now: the first time it comes, and again after it
+    /// gave way.
+    fn first(&mut self, point: (String, ReportedName)) -> bool {
+        if self.points.contains(&point) {
+            return false;
+        }
+        if self.order.len() >= SAID_MOST
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.points.remove(&oldest);
+        }
+        self.points.insert(point.clone());
+        self.order.push_back(point);
+        true
+    }
 }
 
 /// What the hub is made of.
@@ -113,16 +613,33 @@ pub struct Parts<S: Store> {
 
 impl<S: Store> Hub<S>
 where
-    S::Reader: Reader,
+    S::Reader: Reader + Send + Sync,
 {
-    /// A hub over a store, with its projections rebuilt from what the store holds.
+    /// A hub over a store, with its projections rebuilt from what the store holds, given nothing
+    /// beside its parts: the hub of the walking skeleton. Its own paths take the token of its door,
+    /// as the door judges it for a route that takes the token of `api.json` alone.
     pub fn new(parts: Parts<S>) -> Self {
+        Self::made(parts, Given::default(), OwnPaths::OfTheDoor)
+    }
+
+    /// A hub over a store, with what the daemon gives it beside its parts. Its own paths take
+    /// [`Given::token`] alone, and where it is given none they take nothing.
+    pub fn with(parts: Parts<S>, given: Given) -> Self {
+        let own = OwnPaths::Given(given.token.clone());
+        Self::made(parts, given, own)
+    }
+
+    fn made(parts: Parts<S>, given: Given, own: OwnPaths) -> Self {
         let reader = parts.store.reader();
+        let apart = Arc::new(parts.store.reader());
+        let world = homed(given.world, parts.installation.node);
+        let followers = followed(&parts.installation.zone, given.prices);
         let mut hub = Self {
-            store: parts.store,
+            writes: Writes::Own(parts.store),
             reader,
-            tree: Tree::default(),
-            reached: None,
+            apart,
+            followers: Arc::new(Mutex::new(followers)),
+            viewed: Arc::default(),
             projects: vec![unfiled(parts.ingest.home().unfiled)],
             ingest: parts.ingest,
             adapters: parts.adapters,
@@ -131,9 +648,30 @@ where
             clock: parts.clock,
             entropy: parts.entropy,
             diagnostics: parts.diagnostics,
-            said: BTreeSet::new(),
+            said: Said::default(),
+            own,
+            world,
+            declarations: given
+                .declarations
+                .unwrap_or_else(|| Arc::new(NoDeclarations)),
+            checkouts: None,
+            dev: given.dev,
+            stand_in: given.stand_in,
+            receivers: parts::receivers(),
+            assets: ui::ASSETS,
+            places: Places::new(),
+            growth: Growth::new(None),
         };
         hub.catch_up();
+        // The writer sees what the projections read, before the first job (the module doc).
+        let seeded = {
+            let followers = hub.projections();
+            Viewed {
+                tree: tree_of(&followers).clone(),
+                at: followers.at().copied(),
+            }
+        };
+        *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
         hub
     }
 
@@ -141,6 +679,162 @@ where
     /// the body (the module doc of `listen.rs`, The serving).
     pub fn door(&self) -> &Door {
         &self.door
+    }
+
+    /// Hands the store of the hub to the thread of a keeper that `start` starts with it, and gives
+    /// what `start` gives beside the keeper, as the handle that stops that thread: from then on
+    /// each write of the hub is a job of that thread, whose answer the hub waits for (the module
+    /// doc). The hub keeps its reader and its projections. A hub that handed its store over already
+    /// hands nothing, and a `start` that fails leaves the hub writing nothing.
+    pub fn hand_over<K, R>(&mut self, start: impl FnOnce(S) -> io::Result<(K, R)>) -> io::Result<R>
+    where
+        K: Keeper<Writer = S>,
+    {
+        match std::mem::replace(&mut self.writes, Writes::Gone) {
+            Writes::Own(store) => {
+                let (keeper, handle) = start(store)?;
+                self.writes = Writes::Kept(Arc::new(keeper));
+                Ok(handle)
+            }
+            other => {
+                self.writes = other;
+                Err(io::Error::other(
+                    "the hub handed its store to a keeper already",
+                ))
+            }
+        }
+    }
+
+    /// The store of the hub, where it still writes it itself: the daemon closes it so where its
+    /// start ends before the keeper takes it.
+    pub fn into_store(self) -> Option<S> {
+        match self.writes {
+            Writes::Own(store) => Some(store),
+            Writes::Kept(_) | Writes::Gone => None,
+        }
+    }
+
+    /// The tree, as the projections of the hub hold it now.
+    #[cfg(test)]
+    pub(crate) fn tree(&self) -> TreeNow<'_> {
+        TreeNow(self.projections())
+    }
+
+    /// The position of the log up to which the projections of the hub reflect it.
+    #[cfg(test)]
+    pub(crate) fn reached(&self) -> Option<Position> {
+        self.projections().at().copied()
+    }
+
+    /// Appends `texts` to the log as the ingest appends a batch, on the writer of the store, and
+    /// brings the projections up to the log: a test grows the log of a daemon by hand so.
+    #[cfg(test)]
+    pub(crate) fn grow(&mut self, texts: Vec<String>) -> Result<(), NotWritten> {
+        self.on_the_writer(move |writer| writer.append(texts).map(|_| ()))?;
+        self.catch_up();
+        Ok(())
+    }
+
+    /// The projections, under their lock.
+    fn projections(&self) -> MutexGuard<'_, Followers> {
+        self.followers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `job` with the writer of the store and gives what it gave, once what it wrote is kept:
+    /// at once on the store of the hub, or as a job of the keeper that owns the store, whose answer
+    /// it waits for, under the lock of the hub: a test grows the log so.
+    #[cfg(test)]
+    fn on_the_writer<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce(&mut S) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, NotWritten> {
+        let keeper = match &mut self.writes {
+            Writes::Own(store) => return job(store).map_err(NotWritten::Store),
+            Writes::Kept(keeper) => Arc::clone(keeper),
+            Writes::Gone => return Err(NotWritten::Lost),
+        };
+        let gave = Arc::new(Mutex::new(None));
+        let given = Arc::clone(&gave);
+        let (answer, answered) = std::sync::mpsc::sync_channel(1);
+        keeper
+            .hand(
+                Box::new(move |writer: &mut S, _| {
+                    let value = job(writer)?;
+                    *given.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+                    Ok(())
+                }),
+                Box::new(move |kept| {
+                    let _ = answer.send(kept);
+                }),
+            )
+            .map_err(NotWritten::Busy)?;
+        match answered.recv() {
+            Ok(Ok(())) => gave
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+                .ok_or(NotWritten::Lost),
+            Ok(Err(error)) => Err(NotWritten::Store(error)),
+            // The job panicked, and the keeper dropped its answer without a call.
+            Err(_) => Err(NotWritten::Lost),
+        }
+    }
+
+    /// Hands `job` to the writer of the store with the way to read the writer's own view, and gives
+    /// the wait for what it gave, which comes once what it wrote is kept: at once where the hub
+    /// writes its store itself, and from the thread of the keeper otherwise. It never waits: a full
+    /// queue is [`Busy::Full`] at once (`keep.rs`, Jobs in flight).
+    fn hand_off(
+        &mut self,
+        job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
+    ) -> Result<Waiting, NotWritten> {
+        let (answer, answered) = oneshot::channel();
+        match &mut self.writes {
+            Writes::Own(store) => {
+                let _ = answer.send(job(store, read_own::<S>));
+            }
+            Writes::Kept(keeper) => {
+                let gave = Arc::new(Mutex::new(None));
+                let given = Arc::clone(&gave);
+                keeper
+                    .hand(
+                        Box::new(move |writer: &mut S, view| {
+                            let took = job(writer, view)?;
+                            *given.lock().unwrap_or_else(PoisonError::into_inner) = Some(took);
+                            Ok(())
+                        }),
+                        // It completes the channel and never blocks (`keep.rs`).
+                        Box::new(move |kept| {
+                            let took = kept.and_then(|()| {
+                                gave.lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .take()
+                                    .ok_or_else(|| {
+                                        StoreError::new("the job of the hub gave nothing")
+                                    })
+                            });
+                            let _ = answer.send(took);
+                        }),
+                    )
+                    .map_err(NotWritten::Busy)?;
+            }
+            Writes::Gone => return Err(NotWritten::Lost),
+        }
+        Ok(Waiting(answered))
+    }
+
+    /// Serves the files `assets` as the files of the web UI, in place of those of the build.
+    #[cfg(test)]
+    pub(crate) fn serving(&mut self, assets: &'static [ui::Asset]) {
+        self.assets = assets;
+    }
+
+    /// Takes telemetry of a harness through `receiver` beside those of `parts::receivers`.
+    #[cfg(test)]
+    pub(crate) fn receiving(&mut self, receiver: Arc<dyn Receiver>) {
+        self.receivers.push(receiver);
     }
 
     /// Hands what the hub says to a writer of diagnostics of its own, and gives the queue of that
@@ -152,118 +846,677 @@ where
         queue
     }
 
-    /// Answers one request.
+    /// Answers one request whole, as a test without a socket reads it. It waits for the job of a
+    /// hook or of telemetry under the lock of the hub, which the socket and the drain of the spool
+    /// do not, and reads the page of a list under it, which the socket does not.
     pub fn handle(&mut self, request: &Request<'_>) -> Answer {
+        match self.serve(request) {
+            Served::Whole(answer) | Served::Stop(answer) => answer,
+            Served::Asset(asset) => Answer {
+                status: 200,
+                headers: ui::headers_of(asset),
+                body: asset.bytes.to_vec(),
+            },
+            Served::Stream(stream) => self.caught_up(stream),
+            Served::List(listing) => listing.answer(self.apart.as_ref(), &|judge| {
+                self.with_views(|views| judge(views))
+            }),
+            Served::Waits(waiting) => {
+                let kept = waiting.kept_now();
+                self.answer_kept(kept)
+            }
+        }
+    }
+
+    /// The next thing a live stream does, read from the store on `reader` and from the views as the
+    /// hub holds them now, with `newest` the newest position of the log (`Stream::next`).
+    pub fn next_of(
+        &self,
+        stream: &mut Stream,
+        reader: &dyn Reader,
+        newest: Option<&Position>,
+    ) -> Result<Next, StoreError> {
+        self.with_views(|views| stream.next(reader, views, newest))
+    }
+
+    /// Takes what the registry of block B11 gives at the start and after each scan that changed a
+    /// definition: the world of the views, and the price table. Where the table differs from the
+    /// one by which cost prices, the projections are made again with the new table and rebuilt from
+    /// the log, as a corrected table is a new projection: [`Hub::defined`] gives the rebuild, which
+    /// runs here, and [`Hub::rebuilt`] swaps them in. The daemon runs the rebuild with no lock of
+    /// the hub held, so that no request waits for a read of the whole log.
+    pub fn define(&mut self, world: World, prices: Option<PriceTable>) {
+        if let Some(rebuild) = self.defined(world, prices) {
+            let rebuilt = rebuild.run();
+            self.rebuilt(rebuilt);
+        }
+    }
+
+    /// Takes the world of the views and the price table as [`Hub::define`] does, and gives the
+    /// rebuild of the projections where the table differs from the one by which cost prices, to
+    /// run on the reader apart of the hub with no lock held, and then to hand to [`Hub::rebuilt`].
+    /// Until then the projections that stand answer.
+    ///
+    /// The project tree at past positions stays, as a history in memory that a restart loses: where
+    /// the newest tree of `world` differs from the one that stands, it holds after the newest
+    /// position that the projections reached, and the trees that stood hold up to it. A log without
+    /// an event takes the new tree from its start.
+    pub fn defined(&mut self, world: World, prices: Option<PriceTable>) -> Option<Rebuild> {
+        self.catch_up();
+        let world = self.with_history(world);
+        self.world = homed(world, self.installation.node);
+        let prices = prices.unwrap_or_else(no_prices);
+        let same = self
+            .projections()
+            .get::<Cost>()
+            .is_some_and(|cost| *cost.prices() == prices);
+        (!same).then(|| Rebuild {
+            followers: followed(&self.installation.zone, Some(prices)),
+            reader: Arc::clone(&self.apart),
+        })
+    }
+
+    /// Swaps in the projections that a [`Rebuild`] rebuilt, and catches them up with what came
+    /// meanwhile.
+    pub fn rebuilt(&mut self, rebuilt: Rebuilt) {
+        *self.projections() = rebuilt.0;
+        self.catch_up();
+    }
+
+    /// The reader apart of the hub, on which the log is read with no lock of the hub held: the
+    /// page of a list of the events ([`Served::List`]) and a rebuild of the projections.
+    pub fn reader_apart(&self) -> Arc<dyn Reader + Send + Sync> {
+        Arc::clone(&self.apart)
+    }
+
+    /// Reads apart on `reader` from now on: a test watches the reads apart so.
+    #[cfg(test)]
+    pub(crate) fn read_apart_on(&mut self, reader: Arc<dyn Reader + Send + Sync>) {
+        self.apart = reader;
+    }
+
+    /// The folders that declare a project from now on, as the registry gives them after a scan that
+    /// changed a definition (`defined.rs`). A job handed off before keeps the folders that stood
+    /// when it was, so that a run is filed by the files as they stood at its start.
+    pub fn declare(&mut self, declarations: Arc<dyn Declarations>) {
+        self.declarations = declarations;
+    }
+
+    /// Asks `checkouts` of the folder of each session that a hook starts, before the run of the
+    /// session is filed: the checkout that holds the folder becomes a root of the registry, and
+    /// the run is filed by what the files declare with it ([`Checkouts`]).
+    pub fn watch_checkouts(&mut self, checkouts: Arc<dyn Checkouts>) {
+        self.checkouts = Some(checkouts);
+    }
+
+    /// The project that the folder `folder` of the node of the home declares by the folders that
+    /// stand ([`Hub::declare`]), which the next job of the ingest takes: a test of the daemon holds
+    /// through it what a scan of the registry gave.
+    pub fn declared(&self, folder: &hive_core::place::Spelling) -> Option<ProjectId> {
+        self.declarations.declared(self.installation.node, folder)
+    }
+
+    /// `world` with the trees of the projects that stood before it kept, for the positions before
+    /// the newest that the projections reached (`Hub::define`).
+    fn with_history(&self, mut world: World) -> World {
+        let Some((_, now)) = world.projects.last().cloned() else {
+            return world;
+        };
+        let standing = &self.world.projects;
+        match (standing.last(), self.projections().at().copied()) {
+            (Some((_, was)), _) if *was == now => world.projects.clone_from(standing),
+            (Some(_), Some(reached)) => {
+                world.projects.clone_from(standing);
+                world.projects.push((Some(reached), now));
+            }
+            _ => {}
+        }
+        world
+    }
+
+    /// Gives `judge` the views that the hub answers from now: its projections and its world at the
+    /// time of its clock, with the node of the home as the node that answers, or the views that
+    /// stand in for them. The projections are held under their lock for the time of `judge` alone.
+    pub fn with_views<T>(&self, judge: impl FnOnce(&dyn Views) -> T) -> T {
+        if let Some(stand_in) = &self.stand_in {
+            return judge(stand_in.as_ref());
+        }
+        let followers = self.projections();
+        judge(&projected(
+            &followers,
+            &self.projects,
+            &self.world,
+            self.installation.node,
+            self.clock.now(),
+        ))
+    }
+
+    /// The opening of a reader of its own for one live stream (`live.rs`, The reader): opened at
+    /// once on the store of the hub, or, once the hub handed its store over, handed to the keeper
+    /// as a job, which owns the store and writes nothing for it. It never waits: the caller waits
+    /// for the reader outside the lock of the hub ([`Opening::opened`]), as the socket waits for
+    /// the job of a hook, so that no request waits for the writer of the store behind that lock.
+    /// A keeper whose queue is full, or that stopped, is [`NotWritten::Busy`] at once.
+    pub fn open_reader(&mut self) -> Result<Opening<S::Reader>, NotWritten>
+    where
+        S: OwnReader,
+        S::Reader: Send,
+    {
+        let (answer, answered) = oneshot::channel();
+        match &mut self.writes {
+            Writes::Own(store) => {
+                let _ = answer.send(store.own_reader());
+            }
+            Writes::Kept(keeper) => {
+                let gave = Arc::new(Mutex::new(None));
+                let given = Arc::clone(&gave);
+                keeper
+                    .hand(
+                        Box::new(move |writer: &mut S, _| {
+                            let reader = writer.own_reader()?;
+                            *given.lock().unwrap_or_else(PoisonError::into_inner) = Some(reader);
+                            Ok(())
+                        }),
+                        // It completes the channel and never blocks (`keep.rs`).
+                        Box::new(move |kept| {
+                            let opened = kept.and_then(|()| {
+                                gave.lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .take()
+                                    .ok_or_else(|| StoreError::new("the reader did not open"))
+                            });
+                            let _ = answer.send(opened);
+                        }),
+                    )
+                    .map_err(NotWritten::Busy)?;
+            }
+            Writes::Gone => return Err(NotWritten::Lost),
+        }
+        Ok(Opening(answered))
+    }
+
+    /// A reader of its own for one live stream, opened as [`Hub::open_reader`] opens one and
+    /// waited for here, under the lock of the hub: a test without a socket opens one so.
+    #[cfg(test)]
+    pub(crate) fn stream_reader(&mut self) -> Result<S::Reader, NotWritten>
+    where
+        S: OwnReader,
+        S::Reader: Send,
+    {
+        self.on_the_writer(|store| store.own_reader())
+    }
+
+    /// A place for a live stream, or `None` where every place is held.
+    pub fn place(&self) -> Option<Place> {
+        self.places.take()
+    }
+
+    /// A watch of the growth of the log and of the end of the streams, for one live stream.
+    pub fn watch(&self) -> Watch {
+        self.growth.watch()
+    }
+
+    /// Where each open live stream is, and the newest position of the log, for a test that grows
+    /// the log by hand (`live::Waits`).
+    #[cfg(test)]
+    pub(crate) fn stream_waits(&self) -> (Arc<super::live::Waits>, Option<Position>) {
+        self.growth.waits()
+    }
+
+    /// Ends every live stream after the frame under way: the stop of the daemon.
+    pub fn end_streams(&self) {
+        self.growth.end();
+    }
+
+    /// The frames of a stream up to its `caught_up`, as a test without a socket reads them: the
+    /// answer `200` of a stream, whose body ends there.
+    fn caught_up(&self, mut stream: Stream) -> Answer {
+        let mut body = String::new();
+        let reached = self.projections().at().copied();
+        loop {
+            match self.next_of(&mut stream, &self.reader, reached.as_ref()) {
+                Ok(Next::Frame(frame)) => {
+                    body.push_str(&frame.text());
+                    if matches!(frame, Frame::CaughtUp(_)) {
+                        break;
+                    }
+                }
+                Ok(Next::Wait) => break,
+                Err(_) => return refused(ErrorCode::Internal, "The log could not be read."),
+            }
+        }
+        let mut headers = headers(200, &[]);
+        headers.push(("Content-Type", CONTENT_TYPE.to_owned()));
+        Answer {
+            status: 200,
+            headers,
+            body: body.into_bytes(),
+        }
+    }
+
+    /// Answers one request: every request passes the door first, whatever its path.
+    pub fn serve(&mut self, request: &Request<'_>) -> Served {
         let asked = Asked {
             method: request.method,
             path: request.path,
             headers: request.headers,
         };
-        let passed = match admit(&self.door, &asked) {
-            Ok(passed) => passed,
-            Err(code) => return server::refuse(code),
-        };
-        if let Some(harness) = passed.path().strip_prefix(HOOKS) {
-            return self.hook(passed.method(), harness, request.query, request.body);
+        let admitted = admit(&self.door, &asked);
+        if let Some(Own::Page { path }) = Own::of(request.path) {
+            return self.page(request.method, path, request.query, &admitted);
         }
-        let cursor = self.cursor();
+        let passed = match admitted {
+            Ok(passed) => passed,
+            Err(code) => return Served::Whole(server::refuse(code)),
+        };
+        if let Some(own) = Own::of(passed.path()) {
+            if let Err(code) = self.token_of_api_json(request.headers) {
+                return Served::Whole(server::refuse(code));
+            }
+            return match own {
+                Own::Hook { harness } => {
+                    self.hook(passed.method(), harness, &Source::Hook, request)
+                }
+                Own::StatusLine { harness } => {
+                    self.hook(passed.method(), harness, &Source::StatusLine, request)
+                }
+                Own::Telemetry { harness, signal } => {
+                    self.telemetry(passed.method(), harness, signal, request)
+                }
+                Own::Stop => stop(passed.method(), request.query),
+                Own::Page { .. } => unreachable!("a page is served before the door's answer"),
+            };
+        }
+        let at = self.clock.now();
+        // The answer reads the projections under their lock, and its cursor is the position that
+        // they reflect. A handle of their own leaves the door of the hub free to change.
+        let followers = Arc::clone(&self.followers);
+        let followers = followers.lock().unwrap_or_else(PoisonError::into_inner);
+        let cursor = self.cursor_at(followers.at());
+        let projected = projected(
+            &followers,
+            &self.projects,
+            &self.world,
+            self.installation.node,
+            at,
+        );
+        let views: &dyn Views = match &self.stand_in {
+            Some(stand_in) => stand_in.as_ref(),
+            None => &projected,
+        };
         let state = State {
             installation: &self.installation,
-            tree: &self.tree,
-            projects: &self.projects,
+            views,
+            reader: &self.reader,
+            store: self.reader.store(),
             cursor: &cursor,
-            at: self.clock.now(),
+            at,
         };
-        server::answer(passed, request.query, request.body, &state)
+        let entropy = &self.entropy;
+        let mut draw = || draw_32(entropy.as_ref());
+        let asking = Asking {
+            passed,
+            query: request.query,
+            headers: request.headers,
+            body: request.body,
+        };
+        match server::answer(asking, &state, &mut self.door, &mut draw) {
+            Answered::Whole(answer) => Served::Whole(answer),
+            Answered::Stream(stream) => Served::Stream(stream),
+            Answered::List(listing) => Served::List(listing),
+        }
     }
 
-    /// Takes the input of one hook of a harness, and gives what the harness reads as its answer.
-    fn hook(&mut self, method: &str, harness: &str, query: &str, body: &[u8]) -> Answer {
+    /// The rule of a path of the daemon's own, after the door passed its request: the credential of
+    /// the request is the token of `api.json`, or the path is refused `403 token_needed`, as a
+    /// route that takes that token alone refuses the credential of a page (the module doc of
+    /// `paths.rs`).
+    fn token_of_api_json(&self, headers: &[(&str, &str)]) -> Result<(), ErrorCode> {
+        match &self.own {
+            OwnPaths::Given(Some(token)) => installation_only(headers, token),
+            OwnPaths::Given(None) => Err(ErrorCode::TokenNeeded),
+            OwnPaths::OfTheDoor => {
+                // The door judges the credential as it judges it for a route that takes the token
+                // of `api.json` alone. A table of routes without one takes no credential here.
+                let Some(route) = ROUTES
+                    .iter()
+                    .find(|route| route.takes == Takes::Installation)
+                else {
+                    return Err(ErrorCode::TokenNeeded);
+                };
+                let path = route.example_path();
+                let asked = Asked {
+                    method: route.method.name(),
+                    path: &path,
+                    headers,
+                };
+                admit(&self.door, &asked).map(|_| ())
+            }
+        }
+    }
+
+    /// A page of the web UI: served where the door passed it, or refused it only for the credential
+    /// that a page does not carry, which proves that the rules of the host and the origin passed
+    /// (the module doc of `paths.rs`).
+    fn page(&self, method: &str, path: &str, query: &str, admitted: &Admitted<'_>) -> Served {
+        match admitted {
+            Ok(_) | Err(ErrorCode::TokenMissing) => {}
+            Err(code) => return Served::Whole(server::refuse(*code)),
+        }
+        if method != "GET" {
+            return Served::Whole(server::problem(
+                &Problem::new(ErrorCode::MethodNotAllowed, "A page is got."),
+                &[Method::Get],
+            ));
+        }
+        match ui::page_of(self.assets, path, self.dev.as_deref()) {
+            ui::Served::Asset(asset) => Served::Asset(asset),
+            ui::Served::Dev { origin } => Served::Whole(ui::to_dev(origin, path, query)),
+            ui::Served::Nothing if self.assets.is_empty() => {
+                Served::Whole(refused(ErrorCode::NotFound, ui::NO_WEB_UI))
+            }
+            ui::Served::Nothing => {
+                Served::Whole(refused(ErrorCode::NotFound, "No page has this path."))
+            }
+        }
+    }
+
+    /// Takes the input of one hook of a harness, or of its status line, which comes as a hook
+    /// comes and is handed to the adapter with its own `source`. After the path, the method, the
+    /// query, the stamp and the bound of the body, the input goes to the writer of the store as one
+    /// job, which observes it and hands what the adapter made of it to the ingest, both over the
+    /// tree as the writer sees it (the module doc), and the hub gives the wait for that job. A hook
+    /// with a stamp is observed and taken with the clock and the source of randomness of its stamp,
+    /// so that it gives the same events under the same ids whenever it comes (`stamp.rs`). A keeper
+    /// whose queue is full, or that stopped, answers `503 busy`, which a harness takes as a daemon
+    /// that does not answer now: its shim keeps the hook in the spool, which the daemon drains.
+    fn hook(
+        &mut self,
+        method: &str,
+        harness: &str,
+        source: &Source,
+        request: &Request<'_>,
+    ) -> Served {
         let adapter = self
             .adapters
             .iter()
             .find(|adapter| adapter.declaration().harness.as_str() == harness)
             .cloned();
         let Some(adapter) = adapter else {
-            return refused(
+            return Served::Whole(refused(
                 ErrorCode::NotFound,
                 "No adapter reads a harness of this name.",
-            );
+            ));
         };
         if method != "POST" {
-            return server::problem(
+            return Served::Whole(server::problem(
                 &Problem::new(ErrorCode::MethodNotAllowed, "A hook is posted."),
                 &[Method::Post],
-            );
+            ));
         }
-        if !query.is_empty() {
-            return refused(ErrorCode::BadParameter, "A hook takes no query.");
+        if !request.query.is_empty() {
+            return Served::Whole(refused(ErrorCode::BadParameter, "A hook takes no query."));
         }
-        if body.len() > HOOK_MOST {
-            return refused(ErrorCode::BodyTooLarge, "The input of a hook is too large.");
-        }
-        let known = KnownSessions { tree: &self.tree };
-        let cx = Cx::new(
-            self.installation.node,
-            self.clock.as_ref(),
-            self.entropy.as_ref(),
-            &known,
-        );
-        let observed = match adapter.observe(Input::new(&Source::Hook, body), &cx) {
-            Ok(observed) => observed,
-            Err(ObserveError::NotMySource) => {
-                return refused(
-                    ErrorCode::NotFound,
-                    "The adapter of this harness reads no hook.",
-                );
+        let stamp = match Stamp::read(request.headers) {
+            Ok(stamp) => stamp,
+            Err(why) => {
+                return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
             }
-            Err(_) => return refused(ErrorCode::Internal, "The adapter did not take the hook."),
         };
-        for skipped in &observed.skipped {
-            // A point that the adapter does not read is said once (the module doc).
-            if let Skipped::PointNotRead { point } = skipped
-                && !self.said.insert((harness.to_owned(), point.clone()))
-            {
-                continue;
-            }
-            self.diagnostics.say(skip_line(harness, skipped));
+        if request.body.len() > HOOK_MOST {
+            return Served::Whole(refused(
+                ErrorCode::BodyTooLarge,
+                "The input of a hook is too large.",
+            ));
         }
-        let taken = self.ingest.take(
-            observed.events,
-            &self.tree,
-            &mut self.store,
-            self.clock.as_ref(),
-            self.entropy.as_ref(),
-        );
-        if taken.is_err() {
-            return refused(ErrorCode::Internal, "The log could not be written.");
+        let taking = Taking::of(stamp, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let checkouts = self.checkouts.clone();
+        let (source, body) = (source.clone(), request.body.to_vec());
+        let (node, person) = (self.installation.node, self.installation.person);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let harness = harness.to_owned();
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            let (clock, entropy) = taking.sources();
+            let known = KnownSessions { tree: &viewed.tree };
+            let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+            let observed = match adapter.observe(Input::new(&source, &body), &cx) {
+                Ok(observed) => observed,
+                Err(not) => {
+                    return Ok(Took::Hook {
+                        adapter,
+                        harness,
+                        observed: Err(not),
+                    });
+                }
+            };
+            let Observed {
+                events,
+                ask,
+                tested,
+                skipped,
+                seen,
+                ..
+            } = observed;
+            let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
+            // A session that starts below a checkout has the registry add the checkout before
+            // its run is filed (`Checkouts`).
+            let declarations = checkouts
+                .as_deref()
+                .and_then(|checkouts| declared_below(checkouts, &seen, &viewed.tree, node))
+                .unwrap_or(declarations);
+            let around = taking.around(declarations.as_ref());
+            let handed = Handed { events, seen };
+            ingest
+                .take_given(handed, &viewed.tree, writer, &around)
+                .map_err(not_taken)?;
+            Ok(Took::Hook {
+                adapter,
+                harness,
+                observed: Ok(Box::new(Read {
+                    skipped,
+                    ask,
+                    tested,
+                })),
+            })
+        };
+        match self.hand_off(job) {
+            Ok(waiting) => Served::Waits(waiting),
+            Err(not) => Served::Whole(not_written(&not)),
         }
+    }
+
+    /// Takes a body of telemetry of a harness, in the order of a route: the path, where a harness
+    /// without a receiver or a signal that it does not take is `404`; the method, `POST` alone; the
+    /// query, which telemetry does not take; the body, of at most [`TELEMETRY_MOST`] bytes; and
+    /// then what the receiver makes of it (the module doc of `telemetry.rs`). Its events go to the
+    /// ingest as the events of a hook go, with the clock and the source of randomness of the
+    /// daemon, and a keeper whose queue is full, or that stopped, answers `503` with `Retry-After`.
+    fn telemetry(
+        &mut self,
+        method: &str,
+        harness: &str,
+        signal: &str,
+        request: &Request<'_>,
+    ) -> Served {
+        let receiver = self
+            .receivers
+            .iter()
+            .find(|receiver| receiver.harness() == harness)
+            .cloned();
+        let (Some(receiver), Some(signal)) = (receiver, Signal::of(signal)) else {
+            return Served::Whole(refused(
+                ErrorCode::NotFound,
+                "No receiver takes this signal of telemetry of a harness of this name.",
+            ));
+        };
+        if method != "POST" {
+            return Served::Whole(server::problem(
+                &Problem::new(ErrorCode::MethodNotAllowed, "Telemetry is posted."),
+                &[Method::Post],
+            ));
+        }
+        if !request.query.is_empty() {
+            return Served::Whole(refused(
+                ErrorCode::BadParameter,
+                "Telemetry takes no query.",
+            ));
+        }
+        if request.body.len() > TELEMETRY_MOST {
+            return Served::Whole(refused(
+                ErrorCode::BodyTooLarge,
+                &format!("A body of telemetry is at most {TELEMETRY_MOST} bytes."),
+            ));
+        }
+        let content_type = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map_or("", |(_, value)| *value)
+            .to_owned();
+        let events = match receiver.receive(signal, &content_type, request.body) {
+            Ok(events) => events,
+            Err(not) => return Served::Whole(telemetry::not_received(&not)),
+        };
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            ingest
+                .take_given(
+                    events.into(),
+                    &viewed.tree,
+                    writer,
+                    &taking.around(declarations.as_ref()),
+                )
+                .map_err(not_taken)?;
+            Ok(Took::Telemetry { content_type })
+        };
+        match self.hand_off(job) {
+            Ok(waiting) => Served::Waits(waiting),
+            Err(NotWritten::Busy(busy)) => Served::Whole(telemetry::busy(busy)),
+            Err(not) => Served::Whole(not_written(&not)),
+        }
+    }
+
+    /// Closes each run that the ingest opened whose sessions all ended
+    /// [`CLOSE_AFTER_MS`](hive_store::ingest::CLOSE_AFTER_MS) ago or more, by the clock of the
+    /// daemon: B09's close of a run, which the socket calls on its tick (`listen.rs`). The close is
+    /// written at the time that its rule names, whenever the tick comes. It is `None` where the
+    /// projections hold no run to close, or where the keeper takes no job now, and the next tick
+    /// looks again; otherwise it is the wait for the job of the close, which reads the tree as the
+    /// writer sees it, and which the caller hands back to [`Hub::closed`].
+    pub fn close_runs(&mut self) -> Option<Waiting> {
+        let now = self.clock.now();
+        if tree_of(&self.projections()).to_close(now).is_empty() {
+            return None;
+        }
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            ingest
+                .close_runs(&viewed.tree, writer, &taking.around(declarations.as_ref()))
+                .map_err(not_taken)?;
+            Ok(Took::Closed)
+        };
+        self.hand_off(job).ok()
+    }
+
+    /// Brings the projections up to the close of runs that the tick asked for, once its job is
+    /// kept, and says why where it was not: the next tick asks again.
+    pub fn closed(&mut self, kept: Kept) {
+        match kept.0 {
+            Ok(_) => self.catch_up(),
+            Err(not) => self.diagnostics.say(format!(
+                "hive daemon: the runs whose sessions ended were not closed, and the next tick tries again: {not}"
+            )),
+        }
+    }
+
+    /// The answer to a request whose job on the writer of the store is kept, or why it was not:
+    /// once the job is kept, the projections catch up, so that a read that follows the answer sees
+    /// what it wrote, and then what the hook took is answered as its harness reads an answer, or
+    /// the body of telemetry as an exporter reads one. A reading that the adapter skipped is said
+    /// here (the module doc).
+    pub fn answer_kept(&mut self, kept: Kept) -> Answer {
+        let took = match kept.0 {
+            Ok(took) => took,
+            Err(not) => return not_written(&not),
+        };
         self.catch_up();
-        // The skeleton runs no rule. A hook that waits is answered as the rules answer where no
-        // rule matches, and a hook that waits for nothing is answered with nothing.
-        let reply = observed.ask.map_or_else(Vec::new, |ask| {
-            adapter.reply(ask.point, &RuleAnswer::go_on(), observed.tested.as_ref())
-        });
-        Answer {
-            status: 200,
-            headers: headers(200, &[]),
-            body: reply,
+        match took {
+            Took::Hook {
+                adapter,
+                harness,
+                observed: Ok(read),
+            } => {
+                let read = *read;
+                for skipped in &read.skipped {
+                    // A point that the adapter does not read is said once (the module doc).
+                    if let Skipped::PointNotRead { point } = skipped
+                        && !self.said.first((harness.clone(), point.clone()))
+                    {
+                        continue;
+                    }
+                    self.diagnostics.say(skip_line(&harness, skipped));
+                }
+                // The skeleton runs no rule. A hook that waits is answered as the rules answer
+                // where no rule matches, and a hook that waits for nothing is answered with
+                // nothing.
+                let reply = read.ask.map_or_else(Vec::new, |ask| {
+                    adapter.reply(ask.point, &RuleAnswer::go_on(), read.tested.as_ref())
+                });
+                Answer {
+                    status: 200,
+                    headers: headers(200, &[]),
+                    body: reply,
+                }
+            }
+            Took::Hook {
+                observed: Err(ObserveError::NotMySource),
+                ..
+            } => refused(
+                ErrorCode::NotFound,
+                "The adapter of this harness reads nothing of this source.",
+            ),
+            Took::Hook {
+                observed: Err(_), ..
+            } => refused(ErrorCode::Internal, "The adapter did not take the hook."),
+            Took::Telemetry { content_type } => telemetry::received(&content_type),
+            // The close of the tick answers no request ([`Hub::closed`]).
+            Took::Closed => refused(ErrorCode::Internal, "A close of runs answers no request."),
         }
     }
 
-    /// Brings the projections up to the log.
+    /// Brings the projections up to the log. Where the store fails, the projections start again
+    /// from the beginning of the log at the next catch up (`Followers::catch_up`).
     fn catch_up(&mut self) {
-        if let Ok(reached) = catch_up(&mut self.tree, &self.reader, self.reached.as_ref()) {
-            self.reached = reached.or(self.reached);
+        let reached = {
+            let mut followers = self.projections();
+            // A failure leaves the projections without a position, and the next pass rebuilds them.
+            let _ = followers.catch_up(&self.reader);
+            followers.at().copied()
+        };
+        // The live streams wake to what the log holds now.
+        if let Some(reached) = reached {
+            self.growth.grew(reached);
         }
     }
 
-    /// The cursor of the last event that the projections reflect: the text of its position in the
-    /// store, which is the cursor of the API (block B04). Before its first event the store has no
-    /// position, and the cursor of an answer over an empty log is the server's own: the id of the
-    /// store and the change 0, which no position of a store holds (`contract/cursor.rs`).
-    fn cursor(&self) -> Cursor {
-        let text = self.reached.map_or_else(
+    /// The cursor of the last event that the projections reflect, which they reached at `reached`:
+    /// the text of its position in the store, which is the cursor of the API (block B04). Before
+    /// its first event the store has no position, and the cursor of an answer over an empty log is
+    /// the server's own: the id of the store and the change 0, which no position of a store holds
+    /// (`contract/cursor.rs`).
+    fn cursor_at(&self, reached: Option<&Position>) -> Cursor {
+        let text = reached.map_or_else(
             || format!("{}.0", self.reader.store()),
             |position| position.to_string(),
         );
@@ -272,9 +1525,124 @@ where
     }
 }
 
-/// The project that the home keeps for a folder that no project declares: the one project of the
-/// project tree until block B09 reads the projects of the person.
-fn unfiled(id: ProjectId) -> Project {
+/// How long a node counts as online after its last report, in milliseconds: an hour, as in every
+/// world of the test kit. No file of the registry names it, so the daemon states it.
+pub const ONLINE_AFTER_REPORT_MS: u64 = 3_600_000;
+
+/// The world of a daemon before the registry gives one, on which the world that it gives is built
+/// (`defined.rs`): no project, account or window, the node of the home (which [`Hub::with`] adds),
+/// and a node online for [`ONLINE_AFTER_REPORT_MS`] after its last report.
+pub fn first_world() -> World {
+    World {
+        online_after: Duration::from_millis(ONLINE_AFTER_REPORT_MS)
+            .unwrap_or_else(|_| unreachable!("an hour is a duration")),
+        ..World::default()
+    }
+}
+
+/// A world that names the node of the home: the world as it is where it names nodes, and the home's
+/// node alone where it names none, until the files of the person name the nodes (block B11).
+fn homed(mut world: World, home: NodeId) -> World {
+    if world.nodes.is_empty() {
+        world.nodes.push((home, None));
+    }
+    world
+}
+
+/// A price table that prices nothing: every request stays unpriced.
+fn no_prices() -> PriceTable {
+    PriceTable::new(PriceTableFields {
+        as_of: Timestamp::MIN,
+        neutral: Vec::new(),
+        tokens: Vec::new(),
+        uses: Vec::new(),
+    })
+    .unwrap_or_else(|_| unreachable!("a table without rows is a price table"))
+}
+
+/// The projections of the daemon, before the first event: the tree, the activity and every
+/// decision of a placement, and cost, time and limits. Cost counts its days in the zone of the
+/// installation, or in UTC where that is no zone it knows, and prices with `prices`, or with a
+/// table that prices nothing where there is none: every request stays unpriced.
+fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
+    let zone = Zone::named(zone).unwrap_or_else(|_| Zone::utc());
+    let prices = prices.unwrap_or_else(no_prices);
+    let mut followers = Followers::new();
+    let added: Result<(), Twice> = (|| {
+        followers.add(Tree::default())?;
+        followers.add(Activity::default())?;
+        followers.add(Decisions::default())?;
+        followers.add(Cost::new(prices, zone))?;
+        followers.add(Time::default())?;
+        followers.add(Limits::default())
+    })();
+    added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
+    followers
+}
+
+/// The daemon's views over its projections and its world at `at`, with `here` the node of the home,
+/// which counts as online for as long as it answers (`Projected::here`). The project tree is the
+/// newest tree of the world where the registry gives one, and `projects`, the hub's own, where it
+/// gives none.
+fn projected<'a>(
+    followers: &'a Followers,
+    projects: &'a [Project],
+    world: &'a World,
+    here: NodeId,
+    at: Timestamp,
+) -> Projected<'a> {
+    let projects = world
+        .projects
+        .last()
+        .map_or(projects, |(_, tree)| tree.as_slice());
+    Projected {
+        tree: tree_of(followers),
+        activity: one_of(followers),
+        decisions: one_of(followers),
+        cost: one_of(followers),
+        time: one_of(followers),
+        limits: one_of(followers),
+        projects,
+        world,
+        here: Some(here),
+        at,
+    }
+}
+
+/// The projection of the type `P` among the projections of the hub, which hold one of each type
+/// that [`followed`] adds.
+fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
+    followers.get::<P>().unwrap_or_else(|| {
+        unreachable!(
+            "the projections of the hub hold {}",
+            std::any::type_name::<P>()
+        )
+    })
+}
+
+/// The tree of the projections.
+fn tree_of(followers: &Followers) -> &Tree {
+    followers
+        .get::<Tree>()
+        .unwrap_or_else(|| unreachable!("the projections of the hub hold the tree"))
+}
+
+/// The tree of a hub, read under the lock of its projections.
+#[cfg(test)]
+pub(crate) struct TreeNow<'h>(MutexGuard<'h, Followers>);
+
+#[cfg(test)]
+impl std::ops::Deref for TreeNow<'_> {
+    type Target = Tree;
+
+    fn deref(&self) -> &Tree {
+        tree_of(&self.0)
+    }
+}
+
+/// The project that the home keeps for a folder that no project declares: the first project of the
+/// project tree, before the projects of the registry (`defined.rs`).
+pub(crate) fn unfiled(id: ProjectId) -> Project {
     let name = UNFILED
         .parse()
         .unwrap_or_else(|_| unreachable!("the name of the unfiled project reads"));
@@ -287,8 +1655,68 @@ fn unfiled(id: ProjectId) -> Project {
     .unwrap_or_else(|_| unreachable!("a project at the top of the tree is a project"))
 }
 
+/// 32 bytes of the source of randomness, for a one-time code or the credential of a page: four
+/// draws, of which the first 32 bytes are kept.
+fn draw_32(entropy: &dyn Entropy) -> Option<[u8; 32]> {
+    let mut bytes = Vec::with_capacity(40);
+    while bytes.len() < 32 {
+        bytes.extend_from_slice(&entropy.draw().ok()?);
+    }
+    bytes.truncate(32);
+    bytes.try_into().ok()
+}
+
 fn refused(code: ErrorCode, message: &str) -> Answer {
     server::problem(&Problem::new(code, message), &[])
+}
+
+/// The answer to a request whose job on the writer of the store was not kept: `503 busy` where the
+/// keeper took no job, which a harness takes as a daemon that does not answer now; `400 bad_body`
+/// where the ingest refused what the input gave in a way that the same input always gives
+/// ([`Refused`]); and `500` where the store did not keep what the job wrote or the job was lost.
+fn not_written(not: &NotWritten) -> Answer {
+    match not {
+        NotWritten::Busy(busy) => refused(
+            ErrorCode::Busy,
+            match busy {
+                Busy::Full => "The writer of the log has too many jobs waiting.",
+                Busy::Stopped => "The writer of the log stopped.",
+            },
+        ),
+        NotWritten::Store(error) => match Refused::of(error) {
+            Some(Refused::Event) => refused(
+                ErrorCode::BadBody,
+                "An event that this input gives breaks a rule of its kind, and the log takes none of them.",
+            ),
+            Some(Refused::NoName) => refused(
+                ErrorCode::BadBody,
+                "Other runs of the project hold every name that the run of this input could take, and the log takes none of its events.",
+            ),
+            None => refused(ErrorCode::Internal, "The log could not be written."),
+        },
+        NotWritten::Lost => refused(ErrorCode::Internal, "The log could not be written."),
+    }
+}
+
+/// The answer to `POST /daemon/stop`, which passed the door with the token of `api.json`: `202`
+/// with no body, after which the socket stops the daemon (`listen.rs`, The stop). It is answered in
+/// the order of a route: a method other than `POST` is `405` with `Allow: POST`, and a query
+/// `400 bad_parameter`, and neither stops anything.
+fn stop(method: &str, query: &str) -> Served {
+    if method != "POST" {
+        return Served::Whole(server::problem(
+            &Problem::new(ErrorCode::MethodNotAllowed, "A stop is posted."),
+            &[Method::Post],
+        ));
+    }
+    if !query.is_empty() {
+        return Served::Whole(refused(ErrorCode::BadParameter, "A stop takes no query."));
+    }
+    Served::Stop(Answer {
+        status: 202,
+        headers: headers(202, &[]),
+        body: Vec::new(),
+    })
 }
 
 /// The line that the daemon says for a reading that the adapter of `harness` skipped: what it was
@@ -317,6 +1745,11 @@ fn skip_line(harness: &str, skipped: &Skipped) -> String {
 /// launch. So a session is answered `None` whatever the tree holds of it, and the adapter derives
 /// the tree of a session started by hand from the harness's own id of it. Whether a session
 /// started is the tree's to answer, for a session by hand as for any: the log holds its start.
+///
+/// What stands open in a session ([`Known::standing`]) is answered as nothing: no projection of
+/// the log holds the calls of tools and the requests of permissions that stand open, and the
+/// adapter of Claude Code of this build closes none. Block B12, whose adapter asks for them, builds
+/// that answer over the tree as the writer sees it, beside this one.
 struct KnownSessions<'t> {
     tree: &'t Tree,
 }
@@ -332,10 +1765,139 @@ impl Known for KnownSessions<'_> {
         None
     }
 
-    /// The log holds a start of the session, as the tree reads it. A hook is taken whole, the tree
-    /// caught up, before the next is read, so the start of one hook is held at the next.
+    /// The log holds a start of the session, as the tree reads it. The tree of a hook is the tree
+    /// as the writer sees it, which holds every hook taken before this one, those of its own group
+    /// that are not yet committed among them, so the start of one hook is held at the next.
     fn started(&self, session: SessionId) -> bool {
         self.tree.started(session)
+    }
+}
+
+/// A hub of a test without a socket, for the tests of the paths of the daemon's own.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+
+    use hive_api::contract::door::{Door, OpenRequest, Token};
+    use hive_api::contract::error::{ErrorCode, Problem};
+    use hive_api::server::{Answer, InstallationFacts};
+    use hive_claude::adapter::ClaudeCode;
+    use hive_core::actor::Actor;
+    use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+    use hive_core::id::{NodeId, PersonId, ProjectId};
+    use hive_core::time::Timestamp;
+    use hive_store::contract::{Entry, MemoryStore, Reader as _, Scope, StoreId};
+    use hive_store::ingest::{Home, Ingest};
+
+    use super::{Hub, Parts, Request};
+    use crate::daemon::diagnostics::Diagnostics;
+
+    /// The port of the daemon of a test.
+    pub(crate) const PORT: u16 = 4317;
+
+    /// A hub of a test, with the bearer of the token of `api.json` and of the credential of a page.
+    pub(crate) struct Hubbed {
+        pub(crate) hub: Hub<MemoryStore>,
+        pub(crate) token: String,
+        pub(crate) page: String,
+    }
+
+    /// A hub whose door knows the token of `api.json`, `[7; 32]`, and the credential of a page that
+    /// a code opened on it, made by `make` from its parts and that token, with the ids that the
+    /// seed `seed` draws.
+    pub(crate) fn hub_with(
+        seed: u64,
+        make: impl FnOnce(Parts<MemoryStore>, Token) -> Hub<MemoryStore>,
+    ) -> Hubbed {
+        let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        let clock = Arc::new(SimulatedClock::new(at));
+        let entropy = Arc::new(SeededEntropy::new(seed));
+        let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
+        let (node, person, unfiled) = (
+            made().id(NodeId::new),
+            made().id(PersonId::new),
+            made().id(ProjectId::new),
+        );
+        let token = Token::from_bytes([7; 32]);
+        let actor = Actor::Person { person };
+        let mut door = Door::new(PORT, token.clone(), actor.clone(), Vec::new());
+        let code = door.codes.make(actor, [8; 32], at).code;
+        let page = door
+            .open(&OpenRequest { code }, [9; 32], at)
+            .expect("the code opens a page")
+            .token;
+        let parts = Parts {
+            store: MemoryStore::new(StoreId::new(made())),
+            ingest: Ingest::new(Home {
+                node,
+                person,
+                unfiled,
+            }),
+            adapters: vec![Arc::new(ClaudeCode::observing())],
+            door,
+            installation: InstallationFacts {
+                node,
+                person,
+                zone: "UTC".to_owned(),
+            },
+            clock,
+            entropy,
+            diagnostics: Diagnostics::new().0,
+        };
+        Hubbed {
+            hub: make(parts, token.clone()),
+            token: format!("Bearer {}", token.as_str()),
+            page: format!("Bearer {}", page.as_str()),
+        }
+    }
+
+    impl Hubbed {
+        /// The answer to `method target`, a path with its query, with the host of the daemon,
+        /// `bearer` and the headers `more`.
+        pub(crate) fn ask(
+            &mut self,
+            method: &str,
+            target: &str,
+            bearer: &str,
+            more: &[(&str, &str)],
+            body: &[u8],
+        ) -> Answer {
+            let host = format!("127.0.0.1:{PORT}");
+            let mut headers = vec![("Host", host.as_str()), ("Authorization", bearer)];
+            headers.extend_from_slice(more);
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            self.hub.handle(&Request {
+                method,
+                path,
+                query,
+                headers: &headers,
+                body,
+            })
+        }
+
+        /// The texts of the log, in its order.
+        pub(crate) fn texts(&self) -> Vec<String> {
+            let read = self
+                .hub
+                .reader
+                .read(&Scope::All, None, NonZeroUsize::MIN.saturating_add(4095))
+                .expect("the store reads");
+            read.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Event(stored) => Some(stored.text.get().to_owned()),
+                    Entry::Left { .. } => None,
+                })
+                .collect()
+        }
+    }
+
+    /// The code of a refusal, or `None` for an answer whose body is no problem.
+    pub(crate) fn code(answer: &Answer) -> Option<ErrorCode> {
+        serde_json::from_slice::<Problem>(&answer.body)
+            .ok()
+            .map(|problem| problem.error)
     }
 }
 
@@ -351,8 +1913,12 @@ mod tests {
     use hive_api::contract::error::{ErrorCode, Problem};
     use hive_api::contract::resource::Resource;
     use hive_api::contract::routes::ROUTES;
-    use hive_api::contract::views::{ApiVersion, Installation, One, Page, RunTree, RunView};
+    use hive_api::contract::views::{
+        ApiVersion, Installation, NodeState, NodeView, One, Page, RunTree, RunView, SessionView,
+        Uses,
+    };
     use hive_api::contract::{MAJOR, REVISION};
+    use hive_api::server::read::World;
     use hive_api::server::{Answer, InstallationFacts, SERVES};
     use hive_claude::adapter::{ClaudeCode, harness};
     use hive_core::actor::Actor;
@@ -362,6 +1928,7 @@ mod tests {
     use hive_core::time::{Duration, Timestamp};
     use hive_store::contract::{MemoryStore, Reader, StoreId};
     use hive_store::ingest::{Home, Ingest};
+    use hive_testkit::mock_api::golden::GoldenLog;
 
     use super::{HOOK_MOST, Hub, KnownSessions, Parts, Request};
     use crate::cli::tree::render;
@@ -404,6 +1971,25 @@ mod tests {
             diagnostics: Diagnostics::new().0,
         });
         (hub, bearer)
+    }
+
+    /// A hub given `world`, whose ids come from the source of randomness of `seed`.
+    fn hub_in(clock: &Arc<SimulatedClock>, seed: u64, world: World) -> (Hub<MemoryStore>, String) {
+        let hubbed = super::testing::hub_with(seed, |parts, token| {
+            let parts = Parts {
+                clock: Arc::clone(clock) as _,
+                ..parts
+            };
+            Hub::with(
+                parts,
+                super::Given {
+                    token: Some(token),
+                    world,
+                    ..super::Given::default()
+                },
+            )
+        });
+        (hubbed.hub, hubbed.token)
     }
 
     fn start() -> Timestamp {
@@ -565,8 +2151,163 @@ mod tests {
         );
         let (status, _) = ask(&mut hub, "Bearer wrong", "POST", "/hooks/claude-code", "{}");
         assert_eq!(status, 401);
-        let (status, _) = ask(&mut hub, &bearer, "GET", "/v1/agents", "");
+        let (status, _) = ask(&mut hub, &bearer, "GET", "/v1/inbox", "");
         assert_eq!(status, 501);
+    }
+
+    /// The views are made from the projections that the hub follows: the state of each session from
+    /// its activity, a node seen at its last report, and what an agent used from time, as the
+    /// golden views of a log of the kit hold them once the log is in the store of the hub.
+    #[test]
+    fn the_views_are_made_from_the_projections_that_the_hub_follows() {
+        let log = GoldenLog::read(&hive_testkit::golden::logs().join("permission"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        let end = log.views.checkpoints.last().expect("a last checkpoint");
+        let clock = Arc::new(SimulatedClock::new(end.at));
+        let world = World {
+            online_after: seconds(3600),
+            ..World::default()
+        };
+        let (mut hub, bearer) = hub_in(&clock, 7, world);
+        hub.grow(log.texts.clone())
+            .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+        let golden = &end.views;
+        let sessions: Page<SessionView> = get!(&mut hub, &bearer, "/v1/sessions");
+        let states = |views: &[SessionView]| -> Vec<_> {
+            views
+                .iter()
+                .map(|view| (view.session.id, view.state, view.since, view.idle_for))
+                .collect()
+        };
+        assert_eq!(
+            states(&sessions.items),
+            states(&golden.sessions),
+            "the activity of the sessions"
+        );
+        let nodes: Page<NodeView> = get!(&mut hub, &bearer, "/v1/nodes");
+        let seen = |views: &[NodeView], node| -> Vec<_> {
+            views
+                .iter()
+                .filter(|view| view.node == node)
+                .map(|view| (view.state, view.seen_at))
+                .collect()
+        };
+        let node = log.views.installation.node;
+        assert_eq!(
+            seen(&nodes.items, node),
+            seen(&golden.nodes, node),
+            "the last report of the node of the log"
+        );
+        assert!(!golden.uses.is_empty(), "an agent of the log used a tool");
+        for used in &golden.uses {
+            let agent = used.agent;
+            let uses: One<Uses> = get!(&mut hub, &bearer, format!("/v1/agents/{agent}/uses"));
+            assert_eq!(uses.item, used.uses, "what the agent {agent} used");
+        }
+    }
+
+    /// The price table and the context windows that the registry gives price the views: before
+    /// them, every request of a log is unpriced and no context has a window; once the hub takes
+    /// them ([`Hub::define`]), the cost and the context of each session are those of the golden
+    /// views of the log, whose world prices by the same table and windows.
+    #[test]
+    fn the_prices_and_the_windows_of_the_registry_price_the_views() {
+        let log = GoldenLog::read(&hive_testkit::golden::logs().join("cache"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        let end = log.views.checkpoints.last().expect("a last checkpoint");
+        let clock = Arc::new(SimulatedClock::new(end.at));
+        let (mut hub, bearer) = hub_in(&clock, 7, super::first_world());
+        hub.grow(log.texts.clone())
+            .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+        let priced = |views: &[SessionView]| -> Vec<_> {
+            views
+                .iter()
+                .map(|view| (view.session.id, view.cost, view.context.clone()))
+                .collect()
+        };
+        let before: Page<SessionView> = get!(&mut hub, &bearer, "/v1/sessions");
+        assert!(
+            !before.items.is_empty()
+                && before.items.iter().all(|view| view.cost.money.micros() == 0
+                    && view.cost.unpriced.get() > 0
+                    && view
+                        .context
+                        .as_ref()
+                        .is_none_or(|context| context.window.is_none())),
+            "no request priced and no window before the registry: {:?}",
+            priced(&before.items)
+        );
+        let windows = hive_testkit::runner::bench::MODELS
+            .iter()
+            .map(|model| {
+                (
+                    hive_core::placement::DialSetting::from_reported(model.name)
+                        .expect("a model of the bench"),
+                    hive_core::cost::Count::new(model.window).expect("a window is a count"),
+                )
+            })
+            .collect();
+        hub.define(
+            World {
+                windows,
+                ..super::first_world()
+            },
+            Some(hive_testkit::runner::bench::prices(Timestamp::MIN)),
+        );
+        let after: Page<SessionView> = get!(&mut hub, &bearer, "/v1/sessions");
+        assert_eq!(
+            priced(&after.items),
+            priced(&end.views.sessions),
+            "the cost and the context of each session, priced"
+        );
+        let nodes: Page<NodeView> = get!(&mut hub, &bearer, "/v1/nodes");
+        assert!(
+            nodes.items.iter().any(|view| view.home),
+            "the world of the registry, which names no node, keeps the node of the home"
+        );
+    }
+
+    /// The world of a daemon before the registry (`first_world`) counts a node online for an hour
+    /// after its last report: online within the hour, offline after it.
+    #[test]
+    fn a_node_of_the_first_world_is_online_for_an_hour_after_its_last_report() {
+        let log = GoldenLog::read(&hive_testkit::golden::logs().join("permission"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        let end = log.views.checkpoints.last().expect("a last checkpoint");
+        let clock = Arc::new(SimulatedClock::new(end.at));
+        let (mut hub, bearer) = hub_in(&clock, 7, super::first_world());
+        hub.grow(log.texts.clone())
+            .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+        let node = log.views.installation.node;
+        let state = |hub: &mut Hub<MemoryStore>| -> Vec<(NodeState, Option<Timestamp>)> {
+            let nodes: Page<NodeView> = get!(hub, &bearer, "/v1/nodes");
+            nodes
+                .items
+                .iter()
+                .filter(|view| view.node == node)
+                .map(|view| (view.state, view.seen_at))
+                .collect()
+        };
+        let seen = match state(&mut hub).as_slice() {
+            [(_, Some(seen))] => *seen,
+            other => panic!("the node of the log reported once at least: {other:?}"),
+        };
+        let at = |millis: u64| {
+            seen.checked_add(hive_core::time::Duration::from_millis(millis).expect("a duration"))
+                .expect("a time")
+        };
+        clock.set(at(super::ONLINE_AFTER_REPORT_MS - 60_000));
+        assert_eq!(
+            state(&mut hub),
+            [(NodeState::Online, Some(seen))],
+            "a minute before the hour"
+        );
+        clock.set(at(super::ONLINE_AFTER_REPORT_MS + 60_000));
+        assert_eq!(
+            state(&mut hub),
+            [(NodeState::Offline, Some(seen))],
+            "a minute after the hour"
+        );
     }
 
     /// A session that the person started is in the tree, and still no session that Hive launched:
@@ -587,16 +2328,18 @@ mod tests {
         );
         let id = ExternalId::from_reported("coordinator").expect("an external id");
         let (run, _, session) = hub
-            .tree
+            .tree()
             .session_of(&harness(), &id)
             .expect("the tree holds the session that the person started");
-        let known = KnownSessions { tree: &hub.tree };
+        let tree = hub.tree();
+        let known = KnownSessions { tree: &tree };
         assert_eq!(known.session(&id), None, "no session that Hive launched");
         assert_eq!(known.ended(session), None, "no session that Hive ended");
         assert!(
             known.started(session),
             "a session whose start the log holds"
         );
+        drop(tree);
         let tree = newest_tree(&mut hub, &bearer);
         assert_eq!(tree.run.run.id, run);
         assert_eq!(tree.agents.len(), 2, "the coordinator and its worker");
@@ -612,11 +2355,12 @@ mod tests {
         post(&mut hub, &bearer, &clock, &[session_start("coordinator")]);
         let id = ExternalId::from_reported("coordinator").expect("an external id");
         let (_, agent, _) = hub
-            .tree
+            .tree()
             .session_of(&harness(), &id)
             .expect("the tree holds the session that the person started");
         let folder = |hub: &Hub<MemoryStore>| {
-            let sessions = hub.tree.sessions(agent);
+            let tree = hub.tree();
+            let sessions = tree.sessions(agent);
             assert_eq!(sessions.len(), 1, "one session of the coordinator");
             sessions[0].placement.workspace()
         };
@@ -631,9 +2375,8 @@ mod tests {
         assert_eq!((folder(&hub), held(&hub)), first);
     }
 
-    /// The reviewer's folder: a deep folder of Cyrillic names, 65 characters and 312 once
-    /// percent-encoded, which no external id holds. Its session opens its run, and nothing of its
-    /// hooks is skipped.
+    /// A deep folder of Cyrillic names, 65 characters and 312 once percent-encoded, which no
+    /// external id holds. Its session opens its run, and nothing of its hooks is skipped.
     #[test]
     fn a_session_in_a_deep_folder_of_any_script_opens_its_run() {
         let clock = Arc::new(SimulatedClock::new(start()));
@@ -669,8 +2412,7 @@ mod tests {
             &bearer,
             &clock,
             &[
-                r#"{"hook_event_name":"UserPromptSubmit","session_id":"coordinator","prompt":"x"}"#
-                    .to_owned(),
+                r#"{"hook_event_name":"PostToolBatch","session_id":"coordinator"}"#.to_owned(),
                 no_folder("coordinator"),
             ],
         );
@@ -678,7 +2420,7 @@ mod tests {
         assert_eq!(
             text.lines().collect::<Vec<_>>(),
             [
-                "hive daemon: a hook of claude-code was skipped: the adapter does not read the point UserPromptSubmit, and later hooks at it are skipped without a word",
+                "hive daemon: a hook of claude-code was skipped: the adapter does not read the point PostToolBatch, and later hooks at it are skipped without a word",
                 NO_FOLDER_LINE,
             ]
         );
@@ -710,12 +2452,12 @@ mod tests {
             &bearer,
             &clock,
             &[
-                at("Stop"),
-                at("Stop"),
-                at("PreToolUse"),
+                at("MessageDisplay"),
+                at("MessageDisplay"),
+                at("PostToolBatch"),
                 no_folder("one"),
-                at("Stop"),
-                at("PreToolUse"),
+                at("MessageDisplay"),
+                at("PostToolBatch"),
                 no_folder("one"),
                 at("Notification"),
             ],
@@ -728,8 +2470,8 @@ mod tests {
         assert_eq!(
             said.taken().lines().collect::<Vec<_>>(),
             [
-                line("Stop"),
-                line("PreToolUse"),
+                line("MessageDisplay"),
+                line("PostToolBatch"),
                 NO_FOLDER_LINE.to_owned(),
                 NO_FOLDER_LINE.to_owned(),
                 line("Notification"),
@@ -971,6 +2713,65 @@ mod tests {
         );
     }
 
+    /// A refusal of the ingest that the same input always gives is `400 bad_body`, which a drain of
+    /// the spool takes as a file to move aside, and every other error of a job is the daemon's own:
+    /// `500` for a store that failed, a source of randomness that gave nothing or a lost job, and
+    /// `503 busy` for a keeper that took no job, which a drain keeps for its next pass.
+    #[test]
+    fn a_refusal_that_the_input_always_gets_is_400_and_a_fault_of_the_daemon_500() {
+        use hive_store::contract::StoreError;
+        use hive_store::ingest::NotTaken;
+
+        use super::{Busy, NotWritten, not_taken, not_written};
+
+        let run = RunId::new(start(), [0x51; hive_core::id::RANDOM_BYTES]);
+        for (case, not, status, error) in [
+            (
+                "an event that breaks a rule of its kind",
+                NotTaken::Event(hive_core::event::EventError::VersionZero),
+                400,
+                ErrorCode::BadBody,
+            ),
+            (
+                "a run whose every name other runs hold",
+                NotTaken::NoName(run),
+                400,
+                ErrorCode::BadBody,
+            ),
+            (
+                "a store that failed",
+                NotTaken::Store(StoreError::new("the disk is full")),
+                500,
+                ErrorCode::Internal,
+            ),
+            (
+                "a source of randomness that gave nothing",
+                NotTaken::NoEntropy(hive_core::clock::NoEntropy),
+                500,
+                ErrorCode::Internal,
+            ),
+        ] {
+            let answer = not_written(&NotWritten::Store(not_taken(not)));
+            assert_eq!(
+                (answer.status, code(&answer)),
+                (status, Some(error)),
+                "{case}: {}",
+                String::from_utf8_lossy(&answer.body)
+            );
+        }
+        for (case, not, status) in [
+            ("a job that was lost", NotWritten::Lost, 500),
+            ("a full queue", NotWritten::Busy(Busy::Full), 503),
+            (
+                "a keeper that stopped",
+                NotWritten::Busy(Busy::Stopped),
+                503,
+            ),
+        ] {
+            assert_eq!(not_written(&not).status, status, "{case}");
+        }
+    }
+
     #[test]
     fn a_route_that_is_not_served_is_not_built() {
         let clock = Arc::new(SimulatedClock::new(start()));
@@ -1005,7 +2806,7 @@ mod tests {
             &mut hub,
             &[("Host", &host), ("Authorization", &bearer)],
             "GET",
-            "/v1/agents?colour=red",
+            "/v1/inbox?colour=red",
             b"",
         );
         assert_eq!(
@@ -1140,7 +2941,7 @@ mod tests {
             first.cursor, after.cursor,
             "the cursor moves with the first event"
         );
-        let position = one.reached.expect("the tree reflects an event");
+        let position = one.reached().expect("the tree reflects an event");
         assert_eq!(
             Some(after.cursor),
             Cursor::try_from(position.to_string()).ok(),
@@ -1276,8 +3077,8 @@ mod tests {
         );
     }
 
-    /// An agent of a tree as a test reads it: its name, the time and the outcome of its end, and its
-    /// time.
+    /// An agent of a tree as a test reads it: its name, the time and the outcome of its end, and
+    /// its time.
     type Ending<'a> = (&'a str, Option<(Timestamp, AgentOutcome)>, Duration);
 
     /// Two sub-agents of one type keep the rule of the agents of a run: an address names one
@@ -1323,21 +3124,49 @@ mod tests {
         );
     }
 
-    /// Hooks that come again, later, as the spool of the shim will send them (block B12), write
-    /// nothing new: the start and the stop of a worker and the end of the session have the ids
-    /// that the harness's own ids derive, so the store keeps out each second event and counts no
-    /// difference, and the agents and the session stand as they did the first time.
+    /// Hooks that come again, later, with the stamps that the shim gave them, as its spool will
+    /// send them (block B12), write nothing new: the start and the stop of a worker have the ids
+    /// that the harness's own ids derive, and an id that the daemon makes, as of an end at no
+    /// prompt, is drawn from the stamp and the seed of the hook (`stamp.rs`), so the store keeps
+    /// out each second event and counts no difference, and the agents and the session stand as they
+    /// did the first time.
     #[test]
     fn a_replay_of_subagent_start_subagent_stop_and_session_end_writes_nothing_new() {
         let clock = Arc::new(SimulatedClock::new(start()));
         let (mut hub, bearer) = hub(&clock);
+        // Each hook with a stamp of its own: the time of the shim and a seed that no other bears.
         let replayed = [
-            worker("SubagentStart", "coordinator", "a1", "Explore"),
-            worker("SubagentStop", "coordinator", "a1", "Explore"),
-            r#"{"hook_event_name":"SessionEnd","session_id":"coordinator","cwd":"/work/shop","reason":"prompt_input_exit"}"#.to_owned(),
+            (
+                worker("SubagentStart", "coordinator", "a1", "Explore"),
+                "1893484801000.0123456789abcdef0123456789abcde1",
+            ),
+            (
+                worker("SubagentStop", "coordinator", "a1", "Explore"),
+                "1893484802000.0123456789abcdef0123456789abcde2",
+            ),
+            (
+                r#"{"hook_event_name":"SessionEnd","session_id":"coordinator","cwd":"/work/shop","reason":"prompt_input_exit"}"#.to_owned(),
+                "1893484803000.0123456789abcdef0123456789abcde3",
+            ),
         ];
+        let stamped = |hub: &mut Hub<MemoryStore>| {
+            let host = host();
+            for (hook, stamp) in &replayed {
+                let headers = [
+                    ("Host", host.as_str()),
+                    ("Authorization", bearer.as_str()),
+                    (super::super::stamp::STAMP, *stamp),
+                ];
+                let answer = ask_with(hub, &headers, "POST", "/hooks/claude-code", hook.as_bytes());
+                assert_eq!(
+                    (answer.status, answer.body.as_slice()),
+                    (200, &b""[..]),
+                    "{hook}"
+                );
+            }
+        };
         post(&mut hub, &bearer, &clock, &[session_start("coordinator")]);
-        post(&mut hub, &bearer, &clock, &replayed);
+        stamped(&mut hub);
         // What the tree says of the agents and the session, without the times that run to now.
         let facts = |tree: &RunTree| {
             let agents: Vec<_> = tree
@@ -1355,18 +3184,799 @@ mod tests {
         let before = hub.reader.counts().expect("the store counts");
         let first = facts(&newest_tree(&mut hub, &bearer));
         clock.advance(seconds(60));
-        post(&mut hub, &bearer, &clock, &replayed);
+        stamped(&mut hub);
         let after = hub.reader.counts().expect("the store counts");
         assert_eq!(
             (after.held, after.kept_out, after.replaced, after.differing),
             (before.held, before.kept_out + 3, before.replaced, 0),
-            "a replay of SubagentStart, SubagentStop and SessionEnd writes nothing new. Derive the ids of agent.started, agent.finished and session.ended from the ids that the harness gave, in crates/hive-claude/src/hooks/mod.rs"
+            "a replay of SubagentStart, SubagentStop and SessionEnd writes nothing new. Derive the ids of agent.started and agent.finished from the ids that the harness gave, in crates/hive-claude/src/hooks/mod.rs, and draw every id that the daemon makes for a hook from its stamp, in crates/hive/src/daemon/hub.rs"
         );
         assert_eq!(
             facts(&newest_tree(&mut hub, &bearer)),
             first,
             "the agents and the session stand as they did the first time"
         );
+    }
+
+    /// The ingest as jobs of the keeper (the module doc): the tree as the writer sees it, what an
+    /// observation hands on, and the close of runs on the tick.
+    mod ingest {
+        use std::sync::mpsc;
+
+        use hive_adapter::{
+            Adapter, Control, Cx, Declaration, Input, ObserveError, Observed, Seen, Tested,
+        };
+        use hive_core::place::Folder;
+        use hive_rules::contract::{Answer as RuleAnswer, Point};
+        use hive_store::contract::{Entry, Scope, Store, StoreError};
+        use hive_store::ingest::CLOSE_AFTER_MS;
+        use hive_store::log::writer::{Log, Running};
+        use hive_store::sqlite::SqliteStore;
+        use hive_store::sqlite::local::Roots;
+        use hive_testkit::runner::home::Home as TestHome;
+
+        use super::*;
+        use crate::daemon::hub::{Served, Waiting};
+        use crate::daemon::keep::QUEUE_OF_JOBS;
+
+        /// How long a test waits for the writer thread, a channel timeout: far past what a job
+        /// takes.
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+        /// The texts of the log of a hub, in its order.
+        fn texts<S: Store>(hub: &Hub<S>) -> Vec<String> {
+            let read = hub
+                .reader
+                .read(
+                    &Scope::All,
+                    None,
+                    std::num::NonZeroUsize::new(4096).expect("a page"),
+                )
+                .expect("the store reads");
+            read.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Event(stored) => Some(stored.text.get().to_owned()),
+                    Entry::Left { .. } => None,
+                })
+                .collect()
+        }
+
+        /// How many texts of the log are events of `kind`.
+        fn of_kind(texts: &[String], kind: &str) -> usize {
+            texts
+                .iter()
+                .filter(|text| {
+                    serde_json::from_str::<serde_json::Value>(text)
+                        .is_ok_and(|event| event["kind"] == kind)
+                })
+                .count()
+        }
+
+        /// A hub over a store on SQLite in a home of the kit, which handed its store to the writer
+        /// thread, with the bearer of its token and a log of that thread, through which a test
+        /// holds the writer busy.
+        struct OnSqlite {
+            hub: Hub<SqliteStore>,
+            bearer: String,
+            log: Log,
+            running: Running,
+            home: TestHome,
+        }
+
+        impl OnSqlite {
+            fn new(word: &str, clock: &Arc<SimulatedClock>) -> Self {
+                let home = TestHome::new(word).expect("a home of the test");
+                let entropy = Arc::new(SeededEntropy::new(7));
+                let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
+                let (node, person, unfiled) = (
+                    made().id(NodeId::new),
+                    made().id(PersonId::new),
+                    made().id(ProjectId::new),
+                );
+                let store = SqliteStore::open(
+                    home.folder(),
+                    made(),
+                    &Roots::of_this_process(),
+                    crate::cli::db::pause(),
+                )
+                .expect("the store of the test opens")
+                .store;
+                let token = Token::from_bytes([7; 32]);
+                let bearer = format!("Bearer {}", token.as_str());
+                let mut hub = Hub::new(Parts {
+                    store,
+                    ingest: Ingest::new(Home {
+                        node,
+                        person,
+                        unfiled,
+                    }),
+                    adapters: vec![Arc::new(ClaudeCode::observing())],
+                    door: Door::new(PORT, token, Actor::Person { person }, Vec::new()),
+                    installation: InstallationFacts {
+                        node,
+                        person,
+                        zone: "UTC".to_owned(),
+                    },
+                    clock: Arc::clone(clock) as _,
+                    entropy,
+                    diagnostics: Diagnostics::new().0,
+                });
+                let (running, log) = hub
+                    .hand_over(|store| {
+                        let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+                        Ok((log.clone(), (running, log)))
+                    })
+                    .expect("the writer of the store starts");
+                Self {
+                    hub,
+                    bearer,
+                    log,
+                    running,
+                    home,
+                }
+            }
+
+            /// What the hub serves for a hook of Claude Code posted now.
+            fn post(&mut self, hook: &str) -> Served {
+                let host = host();
+                self.hub.serve(&Request {
+                    method: "POST",
+                    path: "/hooks/claude-code",
+                    query: "",
+                    headers: &[("Host", &host), ("Authorization", &self.bearer)],
+                    body: hook.as_bytes(),
+                })
+            }
+
+            /// Holds the writer thread busy with a job until the sender that it gives is dropped:
+            /// the jobs handed over meanwhile wait in its queue together, and its next group takes
+            /// them all.
+            fn hold(&self) -> mpsc::Sender<()> {
+                let (began, beginning) = mpsc::channel::<()>();
+                let (release, released) = mpsc::channel::<()>();
+                self.log
+                    .try_run(
+                        move |_| {
+                            let _ = began.send(());
+                            let _ = released.recv_timeout(WAIT);
+                            Ok(())
+                        },
+                        |_: Result<(), StoreError>| {},
+                    )
+                    .expect("the writer takes the job that holds it");
+                beginning
+                    .recv_timeout(WAIT)
+                    .expect("the writer runs the job that holds it");
+                release
+            }
+
+            /// Stops the writer thread and closes the store, before the home goes.
+            fn close(self) {
+                let Self {
+                    hub, running, home, ..
+                } = self;
+                running
+                    .stop()
+                    .and_then(SqliteStore::close)
+                    .expect("the writer stops and the store closes");
+                drop(hub);
+                drop(home);
+            }
+        }
+
+        /// Hooks of one new session that wait for the writer together share one group, and each
+        /// reads the tree as the writer sees it, the jobs before it in the group included: the
+        /// ingest opens the run of the session and its root agent once, and a start of the session
+        /// again, as a compaction reports it with another folder, is no second start. Neither holds
+        /// where a job reads what the commits alone hold, as the projections of the hub do.
+        #[test]
+        fn two_hooks_of_one_new_session_in_one_group_open_one_run_and_one_root_agent() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let mut on = OnSqlite::new("one-group", &clock);
+            let release = on.hold();
+            let compacted = r#"{"hook_event_name":"SessionStart","session_id":"coordinator","cwd":"/work/shop/app","source":"compact"}"#;
+            let waiting: Vec<Waiting> = [
+                session_start("coordinator"),
+                worker("SubagentStart", "coordinator", "a1", "Explore"),
+                compacted.to_owned(),
+            ]
+            .iter()
+            .map(|hook| match on.post(hook) {
+                Served::Waits(waiting) => waiting,
+                other => panic!("the hook goes to the writer of the store: {other:?}"),
+            })
+            .collect();
+            drop(release);
+            for waiting in waiting {
+                let answer = on.hub.answer_kept(waiting.kept_now());
+                assert_eq!(
+                    answer.status,
+                    200,
+                    "{}",
+                    String::from_utf8_lossy(&answer.body)
+                );
+            }
+            let texts = texts(&on.hub);
+            assert_eq!(
+                (
+                    of_kind(&texts, "run.started"),
+                    of_kind(&texts, "agent.started"),
+                    of_kind(&texts, "session.started"),
+                ),
+                (1, 2, 1),
+                "one run, its root agent beside the worker, and one start of the session: {texts:#?}"
+            );
+            let counts = on.hub.reader.counts().expect("the store counts");
+            assert_eq!(
+                counts.differing, 0,
+                "a compaction in the group of the start of its session is no second start of it"
+            );
+            on.close();
+        }
+
+        /// The folder that [`Seeing`] says each session works in.
+        const FOLDER: &str = "/work/shop";
+
+        /// A stand-in for the adapter of Claude Code that notes the person that the daemon tells
+        /// it, and says the session of each input with [`FOLDER`], as an adapter that reads the
+        /// folder of each input says it (`Observed::seen`).
+        struct Seeing {
+            adapter: ClaudeCode,
+            told: Arc<std::sync::Mutex<Vec<Option<PersonId>>>>,
+        }
+
+        impl Adapter for Seeing {
+            fn declaration(&self) -> &Declaration {
+                self.adapter.declaration()
+            }
+
+            fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+                self.told
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(cx.person);
+                let observed = self.adapter.observe(input, cx)?;
+                let folder = Folder::new(FOLDER).expect("a folder");
+                let workspace = folder.workspace(cx.node);
+                let seen = observed
+                    .events
+                    .iter()
+                    .find_map(|event| event.session)
+                    .map(|session| {
+                        let id = ExternalId::from_reported("coordinator").expect("an id");
+                        Seen::new(session, id, Some((folder, workspace)))
+                    });
+                Ok(observed.with_seen(seen.into_iter().collect()))
+            }
+
+            fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+                self.adapter.reply(point, answer, tested)
+            }
+
+            fn control(&self) -> Option<&dyn Control> {
+                self.adapter.control()
+            }
+        }
+
+        /// The adapter is told the person of the home (#257), and the sessions that it says its
+        /// inputs came from reach the ingest with their folders: the ingest records the workspace
+        /// of the session once, before the first event of the session.
+        #[test]
+        fn an_observation_is_told_the_person_of_the_home_and_hands_on_the_sessions_it_saw() {
+            let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let noted = Arc::clone(&told);
+            let mut hubbed = super::super::testing::hub_with(7, move |mut parts, token| {
+                parts.adapters = vec![Arc::new(Seeing {
+                    adapter: ClaudeCode::observing(),
+                    told: noted,
+                })];
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let token = hubbed.token.clone();
+            for hook in [
+                session_start("coordinator"),
+                worker("SubagentStart", "coordinator", "a1", "Explore"),
+            ] {
+                let answer = hubbed.ask("POST", "/hooks/claude-code", &token, &[], hook.as_bytes());
+                assert_eq!(answer.status, 200);
+            }
+            let person = hubbed.hub.installation.person;
+            assert_eq!(
+                *told.lock().expect("the notes"),
+                vec![Some(person), Some(person)],
+                "each observation is told the person of the home"
+            );
+            let texts = hubbed.texts();
+            assert_eq!(
+                of_kind(&texts, "workspace.recorded"),
+                1,
+                "the workspace of the session is recorded once: {texts:#?}"
+            );
+            let recorded = texts
+                .iter()
+                .position(|text| text.contains("\"kind\":\"workspace.recorded\""));
+            let started = texts
+                .iter()
+                .position(|text| text.contains("\"kind\":\"session.started\""));
+            assert!(
+                recorded < started,
+                "the record comes before the first event of its session: {texts:#?}"
+            );
+        }
+
+        /// Declarations that declare every folder of every node for one project: the files of a
+        /// test, without a file system.
+        struct Every(ProjectId);
+
+        impl hive_store::ingest::attribute::Declarations for Every {
+            fn declared(
+                &self,
+                _node: NodeId,
+                _folder: &hive_core::place::Spelling,
+            ) -> Option<ProjectId> {
+                Some(self.0)
+            }
+        }
+
+        /// A project of a test, named `name`, under `parent` or at the top.
+        fn project(
+            id: ProjectId,
+            name: &str,
+            parent: Option<ProjectId>,
+        ) -> hive_core::spine::Project {
+            hive_core::spine::Project::new(hive_core::spine::ProjectFields {
+                id,
+                name: name.parse().expect("a name of a project"),
+                parent,
+                sealed: false,
+            })
+            .expect("a project")
+        }
+
+        /// The id of a project of a test, by its byte.
+        fn project_id(byte: u8) -> ProjectId {
+            ProjectId::new(start(), [byte; hive_core::id::RANDOM_BYTES])
+        }
+
+        /// A hub on `clock` with the world `world`, whose adapter says the session of each input
+        /// with [`FOLDER`] ([`Seeing`]), so that the ingest files the run of each session by the
+        /// declarations of the hub.
+        fn seeing(clock: &Arc<SimulatedClock>, world: World) -> (Hub<MemoryStore>, String) {
+            let hubbed = super::super::testing::hub_with(7, |mut parts, token| {
+                parts.adapters = vec![Arc::new(Seeing {
+                    adapter: ClaudeCode::observing(),
+                    told: Arc::default(),
+                })];
+                parts.clock = Arc::clone(clock) as _;
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        world,
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            (hubbed.hub, hubbed.token)
+        }
+
+        /// A world whose project tree is `projects` from the start of the log.
+        fn world_of(projects: Vec<hive_core::spine::Project>) -> World {
+            World {
+                projects: vec![(None, projects)],
+                ..super::super::first_world()
+            }
+        }
+
+        /// A run keeps the project that the files declared when it started: the hub hands each job
+        /// the declarations that stand when the job is handed off (`Hub::declare`), and the ingest
+        /// files a run once, as it opens it. A hook of the run after the files changed leaves it
+        /// where it was, and a session that starts after the change is filed by the new files
+        /// (B11's checklist, line 3).
+        #[test]
+        fn a_run_keeps_the_project_that_the_files_declared_when_it_started() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let (shop, lab) = (project_id(0x31), project_id(0x32));
+            let world = world_of(vec![project(shop, "shop", None), project(lab, "lab", None)]);
+            let (mut hub, bearer) = seeing(&clock, world);
+            hub.declare(Arc::new(Every(shop)));
+            post(&mut hub, &bearer, &clock, &[session_start("first")]);
+            hub.declare(Arc::new(Every(lab)));
+            post(
+                &mut hub,
+                &bearer,
+                &clock,
+                &[
+                    worker("SubagentStart", "first", "a1", "Explore"),
+                    session_start("second"),
+                ],
+            );
+            let runs: Page<RunView> = get!(&mut hub, &bearer, "/v1/runs");
+            let filed: Vec<_> = runs
+                .items
+                .iter()
+                .map(|view| (view.run.project, view.project_path.clone()))
+                .collect();
+            assert_eq!(
+                filed,
+                [(lab, "lab".to_owned()), (shop, "shop".to_owned())],
+                "the newest run first: the second session under the new files, the first where it started"
+            );
+        }
+
+        /// Checkouts of a test: each folder is below a checkout whose files declare it for one
+        /// project, and each question is noted.
+        struct Below {
+            project: ProjectId,
+            asked: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl super::super::Checkouts for Below {
+            fn below(
+                &self,
+                folder: &Folder,
+            ) -> Option<Arc<dyn hive_store::ingest::attribute::Declarations>> {
+                self.asked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(folder.as_str().to_owned());
+                Some(Arc::new(Every(self.project)))
+            }
+        }
+
+        /// A session that starts below a checkout has its run filed by what the checkout declares,
+        /// which the registry adds before the run is filed, where the files of the home declared
+        /// nothing of it; a hook of a session that started asks no more.
+        #[test]
+        fn a_session_that_starts_below_a_checkout_is_filed_by_what_the_checkout_declares() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let shop = project_id(0x51);
+            let world = world_of(vec![project(shop, "shop", None)]);
+            let (mut hub, bearer) = seeing(&clock, world);
+            let below = Arc::new(Below {
+                project: shop,
+                asked: std::sync::Mutex::new(Vec::new()),
+            });
+            hub.watch_checkouts(Arc::clone(&below) as _);
+            post(&mut hub, &bearer, &clock, &[session_start("first")]);
+            post(
+                &mut hub,
+                &bearer,
+                &clock,
+                &[worker("SubagentStart", "first", "a1", "Explore")],
+            );
+            let runs: Page<RunView> = get!(&mut hub, &bearer, "/v1/runs");
+            let filed: Vec<_> = runs.items.iter().map(|view| view.run.project).collect();
+            assert_eq!(
+                filed,
+                [shop],
+                "the run is filed under the project that the checkout declares"
+            );
+            assert_eq!(
+                *below.asked.lock().expect("the questions"),
+                [FOLDER.to_owned()],
+                "the folder of the session is asked once, as the session starts"
+            );
+        }
+
+        /// The project tree at past positions stays in memory: where a scan moves a project, a read
+        /// narrowed to a project judges each event by the tree that stood at its position. An event
+        /// before the move, the last one included, is not under the new parent, and an event after
+        /// it is.
+        #[test]
+        fn a_moved_project_judges_the_events_before_the_move_by_the_tree_that_stood() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let (clients, shop) = (project_id(0x41), project_id(0x42));
+            let before = world_of(vec![
+                project(clients, "clients", None),
+                project(shop, "shop", None),
+            ]);
+            let (mut hub, bearer) = seeing(&clock, before);
+            hub.declare(Arc::new(Every(shop)));
+            post(&mut hub, &bearer, &clock, &[session_start("first")]);
+            let ids = |page: &serde_json::Value| -> Vec<String> {
+                page["items"]
+                    .as_array()
+                    .expect("the items of a page")
+                    .iter()
+                    .filter(|item| !item["event"]["run"].is_null())
+                    .map(|item| item["event"]["id"].as_str().expect("an id").to_owned())
+                    .collect()
+            };
+            let first: serde_json::Value = get!(&mut hub, &bearer, "/v1/events?limit=1000");
+            let (moved_from, scanned) = (ids(&first), hub.reached());
+            assert!(!moved_from.is_empty(), "the first session opened a run");
+            hub.define(
+                world_of(vec![
+                    project(clients, "clients", None),
+                    project(shop, "shop", Some(clients)),
+                ]),
+                None,
+            );
+            hub.define(
+                world_of(vec![
+                    project(clients, "clients", None),
+                    project(shop, "shop", Some(clients)),
+                ]),
+                None,
+            );
+            assert_eq!(
+                hub.world.projects.len(),
+                2,
+                "a define that changes nothing adds no tree"
+            );
+            assert_eq!(
+                hub.world.projects[1].0, scanned,
+                "the move holds after the newest position reached"
+            );
+            post(
+                &mut hub,
+                &bearer,
+                &clock,
+                &[worker("SubagentStart", "first", "a1", "Explore")],
+            );
+            let every: serde_json::Value = get!(&mut hub, &bearer, "/v1/events?limit=1000");
+            let after: Vec<String> = ids(&every)
+                .into_iter()
+                .filter(|id| !moved_from.contains(id))
+                .collect();
+            assert!(
+                !after.is_empty(),
+                "the worker's start is an event of the run"
+            );
+            let under: serde_json::Value = get!(
+                &mut hub,
+                &bearer,
+                format!("/v1/events?limit=1000&installation=false&project={clients}")
+            );
+            assert_eq!(
+                ids(&under),
+                after,
+                "only the events after the move are under the clients"
+            );
+            let shop_alone: serde_json::Value = get!(
+                &mut hub,
+                &bearer,
+                format!("/v1/events?limit=1000&installation=false&project={shop}")
+            );
+            assert_eq!(
+                ids(&shop_alone),
+                ids(&every),
+                "every event of the run is the shop's"
+            );
+        }
+
+        /// The live stream that the hub of `on` serves for `query`.
+        fn stream_of(on: &mut OnSqlite, query: &str) -> hive_api::server::stream::Stream {
+            let host = host();
+            match on.hub.serve(&Request {
+                method: "GET",
+                path: "/v1/events/live",
+                query,
+                headers: &[("Host", &host), ("Authorization", &on.bearer)],
+                body: b"",
+            }) {
+                Served::Stream(stream) => stream,
+                other => panic!("the hub serves a stream: {other:?}"),
+            }
+        }
+
+        /// The cursors of the items that a live stream of `hub` gives on `reader` up to `newest`
+        /// before it waits, its `left`s aside, and the cursor of its `caught_up` where it gave one.
+        fn streamed(
+            hub: &Hub<SqliteStore>,
+            stream: &mut hive_api::server::stream::Stream,
+            reader: &dyn Reader,
+            newest: Option<hive_store::contract::Position>,
+        ) -> (Vec<String>, Option<String>) {
+            use hive_api::contract::live::{EventItem, Frame};
+            use hive_api::server::stream::Next;
+            let (mut items, mut caught) = (Vec::new(), None);
+            loop {
+                match hub
+                    .next_of(stream, reader, newest.as_ref())
+                    .expect("the log reads")
+                {
+                    Next::Frame(Frame::Event(item)) => {
+                        if !matches!(item, EventItem::Left { .. }) {
+                            items.push(item.cursor().as_str().to_owned());
+                        }
+                    }
+                    Next::Frame(Frame::CaughtUp(up)) => {
+                        caught = Some(up.cursor.as_str().to_owned());
+                    }
+                    Next::Frame(_) => {}
+                    Next::Wait => return (items, caught),
+                }
+            }
+        }
+
+        /// The cursors of the items of the page of the events of `on` that `query` asks for, its
+        /// `left`s aside, and the cursor of the page.
+        fn page_of(on: &mut OnSqlite, query: &str) -> (Vec<String>, String) {
+            let host = host();
+            let answer = on.hub.handle(&Request {
+                method: "GET",
+                path: "/v1/events",
+                query,
+                headers: &[("Host", &host), ("Authorization", &on.bearer)],
+                body: b"",
+            });
+            assert_eq!(
+                answer.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&answer.body)
+            );
+            let page: serde_json::Value = serde_json::from_slice(&answer.body).expect("a page");
+            let items = page["items"]
+                .as_array()
+                .expect("the items of a page")
+                .iter()
+                .filter(|item| item["state"] != "left")
+                .map(|item| item["cursor"].as_str().expect("a cursor").to_owned())
+                .collect();
+            let cursor = page["cursor"].as_str().expect("a cursor").to_owned();
+            (items, cursor)
+        }
+
+        /// A live stream reads the log no further than the views of the hub reflect. A stream
+        /// narrowed to the project for unfiled work alone, opened between the commit of the hook of
+        /// a new session and the catch up of the views, gives none of the new run's events and
+        /// names where the views stand in its `caught_up`; once the views took the run, it gives
+        /// every event of it, as a page after its cursor does. A stream that read past the views
+        /// judged those events as events of no project, passed them by, and stood past them.
+        #[test]
+        fn a_narrowed_stream_reads_no_further_than_the_views_and_loses_no_event_of_a_new_run() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let mut on = OnSqlite::new("past-the-views", &clock);
+            let Served::Waits(first) = on.post(&session_start("first")) else {
+                panic!("the hook goes to the writer");
+            };
+            assert_eq!(on.hub.answer_kept(first.kept_now()).status, 200);
+            clock.advance(seconds(1));
+            let unfiled = on.hub.projects[0].id;
+            let before = on.hub.cursor_at(on.hub.reached().as_ref());
+            let Served::Waits(second) = on.post(&session_start("second")) else {
+                panic!("the hook goes to the writer");
+            };
+            // The writer committed the batch of the second hook, and the views have not taken it.
+            let kept = second.kept_now();
+            let query = format!(
+                "project={unfiled}&installation=false&after={}",
+                before.as_str()
+            );
+            let mut stream = stream_of(&mut on, &query);
+            let reader = on.hub.stream_reader().expect("a reader of its own");
+            assert_eq!(
+                streamed(&on.hub, &mut stream, &reader, on.hub.reached()),
+                (Vec::new(), Some(before.as_str().to_owned())),
+                "nothing past the views, and the caught_up names where they stand"
+            );
+            assert_eq!(on.hub.answer_kept(kept).status, 200);
+            let (late, _) = streamed(&on.hub, &mut stream, &reader, on.hub.reached());
+            let (listed, _) = page_of(&mut on, &format!("{query}&limit=1000"));
+            assert!(!listed.is_empty(), "the new run is the unfiled project's");
+            assert_eq!(
+                late, listed,
+                "the stream gives what a page after its cursor gives once the views took the run"
+            );
+            // The reader of the stream is closed before the home, which a file still open holds on
+            // Windows.
+            drop(reader);
+            on.close();
+        }
+
+        /// A live stream and a page of the events narrowed to one project are given no event of
+        /// another project's new run while the views have not taken it: read past the views, those
+        /// events were judged as events of no project, which a narrowing that keeps the
+        /// installation's events admits, and no `left` took them back.
+        #[test]
+        fn a_stream_and_a_page_narrowed_to_a_project_are_given_no_event_of_another_project_s_run() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let mut on = OnSqlite::new("another-project", &clock);
+            on.hub.adapters = vec![Arc::new(Seeing {
+                adapter: ClaudeCode::observing(),
+                told: Arc::default(),
+            })];
+            let (shop, lab) = (project_id(0x31), project_id(0x32));
+            on.hub.define(
+                world_of(vec![project(shop, "shop", None), project(lab, "lab", None)]),
+                None,
+            );
+            on.hub.declare(Arc::new(Every(shop)));
+            let Served::Waits(first) = on.post(&session_start("first")) else {
+                panic!("the hook goes to the writer");
+            };
+            assert_eq!(on.hub.answer_kept(first.kept_now()).status, 200);
+            clock.advance(seconds(1));
+            let before = on.hub.cursor_at(on.hub.reached().as_ref());
+            on.hub.declare(Arc::new(Every(lab)));
+            let Served::Waits(second) = on.post(&session_start("second")) else {
+                panic!("the hook goes to the writer");
+            };
+            let kept = second.kept_now();
+            let query = format!("project={shop}&after={}", before.as_str());
+            let mut stream = stream_of(&mut on, &query);
+            let reader = on.hub.stream_reader().expect("a reader of its own");
+            let (early, _) = streamed(&on.hub, &mut stream, &reader, on.hub.reached());
+            let early_page = page_of(&mut on, &format!("{query}&limit=1000"));
+            assert_eq!(
+                (early, early_page),
+                (Vec::new(), (Vec::new(), before.as_str().to_owned())),
+                "no event of the lab's new run while the views have not taken it"
+            );
+            assert_eq!(on.hub.answer_kept(kept).status, 200);
+            let (late, _) = streamed(&on.hub, &mut stream, &reader, on.hub.reached());
+            let (listed, _) = page_of(&mut on, &format!("{query}&limit=1000"));
+            assert_eq!(
+                (late, listed),
+                (Vec::new(), Vec::new()),
+                "nor once they took it"
+            );
+            let (every, _) = page_of(&mut on, &format!("after={}&limit=1000", before.as_str()));
+            assert!(!every.is_empty(), "the lab's new run is in the log");
+            drop(reader);
+            on.close();
+        }
+
+        /// The input of the end of the session `id` at no prompt, as Claude Code reports it.
+        fn end(id: &str) -> String {
+            format!(
+                r#"{{"hook_event_name":"SessionEnd","session_id":"{id}","cwd":"/work/shop","reason":"prompt_input_exit"}}"#
+            )
+        }
+
+        /// A run that the ingest opened closes on the tick once its last session ended
+        /// [`CLOSE_AFTER_MS`] ago, at the time that the rule names and not at the time of the
+        /// tick, and it closes once.
+        #[test]
+        fn the_tick_closes_a_run_whose_sessions_ended_long_enough_ago_once() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let (mut hub, bearer) = hub(&clock);
+            post(
+                &mut hub,
+                &bearer,
+                &clock,
+                &[session_start("coordinator"), end("coordinator")],
+            );
+            assert!(
+                hub.close_runs().is_none(),
+                "no run closes before its sessions ended long enough ago"
+            );
+            let after = Duration::from_millis(CLOSE_AFTER_MS).expect("a duration");
+            clock.advance(after);
+            clock.advance(seconds(30));
+            let waiting = hub
+                .close_runs()
+                .expect("the run closes on the first tick after its time");
+            hub.closed(waiting.kept_now());
+            let texts = texts(&hub);
+            assert_eq!(of_kind(&texts, "run.ended"), 1, "{texts:#?}");
+            let ended = texts
+                .iter()
+                .find(|text| text.contains("\"kind\":\"run.ended\""))
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .expect("the close of the run reads");
+            // The end of the session came a second after the start.
+            let closes = start()
+                .checked_add(seconds(1))
+                .and_then(|at| at.checked_add(after))
+                .expect("a time");
+            assert_eq!(
+                (ended["at"].as_str(), ended["data"]["outcome"].as_str()),
+                (Some(closes.to_string().as_str()), Some("closed")),
+                "the run closes at the time of the rule, with the outcome closed"
+            );
+            assert!(hub.close_runs().is_none(), "a run closes once");
+        }
     }
 
     /// Two sub-agents of one type stand by their starts, the second as `<type>-2`. A skill that
@@ -1486,6 +4096,195 @@ mod tests {
             (answer.status, code(&answer)),
             (400, Some(ErrorCode::BadBody)),
             "a list takes no body"
+        );
+    }
+    /// The daemon's hub of a test, given the token of `api.json`, with the ids of the seed 7.
+    fn daemons_hub() -> super::testing::Hubbed {
+        super::testing::hub_with(7, |parts, token| {
+            Hub::with(
+                parts,
+                super::Given {
+                    token: Some(token),
+                    ..super::Given::default()
+                },
+            )
+        })
+    }
+
+    /// A hook with its stamp gives the same events whenever it comes: posted to a daemon at once,
+    /// and to a daemon of the same home whose own sources moved on before it came, as a hook that
+    /// the shim spooled comes after a restart. Without its stamp it opens another run.
+    #[test]
+    fn a_hook_with_its_stamp_writes_the_same_events_whenever_it_comes() {
+        let hook = session_start("coordinator");
+        let stamp = "1893484800000.0123456789abcdef0123456789abcdef";
+        let written = |stamped: bool| {
+            let more: &[(&str, &str)] = if stamped {
+                &[(super::super::stamp::STAMP, stamp)]
+            } else {
+                &[]
+            };
+            let mut first = daemons_hub();
+            let token = first.token.clone();
+            let answer = first.ask("POST", "/hooks/claude-code", &token, more, hook.as_bytes());
+            assert_eq!(answer.status, 200);
+            let mut later = daemons_hub();
+            let other = session_start("another");
+            let answer = later.ask("POST", "/hooks/claude-code", &token, &[], other.as_bytes());
+            assert_eq!(
+                answer.status, 200,
+                "an earlier hook moves the daemon's sources on"
+            );
+            let answer = later.ask("POST", "/hooks/claude-code", &token, more, hook.as_bytes());
+            assert_eq!(answer.status, 200);
+            let later = later.texts();
+            first.texts().iter().all(|text| later.contains(text))
+        };
+        assert!(
+            written(true),
+            "a hook with its stamp writes what it wrote the first time"
+        );
+        assert!(
+            !written(false),
+            "a hook without a stamp draws its run anew, so the test holds the stamp"
+        );
+    }
+
+    #[test]
+    fn a_stamp_that_does_not_read_or_comes_twice_is_a_bad_parameter() {
+        let mut hubbed = daemons_hub();
+        let token = hubbed.token.clone();
+        let hook = session_start("coordinator");
+        let good = "1893484800000.0123456789abcdef0123456789abcdef";
+        for (case, stamps) in [
+            ("a stamp that does not read", vec!["1893484800000"]),
+            ("a stamp given twice", vec![good, good]),
+        ] {
+            let more: Vec<(&str, &str)> = stamps
+                .iter()
+                .map(|stamp| (super::super::stamp::STAMP, *stamp))
+                .collect();
+            let answer = hubbed.ask("POST", "/hooks/claude-code", &token, &more, hook.as_bytes());
+            assert_eq!(
+                (answer.status, code(&answer)),
+                (400, Some(ErrorCode::BadParameter)),
+                "{case}"
+            );
+        }
+        assert!(
+            hubbed.texts().is_empty(),
+            "a hook with a bad stamp writes nothing"
+        );
+    }
+    /// An input that [`Noting`] was handed: its source and its bytes.
+    type Noted = (hive_core::event::Source, Vec<u8>);
+
+    /// A stand-in for the adapter of Claude Code, which notes the source and the bytes of each
+    /// input that it is handed, and observes it as the adapter does.
+    struct Noting {
+        adapter: ClaudeCode,
+        given: Arc<std::sync::Mutex<Vec<Noted>>>,
+    }
+
+    impl hive_adapter::Adapter for Noting {
+        fn declaration(&self) -> &hive_adapter::Declaration {
+            self.adapter.declaration()
+        }
+
+        fn observe(
+            &self,
+            input: hive_adapter::Input<'_>,
+            cx: &hive_adapter::Cx<'_>,
+        ) -> Result<hive_adapter::Observed, hive_adapter::ObserveError> {
+            self.given
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((input.source.clone(), input.bytes.to_vec()));
+            self.adapter.observe(input, cx)
+        }
+
+        fn reply(
+            &self,
+            point: hive_rules::contract::Point,
+            answer: &hive_rules::contract::Answer,
+            tested: Option<&hive_adapter::Tested>,
+        ) -> Vec<u8> {
+            self.adapter.reply(point, answer, tested)
+        }
+
+        fn control(&self) -> Option<&dyn hive_adapter::Control> {
+            self.adapter.control()
+        }
+    }
+
+    /// A status line posted to its path reaches the adapter of its harness as it came, with the
+    /// source of a status line, and a hook with the source of a hook. Without the token both are
+    /// refused at the door alike, and the adapter is handed nothing.
+    #[test]
+    fn a_status_line_reaches_the_adapter_with_its_source_and_is_refused_where_a_hook_is() {
+        use hive_core::event::Source;
+
+        let given = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noted = Arc::clone(&given);
+        let mut hubbed = super::testing::hub_with(7, move |mut parts, token| {
+            parts.adapters = vec![Arc::new(Noting {
+                adapter: ClaudeCode::observing(),
+                given: noted,
+            })];
+            Hub::with(
+                parts,
+                super::Given {
+                    token: Some(token),
+                    ..super::Given::default()
+                },
+            )
+        });
+        let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
+        let line = br#"{"session_id":"one","model":{"display_name":"a model"},"cost":{"total_cost_usd":0.5}}"#;
+        let hook = session_start("coordinator");
+        for (case, bearer, code) in [
+            ("no credential", "", ErrorCode::TokenMissing),
+            (
+                "the credential of a page",
+                page.as_str(),
+                ErrorCode::TokenNeeded,
+            ),
+        ] {
+            for path in ["/statusline/claude-code", "/hooks/claude-code"] {
+                let answer = hubbed.ask("POST", path, bearer, &[], line);
+                assert_eq!(
+                    super::testing::code(&answer),
+                    Some(code),
+                    "{path} with {case} is refused at the door"
+                );
+            }
+        }
+        assert!(
+            given.lock().expect("the notes").is_empty(),
+            "the adapter is handed nothing that the door refused"
+        );
+        let mut answers = Vec::new();
+        for (path, body) in [
+            ("/statusline/claude-code", &line[..]),
+            ("/hooks/claude-code", hook.as_bytes()),
+        ] {
+            answers.push(hubbed.ask("POST", path, &token, &[], body).status);
+        }
+        assert_eq!(
+            *given.lock().expect("the notes"),
+            vec![
+                (Source::StatusLine, line.to_vec()),
+                (Source::Hook, hook.as_bytes().to_vec()),
+            ],
+            "each input reaches the adapter as it came, with the source of its path"
+        );
+        assert_eq!(answers[1], 200, "the hook is taken");
+        let unknown = hubbed.ask("POST", "/statusline/no-such-harness", &token, &[], line);
+        let unknown_hook = hubbed.ask("POST", "/hooks/no-such-harness", &token, &[], line);
+        assert_eq!(
+            (unknown.status, super::testing::code(&unknown)),
+            (unknown_hook.status, super::testing::code(&unknown_hook)),
+            "a status line of a harness without an adapter is answered as its hook is"
         );
     }
 }
