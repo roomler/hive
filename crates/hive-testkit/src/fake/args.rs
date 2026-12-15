@@ -22,9 +22,10 @@
 //! | `HIVE_FAKE_HOME` | the folder of the installed fake harness (`install.rs`) |
 //! | `HIVE_FAKE_DIALECT` | the name of the dialect: `native`, where it is not set, or `claude-code` |
 //! | `HIVE_FAKE_CONDUCTOR` | the address of the conductor, where a runner conducts the session |
-//! | `HIVE_FAKE_HOOK_HTTP`, `HIVE_FAKE_TELEMETRY` | the address of each of the two |
+//! | `HIVE_FAKE_HOOK_HTTP` | the address of the HTTP hook |
+//! | `HIVE_FAKE_TELEMETRY` | the address of telemetry, and for a case the endpoint of its logs on loopback, as `http://127.0.0.1:4318/v1/logs` (`claude/telemetry.rs`) |
 //! | `HIVE_FAKE_HOOK_COMMAND`, `HIVE_FAKE_STATUS_LINE` | the command of each of the two, as a JSON array of the program and its arguments, so that a path with a space stays one argument |
-//! | `HIVE_FAKE_TRANSCRIPT` | the transcript file |
+//! | `HIVE_FAKE_TRANSCRIPT` | the transcript file, and for a case the folder of its transcripts (`claude/transcript.rs`) |
 //! | `HIVE_FAKE_HOOK_WAIT_MS` | how long a hook is waited for, in milliseconds, 60000 where it is not set |
 //! | `HIVE_FAKE_END_WAIT_MS` | how long the end of a session that its conductor ended waits for its standard output and to say why it ends, in milliseconds, 1000 where it is not set |
 //! | `HIVE_FAKE_CASE` | a case of Claude Code that the session plays in the place of a script, by its name (`claude/case.rs`) |
@@ -37,7 +38,8 @@
 //! The dialect of a real harness finds these where that harness finds them, in its settings file,
 //! and the variables are then not set. A case of Claude Code does: it reads its hooks and its
 //! status line from `settings.json` of the folder that `CLAUDE_CONFIG_DIR` names, the variable of
-//! Claude Code's own, and refuses the variables of the surfaces beside it (`claude/play.rs`).
+//! Claude Code's own, and refuses the variables of the surfaces of a script beside it but those of
+//! its transcripts and its telemetry, which say where it writes them (`claude/play.rs`).
 //!
 //! # The exit codes of a session
 //!

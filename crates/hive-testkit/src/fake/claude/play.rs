@@ -6,8 +6,11 @@
 //! `settings.json` holds its hooks and its status line (`settings.rs`). `HIVE_FAKE_ORDER` says in
 //! which order the points that the harness fires side by side arrive: `harness`, where it is not
 //! set, or `reversed` (`case.rs`). A case play reads no installed harness, no script and no
-//! conductor, and the variables that carry the surfaces of a script are refused beside it, since
-//! its settings file says where its hooks go.
+//! conductor, and the variables that carry the hooks, the status line and the conductor of a
+//! script are refused beside it, since its settings file says where its hooks go.
+//! `HIVE_FAKE_TRANSCRIPT` names the folder in which it writes its transcripts
+//! (`transcript.rs`), and `HIVE_FAKE_TELEMETRY` the endpoint on loopback to which it posts its
+//! telemetry (`telemetry.rs`). Without them it writes no transcript and sends no telemetry.
 //!
 //! The flags of Claude Code say how the case starts: `--session-id` names the session,
 //! `--resume` takes one up again, `--fork-session` with it forks it under the new id of
@@ -33,9 +36,11 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use super::case::{Beat, Case, Order, Run, Start};
+use super::case::{self, Beat, Case, Order, Run, Start};
 use super::hooks::{Hooks, Log};
 use super::settings::{self, Settings};
+use super::telemetry::{Endpoint, Telemetry};
+use super::transcript::Transcripts;
 use super::{Claude, HARNESS};
 use crate::fake::args;
 use crate::fake::dialect::Dialect;
@@ -75,6 +80,10 @@ pub struct Setup {
     pub settings: Settings,
     /// Its debug file.
     pub debug: PathBuf,
+    /// The folder of its transcripts, where `HIVE_FAKE_TRANSCRIPT` names one (`transcript.rs`).
+    pub transcripts: Option<PathBuf>,
+    /// The endpoint of its telemetry, where `HIVE_FAKE_TELEMETRY` names one (`telemetry.rs`).
+    pub telemetry: Option<Endpoint>,
 }
 
 /// Whether the flags of Claude Code start a headless session: `-p` or `--print`.
@@ -113,8 +122,6 @@ pub fn setup(
         args::HOOK_HTTP,
         args::HOOK_COMMAND,
         args::STATUS_LINE,
-        args::TELEMETRY,
-        args::TRANSCRIPT,
     ] {
         if var(refused).is_some() {
             return Err(format!(
@@ -158,11 +165,24 @@ pub fn setup(
         &config.display().to_string(),
     );
     run.order = order;
+    let transcripts = var(args::TRANSCRIPT)
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from);
+    if let Some(folder) = &transcripts {
+        run.transcript = case::transcript_in(folder, &run.cwd, &session);
+    }
+    let telemetry = var(args::TELEMETRY)
+        .filter(|endpoint| !endpoint.is_empty())
+        .map(|endpoint| Endpoint::parse(&endpoint))
+        .transpose()
+        .map_err(|why| format!("{} names no endpoint for a case: {why}", args::TELEMETRY))?;
     Ok(Setup {
         case,
         debug: config.join("debug").join(format!("{session}.txt")),
         run,
         settings,
+        transcripts,
+        telemetry,
     })
 }
 
@@ -174,12 +194,33 @@ pub fn play(setup: Setup, input: &mut dyn BufRead, out: &mut dyn Write) -> i32 {
         run,
         settings,
         debug,
+        transcripts,
+        telemetry,
     } = setup;
-    let mut hooks = Hooks::new(settings, &run.cwd, run.headless, Log::at(debug));
+    let log = Log::at(debug);
+    let mut telemetry =
+        telemetry.map(|endpoint| Telemetry::new(endpoint, run.headless, log.clone()));
+    let mut written = (transcripts.is_some() || telemetry.is_some())
+        .then(|| Transcripts::new(log.clone(), transcripts.is_some(), &run));
+    let mut hooks = Hooks::new(settings, &run.cwd, run.headless, log);
     for beat in case.beats(&run) {
+        // The harness writes the lines of a point before its hooks run, in the order in which it
+        // fires the points, whatever their order of arrival, and posts its telemetry at the end
+        // of a turn and before the end of a session.
+        if let Some(written) = &mut written {
+            for fired in beat.fired() {
+                let told = written.point(fired.point, &fired.input);
+                if let Some(telemetry) = &mut telemetry {
+                    telemetry.tell(&told);
+                    if matches!(fired.point, "Stop" | "SessionEnd") {
+                        telemetry.send();
+                    }
+                }
+            }
+        }
         match beat {
             Beat::Fire(fired) => hooks.fire(&fired),
-            Beat::Together { fired, reversed } => hooks.together(&fired, reversed),
+            Beat::Together { fired, arrival } => hooks.together(&fired, &arrival),
             Beat::Status { input, then } => hooks.status(&input, then),
             Beat::Trust => {
                 if !trusted(input, out) {
@@ -191,9 +232,13 @@ pub fn play(setup: Setup, input: &mut dyn BufRead, out: &mut dyn Write) -> i32 {
                 hooks.gone();
                 return ENDED_TREE;
             }
+            Beat::Teardown => hooks.teardown(),
         }
     }
     hooks.end();
+    if let Some(telemetry) = &mut telemetry {
+        telemetry.send();
+    }
     match case {
         Case::TerminalClosed => CLOSED_TERMINAL,
         _ => 0,
@@ -284,6 +329,54 @@ mod tests {
         assert!(refused(&[(args::CASE, "no-such-case"), base[1], base[2]]).is_err());
         assert!(refused(&[base[0], base[1], base[2], (args::ORDER, "sideways")]).is_err());
         assert!(refused(&[base[0], base[1], base[2], (args::HOOK_COMMAND, "[\"x\"]")]).is_err());
+    }
+
+    /// `HIVE_FAKE_TRANSCRIPT` names the folder of the transcripts, which the hooks then name, and
+    /// `HIVE_FAKE_TELEMETRY` an endpoint on loopback, and any other endpoint is refused.
+    #[test]
+    fn a_case_takes_the_folder_of_its_transcripts_and_an_endpoint_on_loopback() {
+        let scratch = crate::fake::args::live::Scratch::new();
+        let config = scratch.path().display().to_string();
+        let start = flags(&["--session-id", "s1"]);
+        let base = [
+            (args::CASE, "prompt"),
+            (args::DIALECT, HARNESS),
+            (settings::CONFIG_DIR, config.as_str()),
+        ];
+        let with = |more: &[(&'static str, &'static str)]| {
+            let mut pairs = base.to_vec();
+            pairs.extend_from_slice(more);
+            setup(&start, &vars(&pairs), Path::new("work"))
+        };
+        let taken = with(&[
+            (args::TRANSCRIPT, "folder"),
+            (args::TELEMETRY, "http://127.0.0.1:4318/v1/logs"),
+        ])
+        .unwrap_or_else(|why| panic!("the case was not taken: {why}"));
+        assert_eq!(taken.transcripts, Some(PathBuf::from("folder")));
+        assert_eq!(
+            PathBuf::from(&taken.run.transcript),
+            Path::new("folder").join("work").join("s1.jsonl")
+        );
+        assert_eq!(
+            taken
+                .telemetry
+                .map(|endpoint| (endpoint.address, endpoint.path)),
+            Some(("127.0.0.1:4318".to_owned(), "/v1/logs".to_owned()))
+        );
+        let without = with(&[]).unwrap_or_else(|why| panic!("the case was not taken: {why}"));
+        assert_eq!((without.transcripts, without.telemetry), (None, None));
+        assert!(
+            Path::new(&without.run.transcript).starts_with(scratch.path().join("projects")),
+            "{}",
+            without.run.transcript
+        );
+        for endpoint in ["http://192.0.2.1:4318/v1/logs", "127.0.0.1:4318"] {
+            assert!(
+                with(&[(args::TELEMETRY, endpoint)]).is_err(),
+                "the endpoint {endpoint} was taken"
+            );
+        }
     }
 
     #[test]

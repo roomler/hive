@@ -37,14 +37,23 @@
 //! until its first command; the debug file of the process stays the one named after the first
 //! session.
 //!
+//! A headless session ends the hooks that still run in the background at its teardown
+//! (`hooks.rs`). Release 2.1.347 was recorded to tear down at the end of its last turn, right
+//! after its result and before `SessionEnd` fires ([`Beat::Teardown`]), which the case `teardown`
+//! plays; every other case tears down after its last point, as the fake did before that
+//! recording.
+//!
 //! # Orders of arrival
 //!
 //! Where the harness fires points side by side, and their hooks may arrive in either order, a case
 //! fires them together ([`Beat::Together`]): their processes start in the order in which the
 //! harness fired them, and they arrive in that order, or the other way round where the run says
 //! [`Order::Reversed`]. So the hook that fired first can arrive last, as a slow start of its
-//! process makes it arrive on a real node. The table names where each order that the adapter has
-//! to hold stands:
+//! process makes it arrive on a real node. An `Interrupt` and the turn that the harness starts
+//! while its hook runs are the one exception: the harness waits for the hook of that turn's
+//! `UserPromptSubmit` before it goes on with the turn, so the other way round the points of the
+//! turn arrive first, in the order in which the harness fired them, and the `Interrupt` after
+//! them. The table names where each order that the adapter has to hold stands:
 //!
 //! | Points | Case |
 //! |---|---|
@@ -54,6 +63,8 @@
 //! | `PreToolUse` and `PermissionRequest` of one call | `allowed` |
 //! | `PostToolUse` and `PostToolBatch` of one call | `allowed` |
 //! | a point that waits and an `async` point fired just before it | `PermissionRequest` and `Interrupt` in `refused-by-person`, and `PermissionRequest` and `PostToolUse` in `allowed-by-hook` |
+//! | `Interrupt` and the `UserPromptSubmit` of the task notification that the harness starts at once after it, without waiting for its hook | `interrupted-then-notified` |
+//! | `Interrupt` and the `UserPromptSubmit`, `Stop` and `MessageDisplay` of the turn that follows it, which the harness starts while the hook of `Interrupt` still runs | `interrupted-beside-next-turn` |
 //!
 //! # The cases
 //!
@@ -81,6 +92,9 @@
 //! | `refused-by-rule` | a call refused by a deny rule or by a `PreToolUse` hook: no point after `PreToolUse` but the batch |
 //! | `interrupted` | an interrupt of a call that runs: `Interrupt` with `stop`, and no `PostToolUseFailure` |
 //! | `interrupted-beside-worker` | an interrupt of a call that runs and asked no question, while a call of a worker in the background is open: the worker's call ends after the `Interrupt` |
+//! | `interrupted-then-notified` | the turn of the task notification of a command in the background, which follows the interrupt of a call of another turn at once: its `UserPromptSubmit` with a new `prompt_id` beside the `Interrupt`, and its own `Stop` after both, a `Stop` after an `Interrupt` of another turn |
+//! | `interrupted-beside-next-turn` | the same, with the `Interrupt` and the `UserPromptSubmit`, `Stop` and `MessageDisplay` of the notification's turn side by side, so that the `Stop` of the next turn can arrive before the `Interrupt`, and never before its own `UserPromptSubmit` |
+//! | `web-search` | a call of `WebSearch` that the person allows, whose search the harness makes as a request of its own, which no transcript holds (`transcript.rs`) |
 //! | `failed` | a call that fails |
 //! | `aborted` | a call that is aborted: `is_interrupt` true |
 //! | `batch` | two calls in one batch, of which one asks |
@@ -93,6 +107,15 @@
 //! | `service-error` | a turn that ends on an error of the service: `StopFailure` with `rate_limit` |
 //! | `status` | the readings of the status line: a first one that lacks keys, the windows, a reading after a compaction, a window that goes once it reset, a share past the whole, an update held back and a run cancelled |
 //! | `trust` | the question of trust of a new folder, which stands on "No" and after whose yes alone `SessionStart` runs |
+//! | `teardown` | a turn with one call, whose headless teardown cancels the `async` hooks that still run at the end of the turn, before `SessionEnd`; interactive, the same turn and an end by `/exit` |
+//!
+//! The keys of a command in the background, `run_in_background` in its input, `backgroundTaskId`
+//! and `backgroundOutputPath` in the answer to its launch, and the keys of a task of the type
+//! `shell` among the `background_tasks` of a `Stop`, `id`, `type`, `status`, `description` and
+//! `command`, are those of B12's recording of release 2.1.347. No recording that a test reads
+//! holds them yet: the fixtures of the hooks on the main branch hold no such command, and B13's
+//! recording of 2.1.347 holds tasks of workers alone. So no test holds these keys against a
+//! recording until B12's fixtures of 2.1.347 land.
 //!
 //! The points that no reading takes are sent so that a skip is held: `Setup`, `PostToolBatch`,
 //! `MessageDisplay`, `Notification`, `PreSkillShellCommand`, `PreCompact`, `PreModelSwitch` and
@@ -107,7 +130,7 @@ use super::json::{Json, Object, null};
 pub const RELEASE: &str = "2.1.346";
 
 /// The model of a session, as the harness names it.
-const MODEL: (&str, &str) = ("claude-haiku-5-5", "Haiku 5.5");
+pub(super) const MODEL: (&str, &str) = ("claude-haiku-5-5", "Haiku 5.5");
 
 /// The model that `model-switch` switches to.
 const SWITCHED: (&str, &str, &str) = ("claude-sonnet-5-5", "Sonnet 5.5", "sonnet");
@@ -137,7 +160,7 @@ impl Start {
     }
 
     /// The word that the ids of the run carry.
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::New => "start",
             Self::Resumed => "resume",
@@ -167,6 +190,21 @@ impl Order {
     }
 }
 
+/// The transcript of the session `session` in the folder `cwd`, as the harness lays it out in
+/// the folder of its transcripts `folder`: in a folder named after `cwd`, each character that is
+/// no ASCII letter or digit written `-`, in a file named after the session.
+pub fn transcript_in(folder: &Path, cwd: &str, session: &str) -> String {
+    let named: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    folder
+        .join(named)
+        .join(format!("{session}.jsonl"))
+        .display()
+        .to_string()
+}
+
 /// One process of the harness that plays a case.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Run {
@@ -193,22 +231,13 @@ impl Run {
     /// folder of the session, in a file named after the session, and the scratch folder under
     /// `scratchpad/`, named after the session. The fake makes neither.
     pub fn at(session: &str, start: Start, headless: bool, cwd: &str, config: &str) -> Self {
-        let named: String = cwd
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-            .collect();
         let config = Path::new(config);
         Self {
             session: session.to_owned(),
             start,
             headless,
             cwd: cwd.to_owned(),
-            transcript: config
-                .join("projects")
-                .join(named)
-                .join(format!("{session}.jsonl"))
-                .display()
-                .to_string(),
+            transcript: transcript_in(&config.join("projects"), cwd, session),
             scratchpad: config
                 .join("scratchpad")
                 .join(session)
@@ -247,12 +276,12 @@ pub enum Beat {
     /// One point fires.
     Fire(Fired),
     /// Points that the harness fires side by side, in the order in which it fired them. They
-    /// arrive in that order, or the other way round where `reversed` says so (the module doc).
+    /// arrive in the order that `arrival` gives (the module doc).
     Together {
         /// The points, in the order in which the harness fired them.
         fired: Vec<Fired>,
-        /// Whether they arrive the other way round.
-        reversed: bool,
+        /// The places in `fired` of the points, in the order in which they arrive.
+        arrival: Vec<usize>,
     },
     /// The status line is updated with this input.
     Status {
@@ -267,6 +296,9 @@ pub enum Beat {
     /// The tree of the process is ended from outside: nothing more is said, and the process is
     /// gone.
     Gone,
+    /// The teardown of a headless session at the end of its last turn: the hooks that still run
+    /// in the background are cancelled, before the session's last point.
+    Teardown,
 }
 
 impl Beat {
@@ -274,14 +306,19 @@ impl Beat {
     pub fn arriving(&self) -> Vec<&Fired> {
         match self {
             Self::Fire(fired) => vec![fired],
-            Self::Together { fired, reversed } => {
-                let mut all: Vec<&Fired> = fired.iter().collect();
-                if *reversed {
-                    all.reverse();
-                }
-                all
+            Self::Together { fired, arrival } => {
+                arrival.iter().filter_map(|at| fired.get(*at)).collect()
             }
-            Self::Status { .. } | Self::Trust | Self::Gone => Vec::new(),
+            Self::Status { .. } | Self::Trust | Self::Gone | Self::Teardown => Vec::new(),
+        }
+    }
+
+    /// The points of the beat, in the order in which the harness fires them.
+    pub fn fired(&self) -> &[Fired] {
+        match self {
+            Self::Fire(fired) => std::slice::from_ref(fired),
+            Self::Together { fired, .. } => fired,
+            Self::Status { .. } | Self::Trust | Self::Gone | Self::Teardown => &[],
         }
     }
 }
@@ -334,6 +371,12 @@ pub enum Case {
     /// An interrupt of a call that runs and asked no question, while a call of a worker in the
     /// background is open.
     InterruptedBesideWorker,
+    /// The turn of a task notification that follows an interrupt at once.
+    InterruptedThenNotified,
+    /// An interrupt beside the prompt and the end of the turn that follows it.
+    InterruptedBesideNextTurn,
+    /// A search of the web.
+    WebSearch,
     /// A call that fails.
     Failed,
     /// A call that is aborted.
@@ -358,6 +401,8 @@ pub enum Case {
     Status,
     /// The question of trust.
     Trust,
+    /// A headless teardown at the end of the last turn.
+    Teardown,
 }
 
 /// Every case with its name.
@@ -384,6 +429,12 @@ const NAMES: &[(Case, &str)] = &[
     (Case::RefusedByRule, "refused-by-rule"),
     (Case::Interrupted, "interrupted"),
     (Case::InterruptedBesideWorker, "interrupted-beside-worker"),
+    (Case::InterruptedThenNotified, "interrupted-then-notified"),
+    (
+        Case::InterruptedBesideNextTurn,
+        "interrupted-beside-next-turn",
+    ),
+    (Case::WebSearch, "web-search"),
     (Case::Failed, "failed"),
     (Case::Aborted, "aborted"),
     (Case::Batch, "batch"),
@@ -396,6 +447,7 @@ const NAMES: &[(Case, &str)] = &[
     (Case::ServiceError, "service-error"),
     (Case::Status, "status"),
     (Case::Trust, "trust"),
+    (Case::Teardown, "teardown"),
 ];
 
 impl Case {
@@ -455,6 +507,9 @@ impl Case {
             Self::RefusedByRule => play.refused_by_rule(),
             Self::Interrupted => play.interrupted(),
             Self::InterruptedBesideWorker => play.interrupted_beside_worker(),
+            Self::InterruptedThenNotified => play.interrupted_then_notified(),
+            Self::InterruptedBesideNextTurn => play.interrupted_beside_next_turn(),
+            Self::WebSearch => play.web_search(),
             Self::Failed => play.failed(),
             Self::Aborted => play.aborted(),
             Self::Batch => play.batch(),
@@ -467,6 +522,7 @@ impl Case {
             Self::ServiceError => play.service_error(),
             Self::Status => play.status_readings(),
             Self::Trust => play.trust(),
+            Self::Teardown => play.teardown(),
         }
         play.beats
     }
@@ -485,6 +541,14 @@ impl Case {
 struct Agent {
     id: String,
     kind: String,
+}
+
+/// A shell command that runs in the background.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Shell {
+    id: String,
+    command: &'static str,
+    description: &'static str,
 }
 
 /// One tool call.
@@ -569,6 +633,7 @@ struct Play {
     prompts: u32,
     calls: u32,
     agents: u32,
+    shells: u32,
     messages: u32,
     model: (&'static str, &'static str),
     mode: &'static str,
@@ -583,6 +648,7 @@ impl Play {
             prompts: 0,
             calls: 0,
             agents: 0,
+            shells: 0,
             messages: 0,
             model: MODEL,
             mode: "default",
@@ -620,6 +686,16 @@ impl Play {
         }
     }
 
+    /// A new shell command in the background.
+    fn shell(&mut self, command: &'static str, description: &'static str) -> Shell {
+        self.shells += 1;
+        Shell {
+            id: self.id("shell", self.shells),
+            command,
+            description,
+        }
+    }
+
     /// A new worker of the type `general-purpose`, or of the harness's own with an empty type.
     fn agent(&mut self, own: bool) -> Agent {
         self.agents += 1;
@@ -635,11 +711,28 @@ impl Play {
         self.beats.push(Beat::Fire(fired));
     }
 
+    /// Points that the harness fires side by side, which arrive in the order in which it fired
+    /// them, or the other way round where the run says [`Order::Reversed`].
     fn together(&mut self, fired: Vec<Fired>) {
-        self.beats.push(Beat::Together {
-            fired,
-            reversed: self.run.order == Order::Reversed,
-        });
+        let mut arrival: Vec<usize> = (0..fired.len()).collect();
+        if self.run.order == Order::Reversed {
+            arrival.reverse();
+        }
+        self.beats.push(Beat::Together { fired, arrival });
+    }
+
+    /// An `Interrupt` and the points of the turn that the harness starts while its hook runs,
+    /// which it fires side by side: they arrive in the order in which the harness fired them, or,
+    /// where the run says [`Order::Reversed`], the points of the turn first in that order and the
+    /// `Interrupt` after them (the module doc).
+    fn interrupt_beside_turn(&mut self, stopped: Fired, turn: Vec<Fired>) {
+        let mut fired = vec![stopped];
+        fired.extend(turn);
+        let mut arrival: Vec<usize> = (0..fired.len()).collect();
+        if self.run.order == Order::Reversed {
+            arrival.rotate_left(1);
+        }
+        self.beats.push(Beat::Together { fired, arrival });
     }
 
     /// A run of the status line, in an interactive session alone.
@@ -675,15 +768,22 @@ impl Play {
     /// The end of a turn, beside points that the harness fires at the same time and that it
     /// fired after it: those of a worker in the background.
     fn turn_ends_beside(&mut self, background: &[Agent], beside: Vec<Fired>) {
-        let stop = self.stop(background);
+        let mut fired = self.ending(background.iter().map(Self::task).collect());
+        fired.extend(beside);
+        self.together(fired);
+    }
+
+    /// The points of the end of a turn, `Stop` with these tasks in the background and
+    /// `MessageDisplay`, in the order in which the harness fires them side by side: the end
+    /// first in an interactive session and the message first in a headless one.
+    fn ending(&mut self, tasks: Vec<Json>) -> Vec<Fired> {
+        let stop = self.stop_listing(tasks);
         let shown = self.message(true);
-        let mut fired = if self.run.headless {
+        if self.run.headless {
             vec![shown, stop]
         } else {
             vec![stop, shown]
-        };
-        fired.extend(beside);
-        self.together(fired);
+        }
     }
 
     /// The session that the process runs from now on, with its own transcript and scratch
@@ -963,16 +1063,30 @@ impl Play {
     }
 
     fn stop(&self, background: &[Agent]) -> Fired {
+        self.stop_listing(background.iter().map(Self::task).collect())
+    }
+
+    /// `Stop`, with these tasks in the background.
+    fn stop_listing(&self, tasks: Vec<Json>) -> Fired {
         let input = self
             .head("Stop", Form::Tooled, None)
             .with("stop_hook_active", false)
             .with("last_assistant_message", "Done.")
-            .with(
-                "background_tasks",
-                background.iter().map(Self::task).collect::<Vec<_>>(),
-            )
+            .with("background_tasks", tasks)
             .with("session_crons", Vec::<Json>::new());
         Self::fired("Stop", None, &input)
+    }
+
+    /// A shell command in the background as `Stop` lists it, in the keys of release 2.1.347.
+    fn shell_task(shell: &Shell) -> Json {
+        Json::from(
+            Object::new()
+                .with("id", &shell.id)
+                .with("type", "shell")
+                .with("status", "running")
+                .with("description", shell.description)
+                .with("command", shell.command),
+        )
     }
 
     fn stop_failure(&self, error: &str) -> Fired {
@@ -1202,6 +1316,27 @@ impl Play {
             .with("description", "Run the tests of the shop")
     }
 
+    /// What the model gives `Bash` for a command in the background.
+    fn bash_background(shell: &Shell) -> Object {
+        Object::new()
+            .with("command", shell.command)
+            .with("description", shell.description)
+            .with("run_in_background", true)
+    }
+
+    /// The answer to the launch of a command in the background, which `PostToolUse` gives at
+    /// the launch, before the `Stop` of its turn, as release 2.1.347 was recorded to.
+    fn shell_launched(shell: &Shell) -> Object {
+        Object::new()
+            .with("stdout", "")
+            .with("stderr", "")
+            .with("interrupted", false)
+            .with("isImage", false)
+            .with("noOutputExpected", false)
+            .with("backgroundTaskId", &shell.id)
+            .with("backgroundOutputPath", format!("{}.output", shell.id))
+    }
+
     fn bash_response() -> Object {
         Object::new()
             .with("stdout", "test result: ok\n")
@@ -1277,6 +1412,15 @@ impl Play {
         format!(
             "<task-notification>\n<task-id>{}</task-id>\n<status>completed</status>\n<summary>The worker looked at the orders.</summary>\n</task-notification>",
             worker.id
+        )
+    }
+
+    /// The notification of a command in the background that ended, as the harness gives it to
+    /// the session in a turn of its own.
+    fn notice(shell: &Shell) -> String {
+        format!(
+            "<task-notification>\n<task-id>{}</task-id>\n<status>completed</status>\n<summary>The command in the background ended.</summary>\n</task-notification>",
+            shell.id
         )
     }
 
@@ -1621,6 +1765,95 @@ impl Play {
         self.end();
     }
 
+    /// A command in the background, launched in a turn of its own whose `Stop` names it, and a
+    /// next turn whose slow call asked and that the person allowed, which no point says. The
+    /// command ends while that call runs, and the harness holds its notification for the end of
+    /// the turn. Gives the `Interrupt` of the call and the `UserPromptSubmit` of the
+    /// notification's turn, with its own `prompt_id`, which the case fires.
+    fn notified_while_running(&mut self) -> (Fired, Fired) {
+        self.start();
+        self.prompt("Build the shop in the background.");
+        let shell = self.shell("cargo build --release", "Build the shop");
+        let launch = self.call("Bash", Self::bash_background(&shell), None);
+        let pre = self.pre_tool(&launch);
+        self.fire(pre);
+        let asked = self.permission_request(&launch);
+        self.fire(asked);
+        let launched = self.post_tool(&launch, Self::shell_launched(&shell), 80);
+        self.fire(launched);
+        let batch = self.tool_batch(&[(&launch, "The command runs in the background.")]);
+        self.fire(batch);
+        let ends = self.ending(vec![Self::shell_task(&shell)]);
+        self.together(ends);
+        self.prompt("Run the slow tests.");
+        let tests = self.call("Bash", Self::bash("cargo test -- --ignored"), None);
+        let pre = self.pre_tool(&tests);
+        self.fire(pre);
+        let asked = self.permission_request(&tests);
+        self.fire(asked);
+        let stopped = self.interrupt("stop");
+        self.next_prompt();
+        let notified = self.user_prompt(&Self::notice(&shell));
+        (stopped, notified)
+    }
+
+    fn interrupted_then_notified(&mut self) {
+        let (stopped, notified) = self.notified_while_running();
+        self.together(vec![stopped, notified]);
+        self.turn_ends(&[]);
+        self.end();
+    }
+
+    fn interrupted_beside_next_turn(&mut self) {
+        let (stopped, notified) = self.notified_while_running();
+        let mut turn = vec![notified];
+        turn.extend(self.ending(Vec::new()));
+        self.interrupt_beside_turn(stopped, turn);
+        self.end();
+    }
+
+    /// A call of `WebSearch`, with the keys of its input and of its answer as the recording of
+    /// release 2.1.347 holds them. The recording scrubbed the keys inside a result of the search,
+    /// so those of the case are invented.
+    fn web_search(&mut self) {
+        self.start();
+        self.prompt("Find who supplies the shop.");
+        let query = "suppliers of the shop";
+        let call = self.call(
+            "WebSearch",
+            Object::new().with("query", query).with("mode", "standard"),
+            None,
+        );
+        let pre = self.pre_tool(&call);
+        self.fire(pre);
+        let asked = self.permission_request(&call);
+        self.fire(asked);
+        let page = Object::new()
+            .with("title", "The suppliers of the shop")
+            .with("url", "https://shop.example/suppliers");
+        let found = Object::new()
+            .with("query", query)
+            .with(
+                "results",
+                vec![
+                    Json::from(
+                        Object::new()
+                            .with("tool_use_id", format!("{}.search", call.id))
+                            .with("content", vec![Json::from(page)]),
+                    ),
+                    Json::from("The shop buys from two suppliers."),
+                ],
+            )
+            .with("durationSeconds", 4.2)
+            .with("searchCount", 1_u64);
+        let post = self.post_tool(&call, found, 4200);
+        self.fire(post);
+        let batch = self.tool_batch(&[(&call, "The shop buys from two suppliers.")]);
+        self.fire(batch);
+        self.turn_ends(&[]);
+        self.end();
+    }
+
     fn failed(&mut self) {
         self.start();
         self.prompt("Read the notes.");
@@ -1851,6 +2084,25 @@ impl Play {
         self.start();
         self.end();
     }
+
+    fn teardown(&mut self) {
+        self.start();
+        self.prompt("Read the readme.");
+        let input = self.read();
+        let read = self.call("Read", input, None);
+        let pre = self.pre_tool(&read);
+        self.fire(pre);
+        let response = self.read_response();
+        let post = self.post_tool(&read, response, 12);
+        self.fire(post);
+        let batch = self.tool_batch(&[(&read, "# The shop")]);
+        self.fire(batch);
+        self.turn_ends(&[]);
+        if self.run.headless {
+            self.beats.push(Beat::Teardown);
+        }
+        self.end();
+    }
 }
 
 #[cfg(test)]
@@ -1874,6 +2126,10 @@ mod tests {
     fn read(fired: &Fired) -> Value {
         serde_json::from_str(&fired.input)
             .unwrap_or_else(|error| panic!("{} is no JSON: {error}", fired.input))
+    }
+
+    fn prompt_id(input: &Value) -> &str {
+        input["prompt_id"].as_str().unwrap_or("")
     }
 
     /// The keys of an input at its top, in their order.
@@ -2222,6 +2478,206 @@ mod tests {
                     open(&after, point, "Bash").is_empty(),
                     "the interrupted call has {point}"
                 );
+            }
+        }
+    }
+
+    /// The points of a case in a run, as JSON, with their names.
+    fn read_all(case: Case, run: &Run) -> Vec<Value> {
+        case.points(run).iter().map(read).collect()
+    }
+
+    /// The place of the first input of a point at or after `from`.
+    fn place(inputs: &[Value], point: &str, from: usize) -> usize {
+        inputs
+            .iter()
+            .skip(from)
+            .position(|input| input["hook_event_name"] == point)
+            .map(|at| at + from)
+            .unwrap_or_else(|| panic!("no {point} from {from}: {inputs:?}"))
+    }
+
+    /// The interrupt of a call of one turn, and the turn of the task notification of a command in
+    /// the background that follows it at once with a `prompt_id` and a `Stop` of its own, as
+    /// release 2.1.347 was recorded to play them, in each case that plays them and the harness's
+    /// order.
+    #[test]
+    fn a_task_notification_follows_an_interrupt_at_once_in_a_turn_of_its_own() {
+        for case in [
+            Case::InterruptedThenNotified,
+            Case::InterruptedBesideNextTurn,
+        ] {
+            for headless in [false, true] {
+                let inputs = read_all(case, &run(headless));
+                let launched = place(&inputs, "PostToolUse", 0);
+                assert_eq!(inputs[launched]["tool_input"]["run_in_background"], true);
+                let task = inputs[launched]["tool_response"]["backgroundTaskId"].clone();
+                assert!(task.is_string(), "{}", inputs[launched]);
+                let first_stop = place(&inputs, "Stop", 0);
+                let listed = &inputs[first_stop]["background_tasks"][0];
+                assert_eq!(listed["id"], task);
+                assert_eq!(listed["type"], "shell");
+                assert_eq!(listed["status"], "running");
+                let at = place(&inputs, "Interrupt", 0);
+                assert_eq!(inputs[at]["reason"], "stop", "{}", case.name());
+                let interrupted = prompt_id(&inputs[at]);
+                assert_eq!(inputs[at - 1]["hook_event_name"], "PermissionRequest");
+                assert_eq!(prompt_id(&inputs[at - 1]), interrupted);
+                let notified = &inputs[at + 1];
+                assert_eq!(notified["hook_event_name"], "UserPromptSubmit");
+                assert_ne!(prompt_id(notified), interrupted, "{}", case.name());
+                let text = notified["prompt"].as_str().unwrap_or("");
+                assert!(text.starts_with("<task-notification>"), "{text}");
+                assert!(text.contains(&format!(
+                    "<task-id>{}</task-id>",
+                    task.as_str().unwrap_or("")
+                )));
+                let stop = place(&inputs, "Stop", at);
+                assert_eq!(prompt_id(&inputs[stop]), prompt_id(notified));
+                assert_eq!(inputs[stop]["background_tasks"], Value::Array(Vec::new()));
+                for point in ["PostToolUse", "PostToolUseFailure"] {
+                    assert!(
+                        !inputs[at..]
+                            .iter()
+                            .any(|input| input["hook_event_name"] == point),
+                        "the interrupted call has {point} in {}",
+                        case.name()
+                    );
+                }
+                assert_eq!(inputs[inputs.len() - 1]["hook_event_name"], "SessionEnd");
+            }
+        }
+        let text = Case::InterruptedThenNotified
+            .points(&run(false))
+            .into_iter()
+            .find(|fired| fired.point == "Stop")
+            .map(|fired| fired.input)
+            .unwrap_or_default();
+        let task = &text[text.find("\"background_tasks\"").unwrap_or(0)..];
+        let at = |key: &str| task.find(&format!("\"{key}\":")).unwrap_or(usize::MAX);
+        let order = ["id", "type", "status", "description", "command"];
+        assert!(
+            order.windows(2).all(|pair| at(pair[0]) < at(pair[1])),
+            "the shell task's keys are not in the recorded order: {task}"
+        );
+    }
+
+    /// The points that each of the two cases fires side by side arrive in the harness's order or
+    /// the other way round: the notification's prompt before the `Interrupt`, and in the other
+    /// case the whole of the next turn before it as well, in the harness's order, its `Stop`
+    /// after its `UserPromptSubmit`.
+    #[test]
+    fn the_turn_after_an_interrupt_arrives_beside_it_in_either_order() {
+        let names = |case: Case, order: Order| -> Vec<&'static str> {
+            let points = case.points(&Run {
+                order,
+                ..run(false)
+            });
+            let at = points
+                .iter()
+                .position(|fired| {
+                    fired.point == "PermissionRequest" && fired.input.contains("--ignored")
+                })
+                .unwrap_or_else(|| panic!("no question of the slow call in {}", case.name()));
+            points[at + 1..].iter().map(|fired| fired.point).collect()
+        };
+        let harness = [
+            "Interrupt",
+            "UserPromptSubmit",
+            "Stop",
+            "MessageDisplay",
+            "SessionEnd",
+        ];
+        for case in [
+            Case::InterruptedThenNotified,
+            Case::InterruptedBesideNextTurn,
+        ] {
+            assert_eq!(names(case, Order::Harness), harness, "{}", case.name());
+        }
+        // The end of the notification's turn is fired side by side in its turn, as every end.
+        assert_eq!(
+            names(Case::InterruptedThenNotified, Order::Reversed),
+            [
+                "UserPromptSubmit",
+                "Interrupt",
+                "MessageDisplay",
+                "Stop",
+                "SessionEnd"
+            ]
+        );
+        assert_eq!(
+            names(Case::InterruptedBesideNextTurn, Order::Reversed),
+            [
+                "UserPromptSubmit",
+                "Stop",
+                "MessageDisplay",
+                "Interrupt",
+                "SessionEnd"
+            ]
+        );
+    }
+
+    /// In no case, mode and order does a `Stop` arrive before the `UserPromptSubmit` of its own
+    /// turn, which the harness waits for before it goes on with the turn.
+    #[test]
+    fn no_stop_arrives_before_the_prompt_of_its_turn() {
+        for case in Case::all() {
+            for headless in [false, true] {
+                for order in [Order::Harness, Order::Reversed] {
+                    let mut prompted = BTreeSet::new();
+                    for fired in case.points(&Run {
+                        order,
+                        ..run(headless)
+                    }) {
+                        let input = read(&fired);
+                        let prompt = prompt_id(&input).to_owned();
+                        match fired.point {
+                            "UserPromptSubmit" => {
+                                prompted.insert(prompt);
+                            }
+                            "Stop" => assert!(
+                                prompted.contains(&prompt),
+                                "the Stop of a turn of {} arrives before its UserPromptSubmit, headless {headless}, {order:?}: look at the case in crates/hive-testkit/src/fake/claude/case.rs",
+                                case.name()
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The case `teardown` tears a headless session down at the end of its last turn, before
+    /// `SessionEnd`, and an interactive one not at all; no other case tears down before its end.
+    #[test]
+    fn a_headless_teardown_comes_at_the_end_of_the_last_turn_of_its_case_alone() {
+        let beats = Case::Teardown.beats(&run(true));
+        let at = beats
+            .iter()
+            .position(|beat| *beat == Beat::Teardown)
+            .unwrap_or_else(|| panic!("the headless case teardown tears nothing down: {beats:?}"));
+        let before: Vec<&str> = beats[at - 1]
+            .arriving()
+            .iter()
+            .map(|fired| fired.point)
+            .collect();
+        assert_eq!(before, ["MessageDisplay", "Stop"]);
+        let after: Vec<&str> = beats[at + 1..]
+            .iter()
+            .flat_map(Beat::arriving)
+            .map(|fired| fired.point)
+            .collect();
+        assert_eq!(after, ["SessionEnd"]);
+        for case in Case::all() {
+            for headless in [false, true] {
+                let torn = case
+                    .beats(&run(headless))
+                    .iter()
+                    .filter(|beat| **beat == Beat::Teardown)
+                    .count();
+                let expected = usize::from(case == Case::Teardown && headless);
+                assert_eq!(torn, expected, "{} headless {headless}", case.name());
             }
         }
     }
