@@ -35,9 +35,15 @@
 //! view again where a group is rolled back.
 //!
 //! The made ids of a hook are drawn from its stamp: the observation and the ingest draw from the
-//! one clock and source of randomness of the stamp (`stamp.rs`), so a hook that comes again under
-//! its stamp, sent again by the shim or drained from the spool, writes what it wrote the first
-//! time. The hub closes a run that the ingest opened once its sessions ended long enough ago, on
+//! one clock and source of randomness of the stamp (`stamp.rs`). A hook comes again under its
+//! stamp where the shim spooled what the daemon took, or the spool is drained twice, and what
+//! Hive took between the two takes can change what a second take writes under the ids of the
+//! first, so the job of a hook takes its input once: the hub knows each stamp that it took
+//! (`taken.rs`), and the job of a hook whose stamp it knows observes the input for its answer
+//! alone, and writes nothing. The job records the stamp once the ingest took its batch, and the
+//! answer of the writer settles it (`Hub::hand_off_settled`): a group that commits keeps it, and
+//! one that does not, or a job that is undone, lets it go, so the next take of the input takes it
+//! whole. The hub closes a run that the ingest opened once its sessions ended long enough ago, on
 //! the tick of the socket ([`Hub::close_runs`]).
 //!
 //! A reading that an adapter skipped, with why, is said on the daemon's standard error, one line
@@ -51,6 +57,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::{
@@ -72,7 +79,9 @@ use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
-use hive_store::contract::{Position, Reader, Store, StoreError, catch_up};
+use hive_store::contract::{
+    Appended, Position, ReadError, Reader, Scope, Stale, Store, StoreError, catch_up,
+};
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
 use hive_store::ingest::places::Disk;
@@ -92,6 +101,7 @@ use super::keep::{Busy, Keeper};
 use super::live::{Growth, OwnReader, Place, Places, Watch};
 use super::paths::{Own, installation_only};
 use super::stamp::{Sources, Stamp, StampClock, StampEntropy};
+use super::taken::Taken;
 use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
 use super::{parts, ui};
 
@@ -171,6 +181,9 @@ pub struct Hub<S: Store> {
     places: Places,
     /// The newest position of the log, which wakes the live streams, and their end at the stop.
     growth: Growth,
+    /// The inputs of hooks that the hub took, by their stamps (`taken.rs`), which the jobs of the
+    /// hooks read and record on the thread of the keeper.
+    taken: Arc<Mutex<Taken>>,
 }
 
 /// What the daemon gives its hub beside the parts of the walking skeleton, which a test of block
@@ -230,6 +243,40 @@ trait Hands<S>: Send + Sync {
 impl<K: Keeper> Hands<K::Writer> for K {
     fn hand(&self, write: Write<K::Writer>, written: Written) -> Result<(), Busy> {
         self.try_run(move |writer| write(writer, K::own_view), written)
+    }
+}
+
+/// The position of the change that an append made, where it made one (`taken.rs`, With the
+/// commit).
+fn changed_at(appended: &Appended) -> Option<Position> {
+    match appended {
+        Appended::New(position) | Appended::Replaced { position, .. } => Some(*position),
+        Appended::Kept { .. } | Appended::Refused(_) => None,
+    }
+}
+
+/// The guard of a lock that a panic under it left poisoned as of one that was let go.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The settling of a job that the hub handed to a keeper ([`Hub::hand_off_settled`]): called once
+/// from its `done`, or with `false` where the keeper drops the `done` without a call.
+struct Settling(Option<Box<dyn FnOnce(bool) + Send>>);
+
+impl Settling {
+    fn settle(mut self, kept: bool) {
+        if let Some(settle) = self.0.take() {
+            settle(kept);
+        }
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        if let Some(settle) = self.0.take() {
+            settle(false);
+        }
     }
 }
 
@@ -634,6 +681,7 @@ where
         let apart = Arc::new(parts.store.reader());
         let world = homed(given.world, parts.installation.node);
         let followers = followed(&parts.installation.zone, given.prices);
+        let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             reader,
@@ -661,6 +709,7 @@ where
             assets: ui::ASSETS,
             places: Places::new(),
             growth: Growth::new(None),
+            taken,
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -673,6 +722,43 @@ where
         };
         *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
         hub
+    }
+
+    /// Takes `taken`, the record of the hooks that the daemon of the home took (`taken.rs`), in
+    /// place of the record in memory with which the hub was made: the daemon gives it before it
+    /// serves.
+    pub fn record_takes(&mut self, taken: Taken) {
+        *lock(&self.taken) = taken;
+    }
+
+    /// The record of the hooks that the hub took, which the stop closes once the writer of the
+    /// store has ended (`Taken::close`, `listen.rs`).
+    pub fn takes(&self) -> Arc<Mutex<Taken>> {
+        Arc::clone(&self.taken)
+    }
+
+    /// Whether the store knows `at`, the position of a take that the record of the hooks taken
+    /// names (`Taken::open`): a read after it is not refused, or is refused for a compaction made
+    /// after the position was given ([`Stale::Pruned`]), whose change the store holds all the
+    /// same. A position of another store, one after the newest change, and one at which the store
+    /// holds another change, as after it was put back from a copy, are not known, and nor is any
+    /// position where the read fails, which is the safe side of a second take.
+    pub fn knows(&self, at: &Position) -> bool {
+        matches!(
+            self.reader.read(&Scope::All, Some(at), NonZeroUsize::MIN),
+            Ok(_) | Err(ReadError::Stale(Stale::Pruned))
+        )
+    }
+
+    /// Forgets the takes that no input can come again for, on a tick of the daemon, and says where
+    /// the record of the home was not written or a file of it not removed (`Taken::forget`): on
+    /// the tick of the ends of the socket (`listen.rs`). The clock of the hub names a generation
+    /// that begins, and does not measure the hold.
+    pub fn forget_takes(&mut self) {
+        let said = lock(&self.taken).forget(self.clock.now());
+        for line in said {
+            self.diagnostics.say(line);
+        }
     }
 
     /// The door of the API, through which the socket passes the head of a request before it reads
@@ -790,12 +876,27 @@ where
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
     ) -> Result<Waiting, NotWritten> {
+        self.hand_off_settled(job, |_| {})
+    }
+
+    /// [`Hub::hand_off`], and `settle` called once with whether what the job wrote is kept, before
+    /// the wait is answered: `true` once the job and its group are kept, and `false` where the job
+    /// failed, its group did not commit, the job panicked, or the keeper did not take it.
+    fn hand_off_settled(
+        &mut self,
+        job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
+        settle: impl FnOnce(bool) + Send + 'static,
+    ) -> Result<Waiting, NotWritten> {
         let (answer, answered) = oneshot::channel();
         match &mut self.writes {
             Writes::Own(store) => {
-                let _ = answer.send(job(store, read_own::<S>));
+                let took = job(store, read_own::<S>);
+                settle(took.is_ok());
+                let _ = answer.send(took);
             }
             Writes::Kept(keeper) => {
+                // A `done` that the keeper drops without a call settles the job as not kept.
+                let settling = Settling(Some(Box::new(settle)));
                 let gave = Arc::new(Mutex::new(None));
                 let given = Arc::clone(&gave);
                 keeper
@@ -807,6 +908,7 @@ where
                         }),
                         // It completes the channel and never blocks (`keep.rs`).
                         Box::new(move |kept| {
+                            settling.settle(kept.is_ok());
                             let took = kept.and_then(|()| {
                                 gave.lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -1232,9 +1334,11 @@ where
     /// job, which observes it and hands what the adapter made of it to the ingest, both over the
     /// tree as the writer sees it (the module doc), and the hub gives the wait for that job. A hook
     /// with a stamp is observed and taken with the clock and the source of randomness of its stamp,
-    /// so that it gives the same events under the same ids whenever it comes (`stamp.rs`). A keeper
-    /// whose queue is full, or that stopped, answers `503 busy`, which a harness takes as a daemon
-    /// that does not answer now: its shim keeps the hook in the spool, which the daemon drains.
+    /// so that its ids are drawn from its stamp (`stamp.rs`), and it is taken once: a job that
+    /// finds its stamp taken writes nothing, and the answer of the writer settles the take of a job
+    /// that took it (the module doc, `taken.rs`). A keeper whose queue is full, or that stopped,
+    /// answers `503 busy`, which a harness takes as a daemon that does not answer now: its shim
+    /// keeps the hook in the spool, which the daemon drains.
     fn hook(
         &mut self,
         method: &str,
@@ -1281,9 +1385,28 @@ where
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let harness = harness.to_owned();
+        let taken = Arc::clone(&self.taken);
+        // The stamp that the job took, which the answer of the writer settles.
+        let recorded: Arc<Mutex<Option<Stamp>>> = Arc::default();
+        let settle = {
+            let (taken, recorded) = (Arc::clone(&taken), Arc::clone(&recorded));
+            let clock = Arc::clone(&self.clock);
+            move |kept: bool| {
+                if let Some(stamp) = lock(&recorded).take() {
+                    let mut taken = lock(&taken);
+                    if kept {
+                        taken.kept(&stamp, clock.now());
+                    } else {
+                        taken.not_kept(&stamp);
+                    }
+                }
+            }
+        };
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
+            // An input that the hub took is observed for its answer alone.
+            let again = stamp.is_some_and(|stamp| lock(&taken).holds(&stamp));
             let (clock, entropy) = taking.sources();
             let known = KnownSessions { tree: &viewed.tree };
             let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
@@ -1305,6 +1428,17 @@ where
                 seen,
                 ..
             } = observed;
+            if again {
+                return Ok(Took::Hook {
+                    adapter,
+                    harness,
+                    observed: Ok(Box::new(Read {
+                        skipped: Vec::new(),
+                        ask,
+                        tested,
+                    })),
+                });
+            }
             let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
             // A session that starts below a checkout has the registry add the checkout before
             // its run is filed (`Checkouts`).
@@ -1314,9 +1448,20 @@ where
                 .unwrap_or(declarations);
             let around = taking.around(declarations.as_ref());
             let handed = Handed { events, seen };
-            ingest
+            let appended = ingest
                 .take_given(handed, &viewed.tree, writer, &around)
                 .map_err(not_taken)?;
+            if let Some(stamp) = stamp {
+                // The settling is told before the stamp is recorded, so that no stamp is held
+                // whose job no settling lets go.
+                *lock(&recorded) = Some(stamp);
+                let at = appended
+                    .iter()
+                    .filter_map(changed_at)
+                    .max_by_key(Position::change)
+                    .or(viewed.at);
+                lock(&taken).take(stamp, at);
+            }
             Ok(Took::Hook {
                 adapter,
                 harness,
@@ -1327,7 +1472,7 @@ where
                 })),
             })
         };
-        match self.hand_off(job) {
+        match self.hand_off_settled(job, settle) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => Served::Whole(not_written(&not)),
         }
@@ -1792,7 +1937,7 @@ pub(crate) mod testing {
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::id::{NodeId, PersonId, ProjectId};
     use hive_core::time::Timestamp;
-    use hive_store::contract::{Entry, MemoryStore, Reader as _, Scope, StoreId};
+    use hive_store::contract::{Counts, Entry, MemoryStore, Reader as _, Scope, StoreId};
     use hive_store::ingest::{Home, Ingest};
 
     use super::{Hub, Parts, Request};
@@ -1895,6 +2040,11 @@ pub(crate) mod testing {
                     Entry::Left { .. } => None,
                 })
                 .collect()
+        }
+
+        /// What the store counted of the texts that came to it.
+        pub(crate) fn counts(&self) -> Counts {
+            self.hub.reader.counts().expect("the store counts")
         }
     }
 
@@ -3130,11 +3280,13 @@ mod tests {
     }
 
     /// Hooks that come again, later, with the stamps that the shim gave them, as its spool will
-    /// send them (block B12), write nothing new: the start and the stop of a worker have the ids
-    /// that the harness's own ids derive, and an id that the daemon makes, as of an end at no
-    /// prompt, is drawn from the stamp and the seed of the hook (`stamp.rs`), so the store keeps
-    /// out each second event and counts no difference, and the agents and the session stand as they
-    /// did the first time.
+    /// send them (block B12), write nothing new: the hub knows their stamps, and takes nothing of
+    /// them again (`taken.rs`). Where the hub lost the record of their takes, as a daemon that
+    /// ended between the commit of their group and the record of their stamps, they still write
+    /// nothing new: the start and the stop of a worker have the ids that the harness's own ids
+    /// derive, and an id that the daemon makes, as of an end at no prompt, is drawn from the stamp
+    /// and the seed of the hook (`stamp.rs`), so the store keeps out each second event and counts
+    /// no difference. The agents and the session stand as they did the first time.
     #[test]
     fn a_replay_of_subagent_start_subagent_stop_and_session_end_writes_nothing_new() {
         let clock = Arc::new(SimulatedClock::new(start()));
@@ -3189,6 +3341,13 @@ mod tests {
         let before = hub.reader.counts().expect("the store counts");
         let first = facts(&newest_tree(&mut hub, &bearer));
         clock.advance(seconds(60));
+        stamped(&mut hub);
+        assert_eq!(
+            hub.reader.counts().expect("the store counts"),
+            before,
+            "a replay of hooks that the hub took gives the store nothing"
+        );
+        hub.record_takes(super::super::taken::Taken::in_memory(start()));
         stamped(&mut hub);
         let after = hub.reader.counts().expect("the store counts");
         assert_eq!(

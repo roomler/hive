@@ -16,7 +16,8 @@
 //!    registry of the definition files over the home (`defined.rs`), and says how many problems
 //!    the files have where they have any. The hub is built over the store with what the files
 //!    define, its projections follow the log from its beginning, and the store goes to its writer
-//!    thread (`keep.rs`).
+//!    thread (`keep.rs`). The hub takes the record of the hooks that the daemons of the home took
+//!    (`taken.rs`), and the start says where it does not read.
 //! 3. It binds `127.0.0.1` on the port of the start before, or on a drawn port, or on one that the
 //!    system picks (`kept.rs`), and says which and why.
 //! 4. It draws its token and its proof key, as every start does.
@@ -157,7 +158,9 @@
 //!
 //! Every [`CLOSE_EVERY`], on the timer of the daemon, the hub closes the runs that the ingest
 //! opened whose sessions all ended long enough ago (`Hub::close_runs`). The close is written at the
-//! time that its rule names, so the tick bounds only how late it is written.
+//! time that its rule names, so the tick bounds only how late it is written. On the same tick the
+//! hub forgets the takes of hooks that cannot come again (`Hub::forget_takes`, `taken.rs`, How
+//! long).
 //!
 //! When the registry names its next scan, by the clock of the daemon, a task on the runtime scans
 //! the definition files on a thread that may block, and the hub takes what changed
@@ -230,12 +233,14 @@
 //! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start. It
 //! stops its parts in the reverse order of their starts, ends the writer thread of the store once
 //! the jobs that wait in its queue are kept, and closes the store, so that the next opening needs
-//! no check. It lets go of the lock of its home last, so that a command line that
-//! waits for the lock to be free knows that the stop is done, and a start that follows opens the
-//! store at once. `daemon.json` stays for the next start. A read of the standard input blocks and
-//! cannot be cancelled, so a thread of its own watches it, and the stop does not wait for that
-//! thread. A daemon that the system ends at once, as a crash, `kill -9` or a loss of power does,
-//! leaves the file, and a client that finds its port closed finds no daemon.
+//! no check. It then closes the file of the record of the hooks taken (`taken.rs`), which a call of
+//! the hub that it did not wait for may still hold. It lets go of the lock of its home last, so
+//! that a command line that waits for the lock to be free knows that the stop is done, and a start
+//! that follows opens the store and reads the record at once. `daemon.json` stays for the next
+//! start. A read of the standard input blocks and cannot be cancelled, so a thread of its own
+//! watches it, and the stop does not wait for that thread. A daemon that the system ends at once,
+//! as a crash, `kill -9` or a loss of power does, leaves the file, and a client that finds its port
+//! closed finds no daemon.
 
 use core::fmt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -297,6 +302,7 @@ use super::paths::Own;
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{STAMP, Stamp};
+use super::taken::Taken;
 use super::telemetry::TELEMETRY_MOST;
 use super::ui;
 
@@ -614,6 +620,13 @@ fn start_from(
         },
         given,
     );
+    // The hooks that the daemons of the home took, before the hub takes one, each held where the
+    // store knows the position of its take (`taken.rs`).
+    let (taken, lines) = Taken::open(&config.home, started_at, |at| hub.knows(at));
+    for line in lines {
+        said.say(line);
+    }
+    hub.record_takes(taken);
     // A session that starts below a checkout has the registry add the checkout before its run is
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
@@ -864,11 +877,14 @@ pub fn serve_within(
         token,
         watching,
     } = started;
+    // The record of the hooks taken, which the stop closes before it lets go of the lock.
+    let takes = hub.lock().unwrap_or_else(PoisonError::into_inner).takes();
     let mut parts = match started_parts(&home, &diagnostics) {
         Ok(parts) => parts,
         Err(error) => {
             let _ = remove_api_file(&home);
             let _ = closed(running);
+            close_takes(&takes);
             return Err(error);
         }
     };
@@ -950,6 +966,9 @@ pub fn serve_within(
             "hive daemon: the store did not close cleanly: {error}"
         ));
     }
+    // A call of the hub that the runtime did not wait for may hold the hub still, and with it the
+    // file of the record, which a start that follows could not read on Windows.
+    close_takes(&takes);
     let removed = remove_api_file(&home);
     let released = lock.release();
     served.and(stored).and(removed).and(released)
@@ -1016,6 +1035,12 @@ impl Stopping {
             }
         })
     }
+}
+
+/// Closes the file of the record of the hooks taken, once the writer of the store has ended and
+/// its last answers wrote it (`Taken::close`).
+fn close_takes(takes: &Mutex<Taken>) {
+    takes.lock().unwrap_or_else(PoisonError::into_inner).close();
 }
 
 /// Ends the writer thread of the store once the jobs that wait are kept, and closes the store, so
@@ -1797,16 +1822,16 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
 }
 
 /// The tick of the ends: every [`CLOSE_EVERY`], the hub closes the runs that are due, and the job
-/// of the close is waited for outside its lock (the module doc, The serving). It runs until the
-/// runtime of the serving ends.
+/// of the close is waited for outside its lock, and then the hub forgets the takes that are due
+/// (the module doc, The serving). It runs until the runtime of the serving ends.
 async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
     loop {
         Deadline::after(CLOSE_EVERY).await;
-        let Some(Some(waiting)) = on_the_hub(&hub, Hub::close_runs).await else {
-            continue;
-        };
-        let kept = waiting.kept().await;
-        let _ = on_the_hub(&hub, move |hub| hub.closed(kept)).await;
+        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::close_runs).await {
+            let kept = waiting.kept().await;
+            let _ = on_the_hub(&hub, move |hub| hub.closed(kept)).await;
+        }
+        let _ = on_the_hub(&hub, Hub::forget_takes).await;
     }
 }
 
@@ -1899,7 +1924,9 @@ pub fn stop(started: Started) -> io::Result<()> {
         ..
     } = started;
     let removed = remove_api_file(&home);
+    let takes = hub.lock().unwrap_or_else(PoisonError::into_inner).takes();
     let stored = closed(running);
+    close_takes(&takes);
     drop(hub);
     let released = lock.release();
     removed.and(stored).and(released)
@@ -2948,6 +2975,7 @@ async fn input_ended() {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::fs;
     use std::net::{Ipv4Addr, Shutdown, TcpStream};
     use std::num::NonZeroUsize;
     use std::sync::mpsc;
@@ -2966,8 +2994,8 @@ mod tests {
     use hive_core::time::Timestamp;
     use hive_rules::contract::{Answer as RuleAnswer, Point};
     use hive_store::contract::{
-        Appended, BlobError, Blobs, Claim, Entry, MemoryReader, MemoryStore, Passed, Position,
-        Scope, StoreId, Writer,
+        Appended, BlobError, Blobs, Claim, Counts, Entry, MemoryReader, MemoryStore, Passed,
+        Position, Scope, StoreId, Writer,
     };
     use hive_store::ingest::Home;
     use hive_testkit::runner::home::Home as TestHome;
@@ -3075,6 +3103,203 @@ mod tests {
         assert_eq!(
             again, first,
             "a restart answers with the ids of the home and the log of its store"
+        );
+    }
+
+    /// The answer of the hub of a started daemon to the input of a hook of Claude Code posted with
+    /// its stamp, as the shim and the drain post it.
+    fn stamped(started: &Started, stamp: &Stamp, hook: &str) -> u16 {
+        let host = format!("127.0.0.1:{}", started.port);
+        let bearer = format!("Bearer {}", started.token.as_str());
+        let text = stamp.text();
+        started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .handle(&Request {
+                method: "POST",
+                path: "/hooks/claude-code",
+                query: "",
+                headers: &[("Host", &host), ("Authorization", &bearer), (STAMP, &text)],
+                body: hook.as_bytes(),
+            })
+            .status
+    }
+
+    /// What the store of a started daemon counted of the texts that came to it.
+    fn counted(started: &Started) -> Counts {
+        started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reader_apart()
+            .counts()
+            .expect("the store counts")
+    }
+
+    /// The inputs of four hooks of one session of Claude Code, in their order: its start, the start
+    /// and the stop of a worker, and its end.
+    fn session_hooks() -> [String; 4] {
+        let worker = |point: &str| {
+            format!(
+                r#"{{"hook_event_name":"{point}","session_id":"s1","agent_id":"a1","agent_type":"Explore"}}"#
+            )
+        };
+        [
+            r#"{"hook_event_name":"SessionStart","session_id":"s1","cwd":"/work/shop","source":"startup"}"#.to_owned(),
+            worker("SubagentStart"),
+            worker("SubagentStop"),
+            r#"{"hook_event_name":"SessionEnd","session_id":"s1","cwd":"/work/shop","reason":"prompt_input_exit"}"#.to_owned(),
+        ]
+    }
+
+    /// The stamp of the `n`-th of [`session_hooks`], as its shim drew it.
+    fn session_stamp(n: u8) -> Stamp {
+        Stamp {
+            at: Timestamp::from_unix_millis(1_893_456_000_000 + i64::from(n) * 100)
+                .expect("a time"),
+            seed: [n; SEED_BYTES],
+        }
+    }
+
+    /// The hooks that a daemon took before a restart, and that come to the next start again under
+    /// their stamps, as the files of the spool that a daemon took and did not remove before it
+    /// ended, are not taken again (`taken.rs`): the log is as it was, and the store is given
+    /// nothing, where a take again would give it each event a second time, which it keeps out.
+    #[test]
+    fn a_hook_taken_before_a_restart_is_not_taken_again_after_it() {
+        let home = TestHome::new("taken-again").expect("a home of the test");
+        let (hooks, stamp) = (session_hooks(), session_stamp);
+        let started = started_by(&home, Diagnostics::new().0, 7);
+        for (n, hook) in (1_u8..).zip(&hooks) {
+            assert_eq!(stamped(&started, &stamp(n), hook), 200, "{hook}");
+        }
+        let (first, counts) = (read_of(&started), counted(&started));
+        stop(started).expect("the daemon stops");
+        let started = started_by(&home, Diagnostics::new().0, 7);
+        for (n, hook) in (1_u8..).zip(&hooks) {
+            assert_eq!(stamped(&started, &stamp(n), hook), 200, "{hook}");
+        }
+        let (again, counted_again) = (read_of(&started), counted(&started));
+        stop(started).expect("the daemon stops");
+        assert!(
+            first[2].1.contains(r#""kind":"agent.finished""#),
+            "the hooks are taken: {}",
+            first[2].1
+        );
+        assert_eq!(
+            again, first,
+            "a hook taken before the restart is not taken again after it"
+        );
+        assert_eq!(
+            counted_again, counts,
+            "the store is given nothing of the hooks taken before the restart"
+        );
+    }
+
+    /// A start that follows a stop at once reads every stamp of the record, also where a call of
+    /// the hub that the stop did not wait for still holds the hub, as a call under way on a thread
+    /// of the runtime that may block does: the stop closes the file of the record once the writer
+    /// of the store has ended and before it lets go of the lock of the home (`taken.rs`). On
+    /// Windows a file still open is one that the start cannot read, and every take that it names
+    /// would be taken again.
+    #[test]
+    fn a_start_at_once_after_a_stop_reads_every_take_while_a_call_holds_the_hub() {
+        let home = TestHome::new("taken-held").expect("a home of the test");
+        let hooks = session_hooks();
+        let started = started_by(&home, Diagnostics::new().0, 7);
+        for (n, hook) in (1_u8..).zip(&hooks) {
+            assert_eq!(stamped(&started, &session_stamp(n), hook), 200, "{hook}");
+        }
+        let counts = counted(&started);
+        let call = Arc::clone(&started.hub);
+        let (stopping, end) = serving(started);
+        stop_serving(stopping, &end);
+        let (diagnostics, said) = Diagnostics::new();
+        let started = started_by(&home, diagnostics, 7);
+        let lines = said.taken();
+        for (n, hook) in (1_u8..).zip(&hooks) {
+            assert_eq!(stamped(&started, &session_stamp(n), hook), 200, "{hook}");
+        }
+        let counted_again = counted(&started);
+        stop(started).expect("the daemon stops");
+        drop(call);
+        assert!(
+            !lines.contains("hooks taken"),
+            "the start reads the record: {lines}"
+        );
+        assert_eq!(
+            counted_again, counts,
+            "the store is given nothing of the hooks taken before the stop"
+        );
+    }
+
+    /// Copies the files of a store from the folder `from` into the folder `to`, in place of those
+    /// that `to` holds: the database, and its journals where they are there, as the store of a
+    /// stopped daemon is copied and put back (`hive db`).
+    fn copied(from: &Path, to: &Path) {
+        fs::create_dir_all(to).expect("the folder of the copy");
+        for suffix in ["", "-wal", "-shm"] {
+            let name = format!("{}{suffix}", hive_store::sqlite::FILE);
+            let _ = fs::remove_file(to.join(&name));
+            if from.join(&name).exists() {
+                fs::copy(from.join(&name), to.join(&name)).expect("a file of the store is copied");
+            }
+        }
+    }
+
+    /// A store put back from a copy while the daemon was stopped no longer holds the takes after
+    /// the copy, and the next start passes their stamps over (`taken.rs`, Across a restart): the
+    /// hooks taken after the copy are taken again where they come again, and the log holds what it
+    /// held before the copy was put back, while the hooks taken before the copy give the store
+    /// nothing.
+    #[test]
+    fn a_store_put_back_from_a_copy_takes_again_the_hooks_after_the_copy() {
+        let home = TestHome::new("taken-restore").expect("a home of the test");
+        let hooks = session_hooks();
+        let aside = home.folder().join("copy");
+        let started = started_by(&home, Diagnostics::new().0, 7);
+        for (n, hook) in (1_u8..).zip(&hooks[..2]) {
+            assert_eq!(stamped(&started, &session_stamp(n), hook), 200, "{hook}");
+        }
+        stop(started).expect("the daemon stops");
+        copied(home.folder(), &aside);
+        let started = started_by(&home, Diagnostics::new().0, 7);
+        for (n, hook) in (3_u8..).zip(&hooks[2..]) {
+            assert_eq!(stamped(&started, &session_stamp(n), hook), 200, "{hook}");
+        }
+        let whole = read_of(&started);
+        stop(started).expect("the daemon stops");
+        copied(&aside, home.folder());
+        let (diagnostics, said) = Diagnostics::new();
+        let started = started_by(&home, diagnostics, 7);
+        let lines = said.taken();
+        let put_back = counted(&started);
+        for (n, hook) in (1_u8..).zip(&hooks[..2]) {
+            assert_eq!(stamped(&started, &session_stamp(n), hook), 200, "{hook}");
+        }
+        let before_the_copy = counted(&started);
+        for (n, hook) in (3_u8..).zip(&hooks[2..]) {
+            assert_eq!(stamped(&started, &session_stamp(n), hook), 200, "{hook}");
+        }
+        let again = read_of(&started);
+        stop(started).expect("the daemon stops");
+        assert!(
+            lines.contains("2 takes that the record of the hooks taken"),
+            "the start says what it passed over: {lines}"
+        );
+        assert_eq!(
+            before_the_copy, put_back,
+            "the hooks taken before the copy give the store nothing"
+        );
+        assert!(
+            whole[2].1.contains(r#""kind":"agent.finished""#),
+            "the hooks are taken: {}",
+            whole[2].1
+        );
+        assert_eq!(
+            again, whole,
+            "the hooks taken after the copy are taken again, and the log is whole"
         );
     }
 

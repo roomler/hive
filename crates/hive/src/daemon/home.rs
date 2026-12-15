@@ -32,7 +32,9 @@
 //! it, so that a loss of power leaves the old file or the new one, and never an empty one under the
 //! name. On Windows the folder is opened as a folder is opened for its entries
 //! (`FILE_FLAG_BACKUP_SEMANTICS`) and flushed; a file system that flushes no folder, as one of a
-//! network may be, keeps the move as it keeps every other.
+//! network may be, keeps the move as it keeps every other. The files of the record of the hooks
+//! taken are the ones that the daemon writes a line at a time: each is created under its name,
+//! readable by its owner alone, and its lines are not synced (`taken.rs`).
 //!
 //! # The readers
 //!
@@ -102,8 +104,9 @@ pub enum NotOwn {
     Owner,
     /// Others may change what it holds, or who may.
     Writable,
-    /// It holds more than [`API_FILE_MOST`] bytes.
-    TooLarge,
+    /// It holds more bytes than its reader reads, which this bound names: [`API_FILE_MOST`] for
+    /// `api.json`, and the bound of its reader for another file of the home.
+    TooLarge(usize),
 }
 
 impl fmt::Display for NotOwn {
@@ -113,7 +116,7 @@ impl fmt::Display for NotOwn {
             Self::NotAFile => f.write_str("it is no plain file"),
             Self::Owner => f.write_str("its owner is another user"),
             Self::Writable => f.write_str("others may change it"),
-            Self::TooLarge => write!(f, "it holds more than {API_FILE_MOST} bytes"),
+            Self::TooLarge(most) => write!(f, "it holds more than {most} bytes"),
         }
     }
 }
@@ -353,7 +356,7 @@ pub fn read_api_file(home: &Path) -> io::Result<ApiFile> {
     let mut text = Vec::new();
     file.take(API_FILE_MOST as u64 + 1).read_to_end(&mut text)?;
     if text.len() > API_FILE_MOST {
-        return Err(NotOwn::TooLarge.into());
+        return Err(NotOwn::TooLarge(API_FILE_MOST).into());
     }
     serde_json::from_slice(&text).map_err(io::Error::other)
 }
@@ -467,6 +470,13 @@ pub(crate) fn write_own(path: &Path, bytes: &[u8]) -> io::Result<()> {
     synced_folder(path)
 }
 
+/// Creates the file at `path`, which is not there, for writing, readable by its owner alone, as the
+/// file beside `api.json` is created (the module doc, The file): a file of the record of the hooks
+/// taken (`taken.rs`). A file of the name that is there fails it.
+pub(crate) fn create_own(path: &Path) -> io::Result<File> {
+    created(path)
+}
+
 /// Reads a file of the home other than `api.json`, at most `most` bytes, where it is the user's own
 /// as a reader takes `api.json` (the module doc, The readers).
 pub(crate) fn read_own(path: &Path, most: usize) -> io::Result<Vec<u8>> {
@@ -482,7 +492,7 @@ pub(crate) fn read_own(path: &Path, most: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(most as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > most {
-        return Err(NotOwn::TooLarge.into());
+        return Err(NotOwn::TooLarge(most).into());
     }
     Ok(bytes)
 }
@@ -1687,7 +1697,10 @@ mod tests {
     #[test]
     fn an_api_json_over_the_bound_is_refused() {
         let test = Home::new("large").expect("a folder of the test");
-        for (over, judged) in [(0, Ok(api_file())), (1, Err(NotOwn::TooLarge))] {
+        for (over, judged) in [
+            (0, Ok(api_file())),
+            (1, Err(NotOwn::TooLarge(API_FILE_MOST))),
+        ] {
             let home = test.folder().join(format!("over-{over}"));
             write_api_file(&home, &api_file()).expect("api.json is written");
             let path = home.join(API_FILE);
@@ -1707,6 +1720,22 @@ mod tests {
                 API_FILE_MOST + over
             );
         }
+    }
+
+    /// A file of the home past the bound of its reader is refused with that bound, which the
+    /// refusal names, and not with the bound of `api.json`.
+    #[test]
+    fn a_file_of_the_home_over_the_bound_of_its_reader_is_refused_with_that_bound() {
+        let test = Home::new("large-own").expect("a folder of the test");
+        let path = test.folder().join("own");
+        write_own(&path, b"0123456789").expect("the file is written");
+        assert_eq!(
+            read_own(&path, 10).expect("ten bytes read within ten"),
+            b"0123456789"
+        );
+        let error = read_own(&path, 9).expect_err("ten bytes are refused within nine");
+        assert_eq!(NotOwn::of(&error), Some(NotOwn::TooLarge(9)), "{error}");
+        assert_eq!(error.to_string(), "it holds more than 9 bytes");
     }
 
     #[test]

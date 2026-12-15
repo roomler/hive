@@ -2,10 +2,13 @@
 //! and keeps with a hook that it spools, as block B09 decided for an input that comes again (#9).
 //!
 //! The daemon observes a stamped hook with a clock that says the time of the stamp
-//! ([`StampClock`]) and a source of randomness that draws from the seed ([`StampEntropy`]), so one
-//! input gives the same events under the same ids however often it comes: sent, refused for a busy
-//! daemon, spooled and sent again. A hook without a stamp, from a shim of an older build, is
-//! observed with the clock and the randomness of the daemon, as the walking skeleton observed it.
+//! ([`StampClock`]) and a source of randomness that draws from the seed ([`StampEntropy`]), so the
+//! ids that one input makes are the same however often it is observed: sent, refused for a busy
+//! daemon, spooled and sent again. What Hive took before a take can change what the input makes,
+//! so the stamp names the input as well, and the daemon takes an input once, by its stamp
+//! (`taken.rs`). A hook without a stamp, from a shim of an older build, is observed with the clock
+//! and the randomness of the daemon, as the walking skeleton observed it, and taken each time it
+//! comes.
 //!
 //! The seed is 16 bytes that the shim draws from the system's randomness for each hook, so no two
 //! hooks share one and no two nodes draw one sequence: the reason of the rule of `hive_core::clock`
@@ -31,7 +34,7 @@ pub const STAMP: &str = "Hive-Stamp";
 pub const SEED_BYTES: usize = 16;
 
 /// The stamp of one hook.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Stamp {
     /// When the shim ran, by the clock of its node.
     pub at: Timestamp,
