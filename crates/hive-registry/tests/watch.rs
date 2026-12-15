@@ -6,9 +6,15 @@
 //! time is the simulated clock's: the test writes, then calls `Registry::scan` with a later time,
 //! and waits for nothing. A change that keeps the length and the time of a file is found by the
 //! full reading of every `VERIFY_EVERY`th scan, which the test reaches by scanning that often.
+//!
+//! A scan of a registry behind a lock, as the daemon keeps it (`Registry::scan_shared`), whose
+//! listing is held, as on a share that does not answer, holds no reader of the registry and no
+//! checkout that a session adds, and two scans at once are counted once. Those files are in
+//! memory: their listing waits until the test lets it go, and the test waits for each other thread
+//! within [`WAIT`], on a channel.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 
 use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::time::{Duration, Timestamp};
@@ -22,7 +28,8 @@ use hive_testkit::runner::home::Home;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-/// A stand-in kind: a note, `notes/*.toml` in the home, with a title.
+/// A stand-in kind: a note, `notes/*.toml` in the home and in the `.hive/` of a checkout, with a
+/// title.
 struct NoteKind;
 
 #[derive(Deserialize, JsonSchema)]
@@ -31,10 +38,16 @@ struct NoteFields {
     title: String,
 }
 
-const NOTE_PATTERNS: &[Pattern] = &[Pattern {
-    scope: Scope::Installation,
-    glob: "notes/*.toml",
-}];
+const NOTE_PATTERNS: &[Pattern] = &[
+    Pattern {
+        scope: Scope::Installation,
+        glob: "notes/*.toml",
+    },
+    Pattern {
+        scope: Scope::Project,
+        glob: "notes/*.toml",
+    },
+];
 
 impl Kind for NoteKind {
     type Fields = NoteFields;
@@ -364,4 +377,280 @@ fn a_read_that_failed_is_tried_again_at_the_next_scan() {
     assert_eq!(titles(&registry), Vec::<String>::new());
     registry.scan(&files, clock.advance(every));
     assert_eq!(titles(&registry), ["late"]);
+}
+
+/// The most that a test waits for another thread of its own: far past what a step takes, which
+/// only a failure reaches.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Files in memory whose next listing, once the test holds it, waits until the test lets it go, as
+/// a listing of a share that does not answer: it says that it is held, and goes on once the test
+/// sends on its channel or drops it. Every other listing goes on at once.
+#[derive(Default)]
+struct Slow {
+    memory: Memory,
+    hold: Mutex<Option<Hold>>,
+}
+
+/// A listing that is held: the channel on which it says so, and the one that lets it go.
+struct Hold {
+    held: mpsc::Sender<()>,
+    go: mpsc::Receiver<()>,
+}
+
+impl Slow {
+    /// Holds the next listing, and gives the channel on which it says that it is held and the one
+    /// that lets it go.
+    fn hold_next(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (held, is_held) = mpsc::channel();
+        let (go, goes) = mpsc::channel();
+        *locked(&self.hold) = Some(Hold { held, go: goes });
+        (is_held, go)
+    }
+}
+
+impl Files for Slow {
+    fn items(&self, folder: &Path) -> std::io::Result<Vec<Item>> {
+        let hold = locked(&self.hold).take();
+        if let Some(hold) = hold {
+            let _ = hold.held.send(());
+            let _ = hold.go.recv();
+        }
+        self.memory.items(folder)
+    }
+
+    fn stamp(&self, file: &Path) -> std::io::Result<Option<Stamp>> {
+        self.memory.stamp(file)
+    }
+
+    fn read(&self, file: &Path) -> std::io::Result<Vec<u8>> {
+        self.memory.read(file)
+    }
+
+    fn canonical(&self, path: &Path) -> std::io::Result<PathBuf> {
+        self.memory.canonical(path)
+    }
+}
+
+/// What a lock holds. A thread of a test that panicked leaves nothing half done, so the lock is
+/// taken whatever happened then.
+fn locked<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The titles of the notes of a snapshot, in its order.
+fn titles_of(snapshot: &hive_registry::registry::Snapshot) -> Vec<String> {
+    snapshot
+        .all::<NoteKind>()
+        .iter()
+        .map(|loaded| loaded.definition.clone())
+        .collect()
+}
+
+/// A scan whose listing is held holds no reader of the registry behind its lock: while it waits, a
+/// run takes the snapshot that stands, and the daemon asks when the next scan is due. Once the
+/// listing goes on, the scan gives what changed, and the snapshot that a run took before it is the
+/// one it was.
+#[test]
+fn a_scan_whose_listing_is_held_holds_no_reader_of_the_snapshot() {
+    let home = PathBuf::from("home");
+    let files = Slow::default();
+    files
+        .memory
+        .write(&note(&home, "plan"), b"title = \"plan\"\n");
+    let clock = SimulatedClock::new(
+        Timestamp::from_unix_millis(1_767_225_600_000).unwrap_or_else(|error| panic!("{error:?}")),
+    );
+    let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
+    let registry = Mutex::new(Registry::new(Kinds::new().with(NoteKind), &home));
+    let run = locked(&registry).load(&files, clock.now());
+    files
+        .memory
+        .write(&note(&home, "plan"), b"title = \"the plan\"\n");
+    let at = clock.advance(every);
+    let (held, go) = files.hold_next();
+    let (registry, files) = (&registry, &files);
+    let changed = std::thread::scope(|scope| {
+        let scanning = scope.spawn(move || Registry::scan_shared(registry, files, at));
+        let listed = held.recv_timeout(WAIT);
+        let (said, read) = mpsc::channel();
+        if listed.is_ok() {
+            scope.spawn(move || {
+                let current = locked(registry).current();
+                let next = locked(registry).next_scan();
+                let _ = said.send((current, next));
+            });
+        }
+        let read = read.recv_timeout(WAIT);
+        drop(go);
+        listed.unwrap_or_else(|_| panic!("the scan lists the home within {WAIT:?}"));
+        let (current, next) = read.unwrap_or_else(|_| {
+            panic!("a reader of the registry waited for a scan whose listing was held")
+        });
+        assert!(
+            Arc::ptr_eq(&current, &run),
+            "a run that starts while the scan waits takes the snapshot that stands"
+        );
+        assert_eq!(
+            Some(next),
+            at.checked_add(every),
+            "the next scan is due one interval after this one began"
+        );
+        scanning
+            .join()
+            .unwrap_or_else(|_| panic!("the scan ends once its listing goes on"))
+    });
+    let changed = changed.unwrap_or_else(|| panic!("the scan finds the note that changed"));
+    assert_eq!(changed.files.len(), 1);
+    assert_eq!(titles_of(&changed.snapshot), ["the plan"]);
+    assert!(Arc::ptr_eq(&locked(registry).current(), &changed.snapshot));
+    assert_eq!(
+        titles_of(&run),
+        ["plan"],
+        "the snapshot that a run took never changes under it"
+    );
+}
+
+/// A session that starts in a checkout while a scan is held in its listing has the checkout added
+/// at once, as the daemon adds it before it files the run of the session. The scan read against the
+/// snapshot before the checkout, so it is dropped where it ends, and the checkout stays, with its
+/// notes. The dropped scan is not counted: it was the full reading, and the next scan is, and finds
+/// the change that kept its stamp.
+#[test]
+fn a_checkout_added_while_a_scan_is_held_stays_and_the_scan_is_not_counted() {
+    let home = PathBuf::from("home");
+    let checkout = Path::new("work").join("app");
+    let files = Slow::default();
+    files
+        .memory
+        .write(&note(&home, "plan"), b"title = \"plan\"\n");
+    files.memory.write(
+        &checkout.join(".hive").join("notes").join("app.toml"),
+        b"title = \"app\"\n",
+    );
+    let clock = SimulatedClock::new(
+        Timestamp::from_unix_millis(1_767_225_600_000).unwrap_or_else(|error| panic!("{error:?}")),
+    );
+    let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
+    let registry = Mutex::new(Registry::new(Kinds::new().with(NoteKind), &home));
+    locked(&registry).load(&files, clock.now());
+    // A change of the same length that keeps the time: only the full reading finds it.
+    files
+        .memory
+        .write_keeping_stamp(&note(&home, "plan"), b"title = \"PLAN\"\n");
+    for scan in 1..VERIFY_EVERY {
+        assert!(
+            Registry::scan_shared(&registry, &files, clock.advance(every)).is_none(),
+            "scan {scan} of {VERIFY_EVERY} read a file whose stamp did not move"
+        );
+    }
+    let at = clock.advance(every);
+    let (held, go) = files.hold_next();
+    let (registry, files, added_at) = (&registry, &files, &checkout);
+    let dropped = std::thread::scope(|scope| {
+        let scanning = scope.spawn(move || Registry::scan_shared(registry, files, at));
+        let listed = held.recv_timeout(WAIT);
+        let (said, added) = mpsc::channel();
+        if listed.is_ok() {
+            scope.spawn(move || {
+                let snapshot = locked(registry).add_repository(added_at, files);
+                let _ = said.send(snapshot);
+            });
+        }
+        let added = added.recv_timeout(WAIT);
+        drop(go);
+        listed.unwrap_or_else(|_| panic!("the scan lists the home within {WAIT:?}"));
+        let added = added.unwrap_or_else(|_| {
+            panic!("a checkout waited to be added for a scan whose listing was held")
+        });
+        assert_eq!(
+            titles_of(&added),
+            ["plan", "app"],
+            "the checkout is added at once, and the change that kept its stamp waits for the full reading"
+        );
+        scanning
+            .join()
+            .unwrap_or_else(|_| panic!("the scan ends once its listing goes on"))
+    });
+    assert!(
+        dropped.is_none(),
+        "the scan read against the snapshot before the checkout, and is dropped: {dropped:?}"
+    );
+    assert_eq!(
+        titles_of(&locked(registry).current()),
+        ["plan", "app"],
+        "the checkout stays, with its notes"
+    );
+    assert_eq!(locked(registry).repositories(), [checkout]);
+    let changed = Registry::scan_shared(registry, files, clock.advance(every))
+        .unwrap_or_else(|| panic!("the next scan is the full reading, and finds the change"));
+    assert_eq!(changed.files.len(), 1);
+    assert_eq!(titles_of(&changed.snapshot), ["PLAN", "app"]);
+}
+
+/// Two scans of one registry at once, one of them held in its listing and the other beside it,
+/// are counted once. Both began at one count, before the full reading, and both read by stamps:
+/// the one beside ends first and is counted, and the held one is dropped where it ends, though
+/// the snapshot that it read against still stands. So the full reading keeps its turn, and the
+/// next scan is that reading, and finds the change that kept its stamp.
+#[test]
+fn two_scans_at_once_are_counted_once_and_leave_the_full_reading_its_turn() {
+    let home = PathBuf::from("home");
+    let files = Slow::default();
+    files
+        .memory
+        .write(&note(&home, "plan"), b"title = \"plan\"\n");
+    let clock = SimulatedClock::new(
+        Timestamp::from_unix_millis(1_767_225_600_000).unwrap_or_else(|error| panic!("{error:?}")),
+    );
+    let every = Duration::from_millis(SCAN_EVERY_MS).unwrap_or_else(|error| panic!("{error:?}"));
+    let registry = Mutex::new(Registry::new(Kinds::new().with(NoteKind), &home));
+    locked(&registry).load(&files, clock.now());
+    // A change of the same length that keeps the time: only the full reading finds it.
+    files
+        .memory
+        .write_keeping_stamp(&note(&home, "plan"), b"title = \"PLAN\"\n");
+    // The scans before the two leave them the last two counts before the full reading.
+    for scan in 1..VERIFY_EVERY - 1 {
+        assert!(
+            Registry::scan_shared(&registry, &files, clock.advance(every)).is_none(),
+            "scan {scan} of {VERIFY_EVERY} read a file whose stamp did not move"
+        );
+    }
+    let at = clock.advance(every);
+    let (held, go) = files.hold_next();
+    let (registry, files) = (&registry, &files);
+    let (held_scan, beside) = std::thread::scope(|scope| {
+        let scanning = scope.spawn(move || Registry::scan_shared(registry, files, at));
+        let listed = held.recv_timeout(WAIT);
+        let (said, scanned) = mpsc::channel();
+        if listed.is_ok() {
+            scope.spawn(move || {
+                let _ = said.send(Registry::scan_shared(registry, files, at));
+            });
+        }
+        let beside = scanned.recv_timeout(WAIT);
+        drop(go);
+        listed.unwrap_or_else(|_| panic!("the scan lists the home within {WAIT:?}"));
+        let beside = beside
+            .unwrap_or_else(|_| panic!("a scan beside one whose listing was held waited for it"));
+        let held_scan = scanning
+            .join()
+            .unwrap_or_else(|_| panic!("the scan ends once its listing goes on"));
+        (held_scan, beside)
+    });
+    assert!(
+        beside.is_none(),
+        "the scan beside reads by stamps and finds nothing: {beside:?}"
+    );
+    assert!(
+        held_scan.is_none(),
+        "the held scan reads by stamps and finds nothing: {held_scan:?}"
+    );
+    assert_eq!(titles_of(&locked(registry).current()), ["plan"]);
+    let changed = Registry::scan_shared(registry, files, clock.advance(every)).unwrap_or_else(|| {
+        panic!("the two scans at once are counted once, so the next scan is the full reading, and finds the change")
+    });
+    assert_eq!(changed.files.len(), 1);
+    assert_eq!(titles_of(&changed.snapshot), ["PLAN"]);
 }

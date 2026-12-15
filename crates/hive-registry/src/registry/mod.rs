@@ -25,9 +25,9 @@
 //! # Watching
 //!
 //! The daemon keeps a [`Registry`], asks it when to scan next ([`Registry::next_scan`]), waits for
-//! that time on its runtime, and calls [`Registry::scan`] with the time of its clock. A scan takes
-//! the stamp of every file of every root, reads again the files whose stamp moved and, at every
-//! [`crate::version::VERIFY_EVERY`]th scan, every file. Where the version of a file changed,
+//! that time on its runtime, and calls [`Registry::scan_shared`] with the time of its clock. A scan
+//! takes the stamp of every file of every root, reads again the files whose stamp moved and, at
+//! every [`crate::version::VERIFY_EVERY`]th scan, every file. Where the version of a file changed,
 //! appeared or went, or where a problem did, it makes a new snapshot and says what changed
 //! ([`Changed`]). Nothing waits here, and nothing reads a clock: a test moves its simulated clock
 //! and calls the scan.
@@ -42,12 +42,31 @@
 //! A snapshot is never changed. A run takes [`Registry::current`] when it starts and keeps that
 //! `Arc` until it ends, so that it reads the versions it started with, whatever changes on disk.
 //! An unchanged file is shared between two snapshots.
+//!
+//! # A scan in two phases
+//!
+//! The daemon keeps its registry behind a lock, which a run takes to read the snapshot that stands
+//! and a session takes to add the checkout that it starts in ([`Registry::add_repository`]). A scan
+//! holds that lock for no work on the file system, so that a listing that takes long, as on a share
+//! that does not answer, holds none of them. Under the lock it takes what it reads against: the
+//! roots, the snapshot that stands, and whether every file is read. The first phase, outside the
+//! lock, lists the roots, takes the stamps, reads the files, makes the new snapshot and compares it
+//! with the one that it read against. The second phase takes the lock again, checks that the
+//! snapshot that it read against still stands and that no other scan was counted since it began,
+//! and swaps in the new one. Where another snapshot stands by then, as when a checkout was added
+//! between the two phases, the scan is dropped and is not counted: the next scan reads again what
+//! it read, every file included where it was the full reading. Where another scan was counted
+//! since it began, as when two scans of one registry run at once, it is dropped too, so that two
+//! scans at once are counted once and leave the full reading its turn. So a change that lands on
+//! disk between the two phases is seen at the next scan, or at the full reading where it kept its
+//! stamp, as any change is, and a snapshot that a run holds never changes under it.
+//! [`Registry::scan`] is the same two phases, for a caller that owns the registry.
 
 mod load;
 mod scan;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_core::plan::DefinitionVersion;
 use hive_core::time::{Duration, Timestamp};
@@ -219,13 +238,13 @@ pub struct Registry {
     scans: u64,
     next: Timestamp,
     /// The files that the kinds ship, read once: they change only with the binary.
-    shipped: scan::Shipped,
+    shipped: Arc<scan::Shipped>,
 }
 
 impl Registry {
     /// A registry of these kinds over the home, with nothing loaded yet.
     pub fn new(kinds: Kinds, home: &Path) -> Self {
-        let shipped = scan::Shipped::of(&kinds);
+        let shipped = Arc::new(scan::Shipped::of(&kinds));
         Self {
             kinds,
             roots: vec![Root::Home(home.to_owned())],
@@ -305,38 +324,148 @@ impl Registry {
     /// definitions, versions and problems, and says nothing, so that the next scan does not read
     /// the file again.
     pub fn scan(&mut self, files: &dyn Files, at: Timestamp) -> Option<Changed> {
-        self.scans = self.scans.saturating_add(1);
+        let scanned = self.begin_scan(at).read(files);
+        self.end_scan(scanned)
+    }
+
+    /// Scans every root at `at` as [`Registry::scan`] does, of the registry behind the lock
+    /// `registry`, in two phases (the module doc, A scan in two phases): the lock is held to take
+    /// what the scan reads against, and to check and swap the snapshot, and for no work on the file
+    /// system. `None` also where the scan was dropped, as another snapshot stood by its end or
+    /// another scan was counted since it began.
+    pub fn scan_shared(
+        registry: &Mutex<Self>,
+        files: &dyn Files,
+        at: Timestamp,
+    ) -> Option<Changed> {
+        let scan = locked(registry).begin_scan(at);
+        let scanned = scan.read(files);
+        locked(registry).end_scan(scanned)
+    }
+
+    /// What a scan at `at` reads against, with the next scan set
+    /// [`crate::version::SCAN_EVERY_MS`] after `at`. It reads every file where it is the
+    /// [`crate::version::VERIFY_EVERY`]th scan that the registry took.
+    fn begin_scan(&mut self, at: Timestamp) -> Scan {
         self.next = after_a_scan(at);
-        let every = self.scans.is_multiple_of(VERIFY_EVERY);
-        let snapshot = scan::refresh(
+        Scan {
+            kinds: self.kinds.clone(),
+            roots: self.roots.clone(),
+            shipped: Arc::clone(&self.shipped),
+            before: self.current(),
+            counted: self.scans,
+            every: self.scans.saturating_add(1).is_multiple_of(VERIFY_EVERY),
+        }
+    }
+
+    /// Takes a scan whose files were read: where the snapshot that it read against still stands
+    /// and no other scan was counted since it began, the scan is counted and its snapshot swapped
+    /// in as it found, and where another snapshot stands or another scan was counted, the scan is
+    /// dropped and not counted (the module doc, A scan in two phases).
+    fn end_scan(&mut self, scanned: Scanned) -> Option<Changed> {
+        let Scanned {
+            before,
+            counted,
+            after,
+            found,
+        } = scanned;
+        if !Arc::ptr_eq(&before, &self.current) || self.scans != counted {
+            return None;
+        }
+        self.scans = self.scans.saturating_add(1);
+        match found {
+            Found::Nothing => None,
+            Found::Stamps => {
+                self.current = Arc::new(after);
+                None
+            }
+            Found::Changes(files) => {
+                self.current = Arc::new(after);
+                Some(Changed {
+                    snapshot: self.current(),
+                    files,
+                })
+            }
+        }
+    }
+}
+
+/// The registry behind its lock. A scan or a checkout that panicked leaves the registry as it
+/// stood, which a snapshot never changes, so the lock is taken whatever happened then.
+fn locked(registry: &Mutex<Registry>) -> MutexGuard<'_, Registry> {
+    registry.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A scan between the lock and its first phase: what it reads the roots against, taken from the
+/// registry, of which it borrows nothing, so that its files are read outside the lock.
+struct Scan {
+    kinds: Kinds,
+    roots: Vec<Root>,
+    shipped: Arc<scan::Shipped>,
+    /// The snapshot that stood when the scan began.
+    before: Arc<Snapshot>,
+    /// How many scans the registry had counted when the scan began.
+    counted: u64,
+    /// Whether every file is read, whatever its stamp says.
+    every: bool,
+}
+
+/// A scan whose files were read: the snapshot that it read against, the count of scans that it
+/// began at, the snapshot that it made, and what it found between the two snapshots.
+struct Scanned {
+    before: Arc<Snapshot>,
+    counted: u64,
+    after: Snapshot,
+    found: Found,
+}
+
+/// What a scan found against the snapshot that it read against.
+enum Found {
+    /// Nothing: the snapshot stands as it is.
+    Nothing,
+    /// Nothing that a snapshot says, but stamps that moved: the new snapshot keeps them, and
+    /// nothing is said.
+    Stamps,
+    /// A version that changed, appeared or went, or a problem or a root that did, with each file
+    /// whose version did.
+    Changes(Vec<FileChange>),
+}
+
+impl Scan {
+    /// The first phase of a scan: every root listed, each file stamped, the files that are due
+    /// read, and the snapshot made and compared with the one that it read against.
+    fn read(self, files: &dyn Files) -> Scanned {
+        let after = scan::refresh(
             &self.kinds,
             &self.roots,
             &self.shipped,
-            &self.current,
+            &self.before,
             files,
-            every,
+            self.every,
         );
-        let changed = scan::changes(&self.current, &snapshot);
+        let changed = scan::changes(&self.before, &after);
         let same = changed.is_empty()
-            && snapshot.problems == self.current.problems
-            && snapshot.roots == self.current.roots;
-        if same {
-            let restamped = snapshot.files.len() != self.current.files.len()
-                || snapshot
-                    .files
-                    .iter()
-                    .zip(&self.current.files)
-                    .any(|(now, then)| !Arc::ptr_eq(now, then));
-            if restamped {
-                self.current = Arc::new(snapshot);
-            }
-            return None;
+            && after.problems == self.before.problems
+            && after.roots == self.before.roots;
+        let found = if !same {
+            Found::Changes(changed)
+        } else if after.files.len() != self.before.files.len()
+            || after
+                .files
+                .iter()
+                .zip(&self.before.files)
+                .any(|(now, then)| !Arc::ptr_eq(now, then))
+        {
+            Found::Stamps
+        } else {
+            Found::Nothing
+        };
+        Scanned {
+            before: self.before,
+            counted: self.counted,
+            after,
+            found,
         }
-        self.current = Arc::new(snapshot);
-        Some(Changed {
-            snapshot: self.current(),
-            files: changed,
-        })
     }
 }
 
