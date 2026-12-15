@@ -6,7 +6,9 @@
 //! a screen of text of 40 rows with nothing selected. The frames of a log at one width stand in one
 //! file, `crates/hive/fixtures/tui/<log>.<width>.txt`, each under a line `== after <n> ==`, held
 //! with `hold::snapshot`: a person reads the file to see the page, and writes it anew on purpose
-//! with `HIVE_SNAPSHOT=write`.
+//! with `HIVE_SNAPSHOT=write`. The logs and their checkpoints are those that the folder of the kit
+//! holds, however many, and every file of the folder of the snapshots names one of them, or one of
+//! the logs that are [`AWAITED`].
 //!
 //! The mock server runs until block B14 merges; the snapshots stay what the daemon must draw.
 
@@ -33,6 +35,12 @@ const WIDTHS: [u16; 3] = [80, 120, 200];
 /// The rows of the snapshots.
 const HEIGHT: u16 = 40;
 
+/// The logs whose snapshots stand in the folder before the log itself is in the kit: a change of
+/// the kit adds the log after its snapshots, so that the change that adds it finds them held.
+/// `forty` is the sample of forty agents of contract change #306. A name leaves the list once its
+/// log is in the kit.
+const AWAITED: [&str; 1] = ["forty"];
+
 /// The golden logs: the kit's, by name, then the seed log of the mock server.
 fn logs() -> Vec<(String, PathBuf)> {
     let kit = hive_testkit::golden::logs();
@@ -57,12 +65,16 @@ fn logs() -> Vec<(String, PathBuf)> {
     logs
 }
 
-/// The file that holds the snapshots of a log at a width.
-fn fixture(log: &str, width: u16) -> PathBuf {
+/// The folder of the snapshots.
+fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures")
         .join("tui")
-        .join(format!("{log}.{width}.txt"))
+}
+
+/// The file that holds the snapshots of a log at a width.
+fn fixture(log: &str, width: u16) -> PathBuf {
+    fixtures().join(format!("{log}.{width}.txt"))
 }
 
 /// The mock server on the log in `folder`, in `home`, held where `hold` says.
@@ -98,10 +110,13 @@ fn frame(loaded: &Loaded, width: u16) -> String {
 #[test]
 fn every_checkpoint_of_every_golden_log_at_three_widths() {
     let mut failures = Vec::new();
-    let mut checkpoints = 0;
     for (name, folder) in logs() {
         let log = GoldenLog::read(&folder)
             .unwrap_or_else(|why| panic!("the golden log {name} reads: {why:?}"));
+        assert!(
+            !log.views.checkpoints.is_empty(),
+            "{name}: a golden log has a checkpoint to draw"
+        );
         let home = Home::new(&format!("tui-snapshot-{name}")).expect("a home of the test");
         let server = serve(home.folder(), &folder, true);
         let mut texts: Vec<String> = WIDTHS.iter().map(|_| String::new()).collect();
@@ -117,7 +132,6 @@ fn every_checkpoint_of_every_golden_log_at_three_widths() {
                 text.push_str(&format!("== after {} ==\n", checkpoint.after));
                 text.push_str(&frame(&loaded, width));
             }
-            checkpoints += 1;
         }
         drop(server);
         for (text, width) in texts.iter().zip(WIDTHS) {
@@ -132,7 +146,40 @@ fn every_checkpoint_of_every_golden_log_at_three_widths() {
         failures.len(),
         failures.join("\n")
     );
-    assert_eq!(checkpoints, 46, "the checkpoints of the eight golden logs");
+}
+
+#[test]
+fn every_snapshot_names_a_golden_log_and_a_width() {
+    let logs: Vec<String> = logs().into_iter().map(|(name, _)| name).collect();
+    let folder = fixtures();
+    let mut strays = Vec::new();
+    for entry in std::fs::read_dir(&folder).unwrap_or_else(|why| {
+        panic!(
+            "the folder {} of the snapshots reads: {why}",
+            folder.display()
+        )
+    }) {
+        let name = entry
+            .expect("an entry of the folder of the snapshots reads")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        let named = name
+            .strip_suffix(".txt")
+            .and_then(|stem| stem.rsplit_once('.'))
+            .is_some_and(|(log, width)| {
+                (logs.iter().any(|known| known == log) || AWAITED.contains(&log))
+                    && WIDTHS.iter().any(|known| known.to_string() == width)
+            });
+        if !named {
+            strays.push(name);
+        }
+    }
+    assert!(
+        strays.is_empty(),
+        "every file of {} is <log>.<width>.txt, of a golden log and a width of the snapshots: {strays:?}",
+        folder.display()
+    );
 }
 
 #[test]

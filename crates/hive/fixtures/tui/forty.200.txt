@@ -1,0 +1,328 @@
+== after 0 ==
+ HIVE  laptop, 0 nodes online, projects: all                                                                                                                                           Wed 9 Jan  09:00
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (0 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| No run is live, and none ended today.                                                                                                                                                                |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $0.00                                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cold starts 0  $0.00                                                                             |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 503 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  10:00
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running  1h00m  $11.52  city-map  agents 5h08m                                                                                                                                   |
+|     coordinator     running  1h00m  $5.36   opus-5.5    g1  ctx 8%   #1   laptop  hive-fake  51 req                                                                                                  |
+|     |- survey       done     25m    $0.22   haiku-5.5   g1  ctx 24%  #2   laptop  hive-fake  20 req                                                                                                  |
+|     |- lead-legend  idle     30m    $1.42   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  15 req                                                                                                  |
+|     |  |- legend-1  running  20m    $0.36   sonnet-5.5  g1  ctx 6%   #4   laptop  hive-fake  8 req                                                                                                   |
+|     |  |- legend-2  running  15m    $0.27   sonnet-5.5  g1  ctx 6%   #5   laptop  hive-fake  6 req                                                                                                   |
+|     |  |- legend-3  running  10m    $0.18   sonnet-5.5  g1  ctx 6%   #6   laptop  hive-fake  4 req                                                                                                   |
+|     |  |- legend-4  running  5m     $0.09   sonnet-5.5  g1  ctx 6%   #7   laptop  hive-fake  2 req                                                                                                   |
+|     |  `- legend-5  running  <1m    $0.04   sonnet-5.5  g1  ctx 6%   #8   laptop  hive-fake  1 req                                                                                                   |
+|     |- lead-tiles   running  30m    $0.87   opus-5.5    g1  ctx 8%   #9   laptop  hive-fake  9 req                                                                                                   |
+|     |  |- tile-1    running  20m    $0.22   sonnet-5.5  g1  ctx 6%   #10  laptop  hive-fake  5 req                                                                                                   |
+|     |  `- tile-2    running  8m     $0.09   sonnet-5.5  g1  ctx 6%   #11  laptop  hive-fake  2 req                                                                                                   |
+|     |- lead-fonts   running  25m    $0.78   opus-5.5    g1  ctx 8%   #12  laptop  hive-fake  8 req                                                                                                   |
+|     |  |- glyphs    running  10m    $0.38   sonnet-5.5  g1  ctx 6%   #13  laptop  hive-fake  7 req                                                                                                   |
+|     |  `- font-1    running  10m    $0.04   sonnet-5.5  g1  ctx 6%   #14  laptop  hive-fake  1 req                                                                                                   |
+|     |- lead-roads   running  20m    $0.58   opus-5.5    g1  ctx 8%   #15  laptop  hive-fake  6 req                                                                                                   |
+|     |  `- road-1    running  5m     $0.04   sonnet-5.5  g1  ctx 6%   #16  laptop  hive-fake  1 req                                                                                                   |
+|     `- lead-labels  running  15m    $0.48   opus-5.5    g1  ctx 8%   #17  laptop  hive-fake  5 req                                                                                                   |
+|        `- label-1   running  <1m    $0.04   sonnet-5.5  g1  ctx 6%   #18  laptop  hive-fake  1 req                                                                                                   |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $11.52   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 568 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  10:04
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running     1h04m  $12.78  city-map  agents 6h16m                                                                                                                                |
+|     coordinator     running     1h04m  $5.57   opus-5.5    g1  ctx 8%   #1   laptop  hive-fake  53 req                                                                                               |
+|     |- survey       done        25m    $0.22   haiku-5.5   g1  ctx 24%  #2   laptop  hive-fake  20 req                                                                                               |
+|     |- lead-legend  idle        34m    $1.42   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  15 req                                                                                               |
+|     |  |- legend-1  running     24m    $0.40   sonnet-5.5  g1  ctx 6%   #4   laptop  hive-fake  9 req                                                                                                |
+|     |  |- legend-2  running     19m    $0.31   sonnet-5.5  g1  ctx 6%   #5   laptop  hive-fake  7 req                                                                                                |
+|     |  |- legend-3  running     14m    $0.27   sonnet-5.5  g1  ctx 6%   #6   laptop  hive-fake  6 req                                                                                                |
+|     |  |- legend-4  running     9m     $0.18   sonnet-5.5  g1  ctx 6%   #7   laptop  hive-fake  4 req                                                                                                |
+|     |  `- legend-5  running     4m     $0.09   sonnet-5.5  g1  ctx 6%   #8   laptop  hive-fake  2 req                                                                                                |
+|     |- lead-tiles   running     34m    $0.97   opus-5.5    g1  ctx 8%   #9   laptop  hive-fake  10 req                                                                                               |
+|     |  |- tile-1    running     24m    $0.27   sonnet-5.5  g1  ctx 6%   #10  laptop  hive-fake  6 req                                                                                                |
+|     |  |- tile-2    running     12m    $0.13   sonnet-5.5  g1  ctx 6%   #11  laptop  hive-fake  3 req                                                                                                |
+|     |  `- tile-3    running     <1m    $0.04   sonnet-5.5  g1  ctx 6%   #12  laptop  hive-fake  1 req                                                                                                |
+|     |- lead-fonts   running     29m    $0.87   opus-5.5    g1  ctx 8%   #13  laptop  hive-fake  9 req                                                                                                |
+|     |  |- glyphs    no session  14m    $0.54   sonnet-5.5  g1  ctx 6%   #14  laptop  hive-fake  10 req                                                                                               |
+|     |  `- font-1    running     14m    $0.09   sonnet-5.5  g1  ctx 6%   #15  laptop  hive-fake  2 req                                                                                                |
+|     |- lead-roads   running     24m    $0.68   opus-5.5    g1  ctx 8%   #16  laptop  hive-fake  7 req                                                                                                |
+|     |  `- road-1    running     9m     $0.04   sonnet-5.5  g1  ctx 6%   #17  laptop  hive-fake  1 req                                                                                                |
+|     `- lead-labels  running     19m    $0.58   opus-5.5    g1  ctx 8%   #18  laptop  hive-fake  6 req                                                                                                |
+|        `- label-1   running     4m     $0.04   sonnet-5.5  g1  ctx 6%   #19  laptop  hive-fake  1 req                                                                                                |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
+|                                                                                                                                                                                                      |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $12.78   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 1154 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  10:40
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running  1h40m  $25.79  city-map  agents 19h10m                                                                                                                                  |
+|     coordinator     running  1h40m  $7.48   opus-5.5    g1  ctx 8%   #1   laptop  hive-fake  71 req                                                                                                  |
+|     |- survey       done     25m    $0.22   haiku-5.5   g1  ctx 24%  #2   laptop  hive-fake  20 req                                                                                                  |
+|     |- lead-legend  done     1h10m  $2.32   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  25 req                                                                                                  |
+|     |  |- legend-1  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #4   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-2  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #5   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-3  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #6   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-4  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #7   laptop  hive-fake  12 req                                                                                                  |
+|     |  `- legend-5  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #8   laptop  hive-fake  12 req                                                                                                  |
+|     |- lead-tiles   running  1h10m  $2.14   opus-5.5    g1  ctx 8%   #9   laptop  hive-fake  22 req                                                                                                  |
+|     |  |- tile-1    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #10  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-2    running  48m    $0.54   sonnet-5.5  g1  ctx 6%   #11  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-3    running  36m    $0.36   sonnet-5.5  g1  ctx 6%   #12  laptop  hive-fake  8 req                                                                                                   |
+|     |  |- tile-4    running  24m    $0.27   sonnet-5.5  g1  ctx 6%   #13  laptop  hive-fake  6 req                                                                                                   |
+|     |  `- tile-5    running  12m    $0.13   sonnet-5.5  g1  ctx 6%   #14  laptop  hive-fake  3 req                                                                                                   |
+|     |- lead-fonts   running  1h05m  $2.04   opus-5.5    g1  ctx 8%   #15  laptop  hive-fake  21 req                                                                                                  |
+|     |  |- glyphs    running  50m    $1.64   sonnet-5.5  g3  ctx 6%   #16  laptop  hive-fake  30 req                                                                                                  |
+|     |  |- font-1    running  50m    $0.18   sonnet-5.5  g1  ctx 6%   #17  laptop  hive-fake  4 req                                                                                                   |
+|     |  |- font-2    running  35m    $0.13   sonnet-5.5  g1  ctx 6%   #18  laptop  hive-fake  3 req                                                                                                   |
+|     |  |- font-3    running  20m    $0.09   sonnet-5.5  g1  ctx 6%   #19  laptop  hive-fake  2 req                                                                                                   |
+|     |  `- font-4    running  5m     $0.04   sonnet-5.5  g1  ctx 6%   #20  laptop  hive-fake  1 req                                                                                                   |
+|     |- lead-roads   running  1h00m  $2.04   opus-5.5    g1  ctx 8%   #21  laptop  hive-fake  21 req                                                                                                  |
+|     |  |- road-1    running  45m    $0.22   sonnet-5.5  g1  ctx 6%   #22  laptop  hive-fake  5 req                                                                                                   |
+|     |  |- road-2    running  35m    $0.18   sonnet-5.5  g1  ctx 6%   #23  laptop  hive-fake  4 req                                                                                                   |
+|     |  |- road-3    running  25m    $0.13   sonnet-5.5  g1  ctx 6%   #24  laptop  hive-fake  3 req                                                                                                   |
+|     |  |- road-4    running  15m    $0.09   sonnet-5.5  g1  ctx 6%   #25  laptop  hive-fake  2 req                                                                                                   |
+|     |  `- road-5    running  5m     $0.04   sonnet-5.5  g1  ctx 6%   #26  laptop  hive-fake  1 req                                                                                                   |
+|     `- lead-labels  running  55m    $1.75   opus-5.5    g1  ctx 8%   #27  laptop  hive-fake  18 req                                                                                                  |
+|        |- label-1   running  40m    $0.18   sonnet-5.5  g1  ctx 6%   #28  laptop  hive-fake  4 req                                                                                                   |
+|   +3 more                                                                                                                                                                                            |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $25.79   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 1438 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  11:00
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running  2h00m  $31.07  city-map  agents 27h54m                                                                                                                                  |
+|     coordinator     running  2h00m  $8.54   opus-5.5    g1  ctx 8%   #1   laptop  hive-fake  81 req                                                                                                  |
+|     |- survey       done     25m    $0.22   haiku-5.5   g1  ctx 24%  #2   laptop  hive-fake  20 req                                                                                                  |
+|     |- lead-legend  done     1h10m  $2.32   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  25 req                                                                                                  |
+|     |  |- legend-1  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #4   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-2  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #5   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-3  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #6   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-4  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #7   laptop  hive-fake  12 req                                                                                                  |
+|     |  `- legend-5  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #8   laptop  hive-fake  12 req                                                                                                  |
+|     |- lead-tiles   running  1h30m  $2.43   opus-5.5    g1  ctx 8%   #9   laptop  hive-fake  25 req                                                                                                  |
+|     |  |- tile-1    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #10  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-2    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #11  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-3    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #12  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-4    running  44m    $0.45   sonnet-5.5  g1  ctx 6%   #13  laptop  hive-fake  10 req                                                                                                  |
+|     |  |- tile-5    running  32m    $0.36   sonnet-5.5  g1  ctx 6%   #14  laptop  hive-fake  8 req                                                                                                   |
+|     |  |- tile-6    running  20m    $0.22   sonnet-5.5  g1  ctx 6%   #15  laptop  hive-fake  5 req                                                                                                   |
+|     |  `- tile-7    running  8m     $0.09   sonnet-5.5  g1  ctx 6%   #16  laptop  hive-fake  2 req                                                                                                   |
+|     |- lead-fonts   running  1h25m  $2.34   opus-5.5    g1  ctx 8%   #17  laptop  hive-fake  24 req                                                                                                  |
+|     |  |- glyphs    running  1h10m  $2.30   sonnet-5.5  g5  ctx 6%   #18  laptop  hive-fake  42 req                                                                                                  |
+|     |  |- font-1    running  1h10m  $0.27   sonnet-5.5  g1  ctx 6%   #19  laptop  hive-fake  6 req                                                                                                   |
+|     |  |- font-2    running  55m    $0.22   sonnet-5.5  g1  ctx 6%   #20  laptop  hive-fake  5 req                                                                                                   |
+|     |  |- font-3    running  40m    $0.18   sonnet-5.5  g1  ctx 6%   #21  laptop  hive-fake  4 req                                                                                                   |
+|     |  |- font-4    running  25m    $0.09   sonnet-5.5  g1  ctx 6%   #22  laptop  hive-fake  2 req                                                                                                   |
+|     |  `- font-5    running  10m    $0.04   sonnet-5.5  g1  ctx 6%   #23  laptop  hive-fake  1 req                                                                                                   |
+|     |- lead-roads   running  1h20m  $2.24   opus-5.5    g1  ctx 8%   #24  laptop  hive-fake  23 req                                                                                                  |
+|     |  |- road-1    running  1h05m  $0.27   sonnet-5.5  g1  ctx 6%   #25  laptop  hive-fake  6 req                                                                                                   |
+|     |  |- road-2    running  55m    $0.27   sonnet-5.5  g1  ctx 6%   #26  laptop  hive-fake  6 req                                                                                                   |
+|     |  |- road-3    running  45m    $0.22   sonnet-5.5  g1  ctx 6%   #27  laptop  hive-fake  5 req                                                                                                   |
+|     |  |- road-4    running  35m    $0.18   sonnet-5.5  g1  ctx 6%   #28  laptop  hive-fake  4 req                                                                                                   |
+|   +10 more                                                                                                                                                                                           |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $31.07   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 2089 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  12:00
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running  3h00m  $44.48  city-map  agents 54h20m                                                                                                                                  |
+|     coordinator     running  3h00m  $10.78  opus-5.5    g1  ctx 8%   #1   laptop  hive-fake  102 req                                                                                                 |
+|     |- survey       done     25m    $0.22   haiku-5.5   g1  ctx 24%  #2   laptop  hive-fake  20 req                                                                                                  |
+|     |- lead-legend  done     1h10m  $2.32   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  25 req                                                                                                  |
+|     |  |- legend-1  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #4   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-2  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #5   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-3  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #6   laptop  hive-fake  12 req                                                                                                  |
+|     |  |- legend-4  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #7   laptop  hive-fake  12 req                                                                                                  |
+|     |  `- legend-5  done     30m    $0.54   sonnet-5.5  g1  ctx 6%   #8   laptop  hive-fake  12 req                                                                                                  |
+|     |- lead-tiles   running  2h30m  $3.31   opus-5.5    g1  ctx 8%   #9   laptop  hive-fake  34 req                                                                                                  |
+|     |  |- tile-1    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #10  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-2    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #11  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-3    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #12  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-4    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #13  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-5    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #14  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-6    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #15  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- tile-7    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #16  laptop  hive-fake  12 req                                                                                                  |
+|     |  `- tile-8    done     50m    $0.54   sonnet-5.5  g1  ctx 6%   #17  laptop  hive-fake  12 req                                                                                                  |
+|     |- lead-fonts   running  2h25m  $3.12   opus-5.5    g1  ctx 8%   #18  laptop  hive-fake  32 req                                                                                                  |
+|     |  |- glyphs    running  2h10m  $4.17   sonnet-5.5  g8  ctx 6%   #19  laptop  hive-fake  76 req                                                                                                  |
+|     |  |- font-1    running  2h10m  $0.49   sonnet-5.5  g1  ctx 6%   #20  laptop  hive-fake  11 req                                                                                                  |
+|     |  |- font-2    running  1h55m  $0.45   sonnet-5.5  g1  ctx 6%   #21  laptop  hive-fake  10 req                                                                                                  |
+|     |  |- font-3    running  1h40m  $0.36   sonnet-5.5  g1  ctx 6%   #22  laptop  hive-fake  8 req                                                                                                   |
+|     |  |- font-4    running  1h25m  $0.31   sonnet-5.5  g1  ctx 6%   #23  laptop  hive-fake  7 req                                                                                                   |
+|     |  `- font-5    running  1h10m  $0.27   sonnet-5.5  g1  ctx 6%   #24  laptop  hive-fake  6 req                                                                                                   |
+|     |- lead-roads   running  2h20m  $3.12   opus-5.5    g1  ctx 8%   #25  laptop  hive-fake  32 req                                                                                                  |
+|     |  |- road-1    running  2h05m  $0.54   sonnet-5.5  g1  ctx 6%   #26  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- road-2    running  1h55m  $0.54   sonnet-5.5  g1  ctx 6%   #27  laptop  hive-fake  12 req                                                                                                  |
+|     |  |- road-3    running  1h45m  $0.45   sonnet-5.5  g1  ctx 6%   #28  laptop  hive-fake  10 req                                                                                                  |
+|   +12 more                                                                                                                                                                                           |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $44.48   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 2296 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  12:20
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running     3h20m  $49.18  city-map  agents 62h40m                                                                                                                               |
+|     coordinator     running     3h20m  $11.52  opus-5.5    g1  ctx 8%   #1   laptop  hive-fake  109 req                                                                                              |
+|     |- survey       done        25m    $0.22   haiku-5.5   g1  ctx 24%  #2   laptop  hive-fake  20 req                                                                                               |
+|     |- lead-legend  done        1h10m  $2.32   opus-5.5    g1  ctx 7%   #3   laptop  hive-fake  25 req                                                                                               |
+|     |  |- legend-1  done        30m    $0.54   sonnet-5.5  g1  ctx 6%   #4   laptop  hive-fake  12 req                                                                                               |
+|     |  |- legend-2  done        30m    $0.54   sonnet-5.5  g1  ctx 6%   #5   laptop  hive-fake  12 req                                                                                               |
+|     |  |- legend-3  done        30m    $0.54   sonnet-5.5  g1  ctx 6%   #6   laptop  hive-fake  12 req                                                                                               |
+|     |  |- legend-4  done        30m    $0.54   sonnet-5.5  g1  ctx 6%   #7   laptop  hive-fake  12 req                                                                                               |
+|     |  `- legend-5  done        30m    $0.54   sonnet-5.5  g1  ctx 6%   #8   laptop  hive-fake  12 req                                                                                               |
+|     |- lead-tiles   running     2h50m  $3.70   opus-5.5    g1  ctx 8%   #9   laptop  hive-fake  38 req                                                                                               |
+|     |  |- tile-1    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #10  laptop  hive-fake  12 req                                                                                               |
+|     |  |- tile-2    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #11  laptop  hive-fake  12 req                                                                                               |
+|     |  |- tile-3    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #12  laptop  hive-fake  12 req                                                                                               |
+|     |  |- tile-4    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #13  laptop  hive-fake  12 req                                                                                               |
+|     |  |- tile-5    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #14  laptop  hive-fake  12 req                                                                                               |
+|     |  |- tile-6    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #15  laptop  hive-fake  12 req                                                                                               |
+|     |  |- tile-7    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #16  laptop  hive-fake  12 req                                                                                               |
+|     |  `- tile-8    done        50m    $0.54   sonnet-5.5  g1  ctx 6%   #17  laptop  hive-fake  12 req                                                                                               |
+|     |- lead-fonts   running     2h45m  $3.41   opus-5.5    g1  ctx 8%   #18  laptop  hive-fake  35 req                                                                                               |
+|     |  |- glyphs    no session  2h30m  $4.94   sonnet-5.5  g9  ctx 6%   #19  laptop  hive-fake  90 req                                                                                               |
+|     |  |- font-1    running     2h30m  $0.54   sonnet-5.5  g1  ctx 6%   #20  laptop  hive-fake  12 req                                                                                               |
+|     |  |- font-2    running     2h15m  $0.54   sonnet-5.5  g1  ctx 6%   #21  laptop  hive-fake  12 req                                                                                               |
+|     |  |- font-3    running     2h00m  $0.45   sonnet-5.5  g1  ctx 6%   #22  laptop  hive-fake  10 req                                                                                               |
+|     |  |- font-4    running     1h45m  $0.40   sonnet-5.5  g1  ctx 6%   #23  laptop  hive-fake  9 req                                                                                                |
+|     |  `- font-5    running     1h30m  $0.36   sonnet-5.5  g1  ctx 6%   #24  laptop  hive-fake  8 req                                                                                                |
+|     |- lead-roads   running     2h40m  $3.41   opus-5.5    g1  ctx 8%   #25  laptop  hive-fake  35 req                                                                                               |
+|     |  |- road-1    running     2h25m  $0.54   sonnet-5.5  g1  ctx 6%   #26  laptop  hive-fake  12 req                                                                                               |
+|     |  |- road-2    running     2h15m  $0.54   sonnet-5.5  g1  ctx 6%   #27  laptop  hive-fake  12 req                                                                                               |
+|     |  |- road-3    running     2h05m  $0.54   sonnet-5.5  g1  ctx 6%   #28  laptop  hive-fake  12 req                                                                                               |
+|   +12 more                                                                                                                                                                                           |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $49.18   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
+== after 2481 ==
+ HIVE  laptop, 1 node online, projects: all                                                                                                                                            Wed 9 Jan  13:03
++- NEEDS YOU (0) --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Nothing needs you.                                                                                                                                                                                   |
++- RUNS (1 active) ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+|   forty             running  4h03m  $54.49  city-map  agents 80h50m                                                                                                                                  |
+|     coordinator     running  4h03m  $12.70  opus-5.5    g1   ctx 8%   #1   laptop  hive-fake  120 req                                                                                                |
+|     |- survey       done     25m    $0.22   haiku-5.5   g1   ctx 24%  #2   laptop  hive-fake  20 req                                                                                                 |
+|     |- lead-legend  done     1h10m  $2.32   opus-5.5    g1   ctx 7%   #3   laptop  hive-fake  25 req                                                                                                 |
+|     |  |- legend-1  done     30m    $0.54   sonnet-5.5  g1   ctx 6%   #4   laptop  hive-fake  12 req                                                                                                 |
+|     |  |- legend-2  done     30m    $0.54   sonnet-5.5  g1   ctx 6%   #5   laptop  hive-fake  12 req                                                                                                 |
+|     |  |- legend-3  done     30m    $0.54   sonnet-5.5  g1   ctx 6%   #6   laptop  hive-fake  12 req                                                                                                 |
+|     |  |- legend-4  done     30m    $0.54   sonnet-5.5  g1   ctx 6%   #7   laptop  hive-fake  12 req                                                                                                 |
+|     |  `- legend-5  done     30m    $0.54   sonnet-5.5  g1   ctx 6%   #8   laptop  hive-fake  12 req                                                                                                 |
+|     |- lead-tiles   running  3h33m  $3.90   opus-5.5    g1   ctx 8%   #9   laptop  hive-fake  40 req                                                                                                 |
+|     |  |- tile-1    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #10  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- tile-2    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #11  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- tile-3    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #12  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- tile-4    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #13  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- tile-5    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #14  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- tile-6    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #15  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- tile-7    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #16  laptop  hive-fake  12 req                                                                                                 |
+|     |  `- tile-8    done     50m    $0.54   sonnet-5.5  g1   ctx 6%   #17  laptop  hive-fake  12 req                                                                                                 |
+|     |- lead-fonts   running  3h28m  $3.90   opus-5.5    g1   ctx 8%   #18  laptop  hive-fake  40 req                                                                                                 |
+|     |  |- glyphs    running  3h13m  $5.49   sonnet-5.5  g10  ctx 6%   #19  laptop  hive-fake  100 req                                                                                                |
+|     |  |- font-1    running  3h13m  $0.54   sonnet-5.5  g1   ctx 6%   #20  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- font-2    running  2h58m  $0.54   sonnet-5.5  g1   ctx 6%   #21  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- font-3    running  2h43m  $0.54   sonnet-5.5  g1   ctx 6%   #22  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- font-4    running  2h28m  $0.54   sonnet-5.5  g1   ctx 6%   #23  laptop  hive-fake  12 req                                                                                                 |
+|     |  `- font-5    running  2h13m  $0.54   sonnet-5.5  g1   ctx 6%   #24  laptop  hive-fake  12 req                                                                                                 |
+|     |- lead-roads   running  3h23m  $3.90   opus-5.5    g1   ctx 8%   #25  laptop  hive-fake  40 req                                                                                                 |
+|     |  |- road-1    running  3h08m  $0.54   sonnet-5.5  g1   ctx 6%   #26  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- road-2    running  2h58m  $0.54   sonnet-5.5  g1   ctx 6%   #27  laptop  hive-fake  12 req                                                                                                 |
+|     |  |- road-3    running  2h48m  $0.54   sonnet-5.5  g1   ctx 6%   #28  laptop  hive-fake  12 req                                                                                                 |
+|   +12 more                                                                                                                                                                                           |
++- LIMITS ------------------------------------------------------------------------------------------+- TODAY ------------------------------------------------------------------------------------------+
+| No account is known yet.                                                                          | $54.49   no tier 100%                                                                            |
+|                                                                                                   |                                                                                                  |
+|                                                                                                   | cache hit 93%  cold starts 0  $0.00                                                              |
++---------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------+
+ j k move  l h open close  enter details  g G first last  ctrl+u ctrl+d screen  i inbox  p projects  ? keys  x back  q quit
