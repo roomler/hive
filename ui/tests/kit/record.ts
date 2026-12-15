@@ -18,6 +18,12 @@
 // itself, as the flows find it (`mockProgram`). Its home is a temporary folder of this run's own,
 // removed at the end, and the token of its `api.json` is the mock's of this run and no person's:
 // it is never written into a fixture.
+//
+// A fixture holds the revision of the API, in the answer of `GET /v1/installation`, as the
+// placeholder `$revision` (`REVISION`), as the examples of the mock hold `$build` for the version
+// of its build: so a raise of the revision, which every change that adds to the contract makes,
+// changes no fixture, and the check holds the rest of every answer as the mock gave it. The tests
+// that replay a fixture read the revision from the document of the API (`revision`).
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -27,6 +33,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
 import { Api, type Send } from "../../src/api/client.ts";
+import { DOCUMENT } from "../../src/api/generate/paths.ts";
 import type { ProjectId } from "../../src/api/generated.ts";
 import { all } from "../../src/shell/live/marks.ts";
 import { load } from "../../src/tabs/cockpit/load.ts";
@@ -61,7 +68,7 @@ export interface Recorded {
 }
 
 /** A fixture file: the answers of one checkpoint in one narrowing, in the order asked. */
-interface File {
+export interface File {
   log: string;
   after: number;
   /** The chosen projects, or `null` for all. */
@@ -83,15 +90,54 @@ export function checkpoints(log: string): number[] {
   return [run[0]!, middle, run.at(-1)!];
 }
 
-function path(log: string, after: number, narrowed: boolean): string {
+/** The fixture file of one sample run at one checkpoint, whole or narrowed. */
+export function path(log: string, after: number, narrowed: boolean): string {
   return join(FIXTURES, log, String(after), narrowed ? "narrowed.json" : "whole.json");
 }
 
-/** The fixtures of one sample run at one checkpoint, whole and narrowed. */
+/** What a fixture holds in place of the revision of the API, in the answer of `GET
+ * /v1/installation`. */
+export const REVISION = "$revision";
+
+/** The target whose answer names the revision of the API. */
+const INSTALLATION = "/v1/installation";
+
+/** The revision of the API that the document of this checkout describes: the document's
+ * `info.version` is `<major>.<revision>.0`. */
+export function revision(document: string = DOCUMENT): number {
+  const version = (JSON.parse(readFileSync(document, "utf8")) as { info?: { version?: unknown } }).info?.version;
+  const parts = typeof version === "string" ? /^\d+\.(\d+)\.0$/.exec(version) : null;
+  if (parts === null) throw new Error(`the document of the API names ${JSON.stringify(version ?? null)} as its version, which is no <major>.<revision>.0`);
+  return Number(parts[1]);
+}
+
+/** The answer of `GET /v1/installation` with `by` in place of the revision of the API where it
+ * holds one that `is` takes, and any other answer as it is. */
+function replaced(asked: string, answer: unknown, is: (value: unknown) => boolean, by: unknown): unknown {
+  if (asked !== INSTALLATION || typeof answer !== "object" || answer === null) return answer;
+  const api = (answer as { api?: unknown }).api;
+  if (typeof api !== "object" || api === null || !is((api as { revision?: unknown }).revision)) return answer;
+  return { ...answer, api: { ...api, revision: by } };
+}
+
+/** An answer as a fixture holds it: a revision that is a whole number becomes the placeholder,
+ * and anything else stays as the mock gave it, so that the check finds it. */
+export function held(asked: string, answer: unknown): unknown {
+  return replaced(asked, answer, (value) => Number.isSafeInteger(value) && (value as number) >= 0, REVISION);
+}
+
+/** An answer as a fixture is replayed: the placeholder becomes the revision `number`. */
+export function filled(asked: string, answer: unknown, number: number): unknown {
+  return replaced(asked, answer, (value) => value === REVISION, number);
+}
+
+/** The fixtures of one sample run at one checkpoint, whole and narrowed, each answer with the
+ * revision of the document of the API in place of the placeholder. */
 export function fixtures(log: string, after: number): Recorded[] {
+  const number = revision();
   return [false, true].flatMap((narrowed) => {
     const file = JSON.parse(readFileSync(path(log, after, narrowed), "utf8")) as File;
-    return file.answers.map(({ asked, answer }) => ({ log, after, asked, narrowed, answer }));
+    return file.answers.map(({ asked, answer }) => ({ log, after, asked, narrowed, answer: filled(asked, answer, number) }));
   });
 }
 
@@ -253,8 +299,15 @@ export function mockProgram(env: Record<string, string | undefined> = process.en
   return join(target, "debug", process.platform === "win32" ? "hive-mock-api.exe" : "hive-mock-api");
 }
 
-function text(file: File): string {
-  return `${JSON.stringify(file, null, 1)}\n`;
+/** The text of a fixture of what the mock answered, each answer as a fixture holds it (`held`). */
+export function text(file: File): string {
+  const answers = file.answers.map(({ asked, answer }) => ({ asked, answer: held(asked, answer) }));
+  return `${JSON.stringify({ ...file, answers }, null, 1)}\n`;
+}
+
+/** Whether the fixture at `file` is what the mock answered, `answered`: the check of `--check`. */
+export function holds(file: string, answered: File): boolean {
+  return existsSync(file) && readFileSync(file, "utf8") === text(answered);
 }
 
 async function main(check: boolean): Promise<number> {
@@ -267,13 +320,13 @@ async function main(check: boolean): Promise<number> {
       for (const after of checkpoints(log)) {
         await mock.release(after);
         for (const narrowed of [false, true]) {
-          const made = text(await record(mock, log, after, narrowed));
+          const answered = await record(mock, log, after, narrowed);
           const file = path(log, after, narrowed);
           if (check) {
-            if (!existsSync(file) || readFileSync(file, "utf8") !== made) differ.push(file);
+            if (!holds(file, answered)) differ.push(file);
           } else {
             mkdirSync(join(file, ".."), { recursive: true });
-            writeFileSync(file, made);
+            writeFileSync(file, text(answered));
           }
         }
       }

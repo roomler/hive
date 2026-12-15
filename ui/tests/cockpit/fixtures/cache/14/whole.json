@@ -8,7 +8,7 @@
    "answer": {
     "api": {
      "major": 1,
-     "revision": 3
+     "revision": "$revision"
     },
     "build": "0.0.0",
     "node": "01b9061d-e500-7303-bb0c-a389c35ac097",

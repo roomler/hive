@@ -6,7 +6,10 @@
 //   sends `/v1` to the mock with the mock's `Host`. The flow releases the log to each checkpoint
 //   with `release <n>`. Both listen on the loopback, on ports that the system gives: the preview's
 //   is taken from the system first, since the mock admits the origin of the preview as one of
-//   development.
+//   development. A listener holds that port while the mock starts, so that the system gives the
+//   mock another, and lets it go right before the preview binds it. Where another listener takes
+//   it in that moment, the flow stops what it started and begins again on a new port, at most
+//   `TRIES` times.
 // - **The daemon** (from the join with B14): the test `web` of the crate `hive`
 //   (`crates/hive/tests/web/`) starts the daemon in its own process on a temporary home, with the
 //   events of a golden log up to a checkpoint and a clock at the time of that checkpoint, serving
@@ -73,17 +76,44 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
   });
 }
 
-/** A port of the loopback that the system gives, free when it is given. */
-async function freePort(): Promise<number> {
+/** A port of the loopback that the system gave, which a listener holds until `letGo`. */
+interface Held {
+  port: number;
+  /** Closes the listener, once however often it is called. */
+  letGo(): Promise<void>;
+}
+
+/** Takes a port of the loopback from the system and holds it, so that the system gives it to no
+ * other listener until it is let go. */
+async function hold(): Promise<Held> {
   const listener = createServer();
   await new Promise<void>((done, fail) => {
     listener.once("error", fail);
     listener.listen(0, "127.0.0.1", done);
   });
+  let closed: Promise<void> | null = null;
+  const letGo = (): Promise<void> => (closed ??= new Promise<void>((done) => listener.close(() => done())));
   const address = listener.address();
-  await new Promise<void>((done) => listener.close(() => done()));
-  if (address === null || typeof address === "string") throw new Error("the system gave no port");
-  return address.port;
+  if (address === null || typeof address === "string") {
+    await letGo();
+    throw new Error("the system gave no port");
+  }
+  return { port: address.port, letGo };
+}
+
+/** How many ports `mock` chooses before it gives up, where another listener takes each in the
+ * moment between its letting go and the bind of the preview. */
+export const TRIES = 3;
+
+/** Whether `error` says that `port` was in use when the preview bound it: the sentence of Vite with
+ * `strictPort`, or the code of the system. */
+function taken(error: unknown, port: number): boolean {
+  return error instanceof Error && (error.message === `Port ${port} is already in use` || (error as NodeJS.ErrnoException).code === "EADDRINUSE");
+}
+
+/** The sentence with which `mock` gives up, where `port` was the last that it chose. */
+export function takenEveryTime(port: number): string {
+  return `the preview found port ${port} in use, the last of the ${TRIES} ports that it chose, each taken by another listener before the preview bound it`;
 }
 
 /** The program of the mock, by the rule of the recorder (`mockProgram` of `../record.ts`). The recipe
@@ -95,21 +125,75 @@ function mockOrFail(): string {
   return program;
 }
 
+/** The parts of `mock` that a test of the kit stands in for, where no mock is built and no browser
+ * runs. */
+export interface Parts {
+  /** The program of the mock and the arguments before those that `mock` adds. */
+  command(): string[];
+  /** Serves the build of the page on `port` of the loopback, with `/v1` sent to `api`, and fails
+   * as the preview of Vite does with `strictPort` where the port is in use. It calls `letGo`, which
+   * lets the port go, right before it binds the port. */
+  preview(port: number, api: string, letGo: () => Promise<void>): Promise<{ close(): Promise<void> }>;
+}
+
+/** The mock that cargo built, and the preview of Vite on `ui/dist`. The preview lets the port go
+ * in its plugin hook `configurePreviewServer`, which Vite awaits after it has loaded the config and
+ * made its server, right before it binds. */
+const built: Parts = {
+  command: () => [mockOrFail()],
+  async preview(port, api, letGo) {
+    if (!existsSync(join(UI, "dist", "index.html"))) throw new Error("no build of the page in ui/dist: run the build first");
+    const { preview } = await import("vite");
+    const server = await preview({
+      root: UI,
+      configFile: join(UI, "vite.config.ts"),
+      logLevel: "silent",
+      plugins: [{ name: "hive-let-go", enforce: "post", configurePreviewServer: () => letGo() }],
+      preview: { host: "127.0.0.1", port, strictPort: true, open: false, proxy: { "/v1": { target: api, changeOrigin: true } } },
+    });
+    return { close: () => server.close() };
+  },
+};
+
 /** The mock on a golden log of the kit, `crates/hive-testkit/logs/<log>`, with nothing released,
- * and the preview of the build before it. */
-export async function mock(log: string): Promise<Server> {
-  if (!existsSync(join(UI, "dist", "index.html"))) throw new Error("no build of the page in ui/dist: run the build first");
-  const port = await freePort();
+ * and the preview of the build before it. Where another listener takes the port of the preview
+ * before the preview binds it, what was started is stopped and the mock begins again on a new
+ * port, at most `TRIES` times. */
+export async function mock(log: string, parts: Parts = built): Promise<Server> {
+  let port = 0;
+  for (let attempt = 0; attempt < TRIES; attempt += 1) {
+    const held = await hold();
+    port = held.port;
+    try {
+      return await begin(log, parts, held);
+    } catch (error) {
+      await held.letGo();
+      if (!taken(error, port)) throw error;
+    }
+  }
+  throw new Error(takenEveryTime(port));
+}
+
+/** The mock and the preview on the port that `held` holds, which is let go right before the
+ * preview binds it. Where this fails, what it started is stopped and the port let go. */
+async function begin(log: string, parts: Parts, held: Held): Promise<Server> {
+  const { port } = held;
   const origin = `http://127.0.0.1:${port}`;
+  const [program, ...before] = parts.command();
+  if (program === undefined) throw new Error("the mock has no program");
   const home = mkdtempSync(join(tmpdir(), "hive-ends-home-"));
-  const child = spawn(mockOrFail(), ["--log", join(LOGS, log), "--home", home, "--hold", "--origin", origin], {
+  const child = spawn(program, [...before, "--log", join(LOGS, log), "--home", home, "--hold", "--origin", origin], {
     stdio: ["pipe", "pipe", "inherit"],
   });
   running.add(child);
+  // A mock that ends before `stop` reaches it has closed its input, and the write of `stop` fails
+  // with EPIPE. `stop` waits for the end of the mock, so the failure of that write is passed over,
+  // where without a listener it would end the process of every flow.
+  child.stdin?.on("error", () => undefined);
   const exited = new Promise<void>((done) => child.once("exit", () => done()));
-  if (child.stdout === null) throw new Error("the mock has no output");
-  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const lines = child.stdout === null ? null : createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const line = async (): Promise<string> => {
+    if (lines === null) throw new Error("the mock has no output");
     const next = await lines.next();
     if (next.done === true) throw new Error("the mock ended its output");
     return next.value;
@@ -118,6 +202,7 @@ export async function mock(log: string): Promise<Server> {
   let close: (() => Promise<void>) | null = null;
   const stop = async (): Promise<void> => {
     try {
+      await held.letGo();
       await close?.();
     } finally {
       if (child.exitCode === null && child.signalCode === null) {
@@ -141,13 +226,7 @@ export async function mock(log: string): Promise<Server> {
     const api = listening[1]!;
     await line();
     const token = (JSON.parse(readFileSync(join(home, "api.json"), "utf8")) as { token: string }).token;
-    const { preview } = await import("vite");
-    const server = await preview({
-      root: UI,
-      configFile: join(UI, "vite.config.ts"),
-      logLevel: "silent",
-      preview: { host: "127.0.0.1", port, strictPort: true, open: false, proxy: { "/v1": { target: api, changeOrigin: true } } },
-    });
+    const server = await parts.preview(port, api, held.letGo);
     close = () => server.close();
 
     const ask = async (target: string, method = "GET", body?: unknown): Promise<unknown> => {
