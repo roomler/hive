@@ -306,7 +306,7 @@ B14 = [
 #
 # What a later block changes in a command of B15 is not settled here, because the plan does not put
 # B15 before those blocks. The open points of B31, B33 and B38 say how it is asked for.
-B15 = ["crates/hive/src/cli/**"]
+B15 = ["crates/hive/fixtures/skeleton/tree.txt", "crates/hive/src/cli/**"]
 
 B16 = ["crates/hive-tui/**", "crates/hive/src/cli/tui/**", "crates/hive/tests/tui/**", "crates/hive/fixtures/tui/**"]
 
