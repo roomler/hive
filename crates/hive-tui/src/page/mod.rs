@@ -28,7 +28,7 @@ use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeState, One, RunTree, RunView, SessionState, SessionView,
 };
-use hive_core::account::{LimitWindow, Share};
+use hive_core::account::Share;
 use hive_core::cost::TokenClass;
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::placement::{AccountRef, PlacementFields, Tier};
@@ -149,6 +149,18 @@ pub enum RunState {
     Ended(RunOutcome),
 }
 
+impl RunState {
+    /// Where the run of `view` stands: how it ended, else how many of its sessions need the
+    /// person, else running.
+    pub fn of(view: &RunView) -> Self {
+        match (&view.run.end, view.needs_you) {
+            (Some(end), _) => Self::Ended(end.outcome),
+            (None, 0) => Self::Running,
+            (None, n) => Self::NeedsYou(n),
+        }
+    }
+}
+
 /// The row of a card: an agent of a run.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CardRow {
@@ -212,6 +224,36 @@ pub enum CardState {
     Other,
 }
 
+impl CardState {
+    /// Where the agent of `view` stands at `now`, in the tree of its run: how it ended; else
+    /// `Waiting` where its current session needs the person, whatever the state of that session;
+    /// else the state of that session, an ended one read as [`CardState::NoSession`]; and
+    /// `Running` where it has no current session in the tree.
+    pub fn of(view: &AgentView, tree: &RunTree, now: Timestamp) -> Self {
+        let session = tree
+            .sessions
+            .iter()
+            .find(|session| Some(session.session.id) == view.current);
+        match (&view.agent.end, session) {
+            (Some(end), _) => Self::Ended(end.outcome),
+            (None, None) => Self::Running,
+            (None, Some(session)) if session.needs_you() => {
+                Self::Waiting(words::since(session.since, now))
+            }
+            (None, Some(session)) => match session.state {
+                SessionState::Starting => Self::Starting,
+                SessionState::Running => Self::Running,
+                SessionState::Idle => Self::Idle,
+                SessionState::Waiting => Self::Waiting(words::since(session.since, now)),
+                SessionState::Compacting => Self::Compacting,
+                SessionState::Lost => Self::Lost,
+                SessionState::Ended => Self::NoSession,
+                SessionState::Other => Self::Other,
+            },
+        }
+    }
+}
+
 /// An account and its windows.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct LimitRow {
@@ -231,12 +273,14 @@ pub struct WindowCell {
     pub label: String,
     /// How much of it is used now.
     pub used: Share,
-    /// `full` where the window is used up, or `out in 2h10m` where the rate of recent
-    /// readings uses it up before its reset. Empty where no rate is known, and where it reset.
+    /// [`words::FULL`] where the window is used up, or `out in 2h10m` where the rate of recent
+    /// readings uses it up before its reset ([`words::runs_out`]). Empty where no rate is known,
+    /// and where it reset.
     pub runs_out: Option<String>,
-    /// `reset at 12:00`, in the zone of the installation, where its reset time has passed by the
-    /// time of the page. Its share is then none, as the contract says of `used_now`, with no rate
-    /// and no time when it is used up, until a reading after the reset says more.
+    /// `reset at 12:00` ([`words::reset_at`]), in the zone of the installation, where its reset
+    /// time has passed by the time of the page. Its share is then none, as the contract says of
+    /// `used_now`, with no rate and no time when it is used up, until a reading after the reset
+    /// says more.
     pub reset: Option<String>,
 }
 
@@ -490,11 +534,7 @@ fn run_block(
             agent_time = agent_time.checked_add(elapsed).unwrap_or(agent_time);
         }
     }
-    let state = match (&view.run.end, view.needs_you) {
-        (Some(end), _) => RunState::Ended(end.outcome),
-        (None, 0) => RunState::Running,
-        (None, n) => RunState::NeedsYou(n),
-    };
+    let state = RunState::of(view);
     let cards = tree.map_or_else(Vec::new, |one| {
         let own = if live {
             now.since(one.at).unwrap_or(Duration::ZERO)
@@ -593,23 +633,7 @@ fn card_row(
         .and_then(|context| context.share)
         .map(|share| format!("ctx {}", words::percent(share)))
         .unwrap_or_default();
-    let state = match (&view.agent.end, session) {
-        (Some(end), _) => CardState::Ended(end.outcome),
-        (None, None) => CardState::Running,
-        (None, Some(session)) if session.needs_you() => {
-            CardState::Waiting(words::since(session.since, now))
-        }
-        (None, Some(session)) => match session.state {
-            SessionState::Starting => CardState::Starting,
-            SessionState::Running => CardState::Running,
-            SessionState::Idle => CardState::Idle,
-            SessionState::Waiting => CardState::Waiting(words::since(session.since, now)),
-            SessionState::Compacting => CardState::Compacting,
-            SessionState::Lost => CardState::Lost,
-            SessionState::Ended => CardState::NoSession,
-            SessionState::Other => CardState::Other,
-        },
-    };
+    let state = CardState::of(view, tree, now);
     let time = &view.time;
     let mut tokens: Vec<String> = view
         .tokens
@@ -678,31 +702,19 @@ fn limit_row(view: &AccountView, now: Timestamp, zone: &Zone) -> LimitRow {
         .limits
         .iter()
         .map(|limit| {
-            let label = match &limit.limit.window {
-                LimitWindow::FiveHour {} => "5h".to_owned(),
-                LimitWindow::Weekly {} => "wk".to_owned(),
-                LimitWindow::Reported { name } => name.as_str().to_owned(),
-            };
+            let label = words::window(&limit.limit.window);
             if let Some(reset) = limit.limit.resets_at.filter(|reset| *reset <= now) {
                 return WindowCell {
                     label,
                     used: Share::ZERO,
                     runs_out: None,
-                    reset: Some(format!("reset at {}", zone.clock(reset))),
+                    reset: Some(words::reset_at(zone, reset)),
                 };
             }
             WindowCell {
                 label,
                 used: limit.used_now,
-                runs_out: match limit.used_up_at {
-                    Some(at) => Some(
-                        words::countdown(now, at)
-                            .filter(|_| at > now)
-                            .map_or_else(|| "full".to_owned(), |left| format!("out in {left}")),
-                    ),
-                    None if limit.used_now == Share::WHOLE => Some("full".to_owned()),
-                    None => None,
-                },
+                runs_out: words::runs_out(limit.used_now, limit.used_up_at, now),
                 reset: None,
             }
         })
