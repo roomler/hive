@@ -289,10 +289,12 @@ impl JsonSchema for Event {
         "Event".into()
     }
 
-    /// The envelope, and one branch of every kind: its stored name and version, the ids of the
-    /// tree down to its depth and none below it, its actor where it needs one and none where it
-    /// admits none, and its data, under `$defs` by the stored name of the kind. A field of the
-    /// envelope that a later build adds is kept by a reader, so the envelope admits one.
+    /// The envelope, and one branch of every version that this build writes of every kind: its
+    /// stored name and version, the ids of the tree down to its depth and none below it, its actor
+    /// where it needs one and none where it admits none, and its data, under `$defs` by the stored
+    /// name of the kind for its latest version, and by the stored name with `.v` and the number for
+    /// an older version that this build still writes, as `model_request.completed.v1`. A field of
+    /// the envelope that a later build adds is kept by a reader, so the envelope admits one.
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let tree = [
             generator.subschema_for::<RunId>(),
@@ -318,16 +320,17 @@ impl JsonSchema for Event {
         properties.insert("data".into(), json!({ "type": "object" }));
         let mut kinds = Vec::new();
         for kind in Data::schemas(generator) {
+            let definition = kind.definition();
             generator
                 .definitions_mut()
-                .insert(kind.name.to_owned(), kind.data.to_value());
+                .insert(definition.clone(), kind.data.to_value());
             let mut fits = Map::new();
             let mut required = vec!["kind", "version", "data"];
             fits.insert("kind".into(), json!({ "const": kind.name }));
             fits.insert("version".into(), json!({ "const": kind.version.get() }));
             fits.insert(
                 "data".into(),
-                json!({ "$ref": format!("#/$defs/{}", kind.name) }),
+                json!({ "$ref": format!("#/$defs/{definition}") }),
             );
             let (least, most) = kind.depth;
             for ((field, depth), id) in TREE.iter().zip(&tree) {

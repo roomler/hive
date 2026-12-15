@@ -279,8 +279,15 @@ pub(crate) mod sealed {
 pub trait Kind: sealed::Listed + Serialize + DeserializeOwned + JsonSchema {
     /// The stored name.
     const NAME: &'static str;
-    /// The version this build writes.
+    /// The latest version, which this build writes for every value that no older version holds.
     const VERSION: Version;
+    /// The oldest version that this build still writes. A value is written in the lowest version
+    /// from this one to [`Kind::VERSION`] that holds it ([`Kind::version`]), so that a value
+    /// which an older version holds is written as it always was, byte for byte. For a kind whose
+    /// new version only adds what an older one cannot hold, as an optional member, the older
+    /// version stays the one most of its events are written in. For every other kind it is the
+    /// latest.
+    const OLDEST: Version = Self::VERSION;
     /// The least and the most depth at which the kind sits.
     const DEPTH: (Depth, Depth);
     /// Whether the kind is caused by someone.
@@ -321,6 +328,22 @@ pub trait Kind: sealed::Listed + Serialize + DeserializeOwned + JsonSchema {
         None
     }
 
+    /// The version in which this build writes this value: the lowest version from
+    /// [`Kind::OLDEST`] to [`Kind::VERSION`] that holds it. The latest for a kind that writes no
+    /// older version.
+    fn version(&self) -> Version {
+        Self::VERSION
+    }
+
+    /// The schema of the data of every version from [`Kind::OLDEST`] up to before
+    /// [`Kind::VERSION`], each with its version, the oldest first: the versions that this build
+    /// writes beside the latest. None for a kind that writes no older version.
+    fn older_schemas(
+        _generator: &mut schemars::SchemaGenerator,
+    ) -> Vec<(Version, schemars::Schema)> {
+        Vec::new()
+    }
+
     /// Reads the data of an older version and brings it up to this one. The first version of a
     /// kind has nothing older. A new version comes with an upcast from the version before it, which
     /// reads that version through its own upcast in turn.
@@ -336,17 +359,34 @@ pub trait Kind: sealed::Listed + Serialize + DeserializeOwned + JsonSchema {
 /// or a number in the place of a tag is refused. An upcast reads the older version by the same
 /// rule, as the type of that version writes it. A later version is not read here: the envelope
 /// keeps it unread.
+///
+/// A version that this build still writes, from [`Kind::OLDEST`] on, is read only where it is
+/// the version that this build writes the value in, the lowest that holds it ([`Kind::version`]),
+/// as everything else that it reads is as it writes it. So the latest version of a value that an
+/// older one holds is refused, and a value has one stored form.
 pub(crate) fn read_kind<K: Kind>(version: Version, data: &RawValue) -> Result<K, EventError> {
-    match version.cmp(&K::VERSION) {
+    let read: K = match version.cmp(&K::VERSION) {
         Ordering::Equal => {
             super::read::read_as_written(data.get()).map_err(|reason| EventError::Data {
                 kind: K::NAME,
                 reason,
-            })
+            })?
         }
-        Ordering::Less => K::upcast(version, data),
-        Ordering::Greater => Err(EventError::LaterVersion),
+        Ordering::Less => K::upcast(version, data)?,
+        Ordering::Greater => return Err(EventError::LaterVersion),
+    };
+    let written = read.version();
+    if version >= K::OLDEST && written != version {
+        return Err(EventError::Data {
+            kind: K::NAME,
+            reason: format!(
+                "version {} holds the data, so this build writes it in that version and not in version {}",
+                written.get(),
+                version.get()
+            ),
+        });
     }
+    Ok(read)
 }
 
 #[cfg(test)]

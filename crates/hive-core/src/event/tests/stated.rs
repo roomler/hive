@@ -87,8 +87,8 @@ fn holds_read(text: &str, version: Version) {
 }
 
 /// Every golden event of every kind states the envelope of the event that is read from it, part
-/// for part, and the version of the file it is filed under, which for the current version is the
-/// version of the kind.
+/// for part, and the version of the file it is filed under, which for a version that this build
+/// writes is the version that the event is written in.
 #[test]
 fn what_a_golden_text_states_is_the_envelope_of_its_event() {
     let folder = folder::open();
@@ -109,7 +109,7 @@ fn what_a_golden_text_states_is_the_envelope_of_its_event() {
 }
 
 /// Every generated event of every kind states the envelope of the event that is read from it, part
-/// for part, with the version of its kind.
+/// for part, with the version that the event is written in, the lowest of its kind that holds it.
 #[test]
 fn what_a_generated_text_states_is_the_envelope_of_its_event() {
     for generator in generators() {
@@ -212,6 +212,45 @@ fn every_generated_unread_text_is_kept_unread_for_its_part() {
         seen.insert(format!("{why:?}"));
     }
     assert_eq!(seen.len(), 3, "{seen:?}");
+}
+
+/// Every golden event of every version of every kind, its version raised by one as
+/// [`unread_text`](crate::strategy::unread_text) raises it, is kept unread for its version. A
+/// kind may write an event in a version older than its latest, as `model_request.completed`
+/// writes its first where the uses are reported, so a raise that counts from the version of the
+/// event can reach a version that this build reads, and the text is then kept unread for its data
+/// or read.
+#[test]
+fn a_text_raised_past_the_latest_version_of_its_kind_is_kept_unread_for_its_version() {
+    let folder = folder::open();
+    let (files, _) = folder.files();
+    let mut raised = BTreeSet::new();
+    for (kind, versions) in &files {
+        for version in versions {
+            for line in folder.text(kind, *version).unwrap().lines() {
+                let mut text: Value = serde_json::from_str(line).unwrap();
+                crate::strategy::raise_version(&mut text, 1);
+                let text = text.to_string();
+                let read: ReadEvent = text.parse().unwrap();
+                let ReadEvent::Unread(unread) = &read else {
+                    panic!(
+                        "a text raised past the latest version of its kind is read, so crate::strategy::raise_version does not raise past it: {text}"
+                    );
+                };
+                assert_eq!(
+                    unread.why(),
+                    Why::Version,
+                    "a text raised past the latest version of its kind is kept unread for another part, so crate::strategy::raise_version raises to a version that this build reads: {text}"
+                );
+                raised.insert((kind.clone(), *version));
+            }
+        }
+    }
+    assert!(
+        raised.contains(&("model_request.completed".to_owned(), 1)),
+        "{raised:?}"
+    );
+    assert!(raised.len() > Data::KINDS.len(), "{raised:?}");
 }
 
 /// A text of an older version, which the kind's upcast brings up, states the version it was

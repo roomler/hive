@@ -295,6 +295,10 @@ pub enum CostError {
     UnknownCondition(Condition),
     /// Uses of a unit that the table has no row for at that time. That is an unknown cost.
     NoUsePrice(ExternalId),
+    /// A request whose billing says that its uses are not reported: the source that wrote it could
+    /// not see them, so what it lists is not all that the request used. That is an unknown cost,
+    /// whatever the table prices and whatever uses the billing lists.
+    UsesUnreported,
 }
 
 impl fmt::Display for CostError {
@@ -317,6 +321,9 @@ impl fmt::Display for CostError {
                 condition.name, condition.setting
             ),
             Self::NoUsePrice(unit) => write!(f, "no price is known for a use of {unit}"),
+            Self::UsesUnreported => {
+                f.write_str("no cost is known for a request whose uses are not reported")
+            }
         }
     }
 }

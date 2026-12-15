@@ -119,11 +119,13 @@ macro_rules! kinds {
                 }
             }
 
-            /// The version of the kind that this build writes.
+            /// The version in which this build writes the data: the lowest of the versions it
+            /// writes of the kind that holds it ([`Kind::version`]), which for most kinds is the
+            /// latest.
             pub fn version(&self) -> Version {
                 match self {
-                    $(Self::$variant(_) => <$kind as Kind>::VERSION,)*
-                    $(#[cfg(test)] Self::$test_variant(_) => <$test_kind as Kind>::VERSION,)*
+                    $(Self::$variant(data) => data.version(),)*
+                    $(#[cfg(test)] Self::$test_variant(data) => data.version(),)*
                 }
             }
 
@@ -190,9 +192,9 @@ macro_rules! kinds {
                 }
             }
 
-            /// The version that this build writes of the kind with this name, or `None` for a kind
-            /// it does not know.
-            fn current(name: &str) -> Option<Version> {
+            /// The latest version that this build writes of the kind with this name, or `None`
+            /// for a kind it does not know.
+            pub(crate) fn current(name: &str) -> Option<Version> {
                 $(if name == <$kind as Kind>::NAME {
                     return Some(<$kind as Kind>::VERSION);
                 })*
@@ -203,17 +205,41 @@ macro_rules! kinds {
                 None
             }
 
-            /// What every kind declares, with the schema of its data, in the order of the list.
+            /// The oldest version that this build writes of the kind with this name
+            /// ([`Kind::OLDEST`]), or `None` for a kind it does not know.
+            #[cfg(test)]
+            pub(crate) fn oldest(name: &str) -> Option<Version> {
+                $(if name == <$kind as Kind>::NAME {
+                    return Some(<$kind as Kind>::OLDEST);
+                })*
+                None
+            }
+
+            /// What every kind declares, with the schema of its data, in the order of the list:
+            /// for each kind, every version that this build writes, the oldest first.
             pub(crate) fn schemas(
                 generator: &mut schemars::SchemaGenerator,
             ) -> Vec<KindSchema> {
-                vec![$(KindSchema {
-                    name: <$kind as Kind>::NAME,
-                    version: <$kind as Kind>::VERSION,
-                    depth: <$kind as Kind>::DEPTH,
-                    who: <$kind as Kind>::WHO,
-                    data: <$kind as schemars::JsonSchema>::json_schema(generator),
-                },)*]
+                let mut schemas = Vec::new();
+                $(
+                    for (version, data) in <$kind as Kind>::older_schemas(generator) {
+                        schemas.push(KindSchema {
+                            name: <$kind as Kind>::NAME,
+                            version,
+                            depth: <$kind as Kind>::DEPTH,
+                            who: <$kind as Kind>::WHO,
+                            data,
+                        });
+                    }
+                    schemas.push(KindSchema {
+                        name: <$kind as Kind>::NAME,
+                        version: <$kind as Kind>::VERSION,
+                        depth: <$kind as Kind>::DEPTH,
+                        who: <$kind as Kind>::WHO,
+                        data: <$kind as schemars::JsonSchema>::json_schema(generator),
+                    });
+                )*
+                schemas
             }
 
             /// Reads the data of a known kind in a version this build knows, from its text.
@@ -375,11 +401,12 @@ kinds! {
     Probe(tests::Probe),
 }
 
-/// What a kind declares, with the schema of its data: what the exported schema says of the kind.
+/// What a kind declares in one version that this build writes, with the schema of its data in that
+/// version: what the exported schema says of the kind in that version.
 pub(crate) struct KindSchema {
     /// The stored name.
     pub name: &'static str,
-    /// The version this build writes.
+    /// The version.
     pub version: Version,
     /// The least and the most depth at which the kind sits.
     pub depth: (Depth, Depth),
@@ -387,6 +414,19 @@ pub(crate) struct KindSchema {
     pub who: Who,
     /// The schema of the data.
     pub data: schemars::Schema,
+}
+
+impl KindSchema {
+    /// The name of the schema of the data under `$defs`: the stored name for the latest version
+    /// of the kind, and the stored name with `.v` and the number for an older one that this build
+    /// still writes, as `model_request.completed.v1`.
+    pub fn definition(&self) -> String {
+        if Data::current(self.name) == Some(self.version) {
+            self.name.to_owned()
+        } else {
+            format!("{}.v{}", self.name, self.version.get())
+        }
+    }
 }
 
 /// How Hive learned of an event (`docs/concepts/event.md`).

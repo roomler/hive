@@ -27,9 +27,11 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
-use crate::cost::{Billing, Money, TokenCounts};
+use crate::cost::{Billing, BillingFields, Money, TokenCounts};
 use crate::id::ExternalId;
 use crate::placement::DialSetting;
 use crate::time::Duration;
@@ -44,8 +46,15 @@ const IN_A_SESSION: (Depth, Depth) = (Depth::Session, Depth::Turn);
 /// `model_request.refused` beside it as a marker, so that a request that one source calls completed
 /// and another calls refused is priced once. The model that answered is kept here and the model
 /// asked for in a report, so that a fallback or a silent reroute shows as drift on the session.
-/// Serialised as
-/// `{"harness_id":"req_01","model":"claude-opus-4-5","tokens":{...},"billing":{...}}`.
+///
+/// The second version adds to the billing that the uses of the request are not reported
+/// ([`Billing::with_uses_unreported`]), where its source could not see them. A request is written
+/// in the lowest version that holds it: one whose uses are reported in the first, byte for byte as
+/// before the second version, and one whose uses are not reported in the second. The reader reads
+/// both, the first as a request whose uses are reported, and refuses a text of the second version
+/// whose uses are reported, which this build writes in the first. Serialised as
+/// `{"harness_id":"req_01","model":"claude-opus-4-5","tokens":{...},"billing":{...}}`, and in the
+/// second version with `"uses_unreported":true` at the end of the billing.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Completed {
@@ -59,9 +68,17 @@ pub struct Completed {
     pub billing: Billing,
 }
 
+/// The second version of `model_request.completed`, in which the billing may say that the uses
+/// are not reported.
+const SECOND: Version = match Version::new(2) {
+    Some(version) => version,
+    None => Version::FIRST,
+};
+
 impl Kind for Completed {
     const NAME: &'static str = "model_request.completed";
-    const VERSION: Version = Version::FIRST;
+    const VERSION: Version = SECOND;
+    const OLDEST: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = IN_A_SESSION;
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Occurrence;
@@ -69,6 +86,63 @@ impl Kind for Completed {
     fn key(&self) -> Option<&ExternalId> {
         self.harness_id.as_ref()
     }
+
+    /// The first version for a request whose uses are reported, and the second for one whose uses
+    /// are not reported, which the first cannot hold.
+    fn version(&self) -> Version {
+        if self.billing.uses_unreported() {
+            SECOND
+        } else {
+            Version::FIRST
+        }
+    }
+
+    /// The first version, which this build writes for every request whose uses are reported.
+    fn older_schemas(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> Vec<(Version, schemars::Schema)> {
+        vec![(Version::FIRST, CompletedV1::json_schema(generator))]
+    }
+
+    /// The first version: the request with its billing, whose uses are reported.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: CompletedV1 = read_kind(version, data)?;
+        let billing = Billing::new(old.billing).map_err(|error| EventError::Data {
+            kind: Self::NAME,
+            reason: error.to_string(),
+        })?;
+        Ok(Self {
+            harness_id: old.harness_id,
+            model: old.model,
+            tokens: old.tokens,
+            billing,
+        })
+    }
+}
+
+/// The first version of `model_request.completed`, which this build writes for a request whose
+/// uses are reported and reads through the upcast of the second: the same facts, with a billing of
+/// its conditions and its uses alone, which says nothing of whether the uses are reported and so
+/// says that they are. Serialised as
+/// `{"harness_id":"req_01","model":"claude-opus-4-5","tokens":{...},"billing":{"conditions":[],"uses":[]}}`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CompletedV1 {
+    harness_id: Option<ExternalId>,
+    model: DialSetting,
+    tokens: TokenCounts,
+    billing: BillingFields,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for CompletedV1 {}
+
+impl Kind for CompletedV1 {
+    const NAME: &'static str = "model_request.completed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = IN_A_SESSION;
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Occurrence;
 }
 
 /// `model_request.failed`: a request ended without an answer.
@@ -355,6 +429,7 @@ impl Kind for Reported {
 mod tests {
     use super::*;
     use crate::event::tests::{EVENT, PERSON, read, round_trip, text};
+    use crate::event::{Data, Event};
 
     const TOKENS: &str = r#"{"input":12,"output":3400,"cache_read":171000,"cache_write":[{"lifetime":300000,"tokens":2200}]}"#;
     const BILLING: &str = r#"{"conditions":[{"name":"speed","setting":"fast"}],"uses":[]}"#;
@@ -445,6 +520,61 @@ mod tests {
             Depth::Agent,
         ));
         assert_eq!(at_agent.unwrap_err(), EventError::TooShallow);
+    }
+
+    /// A request whose uses are reported is written in the first version, byte for byte as before
+    /// the second version came, and one whose uses are not reported in the second. Both read back,
+    /// the first as a request whose uses are reported. A text of the second version whose uses are
+    /// reported, a text of the first that says they are not, and a member written `false` are
+    /// refused, so that a request has one stored form.
+    #[test]
+    fn a_request_is_written_in_the_lowest_version_that_holds_it() {
+        let completed = format!(
+            r#"{{"harness_id":null,"model":"claude-opus-4-5","tokens":{TOKENS},"billing":{BILLING}}}"#
+        );
+        let first = text(EVENT, Completed::NAME, &completed, "null", Depth::Turn);
+        let event = round_trip(&first);
+        assert_eq!(event.data.version(), Version::FIRST);
+        let Data::ModelRequestCompleted(reported) = &event.data else {
+            panic!("a completed request: {event:?}");
+        };
+        assert!(!reported.billing.uses_unreported());
+        let second = |data: &str| {
+            text(EVENT, Completed::NAME, data, "null", Depth::Turn)
+                .replace(r#""version":1,"#, r#""version":2,"#)
+        };
+        let unreported = completed.replace(r#""uses":[]}"#, r#""uses":[],"uses_unreported":true}"#);
+        let event = round_trip(&second(&unreported));
+        assert_eq!(event.data.version(), SECOND);
+        let Data::ModelRequestCompleted(read_back) = event.data.clone() else {
+            panic!("a completed request: {event:?}");
+        };
+        assert_eq!(
+            read_back.billing,
+            reported.billing.clone().with_uses_unreported()
+        );
+        // Made by a node, the request whose uses are reported is the first version again.
+        let mut made = event.into_fields();
+        made.data = Data::from(Completed {
+            billing: reported.billing.clone(),
+            ..read_back
+        });
+        let made = Event::new(made).unwrap();
+        assert_eq!(serde_json::to_string(&made).unwrap(), first);
+        let falsely = completed.replace(r#""uses":[]}"#, r#""uses":[],"uses_unreported":false}"#);
+        for refused in [
+            second(&completed),
+            text(EVENT, Completed::NAME, &unreported, "null", Depth::Turn),
+            text(EVENT, Completed::NAME, &falsely, "null", Depth::Turn),
+            second(&falsely),
+        ] {
+            assert!(
+                matches!(read(&refused), Err(EventError::Data { .. })),
+                "{refused} is read. A request is written in the lowest version that holds it, and read only there: Completed::version and read_kind in src/event/kind.rs"
+            );
+        }
+        let third = second(&unreported).replace(r#""version":2,"#, r#""version":3,"#);
+        assert!(matches!(read(&third), Err(EventError::LaterVersion)));
     }
 
     #[test]

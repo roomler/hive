@@ -264,10 +264,18 @@ fn rest_kinds() -> Vec<Generator> {
     vec![kind(schedule_fired()), kind(step), kind(route_checked())]
 }
 
-/// A billing that keeps its rules.
+/// A billing that keeps its rules, whose uses are now and then not reported, so that a completed
+/// request is drawn in each version that this build writes.
 fn billing() -> impl Strategy<Value = Billing> {
-    any_billing_fields().prop_filter_map("a billing breaks a rule", |fields| {
+    let reported = any_billing_fields().prop_filter_map("a billing breaks a rule", |fields| {
         Billing::new(fields).ok()
+    });
+    (reported, proptest::bool::weighted(0.25)).prop_map(|(billing, unreported)| {
+        if unreported {
+            billing.with_uses_unreported()
+        } else {
+            billing
+        }
     })
 }
 
@@ -1062,10 +1070,11 @@ fn changed(data: &Value, at: &str, other: &Value, ids: &[Value], change: u32) ->
 /// The text of an event that a reader keeps unread, with the part that keeps it unread: an event
 /// of any kind that keeps every rule ([`event_of`] over [`data`]), changed in one place. Its kind is
 /// renamed to one that this build does not know, in a family `later_...` that no kind of this
-/// build has ([`Why::Kind`]); or its version is raised past the one that this build writes
-/// ([`Why::Version`]); or its data gains a field `later_...` that the kind does not know
-/// ([`Why::Data`]). The text is compact JSON. A store keeps such a text byte for byte, and
-/// `ReadEvent::from_text` keeps it unread for that part and writes it back as it came.
+/// build has ([`Why::Kind`]); or its version is raised past the latest version of its kind, which
+/// is not always the version that the event is written in ([`Why::Version`]); or its data gains a
+/// field `later_...` that the kind does not know ([`Why::Data`]). The text is compact JSON. A store
+/// keeps such a text byte for byte, and `ReadEvent::from_text` keeps it unread for that part and
+/// writes it back as it came.
 pub fn unread_text() -> impl Strategy<Value = (String, Why)> {
     let kind = "later_[a-z0-9_]{0,8}\\.[a-z][a-z0-9_]{0,12}"
         .prop_filter("a kind of this build", |kind| {
@@ -1080,10 +1089,7 @@ pub fn unread_text() -> impl Strategy<Value = (String, Why)> {
         let mut text = serde_json::to_value(&event).expect("an event is written as JSON");
         match why {
             Why::Kind => text["kind"] = value,
-            Why::Version => {
-                let later = value.as_u64().expect("a number");
-                text["version"] = (u64::from(event.data.version().get()) + later).into();
-            }
+            Why::Version => raise_version(&mut text, value.as_u64().expect("a number")),
             _ => {
                 let name = value.as_str().expect("a name").to_owned();
                 text["data"]
@@ -1094,4 +1100,16 @@ pub fn unread_text() -> impl Strategy<Value = (String, Why)> {
         }
         (text.to_string(), why)
     })
+}
+
+/// Raises the version of the text of an event `later` past the latest version of its kind, to one
+/// that this build does not know, so that a reader keeps the text unread for its version
+/// ([`Why::Version`]). The raise counts from the latest version and not from the version of the
+/// text: a kind that goes on writing an older version ([`Kind::OLDEST`]) writes most of its events
+/// in it, as `model_request.completed` writes its first where the uses are reported, and a raise
+/// from there reaches a version that this build reads.
+pub(crate) fn raise_version(text: &mut Value, later: u64) {
+    let kind = text["kind"].as_str().expect("the stored name of a kind");
+    let latest = Data::current(kind).expect("a kind of this build");
+    text["version"] = (u64::from(latest.get()) + later).into();
 }
