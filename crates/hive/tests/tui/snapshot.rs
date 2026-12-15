@@ -37,9 +37,9 @@ const HEIGHT: u16 = 40;
 
 /// The logs whose snapshots stand in the folder before the log itself is in the kit: a change of
 /// the kit adds the log after its snapshots, so that the change that adds it finds them held.
-/// `forty` is the sample of forty agents of contract change #306. A name leaves the list once its
-/// log is in the kit.
-const AWAITED: [&str; 1] = ["forty"];
+/// A name leaves the list once its log is in the kit, and the test of the strays fails while a
+/// golden log is still named here.
+const AWAITED: [&str; 0] = [];
 
 /// The golden logs: the kit's, by name, then the seed log of the mock server.
 fn logs() -> Vec<(String, PathBuf)> {
@@ -151,6 +151,12 @@ fn every_checkpoint_of_every_golden_log_at_three_widths() {
 #[test]
 fn every_snapshot_names_a_golden_log_and_a_width() {
     let logs: Vec<String> = logs().into_iter().map(|(name, _)| name).collect();
+    for awaited in AWAITED {
+        assert!(
+            !logs.iter().any(|known| known == awaited),
+            "{awaited} is a golden log now, so it leaves AWAITED"
+        );
+    }
     let folder = fixtures();
     let mut strays = Vec::new();
     for entry in std::fs::read_dir(&folder).unwrap_or_else(|why| {
