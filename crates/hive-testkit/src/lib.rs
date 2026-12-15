@@ -10,6 +10,7 @@ pub mod mock_api;
 pub mod nightly;
 pub mod nodes;
 pub mod proxy;
+pub mod pty;
 pub mod runner;
 pub mod scenario;
 pub mod scrub;

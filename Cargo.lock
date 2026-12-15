@@ -675,12 +675,14 @@ dependencies = [
  "hive-core",
  "hive-rules",
  "hive-store",
+ "portable-pty",
  "proptest",
  "regex",
  "serde",
  "serde-saphyr",
  "serde_json",
  "socket2",
+ "windows-sys",
 ]
 
 [[package]]
