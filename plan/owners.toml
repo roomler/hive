@@ -161,9 +161,10 @@ B01 = [
   "ui/src/App.vue",
 ]
 
-# The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B25 the check of the
-# nodes and B51 the landing of a block. `.config/` is for the settings of the tools that CI runs: the
-# test runner reads its file there, and the others are told where theirs is.
+# The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B22 the recipes of a
+# release, B25 the check of the nodes and B51 the landing of a block. `.config/` is for the settings
+# of the tools that CI runs: the test runner reads its file there, and the others are told where
+# theirs is.
 #
 # The workflow of the ownership check, `.github/workflows/owners.yml`, is B02's alone: no other block
 # holds it, not even in turn. On a pull request GitHub runs it as the main branch holds it,
@@ -335,7 +336,14 @@ B20 = ["crates/hive-analyse/src/detectors/**", "crates/hive-analyse/src/findings
 
 B21 = ["crates/hive-api/src/export/**"]
 
-B22 = [".github/workflows/release.yml", "crates/hive/src/setup/**", "crates/hive/src/doctor/**", "packaging/archive/**"]
+B22 = [
+  ".github/workflows/release.yml",
+  "crates/hive/src/setup/**",
+  "crates/hive/src/doctor/**",
+  "packaging/archive/**",
+  "tools/release/**",
+  "justfile (release)",
+]
 
 B23 = [".github/workflows/nightly.yml (lanes)", "tools/ledger/**", "tools/budgets/**", "fuzz/**"]
 
