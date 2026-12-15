@@ -34,11 +34,11 @@ use crate::spine::{
 };
 use crate::strategy::{
     ONLY_HIVE, any_agent_fields, any_answer_fields, any_check_fields, any_event_fields,
-    any_placement_fields, any_plan_decision_fields, any_project_fields,
+    any_finding, any_placement_fields, any_plan_decision_fields, any_project_fields,
     any_proposal_decision_fields, any_proposed_change_fields, any_proposed_plan_fields,
     any_raised_item_fields, any_run_fields, any_session_fields, any_task_fields, changed_text,
-    checker, config, data, event_of, every, finder, finding, generators, id, runner_of, shape,
-    source, timestamp, unread_text,
+    checker, config, data, event_of, every, finder, generators, id, runner_of, shape, source,
+    timestamp, unread_text,
 };
 use crate::task::{Check, Task, TaskError};
 
@@ -57,7 +57,7 @@ const ERRORS: [(&str, &str); 6] = [
 const UNREACHABLE: &[(&str, &str, &str)] = &[(
     "EventError",
     "NoUpcast",
-    "every kind is at its first version, so no stored version is older than the one this build writes and none needs an upcast. The first kind raised to version 2 reaches it, by its golden file of version 1",
+    "every kind that this build writes in a version later than its first, analysis.finding_recorded alone, reads each older version through its upcast, and no version is older than the first. Only a kind raised to a new version without an upcast reaches it, and the golden file of its version before then fails",
 )];
 
 /// The variants of an enum in the order of its declaration, read from the source of the crate:
@@ -509,9 +509,12 @@ fn reach_plans(reached: &mut Reached) {
 
 /// The errors of findings, of proposals and of the decisions on them.
 fn reach_findings(reached: &mut Reached) {
-    for (found, by) in draws("finding", (finding(), finder())) {
+    for (found, by) in draws("finding", (any_finding(), finder())) {
         // The finding sits in its first run, so a finding about that one run breaks the rule.
         if let Err(error) = found.rules(found.runs.first().copied(), by) {
+            reached.finding(&error);
+        }
+        if let Err(error) = found.evidence() {
             reached.finding(&error);
         }
     }

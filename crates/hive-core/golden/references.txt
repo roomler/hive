@@ -237,14 +237,17 @@ plan.question_asked /options/#/then BodyRef label
 plan.question_asked /question BodyRef label
 plan.question_answered /text BodyRef label
 analysis.finding_recorded /agent AgentId
+analysis.finding_recorded /events/# EventId
 analysis.finding_recorded /evidence BodyRef label
 analysis.finding_recorded /id FindingId
+analysis.finding_recorded /numbers/#/name MeasureName label
 analysis.finding_recorded /role(reported)/name ReportedName label
 analysis.finding_recorded /role(role)/role RoleName definition of a role
 analysis.finding_recorded /runs/# RunId
 analysis.finding_recorded /statement BodyRef label
 analysis.finding_recorded /step/step WorkflowStepName definition of a step of a workflow
 analysis.finding_recorded /step/workflow WorkflowName definition of a workflow
+analysis.finding_recorded /subject ExternalId label
 analysis.proposal_made /diff BodyRef label
 analysis.proposal_made /effect BodyRef label
 analysis.proposal_made /findings/# FindingId

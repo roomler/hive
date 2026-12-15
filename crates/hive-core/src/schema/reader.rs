@@ -37,6 +37,30 @@ enum Edge {
 /// that the list stays exact.
 const ACROSS: &[(&str, &str, Edge, &str)] = &[
     (
+        "analysis.finding_recorded",
+        "/data/events",
+        Edge::Empty,
+        "a finding names every event it rests on up to 32",
+    ),
+    (
+        "analysis.finding_recorded",
+        "/data/numbers",
+        Edge::Empty,
+        "a finding holds a number or a statement at least",
+    ),
+    (
+        "analysis.finding_recorded",
+        "/data/rests_on",
+        Edge::Lowest,
+        "a finding names every event it rests on up to 32",
+    ),
+    (
+        "analysis.finding_recorded",
+        "/data/rests_on",
+        Edge::Highest,
+        "a finding names every event it rests on up to 32",
+    ),
+    (
         "import.progressed",
         "/data/lines",
         Edge::Lowest,

@@ -99,6 +99,12 @@ const NAMES: &[(&str, Scope)] = &[
         Scope::Not("a kind of artifact as its recorder reported it, which names no definition"),
     ),
     (
+        "MeasureName",
+        Scope::Not(
+            "a label that a detector or the diagnosis gives a number of a finding, which names no definition",
+        ),
+    ),
+    (
         "OutputName",
         Scope::Not("unique within its step or contract, which is named beside it"),
     ),

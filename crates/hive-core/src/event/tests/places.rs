@@ -498,11 +498,15 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("plan.question_asked", "/question", Label),
     ("plan.question_answered", "/text", Label),
     ("analysis.finding_recorded", "/evidence", Label),
+    // The name of a measure says what the number is to a reader and to the words of its detector.
+    ("analysis.finding_recorded", "/numbers/#/name", Label),
     ("analysis.finding_recorded", "/role(reported)/name", Label),
     ("analysis.finding_recorded", "/role(role)/role", ROLE),
     ("analysis.finding_recorded", "/statement", Label),
     ("analysis.finding_recorded", "/step/step", WORKFLOW_STEP),
     ("analysis.finding_recorded", "/step/workflow", WORKFLOW),
+    // A tool or the spelling of a model, as the harness named it.
+    ("analysis.finding_recorded", "/subject", Label),
     ("analysis.proposal_made", "/diff", Label),
     ("analysis.proposal_made", "/effect", Label),
     (

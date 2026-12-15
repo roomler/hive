@@ -225,8 +225,8 @@ pub enum Keying {
 pub(crate) mod sealed {
     /// A type that the list of kinds names (`kinds!` in the module of the events). The list
     /// implements it for each of its kinds, so a kind that the list does not name does not compile.
-    /// A kind of the tests that stands for an older version of a listed kind implements it by hand,
-    /// beside its `Kind`.
+    /// A type that stands for an older version of a listed kind, which the upcast of that kind
+    /// reads, implements it by hand, beside its `Kind`.
     pub trait Listed {}
 }
 

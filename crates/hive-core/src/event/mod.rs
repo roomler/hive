@@ -87,7 +87,7 @@ use kind::read_kind;
 /// Lists every kind of event that this build reads and writes, and makes [`Data`] from them.
 ///
 /// The kinds after `; tests:` are kinds of the tests of this crate alone, such as a kind in its
-/// second version with an upcast from its first, which no kind of the list has yet. The reader
+/// second version with an upcast from its first, made for the tests of the reader. The reader
 /// reads them in a build of the tests and in no other, and they are in neither [`Data::KINDS`] nor
 /// the exported schema, so no golden file, ledger or page names them.
 macro_rules! kinds {
