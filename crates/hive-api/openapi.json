@@ -1827,7 +1827,7 @@
         ]
       },
       "Event": {
-        "description": "An event as the server's build writes it, in the current version of its kind. The data of each kind is described by crates/hive-core/schema/event.schema.json, under the stored name of the kind.",
+        "description": "An event as the server's build writes it, in the lowest version of its kind that holds it, which is the current version for a kind that writes no older one. The event fits the branch of oneOf in crates/hive-core/schema/event.schema.json for its kind and its version, which names the schema of its data under $defs: by the stored name of the kind for its latest version, and by the stored name with .v and the number for an older version that the build still writes.",
         "properties": {
           "actor": {
             "anyOf": [
@@ -1921,10 +1921,10 @@
         "type": "string"
       },
       "EventItem": {
-        "description": "One event of the log, as a list gives it and as the stream frames it, with its cursor and the flag again. The state says its shape: read, an event that the server's build read, in the current version of its kind with the version it was stored in; unread, an event kept as the text that came, byte for byte, with what the text states; left, the id of an event that a narrowed read admitted at or before the cursor that the read started after and does not admit now, which a client drops; or other, a state of a later revision, of which a client reads the cursor and the flag. Within one read from a cursor each id comes at most once, at its last change. again is true where the id held an earlier place at or before the cursor that the read started after, since a later text under the same id took its place, and always on a left. A client keeps events by id, an item takes the place of the one of the same id that it took before, and a left drops it.",
+        "description": "One event of the log, as a list gives it and as the stream frames it, with its cursor and the flag again. The state says its shape: read, an event that the server's build read, in the lowest version of its kind that holds it, with the version it was stored in; unread, an event kept as the text that came, byte for byte, with what the text states; left, the id of an event that a narrowed read admitted at or before the cursor that the read started after and does not admit now, which a client drops; or other, a state of a later revision, of which a client reads the cursor and the flag. Within one read from a cursor each id comes at most once, at its last change. again is true where the id held an earlier place at or before the cursor that the read started after, since a later text under the same id took its place, and always on a left. A client keeps events by id, an item takes the place of the one of the same id that it took before, and a left drops it.",
         "oneOf": [
           {
-            "description": "An event that the server's build read in full, in the current version of its kind, with the version that its text stated, in which it was stored.",
+            "description": "An event that the server's build read in full, in the lowest version of its kind that holds it, with the version that its text stated, in which it was stored.",
             "properties": {
               "again": {
                 "type": "boolean"
@@ -5514,7 +5514,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.3.0"
+    "version": "1.4.0"
   },
   "openapi": "3.1.1",
   "paths": {

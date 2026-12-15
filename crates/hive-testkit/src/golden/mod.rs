@@ -34,17 +34,18 @@
 //! A log is made by playing its scenario on the bench ([`crate::runner::bench`]), which writes
 //! through [`build::LogBuilder`]. Its folder is added on purpose ([`hold::golden`]) and its files
 //! are never written again: a test plays the scenario and holds each stored file to the file that
-//! the play gives, byte for byte. That is the comparison while every kind of event has one
-//! version. A stored text stays as it was written, so the first kind that has a second version
-//! brings each stored text of that kind up to this build's version, through `hive-core`, before
-//! the test compares it with the text that the play gives.
+//! the play gives, byte for byte. That is the comparison while no stored text is of an older
+//! version than the one that this build writes it in. A stored text stays as it was written, so
+//! the first log that holds a text of an older version brings that text up to this build's
+//! version, through `hive-core`, before the test compares it with the text that the play gives.
 //!
 //! # Later versions of the format
 //!
 //! `views.json` states its format, and [`format::GoldenLog::read`] reads every format that a
 //! build ever read: a later format has a reader of its own beside the earlier one, which stays.
-//! A stored event comes up to the current version of its kind through `hive-core`, which the
-//! format leaves alone.
+//! A stored event is read through `hive-core`, which writes it in the lowest version of its kind
+//! that holds it and brings one stored in an older version up by the kind's upcast. The format
+//! leaves that alone.
 
 pub mod build;
 pub mod check;
