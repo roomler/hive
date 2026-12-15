@@ -1,9 +1,9 @@
 //! The adapter of Claude Code: one declaration, and one door for every source of the harness.
 //!
 //! Each source has a module of its own, and this module sends an input to the module of its
-//! source. The walking skeleton reads the hooks ([`crate::hooks`]). The status line, telemetry,
-//! the transcript and the launch stream arrive with their blocks, each as one more arm of
-//! [`Adapter::observe`].
+//! source. It reads the hooks ([`crate::hooks`]) and the status line ([`crate::statusline`]).
+//! Telemetry, the transcript and the launch stream arrive with their blocks, each as one more arm
+//! of [`Adapter::observe`]. The tests that every adapter passes run on it in `suite`.
 //!
 //! This file is shared within the crate (`plan/owners.toml`): a block of the crate adds the lines
 //! that plug in the module of its own source, its arm and its lines of the declaration, and the
@@ -18,7 +18,10 @@ use hive_core::event::Source;
 use hive_core::name::HarnessName;
 use hive_rules::contract::{Answer, Point};
 
-use crate::hooks;
+use crate::{hooks, statusline, versions};
+
+#[cfg(test)]
+mod suite;
 
 /// The name of the harness.
 pub const HARNESS: &str = "claude-code";
@@ -31,15 +34,18 @@ pub fn harness() -> HarnessName {
 }
 
 /// What the adapter declares. The id that Claude Code gives a session is unique everywhere, so the
-/// node is no part of a derived id. Every kind that the skeleton reads is keyed by its occurrence,
-/// and the hook writes each under the id that the harness's own id derives, so the declaration
-/// names no writer of a kind with no key, and none of a keyed kind with a made id.
+/// node is no part of a derived id. The versions it was tested against, what the harness can do
+/// and which source writes the kinds that no harness id keys are [`crate::versions`]'s.
 pub fn declaration() -> Declaration {
-    Declaration::new(
+    let mut declaration = Declaration::new(
         harness(),
         BTreeSet::from([AdapterLevel::Exec]),
         IdScope::Everywhere,
-    )
+    );
+    declaration.tested = versions::tested();
+    declaration.capabilities = versions::capabilities();
+    declaration.writers = versions::writers();
+    declaration
 }
 
 /// The adapter of Claude Code.
@@ -64,6 +70,7 @@ impl Adapter for ClaudeCode {
     fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
         match input.source {
             Source::Hook => Ok(hooks::observe(&self.declaration, input.bytes, cx)),
+            Source::StatusLine => Ok(statusline::observe(&self.declaration, input.bytes, cx)),
             _ => Err(ObserveError::NotMySource),
         }
     }

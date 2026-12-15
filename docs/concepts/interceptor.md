@@ -82,7 +82,7 @@ The yes is the answer to the needs-you item, given by the person or by a standin
 
 ## Thin on the harness side
 
-A hook handler holds no state and makes no decisions. It forwards what it was given and returns the answer. Everything that needs memory (cache clocks, limits, budgets, which handoff is current) lives in the daemon, once.
+A hook handler holds no state and makes no decisions. It forwards what it was given and returns the answer, and where the daemon does not answer in time it keeps the input in the spool of the home, which the daemon drains. Everything that needs memory (cache clocks, limits, budgets, which handoff is current) lives in the daemon, once. The status line keeps one thing of its own: a hash of the last reading that the daemon took for each session, so that a refresh that changes nothing is not posted.
 
 The handler asks the node agent on its own machine. A rule that needs only what that machine knows is answered there, and the [sanitizer](sanitizer.md) is such a rule: it must work when the home daemon cannot be reached, and its matching must stay on the node where the values are. Everything else is passed on to the home daemon.
 

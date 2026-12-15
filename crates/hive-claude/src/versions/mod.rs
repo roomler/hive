@@ -1,1 +1,118 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! The versions of Claude Code that the adapter was tested against, what it declares the harness
+//! can do, and which source writes the kinds that no harness id keys.
+//!
+//! A version is tested where its recorded fixtures map to their expected events
+//! (`crates/hive-claude/tests/fixtures.rs`). A version outside the ranges is observed with
+//! `Warning::Untested` and never steered. Only the status line states a version: no hook does.
+//!
+//! The ranges grow by a recording: a session of the new release is recorded with the person's
+//! consent, the scrubber of the test kit makes it a fixture, and the range takes the release in the
+//! same change.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hive_adapter::{AdapterLevel, Capability, HarnessVersion, VersionRange, Writers};
+use hive_core::event::{KindName, Source, model_request, permission, session, skill, turn};
+
+/// The ranges of tested versions, each as its first and its last version.
+pub const TESTED: &[(&str, &str)] = &[
+    ("2.1.332", "2.1.332"),
+    ("2.1.346", "2.1.346"),
+    ("2.1.347", "2.1.347"),
+];
+
+/// The ranges of tested versions.
+pub fn tested() -> Vec<VersionRange> {
+    TESTED
+        .iter()
+        .filter_map(|(first, last)| {
+            VersionRange::new(
+                HarnessVersion::from_reported(first).ok()?,
+                HarnessVersion::from_reported(last).ok()?,
+            )
+        })
+        .collect()
+}
+
+/// The version that an input reported, where it reads as one.
+pub fn reported(text: Option<&str>) -> Option<HarnessVersion> {
+    HarnessVersion::from_reported(text?).ok()
+}
+
+/// What the adapter declares that Claude Code can do at the level `exec`, from the page of the
+/// harness (`docs/concepts/harness.md`). Block B12 declares what the hooks and the status line
+/// show. Block B32 adds the levels and capabilities of a launched session.
+pub fn capabilities() -> BTreeMap<Capability, BTreeSet<AdapterLevel>> {
+    let exec = BTreeSet::from([AdapterLevel::Exec]);
+    [
+        Capability::BlockingHooks,
+        Capability::SubAgentAttribution,
+        Capability::ReportsMoney,
+        Capability::ReportsLimits,
+        Capability::AccountHomePerProcess,
+        Capability::Resume,
+        Capability::Fork,
+    ]
+    .into_iter()
+    .map(|capability| (capability, exec.clone()))
+    .collect()
+}
+
+/// Which source writes the kinds of the hooks and of the status line that no id of the harness
+/// keys.
+///
+/// The hook alone writes the kinds with no key that it reads: the end of a turn, a compaction and
+/// the resume of a session. The status line alone writes the readings of a session's status. The
+/// hook alone writes the keyed kinds whose input names no id of the harness: a request for a
+/// permission, whose input names no id of its call, the load of a skill that the person typed,
+/// which no call made, the failure of a request of a model, whose input names no id of the
+/// request, and the end of a session at no prompt, as of a session that took no input. Block B13
+/// writes none of them under a made id.
+pub fn writers() -> Writers {
+    let mut writers = Writers::default();
+    writers.unkeyed = BTreeMap::from([
+        (KindName::of::<turn::Ended>(), Source::Hook),
+        (KindName::of::<session::Compacted>(), Source::Hook),
+        (KindName::of::<session::Resumed>(), Source::Hook),
+        (KindName::of::<session::StatusRead>(), Source::StatusLine),
+    ]);
+    writers.unidentified = BTreeMap::from([
+        (KindName::of::<permission::Requested>(), Source::Hook),
+        (KindName::of::<skill::Loaded>(), Source::Hook),
+        (KindName::of::<model_request::Failed>(), Source::Hook),
+        (KindName::of::<session::Ended>(), Source::Hook),
+    ]);
+    writers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_recorded_releases_are_tested() {
+        let ranges = tested();
+        assert_eq!(ranges.len(), TESTED.len(), "each range reads");
+        for recorded in ["2.1.332", "2.1.346", "2.1.347"] {
+            let recorded = HarnessVersion::from_reported(recorded).unwrap();
+            assert!(
+                ranges.iter().any(|range| range.holds(&recorded)),
+                "{recorded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_release_between_the_recorded_ones_is_not_tested() {
+        // Each range is one version, as B04 asks: the releases between two recordings were never
+        // recorded, so they are observed as untested.
+        let ranges = tested();
+        for between in ["2.1.333", "2.1.345", "2.1.348", "2.1.331"] {
+            let between = HarnessVersion::from_reported(between).unwrap();
+            assert!(
+                !ranges.iter().any(|range| range.holds(&between)),
+                "{between:?}"
+            );
+        }
+    }
+}

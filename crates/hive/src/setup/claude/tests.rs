@@ -1,0 +1,833 @@
+//! The tests of `hive setup claude` on files: each test makes its own home of Hive and its own
+//! folder of a profile through the test kit, and writes its own invented settings into it.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use hive_core::id::NodeId;
+use hive_core::place::System;
+use hive_testkit::runner::home::Home;
+
+use super::*;
+
+/// The node of the tests.
+const NODE: &str = "019af463-8f9b-7005-8203-040506070809";
+
+/// The bytes of a file beside the settings that setup is never to open.
+const CANARY: &[u8] = b"{\"invented\": \"a file that setup does not open\"}\n";
+
+/// A settings file of the person's.
+const SETTINGS: &[u8] = b"{\n  \"model\": \"sonnet\",\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"bash ~/.claude/line.sh\"\n  }\n}\n";
+
+/// The binary that the hooks of the tests run. It is never started.
+const BINARY: &str = "/opt/hive/bin/hive";
+
+fn node() -> NodeId {
+    NODE.parse().unwrap()
+}
+
+/// A call of setup to the files.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Call {
+    Read,
+    Link,
+    Create,
+    Rename,
+    Remove,
+    Folder,
+    RemoveFolder,
+    Resolve,
+    IsFile,
+}
+
+/// The files of the system, with each call written down, and something done where setup makes a
+/// file, as another writer would do meanwhile.
+struct Watched<'a> {
+    calls: RefCell<Vec<(Call, PathBuf)>>,
+    on_create: Box<dyn Fn(&Path) + 'a>,
+}
+
+impl<'a> Watched<'a> {
+    fn new() -> Self {
+        Self::doing(|_| {})
+    }
+
+    fn doing(on_create: impl Fn(&Path) + 'a) -> Self {
+        Self {
+            calls: RefCell::new(Vec::new()),
+            on_create: Box::new(on_create),
+        }
+    }
+
+    fn saw(&self, call: Call, path: &Path) {
+        self.calls.borrow_mut().push((call, path.to_path_buf()));
+    }
+
+    fn calls(&self) -> Vec<(Call, PathBuf)> {
+        self.calls.borrow().clone()
+    }
+}
+
+impl Files for Watched<'_> {
+    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        self.saw(Call::Read, path);
+        OsFiles.read(path)
+    }
+    fn link(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        self.saw(Call::Link, path);
+        OsFiles.link(path)
+    }
+    fn create(&self, path: &Path, bytes: &[u8], like: Option<&Path>) -> std::io::Result<()> {
+        self.saw(Call::Create, path);
+        (self.on_create)(path);
+        OsFiles.create(path, bytes, like)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.saw(Call::Rename, from);
+        self.saw(Call::Rename, to);
+        OsFiles.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.saw(Call::Remove, path);
+        OsFiles.remove(path)
+    }
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        self.saw(Call::Folder, path);
+        OsFiles.folder(path)
+    }
+    fn remove_folder(&self, path: &Path) -> std::io::Result<()> {
+        self.saw(Call::RemoveFolder, path);
+        OsFiles.remove_folder(path)
+    }
+    fn resolve(&self, folder: &Path) -> Option<PathBuf> {
+        self.saw(Call::Resolve, folder);
+        OsFiles.resolve(folder)
+    }
+    fn is_file(&self, path: &Path) -> bool {
+        self.saw(Call::IsFile, path);
+        OsFiles.is_file(path)
+    }
+}
+
+/// A home of Hive and a folder of a profile, made for one test through the kit. The profile's
+/// name holds a space and a letter outside ASCII. The home is the default home of the folder that
+/// the tests give as the user's home folder, the root of the place.
+struct Place {
+    _made: Home,
+    root: PathBuf,
+    home: PathBuf,
+    profile: PathBuf,
+}
+
+impl Place {
+    fn new(word: &str) -> Self {
+        let made = Home::new(word).unwrap_or_else(|error| panic!("{error}"));
+        let canonical =
+            std::fs::canonicalize(made.folder()).unwrap_or_else(|error| panic!("{error}"));
+        let text = canonical.to_string_lossy().into_owned();
+        let root = PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text));
+        let home = root.join(".hive");
+        let profile = root.join("claude profil \u{e9}t\u{e9}");
+        for folder in [&home, &profile] {
+            std::fs::create_dir_all(folder).unwrap_or_else(|error| panic!("{error}"));
+        }
+        Self {
+            _made: made,
+            root,
+            home,
+            profile,
+        }
+    }
+
+    fn settings(&self) -> PathBuf {
+        settings(&self.profile)
+    }
+
+    fn key(&self) -> ProfileKey {
+        profile_key(&OsFiles, node(), &self.profile).expect("the profile is a folder")
+    }
+
+    /// Runs the command with these words and these files, with no variable of the environment set,
+    /// in the default home, and gives its code, its output and its errors.
+    fn run(&self, words: &[&str], files: &dyn Files) -> (ExitCode, String, String) {
+        let none = |_: &str| -> Option<OsString> { None };
+        self.run_as(words, files, &none, Path::new(BINARY), Some(&self.root))
+    }
+
+    /// Runs the command as [`Place::run`] does, with this environment, this binary and this
+    /// user's home folder, of which the home may not be the default home.
+    fn run_as(
+        &self,
+        words: &[&str],
+        files: &dyn Files,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        binary: &Path,
+        user: Option<&Path>,
+    ) -> (ExitCode, String, String) {
+        let cx = Context {
+            home: &self.home,
+            files,
+            env,
+            user,
+            binary,
+            node: Some(node()),
+            system: System::here(),
+        };
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = run(words, &cx, &mut output, &mut errors);
+        (
+            code,
+            String::from_utf8(output).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
+    }
+
+    fn named(&self) -> [&str; 2] {
+        ["--config-dir", self.profile.to_str().unwrap()]
+    }
+}
+
+fn read(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// Makes a link to a folder: a link of the system on Unix, and on Windows a junction, which every
+/// node makes.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap_or_else(|error| panic!("{error}"));
+    #[cfg(windows)]
+    {
+        // `mklink` reads a `/` as the start of a switch, so each path is written again from its
+        // parts, with the separator of the system alone.
+        let link: PathBuf = link.components().collect();
+        let target: PathBuf = target.components().collect();
+        let made = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+}
+
+#[test]
+fn a_named_profile_is_the_only_one_and_the_environment_is_not_read() {
+    let read = std::cell::Cell::new(false);
+    let env = |_: &str| {
+        read.set(true);
+        None
+    };
+    let options = options(&["--config-dir", "own folder", "--dry-run"], &env, None).unwrap();
+    assert_eq!(options.profiles, [PathBuf::from("own folder")]);
+    assert!(options.dry_run);
+    assert!(!read.get());
+}
+
+#[test]
+fn without_a_named_profile_the_environment_names_it_and_then_the_users_home() {
+    let user = Path::new("/home/dev");
+    let set = |name: &str| (name == "CLAUDE_CONFIG_DIR").then(|| OsString::from("/srv/profile"));
+    let unset = |_: &str| None;
+    let empty = |_: &str| Some(OsString::new());
+    assert_eq!(
+        options(&[], &set, Some(user)).unwrap().profiles,
+        [PathBuf::from("/srv/profile")]
+    );
+    for env in [&unset as &dyn Fn(&str) -> Option<OsString>, &empty] {
+        assert_eq!(
+            options(&["--undo"], env, Some(user)).unwrap().profiles,
+            [user.join(".claude")]
+        );
+    }
+    assert!(options(&[], &unset, None).is_err());
+    assert!(options(&["--config-dir"], &unset, None).is_err());
+    assert!(options(&["--force"], &unset, None).is_err());
+}
+
+/// Setup, its dry run, and undo open the settings file of the profile and the file beside it that
+/// they rename over it, and resolve the folder; nothing else of the profile. The files of the
+/// harness that lie beside the settings, with its credentials among them, are never opened.
+#[test]
+fn setup_opens_no_file_of_the_profile_but_its_settings() {
+    let place = Place::new("setup-opens");
+    let profile = &place.profile;
+    for name in [".credentials.json", ".claude.json", "settings.local.json"] {
+        std::fs::write(profile.join(name), CANARY).unwrap();
+    }
+    std::fs::create_dir(profile.join("projects")).unwrap();
+    std::fs::write(profile.join("projects").join("one.jsonl"), CANARY).unwrap();
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let watched = Watched::new();
+    let named = place.named();
+    for words in [
+        vec![named[0], named[1], "--dry-run"],
+        vec![named[0], named[1]],
+        vec![named[0], named[1], "--undo", "--dry-run"],
+        vec![named[0], named[1], "--undo"],
+    ] {
+        let (code, _, errors) = place.run(&words, &watched);
+        assert_eq!(code, ExitCode::SUCCESS, "{words:?}: {errors}");
+    }
+    let settings = place.settings();
+    let beside = files::beside(&settings);
+    let in_profile: BTreeSet<(Call, PathBuf)> = watched
+        .calls()
+        .into_iter()
+        .filter(|(_, path)| path.starts_with(profile))
+        .collect();
+    let allowed: BTreeSet<(Call, PathBuf)> = [
+        (Call::Resolve, profile.clone()),
+        (Call::Read, settings.clone()),
+        (Call::Link, settings.clone()),
+        (Call::Create, beside.clone()),
+        (Call::Rename, beside.clone()),
+        (Call::Rename, settings.clone()),
+    ]
+    .into();
+    assert_eq!(in_profile, allowed);
+    for (_, path) in watched.calls() {
+        assert!(
+            path.starts_with(profile) || path.starts_with(&place.home),
+            "{} is neither the profile nor the home",
+            path.display()
+        );
+    }
+    for name in [".credentials.json", ".claude.json", "settings.local.json"] {
+        assert_eq!(read(&profile.join(name)), CANARY);
+    }
+    assert_eq!(read(&settings), SETTINGS);
+}
+
+/// The dry run makes, renames and removes nothing, in the profile and in the home, and prints the
+/// change as a diff.
+#[test]
+fn the_dry_run_writes_nothing() {
+    let place = Place::new("setup-dry-run");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let named = place.named();
+    let watched = Watched::new();
+    let (code, output, errors) = place.run(&[named[0], named[1], "--dry-run"], &watched);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let writes: Vec<(Call, PathBuf)> = watched
+        .calls()
+        .into_iter()
+        .filter(|(call, _)| !matches!(call, Call::Read | Call::Link | Call::Resolve | Call::IsFile))
+        .collect();
+    assert_eq!(writes, []);
+    assert_eq!(read(&place.settings()), SETTINGS);
+    assert!(!place.home.join("setup").exists());
+    let path = place.settings().display().to_string();
+    assert!(
+        output.starts_with(&format!("--- {path}\n+++ {path}\n@@ ")),
+        "{output}"
+    );
+    assert!(output.contains("\n+  \"hooks\": {\n"), "{output}");
+    assert!(output.contains(&format!(
+        "{BINARY} statusline --profile {}",
+        place.key().as_str()
+    )));
+
+    // A profile with no settings file: the dry run makes none.
+    let bare = Place::new("setup-dry-run-bare");
+    let named = bare.named();
+    let (code, output, _) = bare.run(&[named[0], named[1], "--dry-run"], &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(!bare.settings().exists());
+    assert!(output.contains("+{\n"), "{output}");
+
+    // Undo in a dry run leaves the file as setup left it, and the record.
+    let (code, _, _) = place.run(&named_words(&place, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS);
+    let set = read(&place.settings());
+    let watched = Watched::new();
+    let (code, output, _) = place.run(&named_words(&place, &["--undo", "--dry-run"]), &watched);
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        watched
+            .calls()
+            .iter()
+            .all(|(call, _)| matches!(call, Call::Read | Call::Link | Call::Resolve))
+    );
+    assert_eq!(read(&place.settings()), set);
+    assert!(
+        record_folder(&place.home, &place.key())
+            .join("record.json")
+            .exists()
+    );
+    assert!(output.contains("\n-  \"hooks\": {\n"), "{output}");
+}
+
+fn named_words<'a>(place: &'a Place, more: &[&'a str]) -> Vec<&'a str> {
+    let mut words = vec!["--config-dir", place.profile.to_str().unwrap()];
+    words.extend_from_slice(more);
+    words
+}
+
+/// Setup and undo give the bytes before, the record holds the person's status line until undo,
+/// and a profile with no settings file has none again after undo.
+#[test]
+fn undo_after_setup_gives_the_bytes_before_and_removes_the_record() {
+    let place = Place::new("setup-undo");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let (code, output, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(output.contains("set up"), "{output}");
+    assert!(
+        output.contains("your own status line command was bash ~/.claude/line.sh\n"),
+        "setup prints the command of the person's that it replaces: {output}"
+    );
+    let key = place.key();
+    assert_eq!(
+        chained(&OsFiles, &place.home, &key).as_deref(),
+        Some("bash ~/.claude/line.sh")
+    );
+    let set: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    assert_eq!(
+        set["statusLine"]["command"],
+        format!("{BINARY} statusline --profile {}", key.as_str())
+    );
+    let (code, _, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("already"), "{errors}");
+
+    let (code, _, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(read(&place.settings()), SETTINGS);
+    assert!(!record_folder(&place.home, &key).exists());
+    assert_eq!(chained(&OsFiles, &place.home, &key), None);
+    let (code, _, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("nothing to undo"), "{errors}");
+
+    let bare = Place::new("setup-undo-bare");
+    let (code, output, _) = bare.run(&named_words(&bare, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert!(
+        !output.contains("your own"),
+        "a file without a status line had no command: {output}"
+    );
+    assert!(bare.settings().is_file());
+    let (code, _, errors) = bare.run(&named_words(&bare, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(!bare.settings().exists());
+}
+
+/// A settings file that another writer changes between the reading of setup and its rename is
+/// left as that writer left it, and setup keeps no record.
+#[test]
+fn a_file_that_changes_while_setup_runs_is_left() {
+    let place = Place::new("setup-changed");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let settings = place.settings();
+    let theirs = b"{\"model\": \"opus\"}\n";
+    let watched = Watched::doing(|path: &Path| {
+        if path == files::beside(&settings) {
+            std::fs::write(&settings, theirs).unwrap();
+        }
+    });
+    let (code, _, errors) = place.run(&named_words(&place, &[]), &watched);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("changed while setup ran"), "{errors}");
+    assert_eq!(read(&settings), theirs);
+    assert!(!files::beside(&settings).exists());
+    assert!(
+        !record_folder(&place.home, &place.key())
+            .join("record.json")
+            .exists()
+    );
+}
+
+/// Where the settings file is a link, setup and undo write the file that it names, beside that
+/// file, and the link stays as it was.
+#[test]
+fn a_linked_settings_file_stays_a_link() {
+    let place = Place::new("setup-linked");
+    let shared = place.profile.parent().unwrap().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let target = shared.join("settings.json");
+    std::fs::write(&target, SETTINGS).unwrap();
+    let named = Path::new("..").join("shared").join("settings.json");
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&named, place.settings());
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&named, place.settings());
+    if let Err(error) = made {
+        // Windows makes a link to a file only in developer mode or for an administrator.
+        eprintln!("this system makes no link to a file here ({error}): the test holds nothing");
+        return;
+    }
+    let watched = Watched::new();
+    let (code, _, errors) = place.run(&named_words(&place, &[]), &watched);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    };
+    assert!(is_link(&place.settings()));
+    assert_eq!(std::fs::read_link(place.settings()).unwrap(), named);
+    assert!(
+        read(&target)
+            .windows(18)
+            .any(|bytes| bytes == b"statusline --profi")
+    );
+    // The file beside is made in the folder of the file that the link names, by the path that the
+    // link gives, which leads through the folder of the profile.
+    let shared_folder = std::fs::canonicalize(&shared).unwrap();
+    let made: Vec<PathBuf> = watched
+        .calls()
+        .into_iter()
+        .filter(|(call, _)| *call == Call::Create)
+        .map(|(_, path)| path)
+        .filter(|path| path.file_name() == files::beside(&target).file_name())
+        .collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(
+        std::fs::canonicalize(made[0].parent().unwrap()).unwrap(),
+        shared_folder
+    );
+    assert!(!files::beside(&place.settings()).exists());
+    assert!(!files::beside(&target).exists());
+
+    let (code, _, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(is_link(&place.settings()));
+    assert_eq!(read(&target), SETTINGS);
+}
+
+/// Two folders give two keys, and one folder gives one key however it is reached: through a link
+/// (a junction on Windows), and on Windows in another case. Each profile then holds a status line
+/// of its own key, and setup through the link finds the entries of the folder that it names.
+#[test]
+fn two_profiles_give_two_keys_and_one_folder_one_key() {
+    let one = Place::new("setup-profile-one");
+    let two = Place::new("setup-profile-two");
+    let linked = one.profile.parent().unwrap().join("linked");
+    link_folder(&one.profile, &linked);
+    let key = |folder: &Path| profile_key(&OsFiles, node(), folder);
+    assert_ne!(key(&one.profile), key(&two.profile));
+    assert_eq!(key(&linked), key(&one.profile));
+    if cfg!(windows) {
+        let upper = PathBuf::from(one.profile.to_str().unwrap().to_uppercase());
+        assert_eq!(key(&upper), key(&one.profile));
+    }
+    let other: NodeId = "019af463-8f9b-7005-8203-0405060708ff".parse().unwrap();
+    assert_ne!(
+        profile_key(&OsFiles, other, &one.profile),
+        key(&one.profile)
+    );
+    assert_eq!(key(&one.profile.join("not there")), None);
+
+    let words = [
+        "--config-dir",
+        one.profile.to_str().unwrap(),
+        "--config-dir",
+        two.profile.to_str().unwrap(),
+    ];
+    let (code, _, errors) = one.run(&words, &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    for place in [&one, &two] {
+        let set: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+        let line = format!("{BINARY} statusline --profile {}", place.key().as_str());
+        assert_eq!(set["statusLine"]["command"], line.as_str());
+        assert!(
+            record_folder(&one.home, &place.key())
+                .join("record.json")
+                .is_file()
+        );
+    }
+    let (code, _, errors) = one.run(&["--config-dir", linked.to_str().unwrap()], &OsFiles);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("already"), "{errors}");
+    std::fs::remove_dir(&linked).ok();
+}
+
+/// The form http, words that do not read, a home with no node, and a folder that is not there are
+/// refused, and nothing is written.
+#[test]
+fn what_setup_refuses_it_leaves_unwritten() {
+    let place = Place::new("setup-refuses");
+    let watched = Watched::new();
+    for (words, code) in [
+        (named_words(&place, &["--http"]), 2),
+        (named_words(&place, &["--yes"]), 2),
+    ] {
+        let (got, _, _) = place.run(&words, &watched);
+        assert_eq!(got, ExitCode::from(code), "{words:?}");
+    }
+    let gone = place.profile.join("gone");
+    let (code, _, errors) = place.run(&["--config-dir", gone.to_str().unwrap()], &watched);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("no folder of a profile"), "{errors}");
+    assert!(!gone.exists());
+    let env = |_: &str| -> Option<OsString> { None };
+    let cx = Context {
+        home: &place.home,
+        files: &watched,
+        env: &env,
+        user: None,
+        binary: Path::new(BINARY),
+        node: None,
+        system: System::here(),
+    };
+    let mut errors = Vec::new();
+    let code = run(&named_words(&place, &[]), &cx, &mut Vec::new(), &mut errors);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(String::from_utf8(errors).unwrap().contains("no node"));
+    assert!(
+        watched
+            .calls()
+            .iter()
+            .all(|(call, _)| matches!(call, Call::Resolve))
+    );
+    assert!(!place.settings().exists());
+}
+
+/// The node of a home is the one that the daemon wrote into its file of ids, a home without one
+/// has none, and a file that does not hold the ids of a home is an error.
+#[test]
+fn the_node_of_the_home_is_the_one_of_its_ids() {
+    let place = Place::new("setup-node");
+    assert_eq!(home_node(&place.home).unwrap(), None);
+    let at = hive_core::time::Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let ids = hive_store::ingest::Home {
+        node: node(),
+        person: hive_core::id::PersonId::new(at, [5; hive_core::id::RANDOM_BYTES]),
+        unfiled: hive_core::id::ProjectId::new(at, [6; hive_core::id::RANDOM_BYTES]),
+    };
+    crate::daemon::ids::write_ids(&place.home, &ids).unwrap();
+    assert_eq!(home_node(&place.home).unwrap(), Some(node()));
+    std::fs::write(
+        place.home.join(crate::daemon::ids::IDS_FILE),
+        format!("{{\"node\":\"{NODE}\"}}"),
+    )
+    .unwrap();
+    assert!(home_node(&place.home).is_err());
+}
+
+/// Where the home is not the default home of the user, or there is no user's home folder, setup
+/// names the home in each hook and in the status line, so that a harness started without the
+/// `HIVE_HOME` of setup reaches it. Without the record of the profile in the home, as after the
+/// home was removed, undo takes out Hive's hooks, leaves Hive's status line, which it cannot give
+/// back, and says so with the code 1, again at each run; it finds nothing once the person wrote
+/// their own command back.
+#[test]
+fn a_home_that_is_not_the_default_is_named_and_undo_without_its_record_takes_out_the_hooks() {
+    assert_eq!(
+        named_home(Path::new("/u/.hive"), Some(Path::new("/u"))),
+        None
+    );
+    assert_eq!(
+        named_home(Path::new("/srv/hive"), Some(Path::new("/u"))),
+        Some(Path::new("/srv/hive"))
+    );
+    assert_eq!(
+        named_home(Path::new("/u/.hive"), None),
+        Some(Path::new("/u/.hive"))
+    );
+
+    let place = Place::new("setup-named-home");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let none = |_: &str| -> Option<OsString> { None };
+    let elsewhere = place.root.join("another user");
+    let run = |words: &[&str]| {
+        place.run_as(
+            &named_words(&place, words),
+            &OsFiles,
+            &none,
+            Path::new(BINARY),
+            Some(&elsewhere),
+        )
+    };
+    let (code, output, errors) = run(&[]);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(output.contains("bash ~/.claude/line.sh"), "{output}");
+    let home = place.home.to_str().unwrap();
+    let set: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    for point in ["SessionStart", "Stop"] {
+        assert_eq!(
+            set["hooks"][point][0]["hooks"][0]["args"],
+            serde_json::json!(["hook", "claude-code", "--home", home])
+        );
+    }
+    let line = entries::status_line_command(
+        BINARY,
+        &place.key(),
+        Some(home),
+        System::here(),
+        shell(&OsFiles, &none, System::here()),
+    );
+    assert_eq!(set["statusLine"]["command"], line.as_str());
+    assert!(line.contains(" --home "), "{line}");
+
+    // The home loses its record: undo takes out the hooks and leaves the status line.
+    std::fs::remove_dir_all(record_folder(&place.home, &place.key())).unwrap();
+    let (code, output, errors) = run(&["--undo", "--dry-run"]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(
+        output.contains("\n-  \"hooks\": {\n") || output.contains("-      {"),
+        "{output}"
+    );
+    assert!(
+        errors.contains("the status line is still Hive's"),
+        "{errors}"
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&read(&place.settings())).unwrap(),
+        set
+    );
+    let (code, output, errors) = run(&["--undo"]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(output.contains("Hive's hooks are taken out"), "{output}");
+    assert!(
+        errors.contains(&format!(
+            "the status line is still Hive's, {line}, and undo cannot put yours back"
+        )),
+        "{errors}"
+    );
+    let undone: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    assert_eq!(undone["model"], "sonnet");
+    assert_eq!(undone["statusLine"]["command"], line.as_str());
+    let hooks = undone["hooks"].as_object().unwrap();
+    assert!(
+        hooks
+            .values()
+            .all(|groups| groups == &serde_json::json!([])),
+        "Hive's groups are gone, and the lists around them stay: {hooks:?}"
+    );
+    let once = read(&place.settings());
+    let (code, output, errors) = run(&["--undo"]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(!output.contains("taken out"), "{output}");
+    assert!(errors.contains("still Hive's"), "{errors}");
+    assert_eq!(read(&place.settings()), once);
+
+    // The person writes their own command back: there is nothing left to undo.
+    let mut theirs = undone;
+    theirs["statusLine"]["command"] = serde_json::Value::from("bash ~/.claude/line.sh");
+    std::fs::write(
+        place.settings(),
+        serde_json::to_vec_pretty(&theirs).unwrap(),
+    )
+    .unwrap();
+    let (code, _, errors) = run(&["--undo"]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("nothing to undo"), "{errors}");
+}
+
+/// The status line names the binary by its absolute path, as the hooks do, also where the `PATH`
+/// of setup leads to it by the name `hive`: a harness started with another `PATH` finds no
+/// `hive`, or another.
+#[test]
+fn the_status_line_names_the_binary_by_its_path_whatever_the_path_holds() {
+    let place = Place::new("setup-binary-path");
+    let folder = place.root.join("bin");
+    std::fs::create_dir_all(&folder).unwrap();
+    let binary = folder.join(if cfg!(windows) { "hive.exe" } else { "hive" });
+    std::fs::write(&binary, b"").unwrap();
+    let path = std::env::join_paths([&folder]).unwrap();
+    let env = |name: &str| (name == "PATH").then(|| path.clone());
+    let (code, _, errors) = place.run_as(
+        &named_words(&place, &[]),
+        &OsFiles,
+        &env,
+        &binary,
+        Some(&place.root),
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let set: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    let named = binary.to_str().unwrap();
+    assert_eq!(
+        set["statusLine"]["command"],
+        entries::status_line_command(
+            named,
+            &place.key(),
+            None,
+            System::here(),
+            shell(&OsFiles, &env, System::here())
+        )
+        .as_str()
+    );
+    assert_eq!(set["hooks"]["Stop"][0]["hooks"][0]["command"], named);
+}
+
+/// On Windows the status line runs in Git Bash where the harness finds it, and in PowerShell
+/// otherwise; off Windows in a POSIX shell.
+#[test]
+fn the_status_line_runs_in_git_bash_where_the_harness_finds_it() {
+    struct Present(Vec<PathBuf>);
+    impl Files for Present {
+        fn read(&self, _: &Path) -> std::io::Result<Option<Vec<u8>>> {
+            unreachable!()
+        }
+        fn link(&self, _: &Path) -> std::io::Result<Option<PathBuf>> {
+            unreachable!()
+        }
+        fn create(&self, _: &Path, _: &[u8], _: Option<&Path>) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn rename(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn remove(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn folder(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn remove_folder(&self, _: &Path) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn resolve(&self, _: &Path) -> Option<PathBuf> {
+            unreachable!()
+        }
+        fn is_file(&self, path: &Path) -> bool {
+            self.0.iter().any(|present| present == path)
+        }
+    }
+    let none = |_: &str| -> Option<OsString> { None };
+    assert_eq!(
+        shell(&Present(Vec::new()), &none, System::Linux),
+        Shell::Posix
+    );
+    assert_eq!(
+        shell(&Present(Vec::new()), &none, System::MacOs),
+        Shell::Posix
+    );
+    assert_eq!(
+        shell(&Present(Vec::new()), &none, System::Windows),
+        Shell::PowerShell
+    );
+    let named = |name: &str| {
+        (name == "CLAUDE_CODE_GIT_BASH_PATH").then(|| OsString::from("D:/Git/bin/bash.exe"))
+    };
+    assert_eq!(
+        shell(
+            &Present(vec![PathBuf::from("D:/Git/bin/bash.exe")]),
+            &named,
+            System::Windows
+        ),
+        Shell::Posix
+    );
+    assert_eq!(
+        shell(&Present(Vec::new()), &named, System::Windows),
+        Shell::PowerShell
+    );
+    let root = |name: &str| (name == "ProgramFiles").then(|| OsString::from("E:/Programs"));
+    let installed = Path::new("E:/Programs")
+        .join("Git")
+        .join("bin")
+        .join("bash.exe");
+    assert_eq!(
+        shell(&Present(vec![installed]), &root, System::Windows),
+        Shell::Posix
+    );
+}

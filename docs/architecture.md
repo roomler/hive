@@ -115,7 +115,7 @@ Solid lines are control. Dotted lines are observation. The dotted line that runs
 | **Sanitizer** | the first rules in that list: keeps secret values out of prompts and out of the store, at every door Hive can stand at | [Sanitizer](concepts/sanitizer.md) |
 | **Node agent** | starts sessions on its node and forwards events | [Node and landscape](concepts/node-and-landscape.md) |
 | **Adapters** | one per harness: observe, launch, steer, carry over | [Harness and adapter](concepts/harness.md) |
-| **Thin shims** | what Hive installs into a harness: a hook handler and a status-line tap. They hold no state | [Interceptor](concepts/interceptor.md) |
+| **Thin shims** | what Hive installs into a harness: a hook handler and a status-line tap. They hold no state but a spool for the daemon and the hash of the last reading of each session | [Interceptor](concepts/interceptor.md) |
 
 ## 4. The spine
 
@@ -255,8 +255,8 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive daemon` | 1 | B14 | yes | Runs the daemon of the home, or starts, stops or asks it. |
 | `hive completions` | 1 | B15 | yes | Completions of the commands, for bash, zsh, fish or PowerShell. |
 | `hive hook` | 1 | B12 | yes | The hook that a harness runs: posts its input to the daemon. |
-| `hive statusline` | 1 | B12 | no | The status line that a harness runs. |
-| `hive setup` | 1 | B12 | no | Sets a harness up to report to Hive. |
+| `hive statusline` | 1 | B12 | yes | The status line that a harness runs. |
+| `hive setup` | 1 | B12 | yes | Sets a harness up to report to Hive. |
 | `hive import` | 1 | B13 | no | Reads the transcripts of past sessions into the log. |
 | `hive check` | 1 | B11 | yes | Checks the definitions of the home and of a repository. |
 | `hive db` | 1 | B08 | yes | The event store: its backup and its checks. |

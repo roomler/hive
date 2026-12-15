@@ -109,6 +109,8 @@ pub const COMMANDS: &[Command] = &[
     DB,
     completions::COMMAND,
     HOOK,
+    statusline::COMMAND,
+    crate::setup::claude::COMMAND,
 ];
 
 /// `hive daemon`, which reads its words in `daemon/command.rs` (B14): its line passes them on.
@@ -339,20 +341,29 @@ const DB: Command = Command {
     run: Run::Passed(db),
 };
 
-/// `hive hook <harness>`, the shim of the hooks (B07, then B12).
+/// `hive hook <harness> [--home <home>]`, the shim of the hooks (B07, then B12).
 const HOOK: Command = Command {
     name: "hook",
     phase: 1,
     block: "B12",
     kind: Kind::Shim,
     about: "The hook that a harness runs: posts its input to the daemon.",
-    words: &[Word {
-        name: "<harness>",
-        value: Value::Text("harness"),
-        many: false,
-        required: true,
-        about: "The harness whose hook this is, as claude-code.",
-    }],
+    words: &[
+        Word {
+            name: "<harness>",
+            value: Value::Text("harness"),
+            many: false,
+            required: true,
+            about: "The harness whose hook this is, as claude-code.",
+        },
+        Word {
+            name: "--home",
+            value: Value::Path,
+            many: false,
+            required: false,
+            about: "The home, where setup named one: it stands before HIVE_HOME.",
+        },
+    ],
     clashes: &[],
     subcommands: &[],
     run: Run::Shim(hook_shim),
@@ -360,12 +371,15 @@ const HOOK: Command = Command {
 
 /// Every command line that starts with `hook` goes to the shim, whatever words follow: the shim
 /// never fails its harness ([`hook`]), and a harness reads the code 2 as a block of what its hook
-/// was about. The shim runs for the first harness named and passes over every word after it.
-/// `hook` alone names no harness to post for: it ends with the code 0 and writes nothing, as the
-/// shim does where it finds no home.
+/// was about. The shim runs for the first harness named and passes over every word after it but
+/// a home after `--home` ([`hook::named_home`]), which stands before the home of the
+/// environment, as it does for the status line: setup names the home so where it ran under one
+/// other than the default (`setup/claude`). `hook` alone names no harness to post for: it ends
+/// with the code 0 and writes nothing, as the shim does where it finds no home.
 fn hook_shim(words: &[&str], home: Option<&Path>, streams: &mut Streams<'_>) -> ExitCode {
+    let home = hook::named_home(words).or_else(|| home.map(Path::to_owned));
     match (words.first(), home) {
-        (Some(harness), Some(home)) => hook::run(harness, home, streams.input, streams.output),
+        (Some(harness), Some(home)) => hook::run(harness, &home, streams.input, streams.output),
         _ => ExitCode::SUCCESS,
     }
 }

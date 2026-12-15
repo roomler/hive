@@ -1,5 +1,5 @@
 session-coordina · unfiled · running · <1m · $0.00 · agents <1m
- #  agent        state     took  cost   req  gen
- 1  coordinator  starting   <1m  $0.00    0  g1
+ #  agent        state     took  cost   req  tier        gen
+ 1  coordinator  starting   <1m  $0.00    0  fake-model  g1
  2  |- explore   done       <1m  $0.00    0
  3  `- reviewer  running    <1m  $0.00    0

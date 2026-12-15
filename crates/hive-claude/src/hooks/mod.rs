@@ -3,126 +3,232 @@
 //! A hook hands the harness's own JSON to its command on standard input, or posts it. Every input
 //! names its point (`hook_event_name`) and the session (`session_id`), and a hook that fires
 //! inside a sub-agent names that sub-agent too (`agent_id`). The reading takes the keys it knows
-//! and ignores every other, so a release that adds a key changes nothing.
+//! and ignores every other, so a release that adds a key changes nothing. [`point`] names each
+//! point that the adapter reads, [`payload`] reads the keys of each point that an event takes and
+//! no other, and [`class`] gives a tool its class from its name.
 //!
-//! The walking skeleton reads four points. Block B12 reads the rest, and answers the points that
-//! wait for an answer.
+//! "Derived" below means an id derived from the session, the kind and the harness's id named, so
+//! that an input that a hook sends again gives the events of the first time under the same ids,
+//! and the store keeps the first of each and writes nothing new. "Made" means an id made from the
+//! clock and the entropy of the context, under a kind whose one writer the declaration names as
+//! the hook ([`crate::versions::writers`]).
 //!
-//! | Point | Event | Its id |
+//! | Point | Events | Their ids |
 //! |---|---|---|
-//! | `SessionStart` | `session.started`, with the id that the harness gave the session, where Hive holds no start of it | derived from the session and that id |
-//! | `SubagentStart` | `agent.started`: a worker of the session's agent, hosted in its session, named by its type | derived from the session and the worker's `agent_id` |
-//! | `SubagentStop` | `agent.finished` of that worker, as `done` | derived from the session and the worker's `agent_id` |
-//! | `SessionEnd` | `session.ended`, as `closed` | derived from the session and the id that the harness gave it |
+//! | `SessionStart` | `startup` or `clear`: `session.started`, and `session.reported` on it with `derived_from` the empty list and the model where the input names one. `fork`: the same, with `derived_from` none, since the input names no origin. `resume`: `session.resumed`, and before it, where Hive does not hold the start of the session, the start and its report as of `fork`. `compact`, no source, or a word that the reading does not know: nothing where Hive holds the start, and else as `fork` | the start derived from the session's id; the report on the start; the resume made, the first draw of its input |
+//! | `SessionEnd` | `session.ended` as `closed`, through `session::Ended::reported` | derived from `prompt_id`; made where the input names none |
+//! | `UserPromptSubmit` | `turn.started`; and `turn.reported` with the person as its actor, where the context names the person and the prompt does not begin with the tag of a task's notice | derived from `prompt_id`; the report on the start |
+//! | `UserPromptExpansion` | `skill.loaded` of `command_name` whole, where `expansion_type` is `slash_command` | made |
+//! | `PreToolUse` | `tool.called`, with its class ([`class`]); and, where the turn of the session's own agent ended at or after the time of the input, the closing of that end ([The closings](#the-closings)) | derived from `tool_use_id`; the closing as at that end |
+//! | `PermissionRequest` | `permission.requested`, with the class of its tool | made: the input names no id of its call |
+//! | `PostToolUse` | `tool.finished` as `ok`; `tool.reported` with `duration_ms`; `permission.decided` as `allow`; for `Skill` whose `tool_response.success` is true, `skill.loaded` of `tool_input.skill` | derived from `tool_use_id`; the report on the end |
+//! | `PostToolUseFailure` | `tool.finished` as `interrupted` where `is_interrupt` is true and `failed` otherwise; `tool.reported` with `duration_ms`; `permission.decided` as `allow`, since the call ran | derived from `tool_use_id`; the report on the end |
+//! | `PermissionDenied` | `permission.decided` as `deny`, and `tool.finished` as `refused` | derived from `tool_use_id` |
+//! | `SubagentStart` | `agent.started`: a worker of the session's agent, hosted in its session, named by its type | derived from `agent_id` |
+//! | `SubagentStop` | `agent.finished` of that worker, as `done`; nothing where `agent_type` is the empty text; a stop that names no type is read as B07 read it | derived from `agent_id` |
+//! | `Stop` | `turn.ended` as `finished`; and the closings of the turn: `permission.decided` as `deny` and `tool.finished` as `refused` for each call that stands | made; each closing derived from the `tool_use_id` of its call |
+//! | `StopFailure` | `turn.ended` as `finished`, and `model_request.failed` with the name of the error where it names one; and the closings of `Stop` | made; the closings as at `Stop` |
+//! | `Interrupt` | `turn.ended` as `interrupted`, with the person as its actor where the context names the person and `source` is `user`; and the closings of the turn: where `reason` is `permission_denied`, `permission.decided` as `deny` and `tool.finished` as `refused` for the call of each request that stands, or for the latest call that stands where no request of the turn stands, and `tool.finished` as `interrupted` for every other call that stands | made; the closings as at `Stop` |
+//! | `PostCompact` | `session.compacted`, with no sizes and no actor | made |
 //!
-//! Every id is derived from what the harness gave, and none is made. So an input that a hook sends
-//! again, as a spool of the shim will (block B12), gives the events of the first time under the
-//! same ids, and the store keeps the first of each and writes nothing new.
+//! Every event of a point inside a worker names the worker as its agent, the agent that
+//! `agent_id` derives under the session (`hive_core::id::AgentId::worker`), and every event at the
+//! depth of a turn names the turn of the input's `prompt_id` (`hive_core::id::TurnId::derived`).
+//! A point at the depth of a turn whose input names no `prompt_id`, and a point of a call whose
+//! input names no `tool_use_id`, gives nothing, and the skip says why. Every point that is read
+//! names its session in [`Observed::seen`], with the folder of its `cwd`.
 //!
 //! The harness states no time in a hook, so the time of an event is the clock's. Nor does it state
 //! its own version, so every input that reads is observed with [`Warning::NoVersion`]: observed,
 //! and never steered.
 //!
-//! Two inputs of the four points give no event. One is a start of a session whose start Hive
-//! holds ([`hive_adapter::Known::started`]): the harness reports a start again when the session is
-//! resumed or compacted, and the folder (`cwd`) may have moved in between, but a session starts
-//! once, and its folder is that of the first start of it that Hive took. The other is the end of a
-//! session that Hive ended ([`hive_adapter::Known::ended`]): Hive wrote that end, as what it meant.
+//! Some inputs give nothing, each by a rule. A start of a session whose start Hive holds
+//! ([`hive_adapter::Known::started`]) gives none again: the harness reports a start again when the
+//! session is resumed or compacted, and the folder (`cwd`) may have moved in between, but a session
+//! starts once, and its folder is that of the first start of it that Hive took. The end of a
+//! session that Hive ended ([`hive_adapter::Known::ended`]) gives nothing: Hive wrote that end, as
+//! what it meant. A stop of a sub-agent of an empty type gives nothing: that is an agent that the
+//! harness runs for itself, or a skill that runs forked, and neither started as a worker.
 //!
-//! The type of a sub-agent may be empty. A skill that runs forked shows as an agent whose
-//! `SubagentStop` has an empty `agent_type` and no `SubagentStart` before it, and the agents that
-//! the harness runs for itself end the same way. Such an end is read as every end: the end of the
-//! worker of its `agent_id`. How the tree shows a worker whose start never came is the
-//! projection's to say. A start of an empty type, or of a type that is no name of an agent, names
-//! its worker `worker`.
+//! Each reading but the closings leans on its one input, and on what Hive holds of the start and
+//! the end of its session, and on no other input: two points that the harness runs side by side
+//! give the same events in either order.
+//!
+//! # The closings
+//!
+//! The harness ends no call that it refused, and no call that an interrupt cut off: a call whose
+//! question nobody could answer, or that a deny rule or a hook refused, has no point after
+//! `PreToolUse` but the batch, and a call whose question the person refused, or that runs when
+//! the person interrupts the turn, has none at all. No point says how a question was answered
+//! either. So the points that end a turn close what the turn leaves open, from what Hive holds open
+//! in the session before the input ([`hive_adapter::Known::standing`]): the calls of the session's
+//! own agent in the turn of the input, with its requests there, which say which call a refusal is
+//! of. They close nothing of a worker, whose calls end at its own points, after the turn that
+//! launched it as well. Each closing is keyed by the call that it closes, as its own end would be,
+//! so a closing that comes again is the same event; a call that names no id of the harness has no
+//! key for an end, and stays open.
+//!
+//! - **`Stop` and `StopFailure`**: the turn ended in order, so a call that stands never ran: the
+//!   harness refused it. Each gets `permission.decided` as `deny` and `tool.finished` as
+//!   `refused`.
+//! - **`Interrupt` whose reason is `permission_denied`**: the person refused the question that
+//!   stood. Each request that stands takes the latest open call of its tool that no other request
+//!   took, which gets `deny` and `refused`; every other call that stands was cut off as it ran,
+//!   and gets `tool.finished` as `interrupted`. Where no request of the turn stands, of any
+//!   agent, Hive took the call of the question and not its request, or the request was paired
+//!   with the end of another call of the same tool: the latest call of the session's own agent
+//!   that stands is the call refused. A request names no id of its call, so a request is paired
+//!   with a call by its tool; a request of a release that names its call would pair by the call.
+//! - **`Interrupt` of any other reason, or of none**: the person stopped a turn whose calls ran.
+//!   Every call that stands gets `interrupted`, and no decision: a decision is written at the end
+//!   of a call that a point reports, at a refusal, and nowhere else. A request that stands there
+//!   may have been answered yes, and no point says so, so it stays undecided in the record, a
+//!   known limit. The recording of release 2.1.347 holds one, of a command that the person let
+//!   run and then stopped, at an `Interrupt` whose reason is `stop`; no recording shows that every
+//!   request that stands at `stop` was answered.
+//!
+//! Each closing has the time of the point that closes, the time of the end of its turn, which is
+//! later than the end of any call of the turn that a point reports. The store holds for an id the
+//! event that comes first by its version, its source, its time and its text, whatever the order in
+//! which they came, so the end of a call that ran takes its id back from a closing that Hive took
+//! before it, as `ok` with its `allow`. The end of a call and the point that ends its turn, where
+//! the harness fires both within one tick of the system's timer, bear one stamp and so one time,
+//! and the text then decides: the end `ok` and its `allow` keep their ids over a closing `refused`
+//! and its `deny`, but a closing `interrupted` keeps its id over the end `ok` of a call whose
+//! `PreToolUse` or end Hive takes after the `Interrupt`, a known limit.
+//!
+//! A closing leans on what Hive took before its input, so the points that close wait for their hook
+//! (`point::HookPoint::waits`). The hooks of the points before it run beside the harness, and one
+//! of them can still reach Hive after the end of its turn. A `PreToolUse` of the session's own
+//! agent whose turn ended at or after the time of its input ([`hive_adapter::Known::turn_ends`])
+//! closes its call at once, as the first such end closed the calls that stood at it, and at the
+//! time of that end: `deny` and `refused` after `Stop` and `StopFailure`, and `interrupted` after
+//! `Interrupt`, since the log holds no reason of an interrupt. The daemon tells such an input no
+//! end whose input it keeps, and takes that end again after the input, so that the end closes the
+//! call by the reason of its own input, as it would have had the input come first (`ends.rs` and
+//! the hub of the daemon of the crate `hive`, The ends taken again): the rule here closes the call
+//! where the daemon keeps no input of the end. This is so of the first take of the input alone: a
+//! `PreToolUse` that Hive took before the end, and that comes again after it from the spool of a
+//! shim whose answer came late, would close `interrupted` the call that the `Interrupt` refused,
+//! so the daemon takes each input once, by its stamp (`daemon/taken.rs` of the crate `hive`). A `PermissionRequest` that comes after the end of its turn finds no call of its
+//! own that stands, since its call was closed by that end or closed itself at once, and closes
+//! nothing. An end that came before the time of the input closed no call of it: a hook of the
+//! person's own that keeps the agent going at `Stop` gives the turn a further end each time, and
+//! the calls between two ends are closed by the later. Hive tells the ends of a turn while its
+//! session stands, so a `PreToolUse` that reaches Hive after the end of its session finds no end of
+//! its turn, and its call stays open.
+//!
+//! A run without a terminal cancels at the end of its last turn each hook that does not wait and
+//! still runs, and ends the process of each within about a second and a half, before `SessionEnd`
+//! fires, as the recording of release 2.1.347 shows. What the shim of such a hook had not posted
+//! or kept in the spool by then never reaches Hive, a known limit: a call whose `PreToolUse` is
+//! lost is missing, and one whose end is lost stays as the end of its turn left it. The points
+//! that wait are not cancelled so.
+//!
+//! The closings rest on two things that the recording of release 2.1.347 shows: a call run in the
+//! background gets its `PostToolUse` at its launch, before the `Stop` of its turn, and a question
+//! that the person dismisses with Esc ends in an interrupt of the reason `permission_denied`, as a
+//! refusal does.
+//!
+//! An end that names no `prompt_id`, as of a session that took no input since it started or since
+//! it was taken up again, names no id of the harness and has a made id, as
+//! `session::Ended::reported` gives it, and the declaration names the hook as its one writer. The
+//! harness's id of the session keys no end: a session that is taken up and closed without an input
+//! twice ends twice, and each end stands. The daemon draws the made id from the stamp of the shim,
+//! so a hook that comes again, which the daemon takes once, gives the end of its first time and no
+//! second one.
 
-use hive_adapter::{Cx, Declaration, Observed, Skipped, Tree, Warning};
+pub mod class;
+pub mod payload;
+pub mod point;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+
+use hive_adapter::{Cx, Declaration, Observed, OpenCall, Seen, Skipped, Tree, Warning};
+use hive_core::actor::Actor;
+use hive_core::clock::draw;
+use hive_core::event::workspace::Folder;
 use hive_core::event::{
-    Data, Event, EventFields, EventId, EventKey, Kind, KindName, Source, agent, session,
+    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
+    model_request, permission, session, skill, tool, turn,
 };
-use hive_core::id::{AgentId, ExternalId, ReportedName, WorkspaceId};
+use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId};
 use hive_core::name::AgentName;
-use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting};
+use hive_core::placement::DialSetting;
+use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEndCause};
+use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{Answer, Point};
-use serde::Deserialize;
+
+use self::payload::{Common, NotRead, Payload};
+use self::point::HookPoint;
 
 /// Why an input that is no JSON of a hook is skipped.
 pub const NOT_A_HOOK: Skipped = Skipped::Unreadable {
     what: "an input that does not read as the input of a hook of Claude Code",
 };
 
-/// Why an input of a point that the adapter does not read yet is skipped: the point as the harness
-/// named it. Block B12 reads the other points. An input that names no point is no input of a hook.
-pub fn not_read_yet(point: &str) -> Skipped {
+/// Why an input of a point that the adapter does not read is skipped: the point as the harness
+/// named it ([`point`]). An input that names no point is no input of a hook.
+pub fn not_read(point: &str) -> Skipped {
     ReportedName::from_reported(point).map_or(NOT_A_HOOK, |point| Skipped::PointNotRead { point })
 }
 
 /// Why a start of a session that names no folder is skipped: its workspace is derived from the
-/// folder (`hive_core::id::WorkspaceId::derived`).
+/// folder (`hive_core::event::workspace::Folder::workspace`).
 pub const NO_FOLDER: Skipped = Skipped::Unreadable {
     what: "a start of a session that names no folder",
 };
 
-/// The input of a hook: the keys that the skeleton reads, of the many that the harness writes.
-///
-/// The page "Hooks reference" of the documentation of Claude Code
-/// (<https://code.claude.com/docs/en/hooks>) gives the fields of each input. Every input has
-/// `session_id`, `transcript_path`, `cwd`, `permission_mode` and `hook_event_name`, and
-/// `agent_id` and `agent_type` where the hook fires inside a sub-agent. The four points that the
-/// skeleton reads add these:
-///
-/// | Point | Its own fields |
-/// |---|---|
-/// | `SessionStart` | `source` (`startup`, `resume`, `clear`, `compact` or `fork`), `model`, `agent_type` where the session was started with `--agent`, and `session_title`; on a resume or a fork after an answer also `seconds_since_last_response`, `context_tokens`, `prompt_cache_likely_expired` and `estimated_cache_write_usd` |
-/// | `SubagentStart` | `agent_id` and `agent_type` |
-/// | `SubagentStop` | `stop_hook_active`, `agent_id`, `agent_type`, `agent_transcript_path`, `last_assistant_message`, `background_tasks` and `session_crons` |
-/// | `SessionEnd` | `reason` (`clear`, `resume`, `logout`, `prompt_input_exit` or `other`) |
-///
-/// A recorded session of release 2.1.332 shows the four points with these fields, and the reading
-/// and the dialect of the test kit follow the recording where the two differ:
-///
-/// | Point | Its fields, as recorded |
-/// |---|---|
-/// | `SessionStart` | `session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `hook_event_name`, `source` and `model`, and no `permission_mode` and no field of an agent |
-/// | `SubagentStart` | `session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `prompt_id`, `agent_id`, `agent_type` and `hook_event_name` |
-/// | `SubagentStop` | those of `SubagentStart`, and `permission_mode`, `effort`, `stop_hook_active`, `agent_transcript_path`, `last_assistant_message`, which one stop lacks, `background_tasks`, each with `id`, `type`, `status`, `description` and `agent_type`, and `session_crons` |
-/// | `SessionEnd` | `session_id`, `transcript_path`, `cwd`, `scratchpad_dir`, `prompt_id`, `hook_event_name` and `reason` |
-///
-/// Every hook that fires inside a sub-agent carries the `session_id` of the session that started
-/// it, with the sub-agent's own `agent_id` and its `agent_type`. The id of a sub-agent is 17
-/// characters: `a` and 16 hexadecimal digits in lower case. Its type is a name such as `Explore`
-/// or `general-purpose`, or empty (the module doc).
-///
-/// The reading takes `hook_event_name`, `session_id`, `cwd`, `agent_id` and `agent_type`, and no
-/// other. Neither the page nor the recording names a version of the harness in any input.
-#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
-pub struct HookInput {
-    /// The point: `SessionStart`, `SubagentStart`, and so on.
-    pub hook_event_name: String,
-    /// The harness's id of the session.
-    pub session_id: String,
-    /// The folder that the session works in. The workspace of a start is derived from it as it
-    /// stands, byte for byte and of any length (`hive_core::id::WorkspaceId::derived`).
-    #[serde(default)]
-    pub cwd: Option<String>,
-    /// The harness's id of the sub-agent, where the hook is about one.
-    #[serde(default)]
-    pub agent_id: Option<String>,
-    /// The type of that sub-agent, such as `Explore`.
-    #[serde(default)]
-    pub agent_type: Option<String>,
-}
+/// Why an input at the depth of a turn that names no prompt is skipped: its turn is derived from
+/// the prompt's id.
+pub const NO_PROMPT: Skipped = Skipped::Unreadable {
+    what: "a hook at the depth of a turn that names no prompt",
+};
+
+/// Why an input of a call that names no tool is skipped.
+pub const NO_TOOL: Skipped = Skipped::Unreadable {
+    what: "a hook of a call that names no tool",
+};
+
+/// Why an input of a call that names no id of the call is skipped: its events are keyed by it.
+pub const NO_CALL: Skipped = Skipped::Unreadable {
+    what: "a hook of a call that names no id of the call",
+};
+
+/// Why an expansion of a prompt that is no slash command, or names no command, is skipped: only a
+/// slash command loads a skill.
+pub const NO_SKILL: Skipped = Skipped::Unreadable {
+    what: "an expansion of a prompt that names no slash command",
+};
+
+/// Why a stop of a sub-agent of an empty type is skipped: it is an agent of the harness's own, or
+/// a skill that ran forked, and neither started as a worker. The recordings write that type as the
+/// empty text; a stop that names no type at all is read as B07 read every stop.
+pub const OWN_AGENT: Skipped = Skipped::Unreadable {
+    what: "a stop of a sub-agent of an empty type",
+};
 
 /// The events of one input of a hook.
 pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed {
     let mut observed = Observed::default();
-    let Ok(input) = serde_json::from_slice::<HookInput>(bytes) else {
-        observed.skipped.push(NOT_A_HOOK);
-        return observed;
+    let (point, common, payload) = match payload::read(bytes) {
+        Ok(read) => read,
+        Err(NotRead::NotAHook) => {
+            observed.skipped.push(NOT_A_HOOK);
+            return observed;
+        }
+        Err(NotRead::Point(point)) => {
+            observed.warnings.push(Warning::NoVersion);
+            observed.skipped.push(not_read(&point));
+            return observed;
+        }
     };
-    // No input of a hook states the version of its harness (the doc of HookInput).
+    // No input of a hook states the version of its harness (the module doc).
     observed.warnings.push(Warning::NoVersion);
-    let Ok(session) = ExternalId::from_reported(&input.session_id) else {
+    let Ok(session) = ExternalId::from_reported(&common.session_id) else {
         observed.skipped.push(Skipped::BadId {
             what: "the harness's id of the session",
         });
@@ -136,43 +242,200 @@ pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed
             &session,
         )
     });
-    let place = Place { tree, cx };
-    match input.hook_event_name.as_str() {
-        "SessionStart" => place.session_started(declaration, &input, &session, &mut observed),
-        "SubagentStart" => place.worker_started(&input, &mut observed),
-        "SubagentStop" => place.worker_finished(&input, &mut observed),
-        "SessionEnd" => place.session_ended(&session, &mut observed),
-        point => observed.skipped.push(not_read_yet(point)),
-    }
-    observed
+    let folder = common.cwd.as_deref().and_then(|cwd| Folder::new(cwd).ok());
+    let place = Place {
+        declaration,
+        tree,
+        session,
+        folder,
+        cx,
+    };
+    place.read(point, &common, payload, &mut observed);
+    let seen = Seen::new(
+        place.tree.session,
+        place.session.clone(),
+        place
+            .folder
+            .map(|folder| (folder.clone(), folder.workspace(cx.node))),
+    );
+    observed.with_seen(vec![seen])
 }
 
-/// What the harness reads as the answer to a hook. The skeleton answers nothing, which lets the
-/// harness go on: the points that wait for an answer are block B12's.
+/// What the harness reads as the answer to a hook. The adapter answers nothing, which lets the
+/// harness go on: no hook states its version, so no hook is steered (the module doc).
 pub fn reply(_point: Point, _answer: &Answer) -> Vec<u8> {
     Vec::new()
 }
 
-/// The session of an input, in the tree.
+/// The session of an input, in the tree, with what the reading needs of the context.
 struct Place<'a> {
+    declaration: &'a Declaration,
     tree: Tree,
+    /// The harness's id of the session.
+    session: ExternalId,
+    /// The folder that the input names, where it names one that is a folder.
+    folder: Option<Folder>,
     cx: &'a Cx<'a>,
 }
 
+/// How a point that ends a turn closes the calls that the turn leaves open (the module doc, The
+/// closings).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Closing {
+    /// `Stop` and `StopFailure`: every call that stands was refused.
+    Refuse,
+    /// `Interrupt` whose reason is `permission_denied`: the call of each request that stands was
+    /// refused, and every other call that stands was interrupted.
+    RefuseAsked,
+    /// `Interrupt` of any other reason: every call that stands was interrupted.
+    Interrupt,
+}
+
+/// A call as its end and its decision are written: the agent that made it, its turn, the
+/// harness's id of it and its tool, and the time of the events.
+struct Ending<'c> {
+    agent: AgentId,
+    turn: TurnId,
+    harness_id: &'c ExternalId,
+    tool: &'c ExternalId,
+    at: Timestamp,
+}
+
+/// The call of a tool that an input is of: the tool, and the harness's id of the call where the
+/// point names one.
+struct Call {
+    tool: ExternalId,
+    name: String,
+    id: Option<ExternalId>,
+}
+
 impl Place<'_> {
-    fn fields(&self, id: EventId, data: Data) -> EventFields {
+    /// The events of an input of a point that the adapter reads.
+    fn read(&self, point: HookPoint, common: &Common, payload: Payload, observed: &mut Observed) {
+        match payload {
+            Payload::Start { source, model } => {
+                self.session_started(source.as_deref(), model.as_deref(), observed);
+            }
+            Payload::End => self.session_ended(common, observed),
+            Payload::Prompt { notice } => self.prompted(common, notice, observed),
+            Payload::Expansion {
+                expansion_type,
+                command_name,
+            } => self.expanded(
+                common,
+                expansion_type.as_deref(),
+                command_name.as_deref(),
+                observed,
+            ),
+            Payload::ToolCall {
+                tool_name,
+                tool_use_id,
+                server,
+            } => self.called(common, tool_name, tool_use_id, server.as_deref(), observed),
+            Payload::PermissionAsked { tool_name, server } => {
+                self.asked(common, tool_name, server.as_deref(), observed);
+            }
+            Payload::ToolDone {
+                tool_name,
+                tool_use_id,
+                duration_ms,
+                skill,
+                success,
+            } => self.done(
+                common,
+                tool_name,
+                tool_use_id,
+                duration_ms,
+                (skill, success),
+                observed,
+            ),
+            Payload::ToolFailed {
+                tool_name,
+                tool_use_id,
+                is_interrupt,
+                duration_ms,
+            } => self.failed(
+                common,
+                tool_name,
+                tool_use_id,
+                is_interrupt,
+                duration_ms,
+                observed,
+            ),
+            Payload::PermissionDenied {
+                tool_name,
+                tool_use_id,
+            } => self.denied(common, tool_name, tool_use_id, observed),
+            Payload::Worker if point == HookPoint::SubagentStart => {
+                self.worker_started(common, observed);
+            }
+            Payload::Worker => self.worker_finished(common, observed),
+            Payload::Stopped => {
+                self.turn_ended(common, TurnEndCause::Finished {}, None, observed);
+                self.close(common, Closing::Refuse, observed);
+            }
+            Payload::StopFailed { error } => {
+                self.turn_ended(common, TurnEndCause::Finished {}, None, observed);
+                self.request_failed(common, error.as_deref(), observed);
+                self.close(common, Closing::Refuse, observed);
+            }
+            Payload::Interrupted { source, refused } => {
+                let person = self
+                    .cx
+                    .person
+                    .filter(|_| source.as_deref() == Some("user"))
+                    .map(|person| Actor::Person { person });
+                self.turn_ended(common, TurnEndCause::Interrupted {}, person, observed);
+                let closing = if refused {
+                    Closing::RefuseAsked
+                } else {
+                    Closing::Interrupt
+                };
+                self.close(common, closing, observed);
+            }
+            Payload::Compacted => self.compacted(observed),
+        }
+    }
+
+    /// The fields of an event of this session, now, from the hook.
+    fn fields(
+        &self,
+        id: EventId,
+        data: Data,
+        agent: AgentId,
+        turn: Option<TurnId>,
+        actor: Option<Actor>,
+    ) -> EventFields {
+        self.fields_at(self.cx.clock.now(), id, data, agent, turn, actor)
+    }
+
+    /// The fields of an event of this session at a time, from the hook.
+    fn fields_at(
+        &self,
+        at: Timestamp,
+        id: EventId,
+        data: Data,
+        agent: AgentId,
+        turn: Option<TurnId>,
+        actor: Option<Actor>,
+    ) -> EventFields {
         EventFields {
             id,
-            at: self.cx.clock.now(),
+            at,
             node: self.cx.node,
             source: Source::Hook,
             run: Some(self.tree.run),
-            agent: Some(self.tree.agent),
+            agent: Some(agent),
             session: Some(self.tree.session),
-            turn: None,
-            actor: None,
+            turn,
+            actor,
             data,
         }
+    }
+
+    /// The fields of an event of the session itself, by its own agent and at no turn.
+    fn of_session(&self, id: EventId, data: Data) -> EventFields {
+        self.fields(id, data, self.tree.agent, None, None)
     }
 
     /// The id of an event of a kind keyed by its occurrence, from the harness's own id of it, under
@@ -185,14 +448,595 @@ impl Place<'_> {
         })
     }
 
+    /// The id of the hook's report of the kind `K` on the event `about`.
+    fn report<K: Kind>(about: EventId) -> EventId {
+        EventId::reported(&ReportKey {
+            about,
+            kind: KindName::of::<K>(),
+            source: Source::Hook,
+        })
+    }
+
+    /// A made id, or the skip of the event where the context's source of randomness gives none.
+    fn made(&self, what: &'static str, observed: &mut Observed) -> Option<EventId> {
+        match draw(self.cx.clock, self.cx.entropy) {
+            Ok(draw) => Some(draw.id(EventId::new)),
+            Err(_) => {
+                observed.skipped.push(Skipped::NoId { what });
+                None
+            }
+        }
+    }
+
+    /// The agent that an input is of: the worker that its `agent_id` names under the session, or
+    /// the session's own agent where it names none.
+    fn agent(&self, common: &Common, observed: &mut Observed) -> Option<AgentId> {
+        let Some(id) = common.agent_id.as_deref() else {
+            return Some(self.tree.agent);
+        };
+        if let Ok(id) = ExternalId::from_reported(id) {
+            Some(AgentId::worker(self.tree.session, &id))
+        } else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the harness's id of a sub-agent",
+            });
+            None
+        }
+    }
+
+    /// The prompt that an input names, by the harness's id of it, with the turn that it derives.
+    fn turn(&self, common: &Common, observed: &mut Observed) -> Option<(TurnId, ExternalId)> {
+        let Some(prompt) = common.prompt_id.as_deref() else {
+            observed.skipped.push(NO_PROMPT);
+            return None;
+        };
+        if let Ok(prompt) = ExternalId::from_reported(prompt) {
+            Some((TurnId::derived(self.tree.session, &prompt), prompt))
+        } else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the harness's id of a prompt",
+            });
+            None
+        }
+    }
+
+    /// The agent and the turn of an input at the depth of a turn.
+    fn in_turn(&self, common: &Common, observed: &mut Observed) -> Option<(AgentId, TurnId)> {
+        let agent = self.agent(common, observed)?;
+        let (turn, _) = self.turn(common, observed)?;
+        Some((agent, turn))
+    }
+
+    /// The call that an input of a tool is of. `keyed` says whether the point keys its events by
+    /// the harness's id of the call, which it must then name.
+    fn call(
+        tool_name: Option<String>,
+        tool_use_id: Option<String>,
+        keyed: bool,
+        observed: &mut Observed,
+    ) -> Option<Call> {
+        let Some(name) = tool_name else {
+            observed.skipped.push(NO_TOOL);
+            return None;
+        };
+        let Ok(tool) = ExternalId::from_reported(&name) else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the name of a tool",
+            });
+            return None;
+        };
+        let id = match (tool_use_id, keyed) {
+            (_, false) => None,
+            (None, true) => {
+                observed.skipped.push(NO_CALL);
+                return None;
+            }
+            (Some(id), true) => {
+                if let Ok(id) = ExternalId::from_reported(&id) {
+                    Some(id)
+                } else {
+                    observed.skipped.push(Skipped::BadId {
+                        what: "the harness's id of a call of a tool",
+                    });
+                    return None;
+                }
+            }
+        };
+        Some(Call { tool, name, id })
+    }
+
+    fn session_started(&self, source: Option<&str>, model: Option<&str>, observed: &mut Observed) {
+        // A resume is written always, under the first draw of its input, so that a resume taken
+        // twice under one stamp writes its first time again and nothing new; the start and its
+        // report come before it where Hive does not hold the start.
+        let resumed = match source {
+            Some("resume") => Some(self.made("the resume of a session", observed)),
+            _ => None,
+        };
+        if !self.cx.known.started(self.tree.session) {
+            self.started_here(source, model, observed);
+        }
+        // A start again of a session that started gives nothing else: its folder stays that of
+        // the first start of it that Hive took (the module doc).
+        if let Some(Some(id)) = resumed {
+            let resumed = session::Resumed {
+                rotation: None,
+                placement: None,
+            };
+            write(observed, self.of_session(id, resumed.into()));
+        }
+    }
+
+    /// The start of a session whose start Hive does not hold, and its report.
+    fn started_here(&self, source: Option<&str>, model: Option<&str>, observed: &mut Observed) {
+        let derived_from = match source {
+            Some("startup" | "clear") => Some(Vec::new()),
+            // A fork, or a resume, a compaction or a start of a word that the reading does not know
+            // of a session whose start Hive did not take: the input names no origin.
+            _ => None,
+        };
+        // The folder as the harness reported it, of any length and in any script: the workspace
+        // is derived from its bytes, and the event holds the id and nothing of the folder.
+        let Some(folder) = &self.folder else {
+            observed.skipped.push(NO_FOLDER);
+            return;
+        };
+        let started = session::Started {
+            harness: self.declaration.harness.clone(),
+            workspace: folder.workspace(self.cx.node),
+            harness_id: Some(self.session.clone()),
+        };
+        let id = self.keyed::<session::Started>(&self.session);
+        if !write(observed, self.of_session(id, started.into())) {
+            return;
+        }
+        let reported = session::Reported {
+            about: id,
+            on: session::ReportOn::Started {
+                model: model.and_then(|model| DialSetting::from_reported(model).ok()),
+                effort: None,
+                account: None,
+                derived_from,
+            },
+        };
+        let report = Self::report::<session::Reported>(id);
+        write(observed, self.of_session(report, reported.into()));
+    }
+
+    fn session_ended(&self, common: &Common, observed: &mut Observed) {
+        if self.cx.known.ended(self.tree.session).is_some() {
+            // Hive ended the session and wrote its end, as what it meant.
+            return;
+        }
+        let prompt = match common.prompt_id.as_deref().map(ExternalId::from_reported) {
+            Some(Ok(prompt)) => Some(prompt),
+            Some(Err(_)) => {
+                observed.skipped.push(Skipped::BadId {
+                    what: "the harness's id of a prompt",
+                });
+                return;
+            }
+            None => None,
+        };
+        let ended = session::Ended::reported(EndCause::Closed {}, &self.session, prompt.as_ref());
+        // An end at a prompt is keyed by it; an end at no prompt has a made id (the module doc).
+        let id = match &prompt {
+            Some(prompt) => self.keyed::<session::Ended>(prompt),
+            None => {
+                let Some(id) = self.made("the end of a session", observed) else {
+                    return;
+                };
+                id
+            }
+        };
+        write(observed, self.of_session(id, ended.into()));
+    }
+
+    fn prompted(&self, common: &Common, notice: bool, observed: &mut Observed) {
+        let Some(agent) = self.agent(common, observed) else {
+            return;
+        };
+        let Some((turn, prompt)) = self.turn(common, observed) else {
+            return;
+        };
+        let id = self.keyed::<turn::Started>(&prompt);
+        let started = turn::Started {
+            harness_id: Some(prompt),
+        };
+        if !write(
+            observed,
+            self.fields(id, started.into(), agent, Some(turn), None),
+        ) {
+            return;
+        }
+        // A prompt that the harness submitted as a task's notice names no prompter, which the core
+        // reads as the harness; a typed one names the person, where the context knows them.
+        let Some(person) = self.cx.person.filter(|_| !notice) else {
+            return;
+        };
+        let reported = turn::Reported {
+            about: id,
+            on: turn::ReportOn::Started {},
+        };
+        let report = Self::report::<turn::Reported>(id);
+        let actor = Some(Actor::Person { person });
+        write(
+            observed,
+            self.fields(report, reported.into(), agent, Some(turn), actor),
+        );
+    }
+
+    fn expanded(
+        &self,
+        common: &Common,
+        expansion_type: Option<&str>,
+        command_name: Option<&str>,
+        observed: &mut Observed,
+    ) {
+        let (Some("slash_command"), Some(command)) = (expansion_type, command_name) else {
+            observed.skipped.push(NO_SKILL);
+            return;
+        };
+        let Ok(skill) = ExternalId::from_reported(command) else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the name of a skill",
+            });
+            return;
+        };
+        let Some((agent, turn)) = self.in_turn(common, observed) else {
+            return;
+        };
+        let Some(id) = self.made("the load of a skill", observed) else {
+            return;
+        };
+        let loaded = skill::Loaded {
+            harness_id: None,
+            skill,
+        };
+        write(
+            observed,
+            self.fields(id, loaded.into(), agent, Some(turn), None),
+        );
+    }
+
+    fn called(
+        &self,
+        common: &Common,
+        tool_name: Option<String>,
+        tool_use_id: Option<String>,
+        server: Option<&str>,
+        observed: &mut Observed,
+    ) {
+        let Some(call) = Self::call(tool_name, tool_use_id, true, observed) else {
+            return;
+        };
+        let Some((agent, turn)) = self.in_turn(common, observed) else {
+            return;
+        };
+        let Some(harness_id) = call.id else {
+            return;
+        };
+        let called = tool::Called {
+            harness_id: Some(harness_id.clone()),
+            tool: call.tool,
+            class: class::class_of(&call.name, server),
+        };
+        let id = self.keyed::<tool::Called>(&harness_id);
+        let tool = called.tool.clone();
+        if write(
+            observed,
+            self.fields(id, called.into(), agent, Some(turn), None),
+        ) && common.agent_id.is_none()
+        {
+            self.closed_after_its_end(turn, &harness_id, &tool, observed);
+        }
+    }
+
+    fn asked(
+        &self,
+        common: &Common,
+        tool_name: Option<String>,
+        server: Option<&str>,
+        observed: &mut Observed,
+    ) {
+        let Some(call) = Self::call(tool_name, None, false, observed) else {
+            return;
+        };
+        let Some((agent, turn)) = self.in_turn(common, observed) else {
+            return;
+        };
+        let Some(id) = self.made("a request of a permission", observed) else {
+            return;
+        };
+        let requested = permission::Requested {
+            harness_id: None,
+            class: class::class_of(&call.name, server),
+            tool: call.tool,
+        };
+        write(
+            observed,
+            self.fields(id, requested.into(), agent, Some(turn), None),
+        );
+    }
+
+    /// The end of a call that ran, as `ok`, `failed` or `interrupted`: its end, the report of how
+    /// long it ran where the input says, and the decision that let it run.
+    fn ran(
+        &self,
+        common: &Common,
+        call: Call,
+        outcome: tool::ToolOutcome,
+        duration_ms: Option<u64>,
+        observed: &mut Observed,
+    ) -> Option<(AgentId, TurnId, ExternalId)> {
+        let (agent, turn) = self.in_turn(common, observed)?;
+        let harness_id = call.id?;
+        let ending = Ending {
+            agent,
+            turn,
+            harness_id: &harness_id,
+            tool: &call.tool,
+            at: self.cx.clock.now(),
+        };
+        let end = self.keyed::<tool::Finished>(&harness_id);
+        let duration = duration_ms.and_then(|ms| Duration::from_millis(ms).ok());
+        if self.finished(&ending, outcome, observed)
+            && let Some(duration) = duration
+        {
+            let reported = tool::Reported {
+                about: end,
+                on: tool::ReportOn::Finished {
+                    result_size: None,
+                    duration: Some(duration),
+                },
+            };
+            let report = Self::report::<tool::Reported>(end);
+            write(
+                observed,
+                self.fields(report, reported.into(), agent, Some(turn), None),
+            );
+        }
+        self.decided(&ending, permission::PermissionVerdict::Allow, observed);
+        Some((agent, turn, harness_id.clone()))
+    }
+
+    /// The end of a call, keyed by the call, and whether it was kept.
+    fn finished(
+        &self,
+        ending: &Ending<'_>,
+        outcome: tool::ToolOutcome,
+        observed: &mut Observed,
+    ) -> bool {
+        let finished = tool::Finished {
+            harness_id: Some(ending.harness_id.clone()),
+            tool: ending.tool.clone(),
+            outcome,
+        };
+        let id = self.keyed::<tool::Finished>(ending.harness_id);
+        write(observed, self.of_call(ending, id, finished.into()))
+    }
+
+    /// The decision of the permission of a call, keyed by the call.
+    fn decided(
+        &self,
+        ending: &Ending<'_>,
+        verdict: permission::PermissionVerdict,
+        observed: &mut Observed,
+    ) {
+        let decided = permission::Decided {
+            harness_id: Some(ending.harness_id.clone()),
+            tool: ending.tool.clone(),
+            verdict,
+        };
+        let id = self.keyed::<permission::Decided>(ending.harness_id);
+        write(observed, self.of_call(ending, id, decided.into()));
+    }
+
+    /// The fields of an end or a decision of a call, at its turn and its time.
+    fn of_call(&self, ending: &Ending<'_>, id: EventId, data: Data) -> EventFields {
+        self.fields_at(ending.at, id, data, ending.agent, Some(ending.turn), None)
+    }
+
+    fn done(
+        &self,
+        common: &Common,
+        tool_name: Option<String>,
+        tool_use_id: Option<String>,
+        duration_ms: Option<u64>,
+        (skill, success): (Option<String>, Option<bool>),
+        observed: &mut Observed,
+    ) {
+        let Some(call) = Self::call(tool_name, tool_use_id, true, observed) else {
+            return;
+        };
+        let of_skill = call.name == "Skill";
+        let Some((agent, turn, harness_id)) =
+            self.ran(common, call, tool::ToolOutcome::Ok, duration_ms, observed)
+        else {
+            return;
+        };
+        // A call of `Skill` loaded its skill where the harness says it succeeded, and else loaded
+        // nothing.
+        let Some(skill) = skill.filter(|_| of_skill && success == Some(true)) else {
+            return;
+        };
+        let Ok(skill) = ExternalId::from_reported(&skill) else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the name of a skill",
+            });
+            return;
+        };
+        let loaded = skill::Loaded {
+            harness_id: Some(harness_id.clone()),
+            skill,
+        };
+        let id = self.keyed::<skill::Loaded>(&harness_id);
+        write(
+            observed,
+            self.fields(id, loaded.into(), agent, Some(turn), None),
+        );
+    }
+
+    fn failed(
+        &self,
+        common: &Common,
+        tool_name: Option<String>,
+        tool_use_id: Option<String>,
+        is_interrupt: Option<bool>,
+        duration_ms: Option<u64>,
+        observed: &mut Observed,
+    ) {
+        let Some(call) = Self::call(tool_name, tool_use_id, true, observed) else {
+            return;
+        };
+        let outcome = if is_interrupt == Some(true) {
+            tool::ToolOutcome::Interrupted
+        } else {
+            tool::ToolOutcome::Failed
+        };
+        self.ran(common, call, outcome, duration_ms, observed);
+    }
+
+    fn denied(
+        &self,
+        common: &Common,
+        tool_name: Option<String>,
+        tool_use_id: Option<String>,
+        observed: &mut Observed,
+    ) {
+        let Some(call) = Self::call(tool_name, tool_use_id, true, observed) else {
+            return;
+        };
+        let Some((agent, turn)) = self.in_turn(common, observed) else {
+            return;
+        };
+        let Some(harness_id) = call.id else {
+            return;
+        };
+        let ending = Ending {
+            agent,
+            turn,
+            harness_id: &harness_id,
+            tool: &call.tool,
+            at: self.cx.clock.now(),
+        };
+        self.refused(&ending, observed);
+    }
+
+    /// A call that the harness refused, keyed by the call: the decision `deny`, and its end as
+    /// `refused`.
+    fn refused(&self, ending: &Ending<'_>, observed: &mut Observed) {
+        self.decided(ending, permission::PermissionVerdict::Deny, observed);
+        self.finished(ending, tool::ToolOutcome::Refused, observed);
+    }
+
+    /// Closes what the turn of an input that ends it leaves open: the calls of the session's own
+    /// agent in that turn that Hive holds open, as the closing says (the module doc, The
+    /// closings). A point inside a worker, or one that names no prompt, closes nothing; the end of
+    /// its turn said why it skipped.
+    fn close(&self, common: &Common, closing: Closing, observed: &mut Observed) {
+        if common.agent_id.is_some() {
+            return;
+        }
+        let prompt = common
+            .prompt_id
+            .as_deref()
+            .and_then(|prompt| ExternalId::from_reported(prompt).ok());
+        let Some(prompt) = prompt else {
+            return;
+        };
+        let (agent, turn) = (self.tree.agent, TurnId::derived(self.tree.session, &prompt));
+        let standing = self.cx.known.standing(self.tree.session);
+        let calls: Vec<&OpenCall> = standing
+            .calls
+            .iter()
+            .filter(|call| call.agent == agent && call.turn == turn)
+            .collect();
+        let refused: BTreeSet<usize> = match closing {
+            Closing::Refuse => (0..calls.len()).collect(),
+            Closing::Interrupt => BTreeSet::new(),
+            // A refusal where no request of the turn stands, of any agent, is of a call whose
+            // request Hive does not hold: the latest call of the session's own agent.
+            Closing::RefuseAsked if !standing.requests.iter().any(|asked| asked.turn == turn) => {
+                calls.len().checked_sub(1).into_iter().collect()
+            }
+            Closing::RefuseAsked => {
+                let mut refused = BTreeSet::new();
+                let asked = standing
+                    .requests
+                    .iter()
+                    .filter(|request| request.agent == agent && request.turn == turn);
+                for request in asked {
+                    let latest = (0..calls.len())
+                        .rev()
+                        .find(|at| !refused.contains(at) && calls[*at].tool == request.tool);
+                    refused.extend(latest);
+                }
+                refused
+            }
+        };
+        let now = self.cx.clock.now();
+        for (at, call) in calls.iter().enumerate() {
+            let Some(harness_id) = &call.harness_id else {
+                continue;
+            };
+            let ending = Ending {
+                agent: call.agent,
+                turn: call.turn,
+                harness_id,
+                tool: &call.tool,
+                at: now,
+            };
+            if refused.contains(&at) {
+                self.refused(&ending, observed);
+            } else {
+                self.finished(&ending, tool::ToolOutcome::Interrupted, observed);
+            }
+        }
+    }
+
+    /// Closes the call of a `PreToolUse` of the session's own agent whose turn ended at or after
+    /// the time of the input, though Hive takes the input after that end (the module doc, The
+    /// closings): as the first such end closed the calls that stood at it, at the time of that
+    /// end. An end at `Stop` or `StopFailure` refuses it; an end at `Interrupt` interrupts it,
+    /// since the log holds no reason of an interrupt; an end of the session under the turn closes
+    /// nothing, as it closes nothing at its own point.
+    fn closed_after_its_end(
+        &self,
+        turn: TurnId,
+        call: &ExternalId,
+        tool: &ExternalId,
+        observed: &mut Observed,
+    ) {
+        let now = self.cx.clock.now();
+        let ends = self.cx.known.turn_ends(self.tree.session, turn);
+        let Some(first) = ends
+            .iter()
+            .filter(|ended| ended.agent == self.tree.agent && now <= ended.end.at)
+            .min_by_key(|ended| ended.end.at)
+        else {
+            return;
+        };
+        let ending = Ending {
+            agent: self.tree.agent,
+            turn,
+            harness_id: call,
+            tool,
+            at: first.end.at,
+        };
+        match first.end.cause {
+            TurnEndCause::Finished {} => self.refused(&ending, observed),
+            TurnEndCause::Interrupted {} => {
+                self.finished(&ending, tool::ToolOutcome::Interrupted, observed);
+            }
+            TurnEndCause::SessionEnded {} => {}
+        }
+    }
+
     /// The worker that a start or an end of a sub-agent is about, as the harness names it, under
     /// the session of the input, and the id of its agent.
-    fn worker(
-        &self,
-        input: &HookInput,
-        observed: &mut Observed,
-    ) -> Option<(agent::Worker, AgentId)> {
-        let id = input
+    fn worker(&self, common: &Common, observed: &mut Observed) -> Option<(agent::Worker, AgentId)> {
+        let id = common
             .agent_id
             .as_deref()
             .and_then(|id| ExternalId::from_reported(id).ok());
@@ -210,39 +1054,20 @@ impl Place<'_> {
         Some((worker, agent))
     }
 
-    fn session_started(
-        &self,
-        declaration: &Declaration,
-        input: &HookInput,
-        session: &ExternalId,
-        observed: &mut Observed,
-    ) {
-        if self.cx.known.started(self.tree.session) {
-            // A resume or a compaction of a session that started: its folder stays that of the
-            // first start of it that Hive took (the module doc).
-            return;
+    /// The fields of an event of a worker: at the depth of an agent, in the run of the session.
+    fn of_worker(&self, id: EventId, data: Data, agent: AgentId) -> EventFields {
+        EventFields {
+            session: None,
+            ..self.fields(id, data, agent, None, None)
         }
-        // The folder as the harness reported it, of any length and in any script: the workspace
-        // is derived from its bytes, and the event holds the id and nothing of the folder.
-        let Some(folder) = input.cwd.as_deref().filter(|cwd| !cwd.is_empty()) else {
-            observed.skipped.push(NO_FOLDER);
-            return;
-        };
-        let started = session::Started {
-            harness: declaration.harness.clone(),
-            workspace: WorkspaceId::derived(self.cx.node, folder),
-            harness_id: Some(session.clone()),
-        };
-        let id = self.keyed::<session::Started>(session);
-        write(observed, self.fields(id, started.into()));
     }
 
-    fn worker_started(&self, input: &HookInput, observed: &mut Observed) {
-        let Some((worker, agent)) = self.worker(input, observed) else {
+    fn worker_started(&self, common: &Common, observed: &mut Observed) {
+        let Some((worker, agent)) = self.worker(common, observed) else {
             return;
         };
         let id = self.keyed::<agent::Started>(&worker.harness_id);
-        let kind = input.agent_type.as_deref();
+        let kind = common.agent_type.as_deref();
         let name = kind
             .map(str::to_ascii_lowercase)
             .and_then(|text| text.parse::<AgentName>().ok())
@@ -262,16 +1087,15 @@ impl Place<'_> {
             brief: None,
             worker: Some(worker),
         };
-        let fields = EventFields {
-            agent: Some(agent),
-            session: None,
-            ..self.fields(id, started.into())
-        };
-        write(observed, fields);
+        write(observed, self.of_worker(id, started.into(), agent));
     }
 
-    fn worker_finished(&self, input: &HookInput, observed: &mut Observed) {
-        let Some((worker, agent)) = self.worker(input, observed) else {
+    fn worker_finished(&self, common: &Common, observed: &mut Observed) {
+        if common.agent_type.as_deref() == Some("") {
+            observed.skipped.push(OWN_AGENT);
+            return;
+        }
+        let Some((worker, agent)) = self.worker(common, observed) else {
             return;
         };
         let id = self.keyed::<agent::Finished>(&worker.harness_id);
@@ -279,856 +1103,81 @@ impl Place<'_> {
             outcome: AgentOutcome::Done,
             worker: Some(worker),
         };
-        let fields = EventFields {
-            agent: Some(agent),
-            session: None,
-            ..self.fields(id, finished.into())
-        };
-        write(observed, fields);
+        write(observed, self.of_worker(id, finished.into(), agent));
     }
 
-    fn session_ended(&self, session: &ExternalId, observed: &mut Observed) {
-        if self.cx.known.ended(self.tree.session).is_some() {
-            // Hive ended the session and wrote its end, as what it meant.
+    fn turn_ended(
+        &self,
+        common: &Common,
+        cause: TurnEndCause,
+        actor: Option<Actor>,
+        observed: &mut Observed,
+    ) {
+        let Some((agent, turn)) = self.in_turn(common, observed) else {
             return;
-        }
-        let ended = session::Ended {
-            cause: EndCause::Closed {},
-            harness_id: Some(session.clone()),
         };
-        let id = self.keyed::<session::Ended>(session);
-        write(observed, self.fields(id, ended.into()));
+        let Some(id) = self.made("the end of a turn", observed) else {
+            return;
+        };
+        let ended = turn::Ended { cause };
+        write(
+            observed,
+            self.fields(id, ended.into(), agent, Some(turn), actor),
+        );
+    }
+
+    fn request_failed(&self, common: &Common, error: Option<&str>, observed: &mut Observed) {
+        // A failure that names no error is not written: the kind holds the error's name.
+        let Some(error) = error else {
+            return;
+        };
+        let Ok(error) = ExternalId::from_reported(error) else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the name of an error",
+            });
+            return;
+        };
+        let Some((agent, turn)) = self.in_turn(common, observed) else {
+            return;
+        };
+        let Some(id) = self.made("a failure of a request of a model", observed) else {
+            return;
+        };
+        let failed = model_request::Failed {
+            harness_id: None,
+            error,
+        };
+        write(
+            observed,
+            self.fields(id, failed.into(), agent, Some(turn), None),
+        );
+    }
+
+    fn compacted(&self, observed: &mut Observed) {
+        let Some(id) = self.made("a compaction", observed) else {
+            return;
+        };
+        let compacted = session::Compacted {
+            context_before: None,
+            context_after: None,
+        };
+        write(observed, self.of_session(id, compacted.into()));
     }
 }
 
-/// Makes an event and keeps it, or skips the input where it breaks a rule of its kind.
-fn write(observed: &mut Observed, fields: EventFields) {
+/// Makes an event and keeps it, or skips the input where it breaks a rule of its kind. It says
+/// whether the event was kept.
+fn write(observed: &mut Observed, fields: EventFields) -> bool {
     match Event::new(fields) {
-        Ok(event) => observed.events.push(event),
-        Err(_) => observed.skipped.push(Skipped::Unreadable {
-            what: "an input whose event breaks a rule of its kind",
-        }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use hive_adapter::{Adapter, Cx, Input, Known, Observed, Skipped, Tree, Warning};
-    use hive_core::clock::{Entropy, NoEntropy, SeededEntropy, SimulatedClock};
-    use hive_core::event::{Data, EventId, EventKey, Keying, KindName, Source, agent, session};
-    use hive_core::id::{
-        AgentId, ExternalId, NodeId, RANDOM_BYTES, ReportedName, RunId, SessionId, WorkspaceId,
-    };
-    use hive_core::name::AgentName;
-    use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting};
-    use hive_core::strategy::{config, reported_text};
-    use hive_core::time::Timestamp;
-    use proptest::prelude::*;
-    use serde_json::{Value, json};
-
-    use super::{NO_FOLDER, NOT_A_HOOK};
-    use crate::adapter::{ClaudeCode, declaration, harness};
-
-    /// The time of the clock of the tests: 2030-01-01T00:00:00Z.
-    const START_MS: i64 = 1_893_456_000_000;
-
-    /// The harness's id of the session of the tests, invented in the form that the harness gives.
-    const SESSION: &str = "0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a60";
-
-    /// The folder of that session, invented.
-    const FOLDER: &str = "/work/shop";
-
-    /// The transcript of that session, invented in the form of the page.
-    const TRANSCRIPT: &str =
-        "~/.claude/projects/-work-shop/0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a60.jsonl";
-
-    /// The scratch folder of that session, invented.
-    const SCRATCH: &str = "~/.claude/scratchpad/0f6c1a52";
-
-    /// The harness's id of a prompt of that session, invented.
-    const PROMPT: &str = "5b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
-
-    /// The harness's id of a sub-agent of that session, invented in the recorded form: `a` and 16
-    /// hexadecimal digits, 17 characters in all.
-    const WORKER: &str = "a3e81c0d29f4b6a71";
-
-    /// The keys that the reading takes (the doc of `HookInput`).
-    const READ: &[&str] = &[
-        "hook_event_name",
-        "session_id",
-        "cwd",
-        "agent_id",
-        "agent_type",
-    ];
-
-    /// The input of `SessionStart`, with the recorded fields (the doc of `HookInput`) and
-    /// invented values.
-    fn session_start() -> Value {
-        json!({
-            "session_id": SESSION,
-            "transcript_path": TRANSCRIPT,
-            "cwd": FOLDER,
-            "scratchpad_dir": SCRATCH,
-            "hook_event_name": "SessionStart",
-            "source": "startup",
-            "model": "a-model",
-        })
-    }
-
-    /// The input of `SubagentStart`, with the recorded fields.
-    fn subagent_start() -> Value {
-        json!({
-            "session_id": SESSION,
-            "transcript_path": TRANSCRIPT,
-            "cwd": FOLDER,
-            "scratchpad_dir": SCRATCH,
-            "prompt_id": PROMPT,
-            "agent_id": WORKER,
-            "agent_type": "Explore",
-            "hook_event_name": "SubagentStart",
-        })
-    }
-
-    /// The input of `SubagentStop`, with the recorded fields.
-    fn subagent_stop() -> Value {
-        json!({
-            "session_id": SESSION,
-            "transcript_path": TRANSCRIPT,
-            "cwd": FOLDER,
-            "scratchpad_dir": SCRATCH,
-            "prompt_id": PROMPT,
-            "agent_id": WORKER,
-            "agent_type": "Explore",
-            "hook_event_name": "SubagentStop",
-            "permission_mode": "default",
-            "effort": "medium",
-            "stop_hook_active": false,
-            "agent_transcript_path": "~/.claude/projects/-work-shop/0f6c1a52-3b9e-4d07-8a1f-5c2e7b9d4a60/subagents/agent-a3e81c0d29f4b6a71.jsonl",
-            "last_assistant_message": "The search found two places to change.",
-            "background_tasks": [{
-                "id": "b7c1",
-                "type": "agent",
-                "status": "running",
-                "description": "Read the notes.",
-                "agent_type": "general-purpose",
-            }],
-            "session_crons": [],
-        })
-    }
-
-    /// The input of `SessionEnd`, with the recorded fields.
-    fn session_end() -> Value {
-        json!({
-            "session_id": SESSION,
-            "transcript_path": TRANSCRIPT,
-            "cwd": FOLDER,
-            "scratchpad_dir": SCRATCH,
-            "prompt_id": PROMPT,
-            "hook_event_name": "SessionEnd",
-            "reason": "prompt_input_exit",
-        })
-    }
-
-    /// The input of each point that the reading reads, in the order of a session.
-    fn every_point() -> [Value; 4] {
-        [
-            session_start(),
-            subagent_start(),
-            subagent_stop(),
-            session_end(),
-        ]
-    }
-
-    fn start() -> Timestamp {
-        Timestamp::from_unix_millis(START_MS)
-            .unwrap_or_else(|error| panic!("the start of the tests is a time: {error:?}"))
-    }
-
-    fn node() -> NodeId {
-        NodeId::new(start(), [7; RANDOM_BYTES])
-    }
-
-    fn external(text: &str) -> ExternalId {
-        ExternalId::from_reported(text)
-            .unwrap_or_else(|error| panic!("{text} is an external id: {error:?}"))
-    }
-
-    /// The tree of the session of the tests, started by hand.
-    fn by_hand() -> Tree {
-        let declared = declaration();
-        Tree::by_hand(
-            &declared.harness,
-            declared.session_ids,
-            node(),
-            &external(SESSION),
-        )
-    }
-
-    /// Hive launched no session, ended none and holds the start of none.
-    struct Nothing;
-
-    impl Known for Nothing {
-        fn session(&self, _: &ExternalId) -> Option<Tree> {
-            None
+        Ok(event) => {
+            observed.events.push(event);
+            true
         }
-
-        fn ended(&self, _: SessionId) -> Option<EndCause> {
-            None
-        }
-
-        fn started(&self, _: SessionId) -> bool {
+        Err(_) => {
+            observed.skipped.push(Skipped::Unreadable {
+                what: "an input whose event breaks a rule of its kind",
+            });
             false
-        }
-    }
-
-    /// Hive launched no session and ended none, and holds the start of the session of the tests.
-    struct Held;
-
-    impl Known for Held {
-        fn session(&self, _: &ExternalId) -> Option<Tree> {
-            None
-        }
-
-        fn ended(&self, _: SessionId) -> Option<EndCause> {
-            None
-        }
-
-        fn started(&self, session: SessionId) -> bool {
-            session == by_hand().session
-        }
-    }
-
-    /// Hive launched every session, in this tree, and ended it where `ended` says so.
-    struct Launched {
-        tree: Tree,
-        ended: bool,
-    }
-
-    impl Known for Launched {
-        fn session(&self, _: &ExternalId) -> Option<Tree> {
-            Some(self.tree)
-        }
-
-        fn ended(&self, session: SessionId) -> Option<EndCause> {
-            (self.ended && session == self.tree.session).then_some(EndCause::Stopped {})
-        }
-
-        fn started(&self, _: SessionId) -> bool {
-            false
-        }
-    }
-
-    /// A source of randomness that has none.
-    struct Empty;
-
-    impl Entropy for Empty {
-        fn draw(&self) -> Result<[u8; RANDOM_BYTES], NoEntropy> {
-            Err(NoEntropy)
-        }
-    }
-
-    /// What the adapter makes of an input, at a time and with entropy of a seed.
-    fn observed_at(
-        input: &[u8],
-        known: &dyn Known,
-        at: Timestamp,
-        entropy: &dyn Entropy,
-    ) -> Observed {
-        let clock = SimulatedClock::new(at);
-        let cx = Cx::new(node(), &clock, entropy, known);
-        ClaudeCode::observing()
-            .observe(Input::new(&Source::Hook, input), &cx)
-            .unwrap_or_else(|error| panic!("the adapter reads no hook: {error:?}"))
-    }
-
-    /// What the adapter makes of an input at the start of the tests, with entropy of the seed 7.
-    fn observed(input: &Value, known: &dyn Known) -> Observed {
-        let bytes = serde_json::to_vec(input)
-            .unwrap_or_else(|error| panic!("an input of the tests is JSON: {error}"));
-        observed_at(&bytes, known, start(), &SeededEntropy::new(7))
-    }
-
-    /// What the adapter makes of an input with no session that Hive knows.
-    fn observed_input(input: &Value) -> Observed {
-        observed(input, &Nothing)
-    }
-
-    /// The one event of an input, where it gave one and skipped nothing.
-    fn one(observed: &Observed) -> &hive_core::event::Event {
-        assert!(
-            observed.skipped.is_empty(),
-            "the input was skipped: {:?}",
-            observed.skipped
-        );
-        match observed.events.as_slice() {
-            [event] => event,
-            events => panic!(
-                "the input gave {} events, not one: {events:?}",
-                events.len()
-            ),
-        }
-    }
-
-    /// Whether a text has the recorded form of the id of a sub-agent (the doc of `HookInput`).
-    fn of_the_recorded_form(id: &str) -> bool {
-        id.len() == 17
-            && id.starts_with('a')
-            && id
-                .bytes()
-                .skip(1)
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }
-
-    #[test]
-    fn the_invented_id_of_a_worker_has_the_recorded_form() {
-        assert!(
-            of_the_recorded_form(WORKER),
-            "{WORKER} is not `a` and 16 hexadecimal digits"
-        );
-        assert!(!of_the_recorded_form("a3e81c0d29f4b6a715"), "18 characters");
-        assert!(!of_the_recorded_form("b3e81c0d29f4b6a71"), "no `a` first");
-        assert!(!of_the_recorded_form("a3E81c0d29f4b6a71"), "a capital");
-    }
-
-    #[test]
-    fn session_start_gives_the_keyed_start() {
-        let observed = observed(&session_start(), &Nothing);
-        let event = one(&observed);
-        let tree = by_hand();
-        let started = session::Started {
-            harness: harness(),
-            workspace: WorkspaceId::derived(node(), FOLDER),
-            harness_id: Some(external(SESSION)),
-        };
-        assert_eq!(event.data, Data::SessionStarted(started));
-        let key = EventKey {
-            session: tree.session,
-            kind: KindName::of::<session::Started>(),
-            harness_id: external(SESSION),
-        };
-        assert_eq!(event.id, EventId::derived(&key));
-        assert_eq!(
-            (event.run, event.agent, event.session),
-            (Some(tree.run), Some(tree.agent), Some(tree.session))
-        );
-        assert_eq!(
-            (&event.source, event.at, event.node),
-            (&Source::Hook, start(), node())
-        );
-        assert_eq!(event.actor, None);
-    }
-
-    #[test]
-    fn a_second_session_start_gives_the_same_id() {
-        let first = observed(&session_start(), &Nothing);
-        let mut resumed = session_start();
-        resumed["source"] = json!("resume");
-        let bytes = serde_json::to_vec(&resumed)
-            .unwrap_or_else(|error| panic!("an input of the tests is JSON: {error}"));
-        let later = Timestamp::from_unix_millis(START_MS + 3_600_000)
-            .unwrap_or_else(|error| panic!("an hour later is a time: {error:?}"));
-        let second = observed_at(&bytes, &Nothing, later, &SeededEntropy::new(8));
-        let (first, second) = (one(&first), one(&second));
-        assert_eq!(first.id, second.id);
-        assert_ne!(first.at, second.at, "the two starts are of two times");
-    }
-
-    #[test]
-    fn a_compact_start_after_a_cd_gives_nothing_where_hive_holds_the_start() {
-        let mut compacted = session_start();
-        compacted["source"] = json!("compact");
-        compacted["cwd"] = json!(format!("{FOLDER}/app"));
-        let again = observed(&compacted, &Held);
-        assert!(
-            again.events.is_empty() && again.skipped.is_empty(),
-            "a session starts once, in the folder of its first start: {:?}, {:?}",
-            again.events,
-            again.skipped
-        );
-        let mut other = compacted.clone();
-        other["session_id"] = json!("9d3e5f71-0a2b-4c6d-8e1f-2a3b4c5d6e7f");
-        assert!(
-            matches!(one(&observed(&other, &Held)).data, Data::SessionStarted(_)),
-            "the first start of another session is written, whatever its source"
-        );
-    }
-
-    #[test]
-    fn subagent_start_gives_a_worker_hosted_in_the_session() {
-        let observed = observed(&subagent_start(), &Nothing);
-        let event = one(&observed);
-        let tree = by_hand();
-        let worker = AgentId::worker(tree.session, &external(WORKER));
-        assert_eq!(
-            (event.run, event.agent, event.session),
-            (Some(tree.run), Some(worker), None)
-        );
-        let Data::AgentStarted(started) = &event.data else {
-            panic!("SubagentStart gave {:?}", event.data);
-        };
-        let explore: AgentName = "explore"
-            .parse()
-            .unwrap_or_else(|error| panic!("explore is a name of an agent: {error:?}"));
-        let reported = ReportedName::from_reported("Explore")
-            .unwrap_or_else(|| panic!("Explore is a reported name"));
-        assert_eq!(started.parent, Some(tree.agent));
-        assert_eq!(started.name, explore);
-        assert_eq!(
-            started.role,
-            Some(AgentRole::Reported { name: reported }),
-            "the role keeps the type as the harness spelled it"
-        );
-        assert_eq!(started.hosting, Hosting::InSession);
-        assert!(started.step.is_none() && started.template.is_none() && started.brief.is_none());
-        assert_eq!(
-            (&event.source, event.at, event.actor.as_ref()),
-            (&Source::Hook, start(), None)
-        );
-        assert_eq!(started.worker, Some(the_worker()));
-        assert_eq!(
-            event.id,
-            keyed(KindName::of::<agent::Started>(), WORKER),
-            "the id is derived from the session, the kind and the worker's agent_id"
-        );
-    }
-
-    /// The worker of the tests, as the harness names it: the session and its agent_id.
-    fn the_worker() -> agent::Worker {
-        agent::Worker {
-            session: by_hand().session,
-            harness_id: external(WORKER),
-        }
-    }
-
-    /// The id of an event of a kind keyed by the harness's id given, in the session of the tests.
-    fn keyed(kind: KindName, harness_id: &str) -> EventId {
-        EventId::derived(&EventKey {
-            session: by_hand().session,
-            kind,
-            harness_id: external(harness_id),
-        })
-    }
-
-    #[test]
-    fn subagent_stop_finishes_that_worker() {
-        let started = observed(&subagent_start(), &Nothing);
-        let finished = observed(&subagent_stop(), &Nothing);
-        let (started, finished) = (one(&started), one(&finished));
-        let tree = by_hand();
-        assert_eq!(
-            (finished.run, finished.agent, finished.session),
-            (Some(tree.run), started.agent, None),
-            "the end is of the worker that the start started"
-        );
-        assert_eq!(
-            finished.data,
-            Data::AgentFinished(agent::Finished {
-                outcome: AgentOutcome::Done,
-                worker: Some(the_worker()),
-            })
-        );
-        assert_eq!(finished.actor, None);
-        assert_eq!(
-            finished.id,
-            keyed(KindName::of::<agent::Finished>(), WORKER)
-        );
-    }
-
-    #[test]
-    fn session_end_ends_the_session() {
-        let observed = observed(&session_end(), &Nothing);
-        let event = one(&observed);
-        let tree = by_hand();
-        assert_eq!(
-            (event.run, event.agent, event.session),
-            (Some(tree.run), Some(tree.agent), Some(tree.session))
-        );
-        assert_eq!(
-            event.data,
-            Data::SessionEnded(session::Ended {
-                cause: EndCause::Closed {},
-                harness_id: Some(external(SESSION)),
-            })
-        );
-        assert_eq!(
-            event.id,
-            keyed(KindName::of::<session::Ended>(), SESSION),
-            "the id is derived from the session, the kind and the session's id"
-        );
-    }
-
-    /// An input that a hook sends again, later and with other randomness, as a spool of the shim
-    /// will (block B12), gives the events of the first time under the same ids, so that the store
-    /// keeps the first and writes nothing new.
-    #[test]
-    fn an_input_sent_again_gives_the_same_events() {
-        let later = Timestamp::from_unix_millis(START_MS + 60_000)
-            .unwrap_or_else(|error| panic!("a minute later is a time: {error:?}"));
-        for input in every_point() {
-            let bytes = serde_json::to_vec(&input)
-                .unwrap_or_else(|error| panic!("an input of the tests is JSON: {error}"));
-            let first = observed_at(&bytes, &Nothing, start(), &SeededEntropy::new(7));
-            let again = observed_at(&bytes, &Nothing, later, &SeededEntropy::new(8));
-            let (first, again) = (one(&first), one(&again));
-            assert_eq!(
-                (first.id, &first.data, first.agent, first.session),
-                (again.id, &again.data, again.agent, again.session),
-                "{}: an input sent again is the same event. Derive its id from the harness's id in crates/hive-claude/src/hooks/mod.rs",
-                input["hook_event_name"]
-            );
-        }
-    }
-
-    /// The tree of a session that Hive launched: a run and an agent that Hive made, and the
-    /// session that the harness's id of it derives, as for every session that the harness names.
-    fn launched() -> Tree {
-        let at = start();
-        Tree::new(
-            RunId::new(at, [1; RANDOM_BYTES]),
-            AgentId::new(at, [2; RANDOM_BYTES]),
-            SessionId::derived(&harness(), None, &external(SESSION)),
-        )
-    }
-
-    #[test]
-    fn an_end_that_hive_wrote_is_not_written_again() {
-        let tree = launched();
-        let ended = observed(&session_end(), &Launched { tree, ended: true });
-        assert!(ended.events.is_empty(), "{:?}", ended.events);
-        assert!(ended.skipped.is_empty(), "{:?}", ended.skipped);
-        let running = observed(&session_end(), &Launched { tree, ended: false });
-        assert_eq!(one(&running).session, Some(tree.session));
-    }
-
-    #[test]
-    fn a_session_that_hive_launched_keeps_the_tree_that_hive_gave_it() {
-        let tree = launched();
-        let known = Launched { tree, ended: false };
-        for input in every_point() {
-            let observed = observed(&input, &known);
-            let event = one(&observed);
-            assert_eq!(event.run, Some(tree.run), "{input}");
-            assert!(
-                event.session == Some(tree.session) || event.data.name().starts_with("agent."),
-                "{input}"
-            );
-        }
-        let worker = observed(&subagent_start(), &known);
-        assert_eq!(
-            one(&worker).agent,
-            Some(AgentId::worker(tree.session, &external(WORKER)))
-        );
-    }
-
-    #[test]
-    fn a_point_not_read_yet_is_skipped_with_why() {
-        let prompt = json!({
-            "session_id": SESSION,
-            "transcript_path": TRANSCRIPT,
-            "cwd": FOLDER,
-            "permission_mode": "default",
-            "hook_event_name": "UserPromptSubmit",
-            "prompt": "Find the two places to change.",
-        });
-        let observed = observed(&prompt, &Nothing);
-        assert!(observed.events.is_empty(), "{:?}", observed.events);
-        let point = ReportedName::from_reported("UserPromptSubmit").expect("a name");
-        assert_eq!(observed.skipped, vec![Skipped::PointNotRead { point }]);
-    }
-
-    #[test]
-    fn an_input_that_is_no_hook_is_skipped_with_why() {
-        let entropy = SeededEntropy::new(7);
-        for bytes in [
-            &b"not JSON"[..],
-            br#"{"hook_event_name":"SessionStart"}"#,
-            br#"["SessionStart"]"#,
-        ] {
-            let observed = observed_at(bytes, &Nothing, start(), &entropy);
-            assert!(observed.events.is_empty(), "{:?}", observed.events);
-            assert_eq!(observed.skipped, vec![NOT_A_HOOK]);
-            assert!(observed.warnings.is_empty(), "no input of a hook was read");
-        }
-    }
-
-    #[test]
-    fn an_id_that_is_no_external_id_drops_the_reading_and_is_never_cut() {
-        let long = "s".repeat(ExternalId::MAX_LEN + 1);
-        for (key, value, what) in [
-            (
-                "session_id",
-                long.as_str(),
-                "the harness's id of the session",
-            ),
-            ("session_id", "", "the harness's id of the session"),
-            ("agent_id", "", "the harness's id of a sub-agent"),
-        ] {
-            let mut input = subagent_start();
-            input[key] = json!(value);
-            let observed = observed(&input, &Nothing);
-            assert!(observed.events.is_empty(), "{key}: {:?}", observed.events);
-            assert_eq!(observed.skipped, vec![Skipped::BadId { what }], "{key}");
-        }
-        let mut nowhere = session_start();
-        nowhere["cwd"] = json!("");
-        assert_eq!(observed(&nowhere, &Nothing).skipped, vec![NO_FOLDER]);
-        if let Some(fields) = nowhere.as_object_mut() {
-            fields.remove("cwd");
-        }
-        assert_eq!(observed(&nowhere, &Nothing).skipped, vec![NO_FOLDER]);
-    }
-
-    /// A start in a folder that no external id could hold is kept, with the workspace of its
-    /// bytes: a deep folder of Cyrillic names, 312 characters once percent-encoded, a deep folder
-    /// of names in CJK, and a long path of Windows.
-    #[test]
-    fn a_start_in_a_folder_of_any_length_and_any_script_is_kept() {
-        let long = format!(r"\\?\C:\{}", r"работа\".repeat(2_000));
-        for folder in [
-            "/home/user/Документи/Проекти/Клиентски портал/фронтенд/компоненти",
-            "/home/user/文档/项目/客户门户/前端/组件/按钮/图标/大号/深色/新版/备份/最终",
-            long.as_str(),
-        ] {
-            let mut start = session_start();
-            start["cwd"] = json!(folder);
-            let observed = observed(&start, &Nothing);
-            let Data::SessionStarted(started) = &one(&observed).data else {
-                panic!("a start gives session.started: {:?}", observed.events);
-            };
-            assert_eq!(started.workspace, WorkspaceId::derived(node(), folder));
-        }
-    }
-
-    #[test]
-    fn a_stop_of_an_empty_type_without_a_start_ends_its_worker_all_the_same() {
-        // A skill that runs forked: a SubagentStop of an empty type, no SubagentStart before it,
-        // and no last message.
-        let mut forked = subagent_stop();
-        forked["agent_type"] = json!("");
-        if let Some(fields) = forked.as_object_mut() {
-            fields.remove("last_assistant_message");
-        }
-        let observed = observed(&forked, &Nothing);
-        let event = one(&observed);
-        let tree = by_hand();
-        assert_eq!(
-            event.agent,
-            Some(AgentId::worker(tree.session, &external(WORKER)))
-        );
-        assert_eq!(
-            event.data,
-            Data::AgentFinished(agent::Finished {
-                outcome: AgentOutcome::Done,
-                worker: Some(the_worker()),
-            })
-        );
-        let without = |mut input: Value| {
-            if let Some(fields) = input.as_object_mut() {
-                fields.remove("agent_type");
-            }
-            input
-        };
-        assert_eq!(
-            one(&observed_input(&without(subagent_stop()))).data,
-            event.data,
-            "a stop without the key reads alike"
-        );
-    }
-
-    #[test]
-    fn a_start_of_a_type_that_is_no_name_of_an_agent_names_its_worker_worker() {
-        for kind in [json!(""), json!("  "), json!("Code Reviewer"), Value::Null] {
-            let mut input = subagent_start();
-            input["agent_type"] = kind.clone();
-            let observed = observed(&input, &Nothing);
-            let Data::AgentStarted(started) = &one(&observed).data else {
-                panic!("the start of a type {kind} starts no worker");
-            };
-            assert_eq!(started.name.as_str(), "worker", "{kind}");
-            let reported = kind.as_str().and_then(ReportedName::from_reported);
-            assert_eq!(
-                started.role,
-                reported.map(|name| AgentRole::Reported { name }),
-                "{kind}"
-            );
-        }
-    }
-
-    #[test]
-    fn every_id_is_derived_and_needs_no_randomness() {
-        for input in every_point() {
-            let bytes = serde_json::to_vec(&input)
-                .unwrap_or_else(|error| panic!("an input of the tests is JSON: {error}"));
-            let observed = observed_at(&bytes, &Nothing, start(), &Empty);
-            assert!(one(&observed).id.is_derived(), "{input}");
-        }
-    }
-
-    #[test]
-    fn every_input_of_a_hook_is_observed_with_no_version_and_never_steered() {
-        let mut inputs = every_point().to_vec();
-        inputs.push(json!({
-            "session_id": SESSION,
-            "cwd": FOLDER,
-            "hook_event_name": "Stop",
-        }));
-        for input in inputs {
-            let observed = observed(&input, &Nothing);
-            assert_eq!(observed.warnings, vec![Warning::NoVersion], "{input}");
-            assert!(
-                observed.tested.is_none() && observed.ask.is_none(),
-                "{input}"
-            );
-        }
-    }
-
-    /// Every kind that the hooks write is keyed by its occurrence and written under its derived
-    /// id, so the declaration names no source of a kind with no key and none of a keyed kind with a
-    /// made id.
-    #[test]
-    fn the_hooks_write_only_keyed_kinds_and_the_declaration_names_no_writer() {
-        let adapter = ClaudeCode::observing();
-        let writers = &adapter.declaration().writers;
-        for input in every_point() {
-            for event in observed(&input, &Nothing).events {
-                assert_eq!(
-                    (event.data.keying(), event.id.is_derived()),
-                    (Keying::Occurrence, true),
-                    "{}",
-                    event.data.name()
-                );
-            }
-        }
-        assert!(
-            writers.unkeyed.is_empty() && writers.unidentified.is_empty(),
-            "{writers:?}"
-        );
-    }
-
-    #[test]
-    fn what_the_dialect_of_the_kit_says_reads_into_the_events_of_its_points() {
-        use hive_testkit::fake::claude::input_of;
-        use hive_testkit::fake::script::{SCRIPT, Script, Step};
-
-        let session = |session: &str, parent: Option<&str>| Script {
-            script: SCRIPT,
-            harness: crate::adapter::HARNESS.into(),
-            version: None,
-            session: session.into(),
-            parent: parent.map(str::to_owned),
-            model: "a-model".into(),
-            workspace: "shop".into(),
-            start_ms: START_MS,
-            steps: Vec::new(),
-        };
-        let coordinator = session(SESSION, None);
-        let worker = session("explore", Some(SESSION));
-        let start = Step::Start { resumed_from: None };
-        let end = Step::End { exit: 0 };
-        let mut kinds = Vec::new();
-        let mut agents = Vec::new();
-        for (script, step) in [
-            (&coordinator, &start),
-            (&worker, &start),
-            (&worker, &Step::Stop),
-            (&worker, &end),
-            (&coordinator, &Step::Stop),
-            (&coordinator, &end),
-        ] {
-            let Some(input) = input_of(script, step) else {
-                continue;
-            };
-            let observed = observed(&input, &Nothing);
-            let event = one(&observed);
-            kinds.push(event.data.name());
-            agents.push(event.agent);
-        }
-        assert_eq!(
-            kinds,
-            [
-                "session.started",
-                "agent.started",
-                "agent.finished",
-                "session.ended"
-            ]
-        );
-        let tree = by_hand();
-        let worker = AgentId::worker(tree.session, &external("explore"));
-        assert_eq!(
-            agents,
-            [
-                Some(tree.agent),
-                Some(worker),
-                Some(worker),
-                Some(tree.agent)
-            ]
-        );
-    }
-
-    /// Any value of JSON, up to three levels deep.
-    fn json_value() -> BoxedStrategy<Value> {
-        let leaf = prop_oneof![
-            Just(Value::Null),
-            any::<bool>().prop_map(Value::Bool),
-            any::<i64>().prop_map(|number| json!(number)),
-            reported_text().prop_map(Value::String),
-        ];
-        leaf.prop_recursive(3, 24, 4, |inner| {
-            prop_oneof![
-                proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
-                proptest::collection::btree_map("[a-z_]{1,12}", inner, 0..4)
-                    .prop_map(|map| Value::Object(map.into_iter().collect())),
-            ]
-        })
-        .boxed()
-    }
-
-    /// Keys that the reading does not take, each with any value: the fields of the page that it
-    /// leaves unread among them.
-    fn unknown_keys() -> BoxedStrategy<Vec<(String, Value)>> {
-        let named = prop_oneof![
-            proptest::sample::select(vec![
-                "transcript_path",
-                "scratchpad_dir",
-                "prompt_id",
-                "permission_mode",
-                "effort",
-                "source",
-                "model",
-                "reason",
-                "stop_hook_active",
-                "last_assistant_message",
-                "agent_transcript_path",
-                "background_tasks",
-                "session_crons",
-            ])
-            .prop_map(str::to_owned),
-            "[a-z_]{1,24}".prop_filter("a key that the reading takes", |key| {
-                !READ.contains(&key.as_str())
-            }),
-        ];
-        proptest::collection::vec((named, json_value()), 0..6).boxed()
-    }
-
-    proptest! {
-        #![proptest_config(config())]
-
-        #[test]
-        fn a_key_the_reading_does_not_know_changes_nothing(
-            point in 0..4_usize,
-            keys in unknown_keys(),
-        ) {
-            let plain = every_point()[point].clone();
-            let mut more = plain.clone();
-            for (key, value) in keys {
-                more[key.as_str()] = value;
-            }
-            // The plain input is read into its one event, so that the two are not alike for
-            // being refused alike.
-            let read = observed(&plain, &Nothing);
-            prop_assert_eq!(read.events.len(), 1);
-            prop_assert!(read.skipped.is_empty(), "{:?}", read.skipped);
-            prop_assert_eq!(observed(&more, &Nothing), read);
         }
     }
 }

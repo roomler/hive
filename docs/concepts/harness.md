@@ -85,13 +85,19 @@ Claude Code is the first adapter, and it shows the rule Hive follows everywhere:
 | Surface | Used for | Documented and stable? |
 |---|---|---|
 | headless run with a JSON event stream in and out | sessions Hive launches | yes |
-| hooks, including an HTTP handler type | sessions the person starts by hand: start, stop, tool calls, sub-agent start and stop, permission requests, idle and waiting signals, compaction, model switches | yes |
+| hooks, of the command type | sessions the person starts by hand: start, resume and end, prompts and the skills they name, tool calls and their ends, permission requests and refusals, sub-agent start and stop, the ends of a turn and an interrupt, compaction. Not read: idle and waiting notices (`Notification`), since the end of a turn and the request say both; model switches, since the model comes with the status line; a compaction that began; and the points of tasks, worktrees and instruction files. The HTTP handler type waits for a key of the daemon that admits the hooks alone | yes |
 | status line input | live cost, context size, limits and cache state per session, at no token cost | yes |
 | OpenTelemetry metrics and events | tokens and cost with session and agent ids, to any backend | yes |
 | the list of background sessions as JSON | which sessions wait, and for what | yes |
 | transcript files | history from before Hive, and details the other surfaces lack | no: internal format, behind a versioned importer |
 
 There is no official SDK for Rust. The adapter spawns the CLI and speaks its documented stream.
+
+### Setting up Claude Code
+
+`hive setup claude` writes Hive's hooks and status line into the user settings of a profile of Claude Code, and `hive setup claude --undo` takes them out. Setup adds one group at each point that the adapter reads, which runs the binary by its absolute path with no shell, and replaces the command of the person's status line with Hive's, which runs the person's command and prints what it prints. It keeps the person's command, and the file as it was, in a record in Hive's home, and prints the person's command. Where it runs under a home of Hive other than the default, the hooks and the status line name that home, so a harness started without the `HIVE_HOME` of setup still reaches the record.
+
+Undo gives the file as it was before setup where the file is still as setup left it. Where the person or the harness changed it since, undo takes out exactly Hive's entries, puts the person's status line command back, and keeps every other change. Where the harness wrote the file again in its own layout, undo gives the file in that layout, without Hive's entries: byte for byte the file before setup only where that file had the harness's layout already. Where the home holds no record of the profile, as after the home was removed, undo takes out Hive's hooks and leaves Hive's status line, since the person's command was in the record alone, and says what the person can do.
 
 ## Reused, and what Hive adds
 
