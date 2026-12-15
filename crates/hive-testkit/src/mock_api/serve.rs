@@ -78,14 +78,16 @@ use hive_api::contract::door::{
     read_body, refusal,
 };
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::findings::FindingView;
 use hive_api::contract::live::{
     ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, CaughtUp, EventItem, EventPage, Frame, Narrowing,
     Reset, ResetReason, STREAMS_MOST, start_after,
 };
 use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
-    self, AgentsQuery, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, Paging,
-    PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery,
+    self, AgentsQuery, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery, MarkedQuery,
+    NoQuery, Paging, PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery, RunsQuery,
+    SessionsQuery,
 };
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterDecision, RouterSessionView};
@@ -95,7 +97,7 @@ use hive_api::contract::views::{
 };
 use hive_api::contract::{MAJOR, REVISION};
 use hive_core::actor::Actor;
-use hive_core::event::Stated;
+use hive_core::event::{Data, ReadEvent, Stated};
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::placement::PlacementFields;
 use hive_core::spine::Project;
@@ -1285,6 +1287,23 @@ impl Shared {
                 })?;
                 json(200, &page)
             }
+            "findings.list" => {
+                let query: FindingsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<FindingView> =
+                    findings(&self.log.texts, &self.taken, checkpoint.after, views)
+                        .into_iter()
+                        .filter(|view| {
+                            within(set.as_ref(), view.project)
+                                && query.run.is_none_or(|run| run == view.run)
+                        })
+                        .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::newest_first(view.at, view.event)
+                })?;
+                json(200, &page)
+            }
             "events.list" => {
                 let query: EventsQuery = ask.query()?;
                 ask.no_body()?;
@@ -1915,6 +1934,81 @@ fn router_session(view: &SessionView, views: &super::golden::Views) -> RouterSes
         prediction: None,
         drift: None,
     }
+}
+
+/// The findings of the detectors that the first `after` texts of a log hold, as the route of the
+/// findings gives them: newest first, by `at` and then by the id of the event, both descending.
+/// Of the texts of an id, the one that a store holds stands ([`taken`](super::golden::taken)),
+/// and an id whose standing text this build does not read is no finding. A finding is an event
+/// `analysis.finding_recorded` whose actor is a rule, its detector, in a run of `views`, the views
+/// that the texts are read with: a finding of the diagnosis, whose actor is no rule, gives no item,
+/// and neither does a finding in no run.
+///
+/// The mock knows no detector: the sentence of each finding is the name of its detector, and no
+/// detector is shown, as no rating of a home and no default of a build shows one. The words of
+/// each detector come with the analyser (block B20), and the mock gives its rows then.
+pub(crate) fn findings(
+    texts: &[String],
+    taken: &[bool],
+    after: u32,
+    views: &super::golden::Views,
+) -> Vec<FindingView> {
+    let after = usize::try_from(after).unwrap_or(usize::MAX);
+    let mut standing = BTreeMap::new();
+    for (text, _) in texts
+        .iter()
+        .zip(taken)
+        .take(after)
+        .filter(|(_, taken)| **taken)
+    {
+        let Some(stated) = RawValue::from_string(text.clone())
+            .ok()
+            .and_then(|raw| Stated::of(&raw).ok())
+        else {
+            continue;
+        };
+        let read = match text.parse::<ReadEvent>() {
+            Ok(ReadEvent::Read(event)) => Some(event),
+            Ok(ReadEvent::Unread(_)) | Err(_) => None,
+        };
+        standing.insert(stated.id, read);
+    }
+    let mut items: Vec<FindingView> = standing
+        .into_values()
+        .flatten()
+        .filter_map(|event| {
+            let Data::AnalysisFindingRecorded(finding) = &event.data else {
+                return None;
+            };
+            let Some(Actor::Rule { rule, .. }) = &event.actor else {
+                return None;
+            };
+            let run = event.run?;
+            let project = views
+                .runs
+                .iter()
+                .find(|view| view.run.id == run)?
+                .run
+                .project;
+            Some(FindingView {
+                event: event.id,
+                at: event.at,
+                run,
+                project,
+                detector: rule.clone(),
+                about: finding.about,
+                agent: finding.agent,
+                session: None,
+                subject: finding.subject.clone(),
+                numbers: finding.numbers.clone(),
+                rests_on: finding.rests_on,
+                statement: rule.as_str().to_owned(),
+                shown: false,
+            })
+        })
+        .collect();
+    items.sort_by_key(|item| std::cmp::Reverse((item.at, item.event.to_string())));
+    items
 }
 
 /// The projects of the views as records, for the expansion of a set.
@@ -3153,6 +3247,282 @@ Authorization: Bearer {}
             get(&api, "/v1/placements").status,
             200,
             "a resource that it serves is answered"
+        );
+    }
+
+    /// The id of a finding of the test, by its last digits.
+    fn finding_id(last: u8) -> hive_core::event::EventId {
+        format!("01a24b00-0000-700e-8f00-0000000000{last:02x}")
+            .parse()
+            .expect("an id of the test reads as an event id")
+    }
+
+    /// Writes into `folder` the seed log with findings after it: three findings of detectors in
+    /// two runs of two projects, of which two at one time and in the order of the log the one with
+    /// the greater id first; a finding of the first version of the kind; a finding of the
+    /// diagnosis; and a finding of a detector in no run. A checkpoint at the end, a copy of the last
+    /// one of the seed, reflects the whole log. Gives the run and the agent of the first finding,
+    /// and the run of the second.
+    fn with_findings(folder: &std::path::Path) -> (RunId, AgentId, RunId) {
+        let mut views = seed::views();
+        let mut last = views.checkpoints.last().expect("a last checkpoint").clone();
+        let first = last
+            .views
+            .runs
+            .last()
+            .expect("a run of the seed")
+            .run
+            .clone();
+        let other = last
+            .views
+            .runs
+            .iter()
+            .find(|view| view.run.project != first.project)
+            .expect("a run of another project in the seed")
+            .run
+            .id;
+        let agent = last
+            .views
+            .agents
+            .iter()
+            .find(|view| view.agent.run == first.id)
+            .expect("an agent of the first run")
+            .agent
+            .id;
+        let node = views.installation.node;
+        let rule = |name: &str| format!(r#"{{"kind":"rule","rule":"{name}","project":null}}"#);
+        let body = |digit: char| format!("sha256:{}", digit.to_string().repeat(64));
+        let event = |id: u8,
+                     at: &str,
+                     run: Option<RunId>,
+                     by: Option<AgentId>,
+                     actor: &str,
+                     version: u8,
+                     data: String| {
+            let run = run.map_or("null".to_owned(), |run| format!("\"{run}\""));
+            let by = by.map_or("null".to_owned(), |agent| format!("\"{agent}\""));
+            format!(
+                r#"{{"id":"{}","at":"2026-12-06T{at}.000Z","node":"{node}","source":"hive","run":{run},"agent":{by},"session":null,"turn":null,"actor":{actor},"kind":"analysis.finding_recorded","version":{version},"data":{data}}}"#,
+                finding_id(id)
+            )
+        };
+        let data = |id: u8,
+                    about: &str,
+                    agent: Option<AgentId>,
+                    numbers: &str,
+                    rests_on: u32,
+                    subject: &str| {
+            let agent = agent.map_or("null".to_owned(), |agent| format!("\"{agent}\""));
+            let events = (0..rests_on.min(32))
+                .map(|at| format!(r#""01a24c00-0000-7ff0-8f00-00000000{id:02x}{at:02x}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                r#"{{"id":"01a24b00-0000-7ff0-8f00-0000000000{id:02x}","about":"{about}","class":null,"step":null,"role":null,"agent":{agent},"runs":[],"numbers":[{numbers}],"events":[{events}],"rests_on":{rests_on},"subject":{subject},"statement":null,"evidence":null}}"#
+            )
+        };
+        let lines = [
+            event(
+                1,
+                "09:59:30",
+                Some(first.id),
+                None,
+                &rule("opening-block"),
+                2,
+                data(
+                    1,
+                    "cost",
+                    Some(agent),
+                    r#"{"name":"opening","value":{"kind":"tokens","tokens":81303}},{"name":"resent_share","value":{"kind":"share","share":986000}}"#,
+                    40,
+                    r#""model-standard-1""#,
+                ),
+            ),
+            event(
+                3,
+                "09:59:00",
+                Some(other),
+                None,
+                &rule("rotations"),
+                2,
+                data(
+                    3,
+                    "time",
+                    None,
+                    r#"{"name":"rotations","value":{"kind":"count","count":5}}"#,
+                    5,
+                    "null",
+                ),
+            ),
+            event(
+                2,
+                "09:59:00",
+                Some(first.id),
+                None,
+                &rule("tree-idle"),
+                2,
+                data(
+                    2,
+                    "time",
+                    None,
+                    r#"{"name":"idle","value":{"kind":"duration","duration":5460000}}"#,
+                    2,
+                    "null",
+                ),
+            ),
+            event(
+                4,
+                "09:58:00",
+                Some(first.id),
+                None,
+                &rule("coordinator-share"),
+                1,
+                format!(
+                    r#"{{"id":"01a24b00-0000-7ff0-8f00-000000000004","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"statement":"{}","evidence":"{}"}}"#,
+                    body('a'),
+                    body('b')
+                ),
+            ),
+            event(
+                5,
+                "09:59:45",
+                Some(first.id),
+                Some(agent),
+                "null",
+                2,
+                data(
+                    5,
+                    "reliability",
+                    None,
+                    r#"{"name":"failed","value":{"kind":"count","count":1}}"#,
+                    1,
+                    "null",
+                ),
+            ),
+            event(
+                6,
+                "09:59:50",
+                None,
+                None,
+                &rule("rotations"),
+                2,
+                data(
+                    6,
+                    "time",
+                    None,
+                    r#"{"name":"rotations","value":{"kind":"count","count":3}}"#,
+                    3,
+                    "null",
+                ),
+            ),
+        ];
+        let mut text = seed::events_text();
+        for line in &lines {
+            assert!(
+                matches!(line.parse::<ReadEvent>(), Ok(ReadEvent::Read(_))),
+                "a finding of the test is an event of this build: {line}"
+            );
+            text.push_str(line);
+            text.push('\n');
+        }
+        last.after += u32::try_from(lines.len()).expect("a few lines");
+        views.checkpoints.push(last);
+        let views = serde_json::to_string(&views).expect("the views write as JSON");
+        std::fs::create_dir_all(folder).expect("the folder of the log with findings");
+        std::fs::write(folder.join(super::super::golden::EVENTS), text)
+            .expect("the events of the log with findings");
+        std::fs::write(folder.join(super::super::golden::VIEWS), views)
+            .expect("the views of the log with findings");
+        (first.id, agent, other)
+    }
+
+    #[test]
+    fn the_findings_are_those_of_the_detectors_newest_first_narrowed_and_paged() {
+        let mut made = None;
+        let api = start_with(|options| {
+            options.log = options.home.join("findings");
+            made = Some(with_findings(&options.log));
+        });
+        let (run, agent, other) = made.expect("the log with findings is written");
+        let ids = |target: &str| -> Vec<hive_core::event::EventId> {
+            let page: Page<FindingView> = body(&get(&api, target));
+            page.items.iter().map(|view| view.event).collect()
+        };
+        assert_eq!(
+            ids("/v1/findings"),
+            [1, 3, 2, 4].map(finding_id),
+            "the findings of the detectors in a run, newest first by at and then by the id of the event: no finding of the diagnosis and none in no run (findings() in mock_api/serve.rs)"
+        );
+        assert_eq!(
+            ids(&format!("/v1/findings?run={run}")),
+            [1, 2, 4].map(finding_id),
+            "the findings narrowed to one run"
+        );
+        let project = |run: RunId| {
+            let page: Page<hive_api::contract::views::RunView> = body(&get(&api, "/v1/runs"));
+            page.items
+                .iter()
+                .find(|view| view.run.id == run)
+                .expect("a run of the seed")
+                .run
+                .project
+        };
+        assert_eq!(
+            ids(&format!("/v1/findings?project={}", project(other))),
+            [finding_id(3)],
+            "the findings narrowed to the project of the other run"
+        );
+        let mut walked = Vec::new();
+        let mut target = "/v1/findings?limit=1".to_owned();
+        for _ in 0..5 {
+            let page: Page<FindingView> = body(&get(&api, &target));
+            walked.extend(page.items.iter().map(|view| view.event));
+            match page.next {
+                Some(next) => target = format!("/v1/findings?limit=1&next={}", next.as_str()),
+                None => break,
+            }
+        }
+        assert_eq!(
+            walked,
+            [1, 3, 2, 4].map(finding_id),
+            "a walk of one item a page"
+        );
+        let page: Page<FindingView> = body(&get(&api, &format!("/v1/findings?run={run}")));
+        let first = page.items.first().expect("a finding of the run");
+        let opening: Vec<hive_core::finding::Number> = serde_json::from_str(
+            r#"[{"name":"opening","value":{"kind":"tokens","tokens":81303}},{"name":"resent_share","value":{"kind":"share","share":986000}}]"#,
+        )
+        .expect("the numbers of the test read");
+        assert_eq!(
+            (
+                first.run,
+                first.project,
+                first.detector.as_str(),
+                first.agent,
+                first.session
+            ),
+            (run, project(run), "opening-block", Some(agent), None),
+            "the run and its project, the detector as the rule of the actor, the agent of the record and no session"
+        );
+        assert_eq!(
+            (
+                first.numbers.clone(),
+                first.rests_on.get(),
+                first.subject.as_ref().map(|subject| subject.as_str())
+            ),
+            (opening, 40, Some("model-standard-1")),
+            "the numbers, the count of the events and the subject of the record"
+        );
+        assert_eq!(
+            (first.statement.as_str(), first.shown),
+            ("opening-block", false),
+            "the mock knows no detector: the sentence is the name of the detector, and none is shown"
+        );
+        let old = page.items.last().expect("the finding of the first version");
+        assert_eq!(
+            (old.event, old.numbers.len(), old.rests_on.get()),
+            (finding_id(4), 0, 0),
+            "a finding of the first version of the kind holds no number, and its record counted no event"
         );
     }
 

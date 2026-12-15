@@ -1,0 +1,19 @@
+{
+  "route": "findings.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/findings?run=01a24a94-de80-7006-8001-000000000000",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [],
+      "narrowed": null,
+      "next": null
+    }
+  }
+}
