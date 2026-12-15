@@ -215,10 +215,12 @@ impl PriceTable {
     /// once by [`Money::from_millionths`]. The cost of a run is the sum of the costs of its
     /// requests.
     ///
-    /// The cost is unknown, and never a cost of nothing, where a class with tokens has no row
-    /// ([`CostError::NoPrice`]), a condition of the request is neither named by the row that
-    /// prices a class nor listed as neutral ([`CostError::UnknownCondition`]), or a unit has no row
-    /// ([`CostError::NoUsePrice`]). A class with no tokens costs nothing, priced or not.
+    /// The cost is unknown, and never a cost of nothing, where the billing says that the uses of
+    /// the request are not reported ([`CostError::UsesUnreported`]), whatever the table prices and
+    /// whatever uses it lists, a class with tokens has no row ([`CostError::NoPrice`]), a condition
+    /// of the request is neither named by the row that prices a class nor listed as neutral
+    /// ([`CostError::UnknownCondition`]), or a unit has no row ([`CostError::NoUsePrice`]). A class
+    /// with no tokens costs nothing, priced or not.
     ///
     /// The check of the conditions holds for the request as a whole. A request without tokens of
     /// any class has no row that could name a condition, so any condition of it that is not
@@ -232,6 +234,9 @@ impl PriceTable {
         tokens: &TokenCounts,
         billing: &Billing,
     ) -> Result<Money, CostError> {
+        if billing.uses_unreported() {
+            return Err(CostError::UsesUnreported);
+        }
         let prompt = tokens.prompt();
         let mut millionths: u128 = 0;
         let mut classes = tokens.by_class().filter(|(_, count)| *count > 0).peekable();
@@ -414,6 +419,48 @@ mod tests {
     const OUTPUT: TokenClass = TokenClass::Output {};
     /// One input token and one output token, the fresh input being the whole prompt.
     const ONE_EACH: &str = r#"{"input":1000000,"output":1000000,"cache_read":0,"cache_write":[]}"#;
+
+    /// A request whose billing says that its uses are not reported has an unknown cost: with a row
+    /// for its unit in the table or without one, with uses of its own or none, and with tokens or
+    /// none. The same request with its uses reported is priced as before.
+    #[test]
+    fn a_request_whose_uses_are_not_reported_has_an_unknown_cost() {
+        let tokens = || vec![row(INPUT, Y25, 3_000_000), row(OUTPUT, Y25, 15_000_000)];
+        let search = use_row("web_search_requests", Y25, 10_000_000_000);
+        let priced = with(table(tokens()).unwrap(), vec![], vec![search]);
+        let bare = table(tokens()).unwrap();
+        let one_each = counts(ONE_EACH);
+        let none = counts(r#"{"input":0,"output":0,"cache_read":0,"cache_write":[]}"#);
+        let sonnet = model(SONNET);
+        let cases = [
+            (billing(&[], &[]), &one_each, micros(18_000_000)),
+            (
+                billing(&[], &[("web_search_requests", 1)]),
+                &one_each,
+                micros(18_010_000),
+            ),
+            (
+                billing(&[], &[("web_search_requests", 2)]),
+                &none,
+                micros(20_000),
+            ),
+        ];
+        for (reported, tokens, known) in cases {
+            assert_eq!(priced.cost(&sonnet, at(Y26), tokens, &reported), Ok(known));
+            let unreported = reported.with_uses_unreported();
+            for table in [&priced, &bare] {
+                assert_eq!(
+                    table.cost(&sonnet, at(Y26), tokens, &unreported),
+                    Err(CostError::UsesUnreported),
+                    "{unreported:?}"
+                );
+            }
+        }
+        assert_eq!(
+            priced.cost(&sonnet, at(Y26), &none, &Billing::NONE),
+            Ok(Money::ZERO)
+        );
+    }
 
     #[test]
     fn a_price_table_is_written_as_its_rows() {

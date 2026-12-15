@@ -902,7 +902,7 @@
           "$ref": "#/$defs/AgentId"
         },
         "data": {
-          "$ref": "#/$defs/model_request.completed"
+          "$ref": "#/$defs/model_request.completed.v1"
         },
         "kind": {
           "const": "model_request.completed"
@@ -915,6 +915,39 @@
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/model_request.completed"
+        },
+        "kind": {
+          "const": "model_request.completed"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -2426,7 +2459,37 @@
       "minimum": 2
     },
     "Billing": {
-      "description": "What one request was billed under, beside its counts of tokens: the conditions that the\nvendor prices it by, and its uses that are no tokens. A leaf type, which the model-request\nevent carries beside [`TokenCounts`](super::TokenCounts).\n\nA vendor prices one model differently by speed, by where the inference ran and by batch,\nand charges for uses such as a web search, which it counts per request beside the tokens.\nA condition is a name and a setting, such as `speed` and `fast` or `inference_geo` and\n`us`. A use is a unit and a count above zero, such as `web_search_requests` and `2`. Each\nis named as the harness reports it, in printable text without spaces, as an [`ExternalId`]\nis. The adapter writes what the harness reported and judges nothing, so a standard setting\nis written like any other. The price table decides what each one costs.\n\nConditions are sorted by name with each name once, and uses by unit with each unit once,\nso that one billing has one spelling. A condition or a unit that a vendor adds later is one\nmore value, and no new version of any kind. Serialised as\n`{\"conditions\":[{\"name\":\"speed\",\"setting\":\"fast\"}],\"uses\":[{\"unit\":\"web_search_requests\",\"count\":2}]}`.",
+      "description": "What one request was billed under, beside its counts of tokens: the conditions that the vendor\nprices it by, its uses that are no tokens, and whether those uses are reported. A leaf type,\nwhich the model-request event carries beside [`TokenCounts`](super::TokenCounts).\n\nA vendor prices one model differently by speed, by where the inference ran and by batch, and\ncharges for uses such as a web search, which it counts per request beside the tokens. A\ncondition is a name and a setting, such as `speed` and `fast` or `inference_geo` and `us`. A\nuse is a unit and a count above zero, such as `web_search_requests` and `2`. Each is named as\nthe harness reports it, in printable text without spaces, as an [`ExternalId`] is. The adapter\nwrites what the harness reported and judges nothing, so a standard setting is written like any\nother. The price table decides what each one costs.\n\nA source that sees a request but not its uses says that its uses are not reported\n([`Billing::with_uses_unreported`]), as telemetry does for a side request of the harness whose\nfee stands on no line it reads. The uses it lists are then not all the uses of the request, and\nits cost is unknown ([`CostError::UsesUnreported`]): never a known cost from uses that nobody\ncounted. A billing made by [`Billing::new`] reports its uses, as every billing did before the\nmember was added.\n\nConditions are sorted by name with each name once, and uses by unit with each unit once, so\nthat one billing has one spelling. A condition or a unit that a vendor adds later is one more\nvalue, and no new version of any kind. Serialised as\n`{\"conditions\":[{\"name\":\"speed\",\"setting\":\"fast\"}],\"uses\":[{\"unit\":\"web_search_requests\",\"count\":2}]}`,\nand with `\"uses_unreported\":true` after the uses where they are not reported. A billing whose\nuses are reported is written without the member, as it was before.",
+      "type": "object",
+      "properties": {
+        "conditions": {
+          "description": "The conditions, by name.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        },
+        "uses": {
+          "description": "The uses that are no tokens, by unit.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UseCount"
+          }
+        },
+        "uses_unreported": {
+          "description": "That the uses are not reported: `true`. A billing whose uses are reported is written without\nthe member.",
+          "const": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "conditions",
+        "uses",
+        "uses_unreported"
+      ]
+    },
+    "BillingFields": {
+      "description": "The fields of a billing: its conditions and its uses. [`Billing::new`] checks them. Written\nalone, as the first version of `model_request.completed` writes a billing, they say nothing of\nwhether the uses are reported, which is to say that they are.",
       "type": "object",
       "properties": {
         "conditions": {
@@ -7466,7 +7529,7 @@
       ]
     },
     "model_request.completed": {
-      "description": "`model_request.completed`: a model answered a request.\n\nIt is written for every request that came back, whether the model answered or declined, with\nits tokens and what it was billed under. A request that the model declined has\n`model_request.refused` beside it as a marker, so that a request that one source calls completed\nand another calls refused is priced once. The model that answered is kept here and the model\nasked for in a report, so that a fallback or a silent reroute shows as drift on the session.\nSerialised as\n`{\"harness_id\":\"req_01\",\"model\":\"claude-opus-4-5\",\"tokens\":{...},\"billing\":{...}}`.",
+      "description": "`model_request.completed`: a model answered a request.\n\nIt is written for every request that came back, whether the model answered or declined, with\nits tokens and what it was billed under. A request that the model declined has\n`model_request.refused` beside it as a marker, so that a request that one source calls completed\nand another calls refused is priced once. The model that answered is kept here and the model\nasked for in a report, so that a fallback or a silent reroute shows as drift on the session.\n\nThe second version adds to the billing that the uses of the request are not reported\n([`Billing::with_uses_unreported`]), where its source could not see them. A request is written\nin the lowest version that holds it: one whose uses are reported in the first, byte for byte as\nbefore the second version, and one whose uses are not reported in the second. The reader reads\nboth, the first as a request whose uses are reported, and refuses a text of the second version\nwhose uses are reported, which this build writes in the first. Serialised as\n`{\"harness_id\":\"req_01\",\"model\":\"claude-opus-4-5\",\"tokens\":{...},\"billing\":{...}}`, and in the\nsecond version with `\"uses_unreported\":true` at the end of the billing.",
       "type": "object",
       "properties": {
         "billing": {
@@ -7490,6 +7553,37 @@
         },
         "tokens": {
           "description": "The tokens of the request, by class.",
+          "$ref": "#/$defs/TokenCounts"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "tokens",
+        "billing"
+      ]
+    },
+    "model_request.completed.v1": {
+      "description": "The first version of `model_request.completed`, which this build writes for a request whose\nuses are reported and reads through the upcast of the second: the same facts, with a billing of\nits conditions and its uses alone, which says nothing of whether the uses are reported and so\nsays that they are. Serialised as\n`{\"harness_id\":\"req_01\",\"model\":\"claude-opus-4-5\",\"tokens\":{...},\"billing\":{\"conditions\":[],\"uses\":[]}}`.",
+      "type": "object",
+      "properties": {
+        "billing": {
+          "$ref": "#/$defs/BillingFields"
+        },
+        "harness_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "$ref": "#/$defs/DialSetting"
+        },
+        "tokens": {
           "$ref": "#/$defs/TokenCounts"
         }
       },

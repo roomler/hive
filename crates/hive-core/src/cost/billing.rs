@@ -4,38 +4,173 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{CostError, Count};
-use crate::check::checked_by;
 use crate::id::ExternalId;
 
-checked_by! {
-    /// What one request was billed under, beside its counts of tokens: the conditions that the
-    /// vendor prices it by, and its uses that are no tokens. A leaf type, which the model-request
-    /// event carries beside [`TokenCounts`](super::TokenCounts).
-    ///
-    /// A vendor prices one model differently by speed, by where the inference ran and by batch,
-    /// and charges for uses such as a web search, which it counts per request beside the tokens.
-    /// A condition is a name and a setting, such as `speed` and `fast` or `inference_geo` and
-    /// `us`. A use is a unit and a count above zero, such as `web_search_requests` and `2`. Each
-    /// is named as the harness reports it, in printable text without spaces, as an [`ExternalId`]
-    /// is. The adapter writes what the harness reported and judges nothing, so a standard setting
-    /// is written like any other. The price table decides what each one costs.
-    ///
-    /// Conditions are sorted by name with each name once, and uses by unit with each unit once,
-    /// so that one billing has one spelling. A condition or a unit that a vendor adds later is one
-    /// more value, and no new version of any kind. Serialised as
-    /// `{"conditions":[{"name":"speed","setting":"fast"}],"uses":[{"unit":"web_search_requests","count":2}]}`.
-    Billing(BillingFields) = "BillingFields", CostError
+/// What one request was billed under, beside its counts of tokens: the conditions that the vendor
+/// prices it by, its uses that are no tokens, and whether those uses are reported. A leaf type,
+/// which the model-request event carries beside [`TokenCounts`](super::TokenCounts).
+///
+/// A vendor prices one model differently by speed, by where the inference ran and by batch, and
+/// charges for uses such as a web search, which it counts per request beside the tokens. A
+/// condition is a name and a setting, such as `speed` and `fast` or `inference_geo` and `us`. A
+/// use is a unit and a count above zero, such as `web_search_requests` and `2`. Each is named as
+/// the harness reports it, in printable text without spaces, as an [`ExternalId`] is. The adapter
+/// writes what the harness reported and judges nothing, so a standard setting is written like any
+/// other. The price table decides what each one costs.
+///
+/// A source that sees a request but not its uses says that its uses are not reported
+/// ([`Billing::with_uses_unreported`]), as telemetry does for a side request of the harness whose
+/// fee stands on no line it reads. The uses it lists are then not all the uses of the request, and
+/// its cost is unknown ([`CostError::UsesUnreported`]): never a known cost from uses that nobody
+/// counted. A billing made by [`Billing::new`] reports its uses, as every billing did before the
+/// member was added.
+///
+/// Conditions are sorted by name with each name once, and uses by unit with each unit once, so
+/// that one billing has one spelling. A condition or a unit that a vendor adds later is one more
+/// value, and no new version of any kind. Serialised as
+/// `{"conditions":[{"name":"speed","setting":"fast"}],"uses":[{"unit":"web_search_requests","count":2}]}`,
+/// and with `"uses_unreported":true` after the uses where they are not reported. A billing whose
+/// uses are reported is written without the member, as it was before.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "Written", into = "Written")]
+pub struct Billing {
+    fields: BillingFields,
+    uses_unreported: bool,
 }
 
 impl Billing {
-    /// A request billed under no condition, with no use beside its tokens.
-    pub const NONE: Self = Self(BillingFields {
-        conditions: Vec::new(),
-        uses: Vec::new(),
-    });
+    /// A request billed under no condition, with no use beside its tokens, and its uses reported.
+    pub const NONE: Self = Self {
+        fields: BillingFields {
+            conditions: Vec::new(),
+            uses: Vec::new(),
+        },
+        uses_unreported: false,
+    };
+
+    /// Makes the billing of a request whose uses are reported from its fields, or says which rule
+    /// they break.
+    pub fn new(fields: BillingFields) -> Result<Self, CostError> {
+        fields.check()?;
+        Ok(Self {
+            fields,
+            uses_unreported: false,
+        })
+    }
+
+    /// This billing, saying that the uses of the request are not reported: the source that writes
+    /// it could not see them, so its cost is unknown ([`CostError::UsesUnreported`]).
+    #[must_use]
+    pub fn with_uses_unreported(self) -> Self {
+        Self {
+            uses_unreported: true,
+            ..self
+        }
+    }
+
+    /// Whether the billing says that the uses of the request are not reported.
+    pub fn uses_unreported(&self) -> bool {
+        self.uses_unreported
+    }
+
+    /// The fields, to change them and make the value again. Whether the uses are reported is not
+    /// among them: [`Billing::new`] makes a billing that reports them, and
+    /// [`Billing::with_uses_unreported`] says otherwise again.
+    pub fn into_fields(self) -> BillingFields {
+        self.fields
+    }
 }
 
-/// The fields of a billing, as they are written. [`Billing::new`] checks them.
+impl core::ops::Deref for Billing {
+    type Target = BillingFields;
+
+    fn deref(&self) -> &BillingFields {
+        &self.fields
+    }
+}
+
+impl TryFrom<BillingFields> for Billing {
+    type Error = CostError;
+
+    fn try_from(fields: BillingFields) -> Result<Self, CostError> {
+        Self::new(fields)
+    }
+}
+
+impl From<Billing> for BillingFields {
+    fn from(billing: Billing) -> Self {
+        billing.fields
+    }
+}
+
+/// A billing as it is written: the two lists of [`BillingFields`], and the member that says that
+/// the uses are not reported, which stands only where it is `true`. The data of an event that
+/// writes it `false` is not as this build writes it, so the reader of events refuses it.
+///
+/// The schema names this form `Billing`, and it is the billing of the second version of
+/// `model_request.completed` alone, which this build writes only for a request whose uses are not
+/// reported. So the schema asks for the member there, and a text of the second version without it
+/// is refused by the schema as by the reader. A billing whose uses are reported is written in the
+/// first version, whose schema names its form, the fields without the member, `BillingFields`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "Billing", transform = member_required)]
+struct Written {
+    /// The conditions, by name.
+    conditions: Vec<Condition>,
+    /// The uses that are no tokens, by unit.
+    uses: Vec<UseCount>,
+    /// That the uses are not reported: `true`. A billing whose uses are reported is written without
+    /// the member.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    #[schemars(schema_with = "only_true")]
+    uses_unreported: bool,
+}
+
+/// The schema of a member that stands only as `true`.
+fn only_true(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({ "const": true })
+}
+
+/// The schema of [`Written`] asks for the member that says that the uses are not reported, as
+/// the second version of `model_request.completed`, the one place of this form, always holds it.
+fn member_required(schema: &mut schemars::Schema) {
+    if let Some(required) = schema
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        required.push("uses_unreported".into());
+    }
+}
+
+impl TryFrom<Written> for Billing {
+    type Error = CostError;
+
+    fn try_from(written: Written) -> Result<Self, CostError> {
+        let billing = Self::new(BillingFields {
+            conditions: written.conditions,
+            uses: written.uses,
+        })?;
+        Ok(Self {
+            uses_unreported: written.uses_unreported,
+            ..billing
+        })
+    }
+}
+
+impl From<Billing> for Written {
+    fn from(billing: Billing) -> Self {
+        Self {
+            conditions: billing.fields.conditions,
+            uses: billing.fields.uses,
+            uses_unreported: billing.uses_unreported,
+        }
+    }
+}
+
+/// The fields of a billing: its conditions and its uses. [`Billing::new`] checks them. Written
+/// alone, as the first version of `model_request.completed` writes a billing, they say nothing of
+/// whether the uses are reported, which is to say that they are.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BillingFields {
@@ -125,6 +260,40 @@ mod tests {
             r#"{"conditions":[],"uses":[{"unit":"a","count":9007199254740992}]}"#,
             r#"{"conditions":[],"uses":[{"unit":"a","count":1.5}]}"#,
             r#"{"conditions":[]}"#,
+        ] {
+            assert!(read(broken).is_err(), "{broken}");
+        }
+    }
+
+    /// A billing says that its uses are not reported by a member after the uses that stands only
+    /// as `true`. Without it the uses are reported, so a billing written before the member reads
+    /// as one that reports them, and writes back as it was.
+    #[test]
+    fn a_billing_says_where_its_uses_are_not_reported() {
+        let reported = r#"{"conditions":[],"uses":[{"unit":"web_search_requests","count":1}]}"#;
+        let billing = read(reported).unwrap();
+        assert!(!billing.uses_unreported());
+        assert_eq!(serde_json::to_string(&billing).unwrap(), reported);
+        let unreported = r#"{"conditions":[{"name":"speed","setting":"normal"}],"uses":[],"uses_unreported":true}"#;
+        let billing = read(unreported).unwrap();
+        assert!(billing.uses_unreported());
+        assert_eq!(serde_json::to_string(&billing).unwrap(), unreported);
+        let fields = billing.clone().into_fields();
+        let made = Billing::new(fields.clone()).unwrap();
+        assert!(!made.uses_unreported());
+        assert_eq!(made.clone().with_uses_unreported(), billing);
+        assert_eq!(BillingFields::from(billing), fields);
+        assert!(!Billing::NONE.uses_unreported());
+        // A member written `false` says what no member says, and is written as no member. The
+        // reader of events refuses it, as it is not what this build writes.
+        let said = read(r#"{"conditions":[],"uses":[],"uses_unreported":false}"#).unwrap();
+        assert_eq!(said, Billing::NONE);
+        for broken in [
+            r#"{"conditions":[],"uses":[],"uses_unreported":"yes"}"#,
+            r#"{"conditions":[],"uses":[],"uses_unreported":1}"#,
+            r#"{"conditions":[],"uses":[],"uses_unreported":null}"#,
+            r#"{"conditions":[],"uses":[],"unreported":true}"#,
+            r#"{"conditions":[{"name":"speed","setting":"fast"},{"name":"speed","setting":"normal"}],"uses":[],"uses_unreported":true}"#,
         ] {
             assert!(read(broken).is_err(), "{broken}");
         }

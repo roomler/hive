@@ -297,9 +297,9 @@ fn hex(digest: [u8; 32]) -> String {
 
 /// The one way of the tests to the golden files and the ledger. [`open`](folder::open) adds what
 /// is missing first where the tests may add, and refuses to go on where they may not and a golden
-/// file of a current version is missing, with one message that names the way. The paths of the
-/// files and their readers are private to this module, so that a test added later reads a golden
-/// file or the ledger only through it.
+/// file of a version that this build writes is missing, with one message that names the way. The
+/// paths of the files and their readers are private to this module, so that a test added later
+/// reads a golden file or the ledger only through it.
 pub(super) mod folder {
     use std::path::{Path, PathBuf};
     use std::sync::{Mutex, PoisonError};
@@ -314,9 +314,10 @@ pub(super) mod folder {
     static ADDED: Mutex<bool> = Mutex::new(false);
 
     /// The golden files and the ledger. With `HIVE_GOLDEN=add`, every missing golden file of a
-    /// current version is written first, and then every missing line of a current version, from
-    /// the file as it is then; a file or a line that is there is never written again. Without it,
-    /// a missing golden file of a current version fails here, for every test that reads one.
+    /// version that this build writes is written first, and then every missing line of such a
+    /// version, from the file as it is then; a file or a line that is there is never written
+    /// again. Without it, a missing golden file of a version that this build writes fails here,
+    /// for every test that reads one.
     pub(in crate::event) fn open() -> Folder {
         if adding() {
             let mut added = ADDED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -325,9 +326,8 @@ pub(super) mod folder {
                 *added = true;
             }
         } else {
-            let missing: Vec<String> = Data::KINDS
-                .iter()
-                .zip(current_versions())
+            let missing: Vec<String> = written_versions()
+                .into_iter()
                 .filter(|(name, version)| !golden_file(name, *version).exists())
                 .map(|(name, version)| format!("{name} v{version}"))
                 .collect();
@@ -341,7 +341,8 @@ pub(super) mod folder {
     }
 
     impl Folder {
-        /// The events of the golden file of the current version of a kind, as they are read.
+        /// The events of the golden files of every version of a kind that this build writes, the
+        /// oldest first, as they are read.
         pub(in crate::event) fn events(&self, kind: &str) -> Vec<Event> {
             golden_events(kind)
         }
@@ -401,29 +402,28 @@ pub(super) mod folder {
         golden().join("ledger.txt")
     }
 
-    /// Writes every missing golden file of a current version, and then every missing line of a
-    /// current version in its place in the order of the ledger, with the hash of the kind's schema
-    /// and the hash of its golden file as the file is now.
+    /// Writes every missing golden file of a version that this build writes, and then every
+    /// missing line of such a version in its place in the order of the ledger, with the hash of
+    /// the kind's schema in that version and the hash of its golden file as the file is now.
     fn add_missing() {
         let root = crate::schema::event().to_value();
         let validator = Validator::new(&root);
-        for (name, version) in Data::KINDS.iter().zip(current_versions()) {
+        for (name, version) in written_versions() {
             write_missing(name, version, &validator);
         }
         let (lines, _) = ledger_lines();
-        let added: Vec<Line> = Data::KINDS
-            .iter()
-            .zip(current_versions())
+        let added: Vec<Line> = written_versions()
+            .into_iter()
             .filter(|(name, version)| {
                 !lines
                     .iter()
-                    .any(|line| line.kind == **name && line.version == *version)
+                    .any(|line| line.kind == *name && line.version == *version)
             })
             .map(|(name, version)| Line {
                 family: name.split_once('.').expect("a family").0.to_owned(),
-                kind: (*name).to_owned(),
+                kind: name.to_owned(),
                 version,
-                schema: schema_hash(&root, name),
+                schema: schema_hash(&root, name, version),
                 golden: file_hash(&golden_file(name, version)).expect("the golden file"),
             })
             .collect();
@@ -440,7 +440,7 @@ pub(super) mod folder {
         if path.exists() {
             return;
         }
-        let text: String = new_golden(name, validator)
+        let text: String = new_golden(name, version, validator)
             .iter()
             .map(|event| format!("{}\n", serde_json::to_string(event).unwrap()))
             .collect();
@@ -448,13 +448,17 @@ pub(super) mod folder {
         std::fs::write(&path, text).unwrap();
     }
 
-    /// The events that a new golden file of a kind holds: of the kind's draws, a few that together
-    /// fill every place that the draws fill, as [`fewest`] chooses them, in the order in which they
-    /// were drawn. A source's report is first made about an event of the golden file of the kind
-    /// it names, at the depth it was drawn at, with the id derived from it, and the events are
-    /// chosen from those reports.
-    fn new_golden(name: &str, validator: &Validator) -> Vec<Event> {
-        let mut events = draws(name);
+    /// The events that a new golden file of a kind in a version holds: of the kind's draws that
+    /// this build writes in that version, a few that together fill every place that those draws
+    /// fill, as [`fewest`] chooses them, in the order in which they were drawn. A source's report
+    /// is first made about an event of the golden files of the kind it names, at the depth it was
+    /// drawn at, with the id derived from it, and the events are chosen from those reports.
+    fn new_golden(name: &str, version: u32, validator: &Validator) -> Vec<Event> {
+        let mut events: Vec<Event> = draws(name)
+            .into_iter()
+            .filter(|event| event.data.version().get() == version)
+            .collect();
+        assert!(!events.is_empty(), "no draw of {name} in version {version}");
         if events[0].data.keying() == Keying::Report {
             events = events
                 .into_iter()
@@ -483,7 +487,11 @@ pub(super) mod folder {
         let mut fields = report.into_fields();
         let name = fields.data.name();
         let kind = reported_kind(&fields.data);
-        write_missing(&kind, Data::current(&kind).unwrap().get(), validator);
+        for (name, version) in written_versions() {
+            if name == kind {
+                write_missing(name, version, validator);
+            }
+        }
         let events = golden_events(&kind);
         let deep = depth_of(&fields);
         let about = (0..events.len())
@@ -508,17 +516,22 @@ pub(super) mod folder {
         Event::new(fields).expect("a report about a golden event keeps every rule")
     }
 
-    /// The events of the golden file of the current version of a kind, as they are read.
+    /// The events of the golden files of every version of a kind that this build writes, the
+    /// oldest first, as they are read.
     fn golden_events(kind: &str) -> Vec<Event> {
-        let version = Data::current(kind).expect("a kind of the list").get();
-        let text = std::fs::read_to_string(golden_file(kind, version))
-            .unwrap_or_else(|_| panic!("the golden file of {kind}"));
-        text.lines()
-            .map(|line| match line.parse::<ReadEvent>() {
+        let mut events = Vec::new();
+        for (_, version) in written_versions()
+            .into_iter()
+            .filter(|(name, _)| *name == kind)
+        {
+            let text = std::fs::read_to_string(golden_file(kind, version))
+                .unwrap_or_else(|_| panic!("the golden file of {kind} v{version}"));
+            events.extend(text.lines().map(|line| match line.parse::<ReadEvent>() {
                 Ok(ReadEvent::Read(event)) => *event,
-                _ => panic!("the golden file of {kind} is read"),
-            })
-            .collect()
+                _ => panic!("the golden file of {kind} v{version} is read"),
+            }));
+        }
+        events
     }
 
     /// The SHA-256 of a file in lowercase hexadecimal, or `None` where it cannot be read.
@@ -581,10 +594,11 @@ pub(super) mod folder {
 }
 
 /// What a golden file says against the kind and the version it is filed under, or why not: each of
-/// its lines is an event of that kind and version, read in full; in the current version it is
-/// taken by the exported schema and written back byte for byte, and in an older version it is
-/// brought up to the current one by the kind's upcast. The exported schema says what this build
-/// writes, so it does not hold an older version.
+/// its lines is an event of that kind and version, read in full; in a version that this build
+/// writes, from the oldest that it writes to the latest, it is taken by the exported schema and
+/// written back byte for byte, in that version, and in an older version it is brought up to the
+/// latest by the kind's upcast. The exported schema says what this build writes, so it does not
+/// hold a version that this build no longer writes.
 fn check_golden(kind: &str, version: u32, file: &str, validator: &Validator) -> Result<(), String> {
     let text = file
         .strip_suffix('\n')
@@ -607,18 +621,17 @@ fn check_golden(kind: &str, version: u32, file: &str, validator: &Validator) -> 
                 "line {line} is of another kind or version than its place says"
             ));
         }
-        let current = event.data.version().get();
+        let current = Data::current(kind).expect("a kind of the list").get();
         if version > current {
             return Err(format!("this build writes version {current}"));
         }
-        if version == current
-            && let Err(error) = validator.validate(&stored)
-        {
+        let written = version >= Data::oldest(kind).expect("a kind of the list").get();
+        if written && let Err(error) = validator.validate(&stored) {
             return Err(format!(
                 "line {line} is refused by the exported schema: {error}"
             ));
         }
-        if version == current && serde_json::to_string(&event).unwrap() != text {
+        if written && serde_json::to_string(&event).unwrap() != text {
             return Err(format!(
                 "line {line} is not written back byte for byte, so the stored form of the kind moved: {MAKE_AGAIN}"
             ));
@@ -627,13 +640,13 @@ fn check_golden(kind: &str, version: u32, file: &str, validator: &Validator) -> 
     Ok(())
 }
 
-/// The golden files, for every kind of [`Data::KINDS`]: the file of the current version is there,
-/// each of its events is taken by the exported schema, read as a read event and not kept unread,
-/// and written back byte for byte; every file of an older version is read, brought up to the
-/// current version by its kind's upcast; and a file of a kind or of a version that this build does
-/// not know, or a file that is not a golden file, fails. With `HIVE_GOLDEN=add` a missing file of
-/// the current version is written first, by [`folder::open`], and a file that is there is never
-/// written again. The check names every breach it finds.
+/// The golden files, for every kind of [`Data::KINDS`]: the file of every version that this build
+/// writes is there, each of its events is taken by the exported schema, read as a read event and
+/// not kept unread, and written back byte for byte; every file of a version older than those is
+/// read, brought up by its kind's upcast; and a file of a kind or of a version that this build
+/// does not know, or a file that is not a golden file, fails. With `HIVE_GOLDEN=add` a missing
+/// file of a version that this build writes is written first, by [`folder::open`], and a file that
+/// is there is never written again. The check names every breach it finds.
 #[test]
 fn every_kind_has_a_golden_file_that_is_read_and_written_back() {
     let folder = folder::open();
@@ -749,22 +762,36 @@ fn variant_of(root: &Value, definition: &str, tag: &str) -> Option<String> {
 }
 
 /// The generated events of every kind reach every property and every branch of the schema of its
-/// data, so that the golden events chosen from them can fill every place of the kind, but for the
-/// parts that [`UNREACHED`] names, each of which is reached by no event of its kind. The check
-/// names every part that no generated event of the kind reaches.
+/// data, in every version that this build writes, so that the golden events chosen from them can
+/// fill every place of the kind, but for the parts that [`UNREACHED`] names, each of which is
+/// reached by no event of its kind. The check names every part that no generated event of the kind
+/// reaches.
 #[test]
 fn the_generated_events_of_a_kind_reach_every_part_of_its_data() {
     let root = crate::schema::event().to_value();
     let validator = Validator::new(&root);
     let mut breaches = Vec::new();
     for name in Data::KINDS {
+        // The data of every version that this build writes: the latest by the stored name, and an
+        // older one by the stored name with its version.
+        let latest = Data::current(name).expect("a kind of the list").get();
         let mut parts = BTreeSet::new();
-        parts_of(
-            &root,
-            &format!("/$defs/{name}"),
-            &mut BTreeSet::new(),
-            &mut parts,
-        );
+        for (_, version) in written_versions()
+            .into_iter()
+            .filter(|(kind, _)| kind == name)
+        {
+            let definition = if version == latest {
+                (*name).to_owned()
+            } else {
+                format!("{name}.v{version}")
+            };
+            parts_of(
+                &root,
+                &format!("/$defs/{definition}"),
+                &mut BTreeSet::new(),
+                &mut parts,
+            );
+        }
         let mut reached = BTreeSet::new();
         for event in draws(name) {
             let notes = validator
@@ -908,11 +935,16 @@ fn the_golden_events_of_a_kind_fill_every_place_of_its_generated_events() {
     assert!(breaches.is_empty(), "{breaches:#?}");
 }
 
-/// The version that this build writes of every kind, in the order of [`Data::KINDS`].
-fn current_versions() -> Vec<u32> {
+/// Every version that this build writes of every kind, from the oldest it writes to the latest, in
+/// the order of [`Data::KINDS`].
+fn written_versions() -> Vec<(&'static str, u32)> {
     Data::KINDS
         .iter()
-        .map(|name| Data::current(name).expect("a kind of the list").get())
+        .flat_map(|name| {
+            let oldest = Data::oldest(name).expect("a kind of the list").get();
+            let latest = Data::current(name).expect("a kind of the list").get();
+            (oldest..=latest).map(move |version| (*name, version))
+        })
         .collect()
 }
 
@@ -992,19 +1024,22 @@ fn with_lines(text: &str, added: &[Line]) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// The canonical text of a kind's schema in a root schema: its branch, which holds its stored name
-/// and version, its depth and its actor, with its data and every type that it refers to written in
-/// place, without the words that only describe (`description`, `title`, `examples`, `$comment`),
-/// with the keys of every object sorted, and with every list whose order says nothing sorted. So a
-/// doc comment, the name of a Rust type or the order of the variants of an enum never moves it, and
-/// every change of what is stored does.
-fn canonical_schema(root: &Value, kind: &str) -> String {
+/// The canonical text of a kind's schema in a version in a root schema: its branch of that version,
+/// which holds its stored name and version, its depth and its actor, with its data and every type
+/// that it refers to written in place, without the words that only describe (`description`,
+/// `title`, `examples`, `$comment`), with the keys of every object sorted, and with every list
+/// whose order says nothing sorted. So a doc comment, the name of a Rust type or the order of the
+/// variants of an enum never moves it, and every change of what is stored does.
+fn canonical_schema(root: &Value, kind: &str, version: u32) -> String {
     let branch = root["oneOf"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|branch| branch["properties"]["kind"]["const"] == kind)
-        .expect("a branch of every kind");
+        .find(|branch| {
+            branch["properties"]["kind"]["const"] == kind
+                && branch["properties"]["version"]["const"] == version
+        })
+        .expect("a branch of every version that this build writes of every kind");
     let canonical = canonical(branch, &root["$defs"], 0);
     serde_json::to_string(&canonical).unwrap()
 }
@@ -1095,16 +1130,19 @@ fn canonical(schema: &Value, defs: &Value, depth: usize) -> Value {
     Value::Object(kept.into_iter().collect())
 }
 
-/// The SHA-256 of the canonical text of a kind's schema in a root schema, in lowercase hexadecimal.
-fn schema_hash(root: &Value, kind: &str) -> String {
-    hex(crate::id::sha256(canonical_schema(root, kind).as_bytes()))
+/// The SHA-256 of the canonical text of a kind's schema in a version in a root schema, in lowercase
+/// hexadecimal.
+fn schema_hash(root: &Value, kind: &str, version: u32) -> String {
+    hex(crate::id::sha256(
+        canonical_schema(root, kind, version).as_bytes(),
+    ))
 }
 
 /// The ledger of kinds holds the form of every kind: for every kind of [`Data::KINDS`] a line of
-/// its current version whose hash is the hash of the kind's schema in this build, and for every
-/// line a known kind of its family, a version that this build reads, and its golden file with the
-/// hash that the line holds, so that a golden file changed by a byte fails even where it still
-/// reads. A kind and a version have one line, and old lines stay.
+/// every version that this build writes, whose hash is the hash of the kind's schema in that
+/// version in this build, and for every line a known kind of its family, a version that this build
+/// reads, and its golden file with the hash that the line holds, so that a golden file changed by
+/// a byte fails even where it still reads. A kind and a version have one line, and old lines stay.
 ///
 /// A hash that differs means that the stored form of the kind moved. From the freeze of B07 that
 /// is a new version: raise the kind's version, add the upcast from the version before, and run
@@ -1118,9 +1156,9 @@ fn schema_hash(root: &Value, kind: &str) -> String {
 /// ledger, so from the freeze such an upgrade keeps every hash, or it comes after a contract change
 /// to the guard.
 ///
-/// With `HIVE_GOLDEN=add` a missing line of the current version of a kind is added in its place in
-/// the order of the file by [`folder::open`], after the golden files, and a line that is there is
-/// never changed. The check names every breach it finds.
+/// With `HIVE_GOLDEN=add` a missing line of a version that this build writes of a kind is added in
+/// its place in the order of the file by [`folder::open`], after the golden files, and a line that
+/// is there is never changed. The check names every breach it finds.
 #[test]
 fn the_ledger_holds_the_form_of_every_kind() {
     let folder = folder::open();
@@ -1130,8 +1168,8 @@ fn the_ledger_holds_the_form_of_every_kind() {
         .into_iter()
         .map(|line| format!("{line:?} is no line of the ledger"))
         .collect();
-    for (name, version) in Data::KINDS.iter().zip(current_versions()) {
-        let schema = schema_hash(&root, name);
+    for (name, version) in written_versions() {
+        let schema = schema_hash(&root, name, version);
         let line = lines
             .iter()
             .find(|line| line.kind == *name && line.version == version);
@@ -1149,8 +1187,12 @@ fn the_ledger_holds_the_form_of_every_kind() {
     let mut seen = BTreeSet::new();
     let versions: BTreeMap<&str, u32> = Data::KINDS
         .iter()
-        .copied()
-        .zip(current_versions())
+        .map(|name| {
+            (
+                *name,
+                Data::current(name).expect("a kind of the list").get(),
+            )
+        })
         .collect();
     for line in &lines {
         let at = format!("{} v{}", line.kind, line.version);
@@ -1220,10 +1262,11 @@ fn the_order_of_the_variants_of_an_enum_moves_no_line_of_the_ledger() {
     let mut other = root.clone();
     reversed(&mut other);
     assert_ne!(root, other);
-    let moved: Vec<&str> = Data::KINDS
-        .iter()
-        .copied()
-        .filter(|kind| canonical_schema(&root, kind) != canonical_schema(&other, kind))
+    let moved: Vec<(&str, u32)> = written_versions()
+        .into_iter()
+        .filter(|(kind, version)| {
+            canonical_schema(&root, kind, *version) != canonical_schema(&other, kind, *version)
+        })
         .collect();
     assert!(
         moved.is_empty(),
@@ -1235,8 +1278,8 @@ fn the_order_of_the_variants_of_an_enum_moves_no_line_of_the_ledger() {
         .expect("a variant with data");
     *variant = Value::from("killed");
     assert_ne!(
-        canonical_schema(&root, "task.check_failed"),
-        canonical_schema(&renamed, "task.check_failed")
+        canonical_schema(&root, "task.check_failed", 1),
+        canonical_schema(&renamed, "task.check_failed", 1)
     );
 }
 

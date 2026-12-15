@@ -339,11 +339,14 @@ fn whole_number_places(root: &Value, kind: &str) -> BTreeSet<String> {
         .remove("oneOf")
         .expect("a branch of every kind");
     walk(root, &envelope, "", 0, &mut out);
+    // The latest version of a kind holds every place that an older one that this build still
+    // writes holds.
     let branch = branches
         .as_array()
         .expect("the branches of the kinds")
         .iter()
-        .find(|branch| branch["properties"]["kind"]["const"] == kind)
+        .filter(|branch| branch["properties"]["kind"]["const"] == kind)
+        .max_by_key(|branch| branch["properties"]["version"]["const"].as_u64())
         .expect("a branch of every kind");
     walk(root, branch, "", 0, &mut out);
     out
@@ -356,6 +359,45 @@ fn whole_numbers(root: &Value) -> BTreeSet<String> {
         .filter(|(_, schema)| super::is_of_type(schema, "integer") || schema["const"].is_u64())
         .map(|(path, _)| path)
         .collect()
+}
+
+/// The whole numbers of a kind are those of the envelope and of the branch of its latest version,
+/// which holds every place that an older version that this build still writes holds, wherever
+/// that branch stands among the branches of the kind. A schema made for the test, whose second
+/// version adds a whole number to the first, has its branches in either order.
+#[test]
+fn the_whole_numbers_of_a_kind_are_those_of_its_latest_version() {
+    let branch = |definition: &str, version: u64| {
+        serde_json::json!({ "properties": {
+            "kind": { "const": "probe.made" },
+            "version": { "const": version },
+            "data": { "$ref": format!("#/$defs/{definition}") },
+        } })
+    };
+    let whole = serde_json::json!({ "type": "integer", "minimum": 0, "maximum": 9 });
+    let (first, second) = (branch("probe.made.v1", 1), branch("probe.made", 2));
+    for branches in [[first.clone(), second.clone()], [second, first]] {
+        let root = serde_json::json!({
+            "type": "object",
+            "properties": { "kind": { "type": "string" }, "seq": whole },
+            "$defs": {
+                "probe.made.v1": { "type": "object", "properties": { "size": whole } },
+                "probe.made": {
+                    "type": "object",
+                    "properties": { "size": whole, "later": whole },
+                },
+            },
+            "oneOf": branches,
+        });
+        let places: Vec<String> = whole_number_places(&root, "probe.made")
+            .into_iter()
+            .collect();
+        assert_eq!(
+            places,
+            ["/data/later", "/data/size", "/seq", "/version"],
+            "the whole numbers of the kind are not those of its latest version, so whole_number_places in schema/reader.rs walks another branch of the kind: {root}"
+        );
+    }
 }
 
 /// The schema uses no keyword that the validator of the tests does not know, so that what the
@@ -449,8 +491,11 @@ fn every_generated_event_keeps_the_schema() {
 /// schema that govern it give its lowest and its highest value, which are read, and one below and
 /// one above, which keep the event unread; the lowest written with a fraction is taken by the
 /// schema and refused by the reader, as `docs/concepts/event.md` says. The version of the envelope
-/// is held below only for a kind in its first version, since an older version is read through the
-/// kind's upcast. A value at its edge that another field refuses is named in [`ACROSS`]. Every
+/// is held below where no version is below it, the first, and where the build writes the version
+/// below as well, as `model_request.completed` writes its first beside its second, since a value
+/// has one stored form. A version older than every one that the build writes is read through the
+/// kind's upcast, and is not held there. A value at its edge that another field refuses is named
+/// in [`ACROSS`]. Every
 /// whole number of the schema of every kind is filled by a drawn event of that kind, counted by
 /// the kind and the place inside its event, so that a check of one kind narrower than the schema
 /// is tried even where another kind fills the same part of the schema; a place that another field
@@ -497,10 +542,13 @@ fn every_whole_number_of_the_schema_is_bounded_where_the_reader_bounds_it() {
                     }
                 }
             }
-            // The schema holds each kind in the version that this build writes, and an older
-            // version is read through the kind's upcast. So the version below the one of the
-            // schema keeps an event unread only for a kind in its first version.
-            let below = (place != "/version" || least == 1)
+            // The schema holds each kind in every version that this build writes, and a version
+            // older than those is read through the kind's upcast. So the version below the one of
+            // the branch of an event keeps it unread where there is none, and where this build
+            // writes it as well, since a value has one stored form, but not where it is older than
+            // every version that this build writes.
+            let oldest = crate::event::Data::oldest(kind).expect("a kind of the list");
+            let below = (place != "/version" || least == 1 || least > u64::from(oldest.get()))
                 .then(|| least.checked_sub(1).map_or(Value::from(-1), Value::from));
             let beyond = below.into_iter().chain([Value::from(most + 1)]);
             for n in beyond {
