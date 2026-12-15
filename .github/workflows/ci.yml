@@ -21,8 +21,9 @@
 # request and again in the merge queue, and waits in the merge queue alone now. Nothing lands
 # through the merge queue that macOS has not checked: the queue runs it for every change, and
 # `checks` fails there where a run left it out. A run that has macOS has one job there and no more:
-# its test job, which also checks the plan and the docs, or the job `plan and docs (macos)` where
-# the change is light and no test runs.
+# its test job, which also checks the plan and the docs, and the web UI with its flows in a browser
+# where the change needs the web UI, or the job `plan and docs (macos)` where the change is light and
+# no test runs.
 #
 # A build is kept for later runs by a run on the main branch alone, so the merge queue restores
 # what a push kept. A push to the main branch therefore asks what the run of the merge queue found
@@ -295,6 +296,18 @@ jobs:
       - name: The plan, the docs and the tests of the scripts, on macOS
         if: ${{ !cancelled() && matrix.system == 'macos-arm64' }}
         run: just plan tools
+      # What the job `web UI` checks on Linux and Windows, where the change needs the web UI. A run
+      # has one job on macOS, so the web UI is checked there in this one.
+      - name: The engine of the flows of the web UI, Chromium, on macOS
+        if: ${{ !cancelled() && matrix.system == 'macos-arm64' && needs.scope.outputs.ui == 'true' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+        run: just ui-browsers chromium
+      - name: The web UI, checked and built, and its flows in Chromium, on macOS
+        if: ${{ !cancelled() && matrix.system == 'macos-arm64' && needs.scope.outputs.ui == 'true' }}
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+        run: just ui-ends chromium
 
   coverage:
     name: coverage
@@ -330,12 +343,20 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # The web UI and its flows in a browser, Chromium, on Linux and Windows. On macOS, where the run
+  # has macOS, the job `test` checks them. The engine goes into a folder of the runner outside the
+  # checkout, and the mock of the API that the flows run against is built anew: only `test` keeps a
+  # build between runs.
   ui:
-    name: web UI
+    name: web UI (${{ matrix.system }})
     needs: scope
     if: needs.scope.outputs.ui == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON('[{"system":"linux","runner":"ubuntu-24.04"},{"system":"windows","runner":"windows-2025"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - name: Check out the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -345,12 +366,27 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names, for the mock of the API
+        run: rustup toolchain install
       - name: Install just
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just@1.59.0
-      - name: The web UI, installed from its lock file, its types made, type checked, tested and built
-        run: just ui
+      # The action unpacks the zip of just with an unzip that the Windows images lack since
+      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
+      - name: The engine of the flows of the web UI, Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+        run: just ui-browsers chromium
+      - name: The web UI, installed from its lock file, its types made, type checked, tested, built and held to its budget, and its flows in Chromium
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+        run: just ui-ends chromium
 
   # The one check that the merge queue requires of this workflow. It runs whatever became of the
   # others, because a job that is passed over counts as passed where it is required by its own name.

@@ -54,6 +54,10 @@ const TABLE = [
   [/^crates\/([^/]+)\/Cargo\.toml$/, "crate", "deps"],
   // The types of the web UI are made from the document of the API, at every `just ui`.
   [/^crates\/(hive-api)\/openapi\.json$/, "crate", "ui"],
+  // The flows of the web UI in a browser run against the mock of the API on the golden logs of
+  // the test kit, so a change to either runs them, beside the crate of the kit.
+  [/^crates\/(hive-testkit)\/src\/mock_api\//, "crate", "ui"],
+  [/^crates\/(hive-testkit)\/logs\//, "crate", "ui"],
   [/^crates\/([^/]+)\/.+/, "crate"],
   [/^(Cargo\.lock|\.config\/deny\.toml)$/, "all", "deps"],
   [/^Cargo\.toml$/, "all", "deps"],

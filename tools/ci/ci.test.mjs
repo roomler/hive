@@ -90,29 +90,58 @@ const trackedTests = (folder, pattern) =>
     .map((file) => path.posix.relative(folder, file))
     .filter((file) => !file.split("/").includes("node_modules") && path.posix.matchesGlob(file, pattern));
 
-/** The folder of the recipe `ui` of the text of a justfile, and the patterns of its two runs of the
- * tests of the web UI: `code`, the tests of the code, which run before the build, and `built`, the
- * tests of the build, which read what it wrote in ui/dist and run after it. A line of the recipe that
- * names `--test` is a run of node itself, `node` or `@node` after its indentation: a comment, a
- * line that gives the words to another program, and a line with the mark `-`, which lets a failure
- * pass, run no test, and the recipe fails with them. */
-const uiTestRuns = (justfile) => {
-  const recipe = justfile.match(/^((?:\[.*\]\r?\n)*)ui:.*\r?\n((?:[ \t]+\S.*(?:\r?\n|$))+)/m);
-  assert.ok(recipe, "the justfile has a recipe `ui`");
+/** A text as a pattern that matches that text alone: each character that a pattern reads as syntax,
+ * the backslash among them, is escaped. */
+const literal = (text) => text.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&");
+
+/** A recipe in the text of a justfile: the folder that it runs in, the text of its body, and the
+ * lines of its body without their indentation. `head` is the start of its line, as `ui` or
+ * `ui-ends $HIVE_ENGINE`. */
+const recipeIn = (justfile, head, name) => {
+  const recipe = justfile.match(new RegExp(`^((?:\\[.*\\]\\r?\\n)*)${literal(head)}:.*\\r?\\n((?:[ \\t]+\\S.*(?:\\r?\\n|$))+)`, "m"));
+  assert.ok(recipe, `the justfile has a recipe \`${name}\``);
   const folder = /^\[working-directory\("([^"]+)"\)\]\r?$/m.exec(recipe[1])?.[1] ?? ".";
-  const lines = recipe[2].split(/\r?\n/).map((l) => l.trim());
-  const at = lines.flatMap((l, i) => (l.includes("--test") ? [i] : []));
-  for (const i of at) assert.match(lines[i], /^@?node\s/, `the recipe ui names --test on a line that is no run of node itself: ${lines[i]}`);
-  assert.ok(at.length === 2, `the recipe ui runs the tests twice, those of the code and those of the build: ${recipe[2]}`);
-  const [code, built] = at.map((i) => {
-    const pattern = /\s--test\s+"([^"]+)"$/.exec(lines[i])?.[1];
-    assert.ok(pattern, `the recipe ui names the tests by one quoted pattern: ${lines[i]}`);
+  return { folder, body: recipe[2], lines: recipe[2].split(/\r?\n/).map((l) => l.trim()).filter(Boolean) };
+};
+
+/** The runs of the tests of a recipe in the text of a justfile (`recipeIn`): where each stands among
+ * the lines of the recipe, and the pattern of each. The recipe runs them `times` times, which `count`
+ * says in words. A line of the recipe that names `--test` is a run of node itself, `node` or `@node`
+ * after its indentation: a comment, a line that gives the words to another program, and a line with
+ * the mark `-`, which lets a failure pass, run no test, and the recipe fails with them. A flag of node
+ * may stand between `--test` and the pattern. */
+const recipeRuns = (justfile, head, name, times, count) => {
+  const { folder, body, lines } = recipeIn(justfile, head, name);
+  const at = lines.flatMap((l, i) => (/\s--test(\s|$)/.test(l) ? [i] : []));
+  for (const i of at) assert.match(lines[i], /^@?node\s/, `the recipe ${name} names --test on a line that is no run of node itself: ${lines[i]}`);
+  assert.ok(at.length === times, `the recipe ${name} runs the tests ${count}: ${body}`);
+  const patterns = at.map((i) => {
+    const pattern = /\s--test(?:\s+--[\w-]+(?:=\S+)?)*\s+"([^"]+)"$/.exec(lines[i])?.[1];
+    assert.ok(pattern, `the recipe ${name} names the tests by one quoted pattern: ${lines[i]}`);
     return pattern;
   });
+  return { folder, body, lines, at, patterns };
+};
+
+/** The folder and the pattern of the one run of the tests of a recipe (`recipeRuns`). */
+const recipeTests = (justfile, head, name) => {
+  const { folder, patterns } = recipeRuns(justfile, head, name, 1, "once");
+  return { folder, pattern: patterns[0] };
+};
+
+/** The folder of the recipe `ui` of the text of a justfile, and the patterns of its two runs of the
+ * tests of the web UI (`recipeRuns`): `code`, the tests of the code, which run before the build, and
+ * `built`, the tests of the build, which read what it wrote in ui/dist and run after it. */
+const uiTestRuns = (justfile) => {
+  const { folder, body, lines, at, patterns } = recipeRuns(justfile, "ui", "ui", 2, "twice, those of the code and those of the build");
+  const [code, built] = patterns;
   const build = lines.findIndex((l) => /^@?node\s+node_modules\/vite\/bin\/vite\.js\s+build$/.test(l));
-  assert.ok(build >= 0 && at[0] < build && at[1] > build, `the recipe ui runs the tests of the code before the build, and the tests of the build after it: ${recipe[2]}`);
+  assert.ok(build >= 0 && at[0] < build && at[1] > build, `the recipe ui runs the tests of the code before the build, and the tests of the build after it: ${body}`);
   return { folder, code, built };
 };
+
+/** The justfile of the checkout. */
+const readJustfile = () => fs.readFileSync(path.join(root, "justfile"), "utf8");
 
 // Node ends a run of tests with success where its pattern matches no file, so the step of the tests
 // of the web UI would stay green with none run if they moved. The pattern of the tests of the code,
@@ -120,7 +149,7 @@ const uiTestRuns = (justfile) => {
 // build have a pattern of their own, which may match none yet: a tab adds one where it needs its
 // build. Each test runs once, in one of the two runs, and a test of the build in the run after it.
 test("`just ui` runs the tests of the web UI by a pattern that matches a file that git tracks, and the tests of the build by a pattern of their own", () => {
-  const { folder, code, built } = uiTestRuns(fs.readFileSync(path.join(root, "justfile"), "utf8"));
+  const { folder, code, built } = uiTestRuns(readJustfile());
   assert.notDeepEqual(trackedTests(folder, code), [], `the pattern ${code} of the recipe ui matches no file that git tracks under ${folder}/`);
   // A pattern of a folder that is not there matches nothing, which is what the test holds against.
   assert.deepEqual(trackedTests(folder, "nothere/**/*.test.ts"), []);
@@ -153,6 +182,37 @@ test("a line of the recipe ui that names the tests counts only where it runs nod
   }
   const unbuilt = recipeOf([run]).replace("    node node_modules/vite/bin/vite.js build\n", "");
   assert.throws(() => uiTestRuns(unbuilt), { message: `the recipe ui runs the tests of the code before the build, and the tests of the build after it: ${unbuilt.split("ui:\n")[1]}` });
+  // A flag of node between --test and the pattern is read past, as the recipe ui-ends gives one.
+  assert.deepEqual(uiTestRuns(recipeOf(['node --test --test-isolation=none "tests/**/*.test.ts"'])), want);
+});
+
+// The flows in a browser run by a pattern of their own, which the patterns of the tests leave out, so
+// that `just ui` starts no browser. Node passes a run of flows with no flow as it passes one of tests.
+test("`just ui-ends` runs the flows of the web UI by a pattern that matches a file that git tracks, and no test of `just ui`", () => {
+  const { folder, pattern } = recipeTests(readJustfile(), "ui-ends $HIVE_ENGINE", "ui-ends");
+  const { folder: testsFolder, code, built } = uiTestRuns(readJustfile());
+  assert.equal(folder, testsFolder, "both recipes run in the folder of the web UI");
+  const flows = trackedTests(folder, pattern);
+  assert.notDeepEqual(flows, [], `the pattern ${pattern} of the recipe ui-ends matches no file that git tracks under ${folder}/`);
+  for (const tests of [code, built]) {
+    for (const flow of flows) assert.ok(!path.posix.matchesGlob(flow, tests), `${flow} is a flow, and \`just ui\` runs it as a test`);
+    for (const test of trackedTests(folder, tests)) assert.ok(!path.posix.matchesGlob(test, pattern), `${test} is a test, and \`just ui-ends\` runs it as a flow`);
+  }
+});
+
+// The tests of the Cockpit render its panels from answers of the mock that are recorded in the
+// checkout, so a change to the mock or to the golden logs leaves them stale while `just ui` passes.
+// The recipe of the flows, which builds the mock, holds them to it: after the build and before the
+// flows, by a run of node itself, which a comment, another program or the mark `-` is not.
+test("`just ui-ends` checks the recorded answers of the Cockpit against the mock once it has built it", () => {
+  const { folder, lines } = recipeIn(readJustfile(), "ui-ends $HIVE_ENGINE", "ui-ends");
+  const built = lines.findIndex((line) => /^@?cargo build\s.*\s--bin hive-mock-api(\s|$)/.test(line));
+  const checked = lines.indexOf("node tests/kit/record.ts --check");
+  const flows = lines.findIndex((line) => /\s--test(\s|$)/.test(line));
+  assert.ok(built >= 0, `the recipe ui-ends builds the mock of the API: ${lines.join(" | ")}`);
+  assert.ok(checked > built && checked < flows, `the recipe ui-ends checks the recorded answers after the build of the mock and before the flows: ${lines.join(" | ")}`);
+  const program = path.posix.join(folder, "tests/kit/record.ts");
+  assert.equal(execFileSync("git", ["ls-files", "--", program], { cwd: root, encoding: "utf8" }).trim(), program, "the check is a file that git tracks");
 });
 
 // ---- scope
@@ -188,6 +248,17 @@ test("a change to the document of the API needs its crate and the web UI, whose 
   assert.deepEqual(outputOf(decide("pull_request", ["crates/hive-api/openapi.json"])), { rust: "hive-api", ui: "true", deps: "false", heavy: "true", macos: "false" });
   // Another file of the crate, and a file of that name in another crate, need the crate alone.
   for (const path of ["crates/hive-api/src/contract/mod.rs", "crates/hive-api/openapi.json.bak", "crates/hive-core/openapi.json", "crates/hive-api/fixtures/openapi.json"]) {
+    assert.equal(scopeOf([path]).ui, false, path);
+  }
+});
+
+test("a change to the mock of the API or to the golden logs of the kit needs the kit and the web UI, whose flows run on them", () => {
+  for (const path of ["crates/hive-testkit/src/mock_api/serve.rs", "crates/hive-testkit/src/mock_api/program.rs", "crates/hive-testkit/logs/ep-7/views.json"]) {
+    assert.deepEqual(scopeOf([path]), { rust: ["hive-testkit"], ui: true, deps: false }, path);
+  }
+  assert.deepEqual(outputOf(decide("pull_request", ["crates/hive-testkit/logs/ep-7/events.jsonl"])), { rust: "hive-testkit", ui: "true", deps: "false", heavy: "true", macos: "false" });
+  // Another path of the kit, and a folder of the same name in another crate or deeper, need the crate alone.
+  for (const path of ["crates/hive-testkit/src/scrub/mod.rs", "crates/hive-testkit/src/golden/mod.rs", "crates/hive-testkit/Cargo.toml", "crates/hive-core/src/mock_api/mod.rs", "crates/hive-core/logs/x.json", "crates/hive-testkit/src/logs/mod.rs", "crates/hive-testkit/tests/logs/a.json"]) {
     assert.equal(scopeOf([path]).ui, false, path);
   }
 });
@@ -759,19 +830,34 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   assert.match(tests, /^ {8}if: \$\{\{ !cancelled\(\) && matrix\.system == 'macos-arm64' \}\}\n {8}run: just plan tools$/m);
 
   // A runner is named in those four lists and nowhere else, whatever it is called. A list without
-  // macOS names runners of Linux and Windows alone, and the two jobs with such lists are the only
-  // ones that take their runner from a matrix. So a run has at most one job on macOS, and none
-  // where the scope says no.
+  // macOS names runners of Linux and Windows alone. The job of the web UI names one list, of Linux
+  // and Windows: the web UI is checked on macOS in the one job of macOS, its test job. Those three
+  // jobs are the only ones that take their runner from a matrix. So a run has at most one job on
+  // macOS, and none where the scope says no.
+  const ui = job("ui");
+  const uiFound = ui.match(/^ {8}include: \$\{\{ fromJSON\('(\[.+\])'\) \}\}$/m);
+  assert.ok(uiFound, "the job of the web UI names its systems in one list");
+  const uiOn = JSON.parse(uiFound[1]);
+  assert.deepEqual(uiOn.map((entry) => entry.system), ["linux", "windows"]);
   const runners = [...text.matchAll(/"runner":"([^"]*)"/g)].map((m) => m[1]);
-  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout].map((entry) => entry.runner));
-  for (const entry of [...planWithout, ...testWithout]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
+  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout, ...uiOn].map((entry) => entry.runner));
+  for (const entry of [...planWithout, ...testWithout, ...uiOn]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
   assert.deepEqual(code.filter((line) => /(^|[\s{,])runner:/.test(line)), [], "no matrix names a runner in another form");
   const placed = [...text.matchAll(/^ {4}runs-on: (.+)$/gm)].map((found) => found[1]);
   assert.equal(placed.length, code.filter((line) => /runs-on:/.test(line)).length, "every job names its runner in one form");
   for (const runner of placed) assert.match(runner, /^(\$\{\{ matrix\.runner \}\}|ubuntu-24\.04)$/);
   const jobs = [...text.slice(text.indexOf("\njobs:\n")).matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
   assert.deepEqual(jobs, ["scope", "lint", "plan", "test", "coverage", "ui", "checks"]);
-  assert.deepEqual(jobs.filter((name) => /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m.test(job(name))), ["plan", "test"]);
+  assert.deepEqual(jobs.filter((name) => /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m.test(job(name))), ["plan", "test", "ui"]);
+  // The flows run in Chromium wherever the web UI is checked: in its job, and on macOS in the test
+  // job where the change needs the web UI. The engine goes into a folder of the runner outside the
+  // checkout, and the recipe of the flows runs every check of `just ui` before them.
+  const engine = "        env:\n          PLAYWRIGHT_BROWSERS_PATH: \\$\\{\\{ runner\\.temp \\}\\}/browsers\n";
+  assert.match(ui, /^ {4}if: needs\.scope\.outputs\.ui == 'true'$/m);
+  assert.match(ui, new RegExp(`^${engine}        run: just ui-browsers chromium\n      - name: .+\n${engine}        run: just ui-ends chromium\n`, "m"));
+  const onMacos = "        if: \\$\\{\\{ !cancelled\\(\\) && matrix\\.system == 'macos-arm64' && needs\\.scope\\.outputs\\.ui == 'true' \\}\\}\n";
+  assert.match(tests, new RegExp(`^${onMacos}${engine}        run: just ui-browsers chromium\n      - name: .+\n${onMacos}${engine}        run: just ui-ends chromium\n`, "m"));
+  assert.equal(code.filter((line) => /run: just ui(-ends)?( |$)/.test(line)).length, 2, "no other step checks the web UI");
 
   // The run of a push finds the two jobs of macOS, and the step that says the kept build was
   // restored whole, by the names that the script holds.
