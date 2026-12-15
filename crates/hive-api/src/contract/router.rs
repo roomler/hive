@@ -94,6 +94,46 @@ pub struct RouterSessionView {
     pub drift: Option<DriftCounts>,
 }
 
+impl RouterSessionView {
+    /// The item of a session from each of its members, in the order of the view.
+    ///
+    /// A server makes an item with this, and never by its fields: a member that a later revision
+    /// adds comes empty from here and is filled by a method of its own, so that the code of
+    /// another block that makes an item builds unchanged as the view grows. Each member is of a
+    /// type of its own, so no two can be given in each other's place.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each member of the view is of its own type, so no two can be swapped"
+    )]
+    pub fn new(
+        session: SessionId,
+        agent: AgentId,
+        run: RunId,
+        project: ProjectId,
+        role: Option<AgentRole>,
+        started_at: Timestamp,
+        decision: RouterDecision,
+        requests: Count,
+        measured: CostSum,
+        prediction: Option<CostPrediction>,
+        drift: Option<DriftCounts>,
+    ) -> Self {
+        Self {
+            session,
+            agent,
+            run,
+            project,
+            role,
+            started_at,
+            decision,
+            requests,
+            measured,
+            prediction,
+            drift,
+        }
+    }
+}
+
 /// What the router did for a session. Serialised with its kind: `{"kind":"undecided"}`,
 /// `{"kind":"decided","event":"<id>","decided":{...}}` or
 /// `{"kind":"refused","why":{"kind":"no_dial","tier":"deep","harness":"codex"}}`. A kind that a
@@ -263,6 +303,44 @@ mod tests {
 
     fn written(view: &RouterSessionView) -> Value {
         serde_json::to_value(view).expect("a view is written")
+    }
+
+    /// A view made by its constructor from the members of an item is that item, member for member,
+    /// and is written as the route gives it: a server that makes its items with the constructor
+    /// writes the answer that the document describes.
+    #[test]
+    fn a_view_made_from_its_members_is_the_item_of_the_route() {
+        let value = view(
+            json!({ "kind": "decided", "event": EVENT, "decided": decided() }),
+            json!({
+                "cost": { "money": 120_000, "unpriced": 1 },
+                "compared": { "requests": 11, "measured": 400_000, "predicted": 110_000 }
+            }),
+            json!({ "same": 10, "drifted": 1, "unjudged": 1 }),
+        );
+        let item = read(&value);
+        let made = RouterSessionView::new(
+            item.session,
+            item.agent,
+            item.run,
+            item.project,
+            item.role.clone(),
+            item.started_at,
+            item.decision.clone(),
+            item.requests,
+            item.measured,
+            item.prediction,
+            item.drift,
+        );
+        assert_eq!(
+            made, item,
+            "the constructor gives each member as it was given: RouterSessionView::new in crates/hive-api/src/contract/router.rs"
+        );
+        assert_eq!(
+            written(&made),
+            value,
+            "a made view is written as the route gives it"
+        );
     }
 
     #[test]
