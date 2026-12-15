@@ -394,7 +394,7 @@ fn seen_of(seen: hive_adapter::Seen) -> SeenSession {
 /// The checkouts of the person, as the registry of the definition files keeps them (`defined.rs`):
 /// where a session starts in a folder below a checkout, the registry adds the checkout as a root
 /// before the run of the session is filed, so that the run is filed by what the `.hive/` of the
-/// checkout declares (B11's `Registry::add_repository`).
+/// checkout declares (B11's `Registry::add_repository_shared`).
 pub trait Checkouts: Send + Sync {
     /// The folders that declare a project once the checkout that holds `folder`, a folder of the
     /// node of the home, is a root of the registry, or `None` where no checkout holds it.
@@ -3666,25 +3666,52 @@ mod tests {
             );
         }
 
-        /// Files in memory whose next listing, once the test holds it, waits until the test lets
-        /// it go, as a listing of a share that does not answer: it says that it is held, and goes
-        /// on once the test sends on its channel or drops it. Every other listing goes on at once.
+        /// Files in memory whose next listing, or the next listing of a folder at or below a
+        /// folder, once the test holds it, waits until the test lets it go, as a listing of a share
+        /// that does not answer: it says that it is held, and goes on once the test sends on its
+        /// channel or drops it. Every other listing goes on at once, and what stands at a path is
+        /// asked of the memory and never held.
         #[derive(Default)]
         struct Slow {
             memory: hive_registry::file::Memory,
-            hold: std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+            hold: std::sync::Mutex<Option<Hold>>,
+        }
+
+        /// A listing that is held: the folder at or below which it is, where it is not the next
+        /// one, the channel on which it says so, and the one that lets it go.
+        struct Hold {
+            below: Option<std::path::PathBuf>,
+            held: mpsc::Sender<()>,
+            go: mpsc::Receiver<()>,
         }
 
         impl Slow {
             /// Holds the next listing, and gives the channel on which it says that it is held and
             /// the one that lets it go.
             fn hold_next(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+                self.hold(None)
+            }
+
+            /// Holds the next listing of a folder at or below `folder`, as [`Slow::hold_next`]
+            /// does.
+            fn hold_below(&self, folder: &str) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+                self.hold(Some(std::path::PathBuf::from(folder)))
+            }
+
+            fn hold(
+                &self,
+                below: Option<std::path::PathBuf>,
+            ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
                 let (held, is_held) = mpsc::channel();
                 let (go, goes) = mpsc::channel();
                 *self
                     .hold
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((held, goes));
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Hold {
+                    below,
+                    held,
+                    go: goes,
+                });
                 (is_held, go)
             }
         }
@@ -3694,14 +3721,21 @@ mod tests {
                 &self,
                 folder: &std::path::Path,
             ) -> std::io::Result<Vec<hive_registry::file::Item>> {
-                let hold = self
-                    .hold
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some((held, go)) = hold {
-                    let _ = held.send(());
-                    let _ = go.recv();
+                let hold = {
+                    let mut hold = self
+                        .hold
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let holds = hold.as_ref().is_some_and(|hold| {
+                        hold.below
+                            .as_ref()
+                            .is_none_or(|below| folder.starts_with(below))
+                    });
+                    if holds { hold.take() } else { None }
+                };
+                if let Some(hold) = hold {
+                    let _ = hold.held.send(());
+                    let _ = hold.go.recv();
                 }
                 self.memory.items(folder)
             }
@@ -3720,18 +3754,37 @@ mod tests {
             fn canonical(&self, path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
                 self.memory.canonical(path)
             }
+
+            fn standing(
+                &self,
+                path: &std::path::Path,
+            ) -> std::io::Result<hive_registry::file::Standing> {
+                self.memory.standing(path)
+            }
         }
 
-        /// A scan of the definition files whose listing is held, as on a share that does not
-        /// answer, holds no answer to a hook (`defined.rs`, The scan): a session that starts in a
-        /// checkout while the scan waits has the checkout added, its run filed by what the
-        /// checkout declares, and its hook answered, before the listing goes on. The scan, which
-        /// read against the snapshot before the checkout, then gives the hub the world with it.
-        #[test]
-        fn a_scan_held_in_its_listing_does_not_hold_the_answer_to_a_hook() {
-            let clock = Arc::new(SimulatedClock::new(start()));
+        /// The home of the registry of [`beside_a_checkout`].
+        const HOME_OF_THE_REGISTRY: &str = "/hive-home";
+
+        /// A hub whose sessions start in a checkout that no root names yet, and the registry that
+        /// it asks of the checkouts (`defined.rs`, A checkout that a session starts in).
+        struct Beside {
+            hub: Hub<MemoryStore>,
+            bearer: String,
+            /// The files of the registry, in memory: the checkout [`FOLDER`], whose
+            /// `.hive/project.toml` declares the project `clone`, and nothing in the home.
+            files: Arc<Slow>,
+            /// The registry over the home [`HOME_OF_THE_REGISTRY`], loaded.
+            watching: crate::daemon::defined::Watching,
+            /// The project that the checkout declares, which the world of the hub holds.
+            clone: ProjectId,
+        }
+
+        /// A hub on `clock` that files the run of each session by what the files declare, as
+        /// [`seeing`] does, with its registry, as [`Beside`] says.
+        fn beside_a_checkout(clock: &Arc<SimulatedClock>) -> Beside {
             let clone = project_id(0x61);
-            let (mut hub, bearer) = seeing(&clock, world_of(vec![project(clone, "clone", None)]));
+            let (mut hub, bearer) = seeing(clock, world_of(vec![project(clone, "clone", None)]));
             let files = Arc::new(Slow::default());
             files.memory.write(
                 &std::path::Path::new(FOLDER)
@@ -3744,14 +3797,54 @@ mod tests {
                 person: hub.installation.person,
                 unfiled: project_id(0x62),
             };
-            let mut watching = crate::daemon::defined::Watching::load(
-                std::path::Path::new("/hive-home"),
+            let watching = crate::daemon::defined::Watching::load(
+                std::path::Path::new(HOME_OF_THE_REGISTRY),
                 ids,
-                Arc::clone(&clock) as _,
+                Arc::clone(clock) as _,
                 Arc::clone(&files) as _,
                 Arc::new(hive_store::ingest::places::Unresolved),
             );
             hub.watch_checkouts(watching.checkouts(None));
+            Beside {
+                hub,
+                bearer,
+                files,
+                watching,
+                clone,
+            }
+        }
+
+        /// The project of each run that the hub holds.
+        fn projects_of_runs(hub: &mut Hub<MemoryStore>, bearer: &str) -> Vec<ProjectId> {
+            let runs: Page<RunView> = get!(hub, bearer, "/v1/runs");
+            runs.items.iter().map(|view| view.run.project).collect()
+        }
+
+        /// Whether the world that the hub takes from a scan holds the project `id`.
+        fn holds(defined: &crate::daemon::defined::Defined, id: ProjectId) -> bool {
+            defined
+                .world
+                .projects
+                .iter()
+                .flat_map(|(_, tree)| tree)
+                .any(|project| project.id == id)
+        }
+
+        /// A scan of the definition files whose listing is held, as on a share that does not
+        /// answer, holds no answer to a hook (`defined.rs`, The scan): a session that starts in a
+        /// checkout while the scan waits has the checkout added, its run filed by what the
+        /// checkout declares, and its hook answered, before the listing goes on. The scan, which
+        /// read against the snapshot before the checkout, then gives the hub the world with it.
+        #[test]
+        fn a_scan_held_in_its_listing_does_not_hold_the_answer_to_a_hook() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let Beside {
+                mut hub,
+                bearer,
+                files,
+                mut watching,
+                clone,
+            } = beside_a_checkout(&clock);
             let (held, go) = files.hold_next();
             let (hub_of_the_hook, bearer_of_the_hook) = (&mut hub, &bearer);
             let scanned = std::thread::scope(|scope| {
@@ -3781,12 +3874,8 @@ mod tests {
                     .join()
                     .unwrap_or_else(|_| panic!("the scan ends once its listing goes on"))
             });
-            let runs: Page<RunView> = get!(&mut hub, &bearer, "/v1/runs");
             assert_eq!(
-                runs.items
-                    .iter()
-                    .map(|view| view.run.project)
-                    .collect::<Vec<_>>(),
+                projects_of_runs(&mut hub, &bearer),
                 [clone],
                 "the run is filed under the project that the checkout declares"
             );
@@ -3794,12 +3883,135 @@ mod tests {
                 scanned.expect("the scan gives the hub the world with the checkout");
             assert!(said.contains("1 checkouts"), "{said}");
             assert!(
-                defined
-                    .world
-                    .projects
-                    .iter()
-                    .flat_map(|(_, tree)| tree)
-                    .any(|project| project.id == clone),
+                holds(&defined, clone),
+                "the world that the hub takes holds the project of the checkout"
+            );
+        }
+
+        /// A session that starts in a checkout that is not yet a root has its hook answered with
+        /// no listing of the home (`defined.rs`, A checkout that a session starts in): while the
+        /// next listing of a folder of the home is held, as on a share that does not answer, the
+        /// hook is answered and its run filed under the project that the checkout declares, a
+        /// reader of the registry is answered, and the home is never listed.
+        #[test]
+        fn a_listing_of_the_home_held_holds_no_hook_that_adds_its_checkout() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let Beside {
+                mut hub,
+                bearer,
+                files,
+                watching,
+                clone,
+            } = beside_a_checkout(&clock);
+            let (held, go) = files.hold_below(HOME_OF_THE_REGISTRY);
+            let (hub_of_the_hook, bearer_of_the_hook, reader) = (&mut hub, &bearer, &watching);
+            std::thread::scope(|scope| {
+                let (said, answered) = mpsc::channel();
+                scope.spawn(move || {
+                    let answer = ask(
+                        hub_of_the_hook,
+                        bearer_of_the_hook,
+                        "POST",
+                        "/hooks/claude-code",
+                        &session_start("first"),
+                    );
+                    let _ = said.send(answer);
+                });
+                let answer = answered.recv_timeout(WAIT);
+                let (said, read) = mpsc::channel();
+                scope.spawn(move || {
+                    let _ = said.send((reader.due_in(), reader.said()));
+                });
+                let read = read.recv_timeout(WAIT);
+                drop(go);
+                let (status, body) = answer.unwrap_or_else(|_| {
+                    panic!("the answer to a hook waited for a listing of the home that was held")
+                });
+                assert_eq!((status, body.as_slice()), (200, &b""[..]));
+                read.unwrap_or_else(|_| {
+                    panic!(
+                        "a reader of the registry waited for a listing of the home that was held"
+                    )
+                });
+            });
+            assert!(
+                held.try_recv().is_err(),
+                "the job of the hook listed no folder of the home"
+            );
+            assert_eq!(
+                projects_of_runs(&mut hub, &bearer),
+                [clone],
+                "the run is filed under the project that the checkout declares"
+            );
+        }
+
+        /// A checkout whose own listing is held, as on a share that does not answer, holds no
+        /// reader of the registry and no scan (`defined.rs`, A checkout that a session starts
+        /// in): while the job of the hook of a session that starts in it waits in that listing,
+        /// a reader of the registry is answered, and a scan runs to its end and finds nothing to
+        /// give the hub. Once the listing goes on, the hook is answered, its run is filed under
+        /// the project that the checkout declares, and the next scan gives the hub the world with
+        /// that project.
+        #[test]
+        fn a_checkout_held_in_its_listing_holds_no_reader_of_the_registry_and_no_scan() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let Beside {
+                mut hub,
+                bearer,
+                files,
+                mut watching,
+                clone,
+            } = beside_a_checkout(&clock);
+            let (held, go) = files.hold_below(FOLDER);
+            let (hub_of_the_hook, bearer_of_the_hook, reader) = (&mut hub, &bearer, &mut watching);
+            let (status, body) = std::thread::scope(|scope| {
+                let hook = scope.spawn(move || {
+                    ask(
+                        hub_of_the_hook,
+                        bearer_of_the_hook,
+                        "POST",
+                        "/hooks/claude-code",
+                        &session_start("first"),
+                    )
+                });
+                let listed = held.recv_timeout(WAIT);
+                let (said, read) = mpsc::channel();
+                if listed.is_ok() {
+                    scope.spawn(move || {
+                        let due = reader.due_in();
+                        let scanned = reader.scan().map(|(_, said)| said);
+                        let _ = said.send((due, scanned));
+                    });
+                }
+                let read = read.recv_timeout(WAIT);
+                drop(go);
+                listed.unwrap_or_else(|_| {
+                    panic!("the job of the hook lists the checkout within {WAIT:?}")
+                });
+                let (_, scanned) = read.unwrap_or_else(|_| {
+                    panic!(
+                        "a reader of the registry, or a scan, waited for a checkout whose listing was held"
+                    )
+                });
+                assert_eq!(
+                    scanned, None,
+                    "the scan beside the checkout finds nothing to give the hub"
+                );
+                hook.join()
+                    .unwrap_or_else(|_| panic!("the hook is answered once the listing goes on"))
+            });
+            assert_eq!((status, body.as_slice()), (200, &b""[..]));
+            assert_eq!(
+                projects_of_runs(&mut hub, &bearer),
+                [clone],
+                "the run is filed under the project that the checkout declares"
+            );
+            let (defined, said) = watching
+                .scan()
+                .expect("the next scan gives the hub the world with the checkout");
+            assert!(said.contains("1 checkouts"), "{said}");
+            assert!(
+                holds(&defined, clone),
                 "the world that the hub takes holds the project of the checkout"
             );
         }

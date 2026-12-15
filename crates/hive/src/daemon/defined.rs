@@ -37,12 +37,6 @@
 //! scan that a checkout was added beside is dropped by the registry, and the hub takes the world
 //! with the checkout, as after any checkout that was added.
 //!
-//! The adding of a checkout holds the lock for its own listing. A hook whose session starts in a
-//! checkout that is not yet a root has its job add the checkout on the writer, under the lock of
-//! the registry, and `Registry::add_repository` lists every root there. A listing of the home that
-//! takes long then holds that hook, the writer, every reader of the registry and the second phase
-//! of a scan, until it ends.
-//!
 //! # A checkout that a session starts in
 //!
 //! Where the observation of a hook says that a session starts in a folder of the node of the home,
@@ -50,10 +44,19 @@
 //! is filed ([`Watching::checkouts`], `Hub::watch_checkouts`): its canonical path is searched
 //! upwards for `.hive/project.toml` (`hive_registry::file::repository_of`, which passes over the
 //! person's folder and the folder of the home), and a checkout that it finds becomes a root of the
-//! registry (`Registry::add_repository`, whose doc asks the daemon for this call). The job of the
-//! hook files the run by what the snapshot then declares. The next scan gives the hub the world of
-//! that snapshot, with the projects of the checkout, as it gives a change of a file. A folder that
-//! no checkout holds adds nothing.
+//! registry (`Registry::add_repository_shared`, the form behind a lock of
+//! `Registry::add_repository`, whose doc asks the daemon for this call). The job of the hook files
+//! the run by what the snapshot then declares. The next scan gives the hub the world of that
+//! snapshot, with the projects of the checkout, as it gives a change of a file. A folder that no
+//! checkout holds adds nothing.
+//!
+//! The checkout is added in the registry's two phases too: the job of the hook lists and reads the
+//! `.hive/` folder of the checkout alone, outside the lock of the registry, and takes the lock to
+//! make it a root and swap in the snapshot with its files, which keeps the files of the other roots
+//! as they stand. So a listing of the home that takes long holds no hook, and a listing of the
+//! checkout that takes long holds no reader of the registry and no scan. It holds its own hook and
+//! the writer of the store that runs the job of that hook, since the run is filed by what the
+//! checkout declares.
 //!
 //! # A run keeps what it started with
 //!
@@ -323,15 +326,13 @@ impl Checkouts for Below {
             .ok()
             .filter(|canonical| matches!(files.standing(canonical), Ok(Standing::Folder)))?;
         let checkout = repository_of(files, &canonical, &self.home, self.person.as_deref())?;
-        let snapshot = {
-            let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
-            let known = registry.repositories().len();
-            let snapshot = registry.add_repository(&checkout, files);
-            if registry.repositories().len() > known {
-                self.added.fetch_add(1, Ordering::SeqCst);
-            }
-            snapshot
-        };
+        let added = Registry::add_repository_shared(&self.registry, &checkout, files);
+        // The checkout is counted once the snapshot that stands holds it, so a scan that reads the
+        // count and then the snapshot finds it there (`Watching::scan`).
+        if added.new {
+            self.added.fetch_add(1, Ordering::SeqCst);
+        }
+        let snapshot = added.snapshot;
         let mut declared = self.declared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((of, declarations)) = declared.as_ref()
             && Arc::ptr_eq(of, &snapshot)
