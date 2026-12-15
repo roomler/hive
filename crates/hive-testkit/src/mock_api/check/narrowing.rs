@@ -27,7 +27,10 @@
 //! It holds none for these, and a server that drops one of them on a page asked with `next`
 //! passes: `runs.list` by `name`, since no two runs of the seed share a name; `agents.list` by
 //! `project`, since `media` holds every agent and the agents of `clips` are the last of the
-//! list; and `placements.list` by every parameter, since the seed holds one placement.
+//! list; `placements.list` by every parameter, since the seed holds one placement; and
+//! `findings.list` by every parameter, since the seed holds no finding. The findings that a list
+//! gives are those that the seed log holds at its last checkpoint, read from its texts as the
+//! mock reads them (`findings` in `serve.rs`), since the views hold no finding.
 //!
 //! One table, [`NARROWS`], keyed by route and parameter, says which rows each parameter leaves, and
 //! the check makes what a narrowing gives of the seed log by it alone. A test of the test kit holds
@@ -65,6 +68,7 @@ const LISTS: &[(&str, &str)] = &[
     ("sessions.list", "/v1/sessions"),
     ("placements.list", "/v1/placements"),
     ("router.sessions", "/v1/router/sessions"),
+    ("findings.list", "/v1/findings"),
     ("events.list", "/v1/events"),
     ("events.live", "/v1/events/live"),
     ("accounts.list", "/v1/accounts"),
@@ -134,6 +138,10 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("router.sessions", "run", Rule::Is),
     ("router.sessions", "limit", Rule::Walked),
     ("router.sessions", "next", Rule::Walked),
+    ("findings.list", "project", Rule::Projects),
+    ("findings.list", "run", Rule::Is),
+    ("findings.list", "limit", Rule::Walked),
+    ("findings.list", "next", Rule::Walked),
     ("events.list", "project", Rule::Projects),
     ("events.list", "installation", Rule::Installation),
     ("events.list", "run", Rule::Is),
@@ -569,7 +577,7 @@ impl Check {
         } else {
             (
                 ids(&answer, pointer(route)),
-                listed(route, views, &asked, tree),
+                listed(route, whole, views, &asked, tree),
             )
         };
         if got != want {
@@ -793,6 +801,7 @@ fn pointer(route: &str) -> &'static str {
         "sessions.list" => "/session/id",
         "placements.list" => "/event",
         "router.sessions" => "/session",
+        "findings.list" => "/event",
         "accounts.list" => "/reference",
         _ => "/node",
     }
@@ -856,8 +865,14 @@ fn node_of(view: &hive_api::contract::views::SessionView) -> String {
     }
 }
 
-/// The rows of a list of the views, each with its id, in the order of the list.
-fn rows<'a>(route: &str, views: &'a Views, tree: &'a [Project]) -> Vec<(String, Row<'a>)> {
+/// The rows of a list of the views, or of the findings of the seed log, each with its id, in the
+/// order of the list.
+fn rows<'a>(
+    route: &str,
+    whole: &Whole,
+    views: &'a Views,
+    tree: &'a [Project],
+) -> Vec<(String, Row<'a>)> {
     let row = |project: Option<ProjectId>, fields: Vec<(&'static str, String)>| Row {
         project,
         tree,
@@ -930,6 +945,22 @@ fn rows<'a>(route: &str, views: &'a Views, tree: &'a [Project]) -> Vec<(String, 
                 (view.session.id.to_string(), row(Some(view.project), fields))
             })
             .collect(),
+        "findings.list" => {
+            let after = whole
+                .seed
+                .views
+                .checkpoints
+                .last()
+                .map_or(0, |last| last.after);
+            let taken = super::super::golden::taken(&whole.seed.texts);
+            super::super::serve::findings(&whole.seed.texts, &taken, after, views)
+                .into_iter()
+                .map(|view| {
+                    let fields = vec![("run", view.run.to_string())];
+                    (view.event.to_string(), row(Some(view.project), fields))
+                })
+                .collect()
+        }
         "accounts.list" => views
             .accounts
             .iter()
@@ -945,8 +976,14 @@ fn rows<'a>(route: &str, views: &'a Views, tree: &'a [Project]) -> Vec<(String, 
 
 /// The ids of a list of the views that a narrowing gives, in the order of the list, each row kept
 /// by the rules of [`NARROWS`].
-fn listed(route: &str, views: &Views, asked: &Asked, tree: &[Project]) -> Vec<String> {
-    rows(route, views, tree)
+fn listed(
+    route: &str,
+    whole: &Whole,
+    views: &Views,
+    asked: &Asked,
+    tree: &[Project],
+) -> Vec<String> {
+    rows(route, whole, views, tree)
         .into_iter()
         .filter(|(_, row)| kept(asked, row))
         .map(|(id, _)| id)

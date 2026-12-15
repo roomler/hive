@@ -147,15 +147,17 @@
 //! no ephemeral port of its machine waiting, however many it opens (the module doc of
 //! `client.rs`). Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below).
-//! Against the mock it opens 8,555, of which 1,948 ask the path of the stream.
+//! Against the mock it opens 8,666, of which 1,948 ask the path of the stream.
 //!
-//! The bound stands a route above that count, at 8,681: a list that pages and narrows opens about
+//! The bound stands a route above that count, at 8,792: a list that pages and narrows opens about
 //! as many as the route of the router, which opens 126 by a count of the requests of a run on its
-//! path and on the paths near it, 21 of them pages of the walks of its narrowed lists. So the check
-//! can gain one such route before the test of the mock meets the bound, and the change that gives
-//! the check a route raises the bound by what that route opens, so that it keeps its margin. A
-//! change that makes the seed log longer raises it in the same way, by what the follower and the
-//! walks of the check open more on the longer log.
+//! path and on the paths near it, 21 of them pages of the walks of its narrowed lists. The route of
+//! the findings opens 111, by what it adds to the count of a run, on a seed log that holds no
+//! finding, so that its walks are of one page. So the check can gain one such route before the
+//! test of the mock meets the bound, and the change that gives the check a route raises the bound
+//! by what that route opens, so that it keeps its margin. A change that makes the seed log longer
+//! raises it in the same way, by what the follower and the walks of the check open more on the
+//! longer log.
 //!
 //! # The place of an ended stream
 //!
@@ -212,6 +214,7 @@ use serde_json::Value;
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::findings::{FindingPage, FindingView};
 use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
@@ -240,7 +243,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// keeps the contract, besides those that ask for a stream again (the module doc, "The
 /// connections of a run"). It stands a route above what a run opens against the mock, and each
 /// route that the check gains raises it by what that route opens.
-pub const RUN_CONNECTIONS_MOST: u64 = 8_681;
+pub const RUN_CONNECTIONS_MOST: u64 = 8_792;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -1830,6 +1833,7 @@ impl Check {
             "sessions.list",
             "placements.list",
             "router.sessions",
+            "findings.list",
         ] {
             if !self.serves(route) {
                 continue;
@@ -1843,7 +1847,8 @@ impl Check {
                 "placements.list" => {
                     self.walk::<hive_api::contract::views::PlacementView>("/v1/placements");
                 }
-                _ => self.walk::<RouterSessionView>("/v1/router/sessions"),
+                "router.sessions" => self.walk::<RouterSessionView>("/v1/router/sessions"),
+                _ => self.walk::<FindingView>("/v1/findings"),
             }
         }
     }
@@ -2679,6 +2684,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "events.get" => through::<One<EventItem>>(&body),
         "placements.list" => through::<PlacementPage>(&body),
         "router.sessions" => through::<RouterSessionPage>(&body),
+        "findings.list" => through::<FindingPage>(&body),
         "accounts.list" => through::<AccountPage>(&body),
         "nodes.list" => through::<NodePage>(&body),
         "cost.get" => through::<CostTable>(&body),
@@ -2867,6 +2873,12 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         (
             "router.sessions",
             get(format!("/v1/router/sessions?run={}", run("ep-7"))),
+        ),
+        // The findings about the run ep-7, as a page of the execution graph asks them. The seed
+        // log holds no finding, so the page is empty.
+        (
+            "findings.list",
+            get(format!("/v1/findings?run={}", run("ep-7"))),
         ),
         ("codes.make", post("/v1/codes", None)),
         (

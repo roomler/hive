@@ -47,6 +47,9 @@ pub enum Resource {
     Open,
     /// The router: what it decided for each session, beside what the session cost.
     Router,
+    /// The findings of the analyser: what its detectors found about each run, in the words of each
+    /// detector.
+    Findings,
     /// Reserved: the inbox of needs-you items, with answers (phase 2).
     Inbox,
     /// Reserved: schedules (phase 3).
@@ -66,7 +69,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -81,6 +84,7 @@ impl Resource {
         Self::Codes,
         Self::Open,
         Self::Router,
+        Self::Findings,
         Self::Inbox,
         Self::Schedules,
         Self::Proposals,
@@ -105,6 +109,7 @@ impl Resource {
             Self::Codes => "codes",
             Self::Open => "open",
             Self::Router => "router",
+            Self::Findings => "findings",
             Self::Inbox => "inbox",
             Self::Schedules => "schedules",
             Self::Proposals => "proposals",
@@ -161,6 +166,7 @@ mod tests {
             | Resource::Codes
             | Resource::Open
             | Resource::Router
+            | Resource::Findings
             | Resource::Inbox
             | Resource::Schedules
             | Resource::Proposals

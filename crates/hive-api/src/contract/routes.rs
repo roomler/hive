@@ -41,10 +41,12 @@ use schemars::{JsonSchema, Schema, SchemaGenerator};
 use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
+use super::findings::FindingPage;
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
-    AgentsQuery, BadParameter, CostQuery, EventsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery,
-    Pairs, Param, PlacementsQuery, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery,
+    AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery,
+    MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery, RouterSessionsQuery,
+    RunsQuery, SessionsQuery,
 };
 use super::resource::Resource;
 use super::router::RouterSessionPage;
@@ -507,6 +509,19 @@ pub const ROUTES: &[Route] = &[
         summary: "What the router decided for each session, beside what the session cost and what it would have cost as decided.",
     },
     Route {
+        id: "findings.list",
+        method: Method::Get,
+        path: "/v1/findings",
+        resource: Resource::Findings,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<FindingsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<FindingPage>),
+        errors: LIST,
+        summary: "The findings that the detectors recorded about runs, each in the words of its detector and with whether its detector is shown, newest first.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -695,6 +710,7 @@ mod tests {
         ("nodes.list", "GET", "/v1/nodes"),
         ("cost.get", "GET", "/v1/cost"),
         ("router.sessions", "GET", "/v1/router/sessions"),
+        ("findings.list", "GET", "/v1/findings"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];

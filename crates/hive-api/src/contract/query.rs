@@ -610,6 +610,17 @@ pub struct RouterSessionsQuery {
     pub paging: Paging,
 }
 
+/// `GET /v1/findings`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FindingsQuery {
+    /// The projects.
+    pub project: Option<ProjectSet>,
+    /// The findings about one run.
+    pub run: Option<RunId>,
+    /// The page.
+    pub paging: Paging,
+}
+
 /// `GET /v1/accounts` and `GET /v1/nodes`: the whole list, with the share of the chosen projects
 /// marked. The set never leaves an account or a node out.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -1011,6 +1022,20 @@ impl FromPairs for PlacementsQuery {
 }
 
 impl FromPairs for RouterSessionsQuery {
+    const PARAMS: &'static [Param] = &[PROJECT, RUN, LIMIT, NEXT];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = Read(pairs);
+        Ok(Self {
+            project: read.projects(&PROJECT)?,
+            run: read.one(&RUN, "id of a run")?,
+            paging: read.paging()?,
+        })
+    }
+}
+
+impl FromPairs for FindingsQuery {
     const PARAMS: &'static [Param] = &[PROJECT, RUN, LIMIT, NEXT];
 
     fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
@@ -1583,6 +1608,23 @@ mod tests {
                     .parameter,
                 name,
                 "the list of the router takes projects, a run and a page, and refuses any other name"
+            );
+        }
+        let query: FindingsQuery =
+            read(&format!("project={P1}&run={RUN}&limit=4")).expect("the query of the test reads");
+        assert!(query.project.is_some(), "the findings take a project");
+        assert_eq!(
+            query.run,
+            Some(RUN.parse().expect("a text of the test reads as its type"))
+        );
+        assert_eq!(query.paging.limit, 4);
+        for name in ["agent", "detector", "shown"] {
+            assert_eq!(
+                read::<FindingsQuery>(&format!("{name}=x"))
+                    .expect_err("the query of the test is refused")
+                    .parameter,
+                name,
+                "the findings take projects, a run and a page, and refuse any other name"
             );
         }
         let query: MarkedQuery =
