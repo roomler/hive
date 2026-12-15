@@ -1,8 +1,9 @@
 //! A scan: the roots listed again, the files whose stamp moved or whose read failed read again,
 //! the last good definition of a file that stopped loading kept, and what changed between two
-//! snapshots.
+//! snapshots. And a checkout that is added: its root alone read, and a snapshot made of the one
+//! before with it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -81,6 +82,33 @@ pub(super) fn refresh(
         }
     }
     load::assemble(kinds, roots, read_files, said)
+}
+
+/// The files of a root that no snapshot holds yet, listed and read, and what is said of the rest:
+/// what a checkout that is added brings (the module doc of `crate::registry`, A checkout added in
+/// two phases).
+pub(super) struct Alone {
+    files: Vec<Arc<FileState>>,
+    said: Vec<Said>,
+}
+
+/// The files of `root` alone, listed and read, and nothing of another root.
+pub(super) fn alone(kinds: &Kinds, root: &Root, files: &dyn Files) -> Alone {
+    let (files, said) = load::read_root(kinds, root, files);
+    Alone { files, said }
+}
+
+/// The snapshot `before` with the root `root` and its files: the roots, the files and what was
+/// said of the others taken over from `before` as they are, and the checks across files run again
+/// over all of them. Nothing here works on the file system.
+pub(super) fn with_root(kinds: &Kinds, before: &Snapshot, root: Root, alone: Alone) -> Snapshot {
+    let mut roots: BTreeSet<Root> = before.roots.iter().cloned().collect();
+    roots.insert(root);
+    let mut read_files = before.files.clone();
+    read_files.extend(alone.files);
+    let mut said = before.said.clone();
+    said.extend(alone.said);
+    load::assemble(kinds, load::in_order(roots), read_files, said)
 }
 
 /// A file that was read again, against what the snapshot before held of it. Where it loads with

@@ -46,21 +46,39 @@
 //! # A scan in two phases
 //!
 //! The daemon keeps its registry behind a lock, which a run takes to read the snapshot that stands
-//! and a session takes to add the checkout that it starts in ([`Registry::add_repository`]). A scan
-//! holds that lock for no work on the file system, so that a listing that takes long, as on a share
-//! that does not answer, holds none of them. Under the lock it takes what it reads against: the
-//! roots, the snapshot that stands, and whether every file is read. The first phase, outside the
-//! lock, lists the roots, takes the stamps, reads the files, makes the new snapshot and compares it
-//! with the one that it read against. The second phase takes the lock again, checks that the
-//! snapshot that it read against still stands and that no other scan was counted since it began,
-//! and swaps in the new one. Where another snapshot stands by then, as when a checkout was added
-//! between the two phases, the scan is dropped and is not counted: the next scan reads again what
-//! it read, every file included where it was the full reading. Where another scan was counted
+//! and a session takes to add the checkout that it starts in ([`Registry::add_repository_shared`]).
+//! A scan holds that lock for no work on the file system, so that a listing that takes long, as on
+//! a share that does not answer, holds none of them. Under the lock it takes what it reads
+//! against: the roots, the snapshot that stands, and whether every file is read. The first phase,
+//! outside the lock, lists the roots, takes the stamps, reads the files, makes the new snapshot and
+//! compares it with the one that it read against. The second phase takes the lock again, checks
+//! that the snapshot that it read against still stands and that no other scan was counted since it
+//! began, and swaps in the new one. Where another snapshot stands by then, as when a checkout was
+//! added between the two phases, the scan is dropped and is not counted: the next scan reads again
+//! what it read, every file included where it was the full reading. Where another scan was counted
 //! since it began, as when two scans of one registry run at once, it is dropped too, so that two
 //! scans at once are counted once and leave the full reading its turn. So a change that lands on
 //! disk between the two phases is seen at the next scan, or at the full reading where it kept its
 //! stamp, as any change is, and a snapshot that a run holds never changes under it.
 //! [`Registry::scan`] is the same two phases, for a caller that owns the registry.
+//!
+//! # A checkout added in two phases
+//!
+//! A checkout that a session starts in is added in two phases too
+//! ([`Registry::add_repository_shared`]), and lists no root but its own. Under the lock it takes
+//! the roots. Outside the lock it checks the checkout against them, as a checkout is one root
+//! however it is spelt, and lists and reads the `.hive/` folder of the checkout alone. Under the
+//! lock again it checks the checkout against the roots that were added since, makes it a root, and
+//! swaps in the snapshot that stands with the files of the checkout: the files of the other roots,
+//! and what was said of them, are taken over from that snapshot as they are, and a change of
+//! theirs is the next scan's. So a listing of the home that takes long holds no session that adds
+//! its checkout, and a listing of the checkout holds no reader of the registry and no scan.
+//!
+//! What a scan or another add put in first stands. A scan that ended between the two phases stands
+//! in the snapshot that the checkout is added to, and a scan that began before the checkout was
+//! added and ends after it is dropped, as above. Where another add made the checkout a root first,
+//! this one adds nothing and gives the snapshot that stands. [`Registry::add_repository`] is the
+//! same two phases, for a caller that owns the registry.
 
 mod load;
 mod scan;
@@ -93,6 +111,10 @@ pub struct Snapshot {
     files: Vec<Arc<FileState>>,
     problems: Vec<Problem>,
     roots: Vec<Root>,
+    /// What was said of the files that no kind read, of the folders and of the shipped files whose
+    /// path is none, which `problems` holds too: a checkout that is added takes it over for the
+    /// other roots (A checkout added in two phases).
+    said: Vec<load::Said>,
 }
 
 /// One file of a snapshot that a kind read: what it made of it, or the problems that kept it out.
@@ -229,6 +251,16 @@ pub struct FileChange {
     pub after: Option<DefinitionVersion>,
 }
 
+/// What adding a checkout gave ([`Registry::add_repository_shared`]).
+#[derive(Debug)]
+pub struct Added {
+    /// The snapshot that stands once the checkout is a root.
+    pub snapshot: Arc<Snapshot>,
+    /// Whether this call made the checkout a root: `false` where it was one already, as where
+    /// another call made it one first.
+    pub new: bool,
+}
+
 /// The definitions of a daemon, kept current by scans.
 #[derive(Debug)]
 pub struct Registry {
@@ -278,24 +310,59 @@ impl Registry {
 
     /// Adds the `.hive/` folder of a repository as a root and loads it, where it is not a root
     /// already. The daemon calls this when a session starts in a folder below a checkout that
-    /// `crate::file::repository_of` found, before the run is filed. The files of the other roots
-    /// are taken over from the snapshot as it stands where their stamps did not move. A checkout is
-    /// one root however it is spelt ([`Root::is`]), and keeps the spelling it was first given.
+    /// `crate::file::repository_of` found, before the run is filed. Only the `.hive/` folder of the
+    /// checkout is listed and read: the files of the other roots are taken over from the snapshot
+    /// as it stands, and a change of theirs is the next scan's. A checkout is one root however it
+    /// is spelt ([`Root::is`]), and keeps the spelling it was first given. The registry is loaded
+    /// first ([`Registry::load`]): on a registry never loaded, the snapshot holds the checkout alone,
+    /// and neither the home nor the shipped files until the next scan.
     pub fn add_repository(&mut self, checkout: &Path, files: &dyn Files) -> Arc<Snapshot> {
         let root = Root::Repository(checkout.to_owned());
-        if !self.roots.iter().any(|known| known.is(&root, files)) {
-            self.roots.push(root);
-            let snapshot = scan::refresh(
-                &self.kinds,
-                &self.roots,
-                &self.shipped,
-                &self.current,
-                files,
-                false,
-            );
-            self.current = Arc::new(snapshot);
+        if self.roots.iter().any(|known| known.is(&root, files)) {
+            return self.current();
         }
-        self.current()
+        let alone = scan::alone(&self.kinds, &root, files);
+        self.end_add(root, alone).snapshot
+    }
+
+    /// Adds a checkout as [`Registry::add_repository`] does, to the registry behind the lock
+    /// `registry`, in two phases (the module doc, A checkout added in two phases): the lock is held
+    /// to take the roots, and to check the roots added since and swap in the snapshot, and for no
+    /// work on the file system.
+    pub fn add_repository_shared(
+        registry: &Mutex<Self>,
+        checkout: &Path,
+        files: &dyn Files,
+    ) -> Added {
+        let root = Root::Repository(checkout.to_owned());
+        let (kinds, roots) = {
+            let registry = locked(registry);
+            (registry.kinds.clone(), registry.roots.clone())
+        };
+        let one_of = |roots: &[Root]| roots.iter().any(|known| known.is(&root, files));
+        let known = || Added {
+            snapshot: locked(registry).current(),
+            new: false,
+        };
+        if one_of(&roots) {
+            return known();
+        }
+        let alone = scan::alone(&kinds, &root, files);
+        // The roots of a registry only grow, so the ones added since are those past the ones that
+        // were checked. They are checked outside the lock, and the lock is taken again.
+        let mut checked = roots.len();
+        loop {
+            let mut held = locked(registry);
+            let since = held.roots.get(checked..).unwrap_or_default().to_vec();
+            if since.is_empty() {
+                return held.end_add(root, alone);
+            }
+            drop(held);
+            if one_of(&since) {
+                return known();
+            }
+            checked += since.len();
+        }
     }
 
     /// The repositories that are roots.
@@ -386,6 +453,18 @@ impl Registry {
                     files,
                 })
             }
+        }
+    }
+
+    /// Makes a checkout whose files were read, and which is none of the roots, a root, and swaps
+    /// in the snapshot that stands with its files (the module doc, A checkout added in two phases).
+    fn end_add(&mut self, root: Root, alone: scan::Alone) -> Added {
+        let snapshot = scan::with_root(&self.kinds, &self.current, root.clone(), alone);
+        self.roots.push(root);
+        self.current = Arc::new(snapshot);
+        Added {
+            snapshot: self.current(),
+            new: true,
         }
     }
 }
