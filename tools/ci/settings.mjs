@@ -21,6 +21,10 @@
 //   kept         a ruleset that is always on: the main branch is not deleted and not force-pushed
 //   history      a ruleset that is always on: the branch nightly-history, on which the lanes of the
 //                night keep their measures, is not deleted and not force-pushed
+//   release      the environment in which a release is published, which only a run on a tag v* may
+//                use, and no run on a branch
+//   tags         a ruleset that is always on: a tag v*, from which a release is built and published,
+//                is created, moved and deleted by a maintainer or an admin of the repository alone
 //   queue        a ruleset with the merge queue and its required checks, `checks` and `ownership`
 //
 // The ruleset of the queue comes last, and in steps. A required check that cannot pass stops every
@@ -33,14 +37,16 @@
 // it waits for. A required check that is set stays, whatever the proofs say later.
 //
 // --suspend switches the ruleset of the queue off and changes nothing else. It is the way out where
-// the queue holds every change back. The rulesets that keep the main branch and the branch of the
-// measures stay on. After it, --apply sets everything else, leaves the queue switched off, says so
-// and ends with 1. --resume
-// does what --apply does and switches the queue on again. Where the forge refuses to switch the
-// queue off, the last way out is by hand, on the Rules page of the repository.
+// the queue holds every change back. The rulesets that keep the main branch, the branch of the
+// measures and the tags of a release stay on. After it, --apply sets everything else, leaves the
+// queue switched off, says so and ends with 1. --resume does what --apply does and switches the
+// queue on again. Where the forge refuses to switch the queue off, the last way out is by hand, on
+// the Rules page of the repository.
 //
 // The lists of rulesets and of policies are read page by page, and only what this repository sets
-// itself: a ruleset or a policy that an organisation lays over it is not this file's to change.
+// itself: a ruleset or a policy that an organisation lays over it is not this file's to change. The
+// policies of an environment, which say the branches and the tags whose runs may use it, are read
+// page by page as well.
 //
 // It asks the tracker through `gh`, as the person. Ends with 0 where nothing differs, with 1 where
 // something does, a queue left switched off by --apply included, and with 2 where it could not ask,
@@ -61,6 +67,11 @@ const onMainBranch = { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } }
 // The branch on which the lanes of the night keep the measures of every night, one commit a night.
 // Each performance budget is judged against the trend that it holds, so the branch only grows.
 export const HISTORY = "nightly-history";
+// A release is built from a tag of this pattern, and published in the environment of this name.
+export const RELEASE = { environment: "release", tags: "v*" };
+// The roles of the repository that may create, move and delete such a tag, by the ids that GitHub
+// gives its roles in a ruleset: maintain is 2 and admin is 5, and write, which may push, is 4.
+export const TAGGERS = [2, 5];
 
 // What is wanted, in the order it is set. `app` is the id of GitHub Actions, which reports the
 // checks, and `required` the checks that the merge queue requires.
@@ -89,6 +100,26 @@ export const wanted = (app, required = REQUIRED) => [
     list: "rulesets",
     key: null,
     body: { name: "The history of the nights is kept", target: "branch", enforcement: "active", bypass_actors: [], conditions: { ref_name: { include: [`refs/heads/${HISTORY}`], exclude: [] } }, rules: [{ type: "deletion" }, { type: "non_fast_forward" }] },
+  },
+  // An environment, read and set with its policies. Its policy is of the custom kind, which names
+  // each branch and tag whose runs may use it, and it names the tags of a release and nothing else.
+  {
+    name: "release",
+    environment: RELEASE.environment,
+    body: { deployment_branch_policy: { protected_branches: false, custom_branch_policies: true }, policies: [{ name: RELEASE.tags, type: "tag" }] },
+  },
+  {
+    name: "tags",
+    list: "rulesets",
+    key: null,
+    body: {
+      name: "A release is tagged by a maintainer",
+      target: "tag",
+      enforcement: "active",
+      bypass_actors: TAGGERS.map((actor_id) => ({ actor_id, actor_type: "RepositoryRole", bypass_mode: "always" })),
+      conditions: { ref_name: { include: [`refs/tags/${RELEASE.tags}`], exclude: [] } },
+      rules: [{ type: "creation" }, { type: "update" }, { type: "deletion" }],
+    },
   },
   {
     name: "queue",
@@ -176,7 +207,7 @@ export function settle(mode, gh, say) {
   const listed = (list, key) => {
     const all = [];
     for (let page = 1; page <= PAGES; page++) {
-      const answer = read(`${list}?${OWN[list]}&per_page=${PAGE}&page=${page}`);
+      const answer = read(`${list}?${[OWN[list], `per_page=${PAGE}`, `page=${page}`].filter(Boolean).join("&")}`);
       if (answer === null && page === 1) return null;
       const items = key ? answer?.[key] : answer;
       if (!Array.isArray(items)) throw Object.assign(new Error("no list"), { stderr: `The forge answered page ${page} of ${list} without a list.` });
@@ -186,6 +217,14 @@ export function settle(mode, gh, say) {
     throw Object.assign(new Error("no end"), { stderr: `The forge answered more than ${PAGES} full pages of ${list}.` });
   };
   const foundIn = (item) => listed(item.list, item.key)?.find((x) => x.name === item.body.name) ?? null;
+  // An environment as the forge holds it, with the policies that it names, or null where there is
+  // none. An environment of another kind of policy names none.
+  const policiesOf = (name) => `environments/${name}/deployment-branch-policies`;
+  const environmentOf = (name) => {
+    const environment = read(`environments/${name}`);
+    if (environment === null) return null;
+    return { ...environment, policies: environment.deployment_branch_policy?.custom_branch_policies ? (listed(policiesOf(name), "branch_policies") ?? []) : [] };
+  };
   if (mode === "suspend") {
     const item = wanted(null).find((x) => x.staged);
     const { list, body } = item;
@@ -249,6 +288,7 @@ export function settle(mode, gh, say) {
       id = foundIn(item)?.id ?? null;
       there = id === null ? null : read(`${item.list}/${id}`);
     } else if (item.label) there = read(`labels/${item.body.name}`);
+    else if (item.environment) there = environmentOf(item.environment);
     else there = read(item.route);
     if (holds(there, item.body)) {
       say(`${item.name}: as wanted.`);
@@ -263,6 +303,15 @@ export function settle(mode, gh, say) {
         if (item.list) gh(id === null ? "POST" : "PUT", id === null ? item.list : `${item.list}/${id}`, body);
         // A label is named by its route. Its body changes the colour and the description alone.
         else if (item.label) there === null ? gh("POST", "labels", body) : gh("PATCH", `labels/${encodeURIComponent(body.name)}`, { color: body.color, description: body.description });
+        // An environment is made or changed with its kind of policy, and then names the wanted
+        // policies and no other: a policy that it names besides is taken away, and one that it lacks
+        // is made.
+        else if (item.environment) {
+          gh("PUT", `environments/${item.environment}`, { deployment_branch_policy: body.deployment_branch_policy });
+          const has = listed(policiesOf(item.environment), "branch_policies") ?? [];
+          for (const p of has) if (!body.policies.some((w) => w.name === p.name && w.type === p.type)) gh("DELETE", `${policiesOf(item.environment)}/${p.id}`);
+          for (const w of body.policies) if (!has.some((p) => p.name === w.name && p.type === w.type)) gh("POST", policiesOf(item.environment), w);
+        }
         else gh(item.method || "PUT", item.route, body);
         return true;
       } catch (e) {

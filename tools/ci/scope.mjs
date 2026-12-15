@@ -65,6 +65,12 @@ const TABLE = [
   // dictionaries of their fuzzing. The nightly workflow runs them, and no check of a change.
   [/^tools\/(nightly|ledger|budgets)\//, "light"],
   [/^fuzz\//, "light"],
+  // A release: its workflow, which runs on a tag and on no change, its scripts, whose tests are
+  // among the light checks, and what its archives hold beside the binary. The lint of the workflows
+  // reads the workflow on every change.
+  [/^\.github\/workflows\/release\.yml$/, "light"],
+  [/^tools\/release\//, "light"],
+  [/^packaging\//, "light"],
   [/^\.github\/ISSUE_TEMPLATE\//, "light"],
   [PAGE, "light"],
   [/^(LICENSE|\.gitignore)$/, "light"],
