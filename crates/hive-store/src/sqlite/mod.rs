@@ -16,12 +16,15 @@
 //!
 //! The journal is the journal of write-ahead (`journal_mode=WAL`) with `synchronous=FULL`: a
 //! commit returns once the system says that the journal is on the disk, and on macOS
-//! `fullfsync=ON` asks the drive to say so too. A caller is answered after the commit of its
-//! group returned, never before. A commit that fails is answered with its error, and the journal
-//! may hold it all the same: the next opening then recovers it, with the files of its bodies,
-//! which the store keeps until then (`SqliteStore::commit_group`). The writer takes every job
-//! that waits when it starts a group, so a busy store commits many jobs at once and an idle one
-//! commits each at once, and no timer gathers them. No call of the store sleeps or sets a timer.
+//! `fullfsync=ON` asks the drive to say so too. Every connection that may copy the journal into
+//! the file, the checkpointer's and the one of a check, syncs as the writer's does, from the one
+//! place that names the flags of the drive (`flushed`). A caller is answered after the commit of
+//! its group returned, never before. A commit that fails is answered with its error, and the
+//! journal may hold it all the same: the next opening then recovers it, with the files of its
+//! bodies, which the store keeps until then (`SqliteStore::commit_group`). The writer takes every
+//! job that waits when it starts a group, so a busy store commits many jobs at once and an idle
+//! one commits each at once, and no timer gathers them. No call of the store sleeps or sets a
+//! timer of its own: a move onto a name waits only by the pause that its caller gives (`moving`).
 //! Every connection of the store but the writer's waits for no lock (`busy_timeout` 0). The
 //! writer's connection takes again, a bounded number of times, a lock that another connection
 //! holds for a moment (below). The tries are counted, not timed, and their time is the
@@ -840,11 +843,19 @@ fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), Open
             checkpoint::LIMIT
         ))
         .map_err(failed)?;
+    flushed(connection).map_err(failed)?;
+    Ok(())
+}
+
+/// Sets a connection to ask the drive to flush its cache at each sync, as every connection of the
+/// store that may write does where it syncs: the writer's, the checkpointer's and the one of a
+/// check that may copy a journal into the file. On macOS `fsync` leaves the data in the cache of
+/// the drive, and `F_FULLFSYNC` flushes it, at a commit (`fullfsync`) and at a copy of the journal
+/// into the file (`checkpoint_fullfsync`). The other systems ask nothing more. This is the one
+/// place that names the two flags, so that the connections cannot drift apart.
+fn flushed(connection: &Connection) -> rusqlite::Result<()> {
     if cfg!(target_os = "macos") {
-        // On macOS `fsync` leaves the data in the cache of the drive: `F_FULLFSYNC` flushes it.
-        connection
-            .execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")
-            .map_err(failed)?;
+        connection.execute_batch("PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON;")?;
     }
     Ok(())
 }

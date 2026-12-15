@@ -115,11 +115,7 @@ fn copy(
     connection
         .pragma_update(None, "synchronous", "FULL")
         .map_err(|error| NotCopied::Store(failed(file, error)))?;
-    if cfg!(target_os = "macos") {
-        connection
-            .pragma_update(None, "fullfsync", true)
-            .map_err(|error| NotCopied::Store(failed(file, error)))?;
-    }
+    super::flushed(connection).map_err(|error| NotCopied::Store(failed(file, error)))?;
     connection
         .execute("VACUUM INTO ?1", [named])
         .map_err(|error| NotCopied::Store(failed(file, error)))?;
@@ -318,8 +314,8 @@ fn reading(file: &Path) -> Result<Connection, StoreError> {
     opened(file, OpenFlags::SQLITE_OPEN_READ_ONLY)
 }
 
-/// The connection of a check, which writes nothing and leaves the folder of the file as it found
-/// it, once the file is known to be a store of Hive. A connection of SQLite to a database in the
+/// The connection of a check, which writes nothing of its own and leaves the folder of the file as
+/// it found it, once the file is known to be a store of Hive. A connection of SQLite to a database in the
 /// journal of write-ahead makes the journal and its index beside the file, `<file>-wal` and
 /// `<file>-shm`, where they are missing, and only the last connection of the database to close
 /// removes them, which a connection that only reads cannot do. The last to close copies the
@@ -336,10 +332,18 @@ fn reading(file: &Path) -> Result<Connection, StoreError> {
 ///   to; on Windows it keeps it beside the link. A look beside the one could miss a journal
 ///   beside the other, and the connection that only reads is right for both, as it leaves at
 ///   most the files that the next opening takes over.
-/// - Where neither is so, no connection has the store open. The check reads on a connection that
-///   may write and writes nothing (`query_only`), so that SQLite removes at its close the journal
-///   and the index that it made, as it does at the close of the last connection of a store. A
-///   writer that opens the store meanwhile holds them then, and they stay, as its own.
+/// - Where neither is so, no connection had the store open when the check looked. The check reads
+///   on a connection that may write and writes nothing of its own (`query_only`), so that SQLite
+///   removes at its close the journal and the index that it made, as it does at the close of the
+///   last connection of a store. A writer that opens the store meanwhile and still holds it at
+///   that close holds them then, and they stay, as its own.
+/// - The check copies a journal into the file only where it is the last connection to close: a
+///   writer opened the store after the look, committed and stopped without a close before the
+///   check closed. The close of the check then copies what that writer left into the file and
+///   removes the journal, as the next opening of the store would. Its connection then flushes as
+///   the store's own do: `synchronous` is FULL, and on macOS the drive flushes its cache too, from
+///   the one place that names its flags (`super::flushed`), so that a loss of power after the
+///   close loses no commit of that writer.
 fn checking(file: &Path) -> Result<Connection, StoreError> {
     let linked = std::fs::symlink_metadata(file).is_ok_and(|found| found.file_type().is_symlink());
     let mut journal = file.as_os_str().to_owned();
@@ -353,7 +357,9 @@ fn checking(file: &Path) -> Result<Connection, StoreError> {
 }
 
 /// A connection to the database of a file, opened with `flags`, with no wait for a lock, once the
-/// file is known to be a store of Hive. A connection that may write is set to write nothing.
+/// file is known to be a store of Hive. A connection that may write is set to write nothing of
+/// its own, and to sync as the store's own connections do, since its close may copy a journal
+/// into the file ([`checking`]).
 fn opened(file: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
     if !file.is_file() {
         return Err(StoreError::new(format!(
@@ -369,8 +375,9 @@ fn opened(file: &Path, flags: OpenFlags) -> Result<Connection, StoreError> {
         .map_err(|error| failed(file, error))?;
     if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
         connection
-            .execute_batch("PRAGMA query_only = ON")
+            .execute_batch("PRAGMA query_only = ON; PRAGMA synchronous = FULL;")
             .map_err(|error| failed(file, error))?;
+        super::flushed(&connection).map_err(|error| failed(file, error))?;
     }
     let application: i32 = connection
         .pragma_query_value(None, "application_id", |row| row.get(0))
@@ -420,7 +427,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use rusqlite::{Connection, params};
 
-    use super::{Depth, NotCopied, backup, check};
+    use super::{Depth, NotCopied, backup, check, checking};
     use crate::sqlite::local::Roots;
     use crate::sqlite::{FILE, SqliteStore, append, schema};
 
@@ -606,6 +613,60 @@ mod tests {
         assert_eq!(
             std::fs::read(&into).expect("the file is there"),
             b"a file of another program"
+        );
+    }
+
+    /// How a connection syncs: `synchronous`, `fullfsync` and `checkpoint_fullfsync`, as it reads
+    /// them back.
+    fn syncs(connection: &Connection) -> (i64, i64, i64) {
+        let number = |pragma: &str| -> i64 {
+            connection
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap_or_else(|error| panic!("PRAGMA {pragma}: {error}"))
+        };
+        (
+            number("synchronous"),
+            number("fullfsync"),
+            number("checkpoint_fullfsync"),
+        )
+    }
+
+    /// The close of a check that may write copies into the file the journal of a writer that
+    /// opened the store after the look and stopped without a close (`checking`), so its
+    /// connection syncs as the store's writer does: `synchronous` FULL, and on macOS the flush of
+    /// the drive at a commit and at a copy of the journal. This holds on every system the settings
+    /// that it reads back, and on macOS the flags of the drive.
+    #[test]
+    fn the_connection_of_a_check_that_may_write_syncs_as_the_store_does() {
+        let home = Home::new("db-check").expect("a home of the kit");
+        let opened = SqliteStore::open(
+            home.folder(),
+            made(),
+            &Roots::default(),
+            crate::sqlite::moving::Pause::none(),
+        )
+        .expect("a store opens in a home of the kit");
+        let store = syncs(&opened.store.connection);
+        opened.store.close().expect("a store closes");
+        let connection = checking(&home.folder().join(FILE)).expect("the check opens the store");
+        assert!(
+            !connection
+                .is_readonly("main")
+                .expect("the connection says whether it only reads"),
+            "with no journal beside a closed store, the check opens a connection that may write"
+        );
+        assert_eq!(
+            syncs(&connection),
+            store,
+            "the check syncs as the store's writer does (synchronous, fullfsync, checkpoint_fullfsync)"
+        );
+        /// The number of `synchronous` for FULL.
+        const FULL: i64 = 2;
+        let macos = i64::from(cfg!(target_os = "macos"));
+        assert_eq!(
+            store,
+            (FULL, macos, macos),
+            "the writer syncs each commit, and on macOS the drive flushes its cache too"
         );
     }
 
