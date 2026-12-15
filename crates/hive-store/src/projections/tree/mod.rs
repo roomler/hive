@@ -138,7 +138,9 @@
 //!   the sessions of an absorbed agent are listed under the agent that absorbed it, and its workers
 //!   with that agent as their parent, in the run that absorbed theirs. The ends of the agents and
 //!   of the runs absorbed into one count as its own: the later stands, unless something goes on
-//!   after it.
+//!   after it. The events of an absorbed run still name it, so a reader that takes the events of
+//!   a run by the run they name takes those of the runs absorbed into it too
+//!   ([`Tree::runs_absorbed_into`]).
 //! - **Which end of a session stands.** An end that says how the session ended stands over the
 //!   end `lost` that Hive presumed, whichever came first and whatever their times, where nothing
 //!   went on after it; of two of one sort, the later stands, as in the walking skeleton.
@@ -361,6 +363,17 @@ impl Tree {
     pub fn runs(&self) -> Vec<&Run> {
         let mut runs: Vec<&Run> = self.shown.values().collect();
         runs.sort_by_key(|run| core::cmp::Reverse((run.started_at, run.id)));
+        runs
+    }
+
+    /// The runs absorbed into a run, through every chain of absorbed runs, without the run
+    /// itself, ascending by id: the runs whose sessions, agents and ends stand in it. None for a
+    /// run that absorbed none, and for a run that the tree does not hold. The events of a session
+    /// that continues another name the run that Hive opened around it, so these are the runs whose
+    /// events count for the run.
+    pub fn runs_absorbed_into(&self, run: RunId) -> BTreeSet<RunId> {
+        let mut runs = self.through(run);
+        runs.remove(&run);
         runs
     }
 

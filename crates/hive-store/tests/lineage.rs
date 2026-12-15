@@ -663,6 +663,61 @@ fn the_run_around_a_continued_session_is_absorbed_into_the_run_it_continues() {
     case(memory);
 }
 
+/// The runs absorbed into a run are listed through every chain of absorbed runs, and a run that
+/// absorbed none lists none. Here a session resumed by hand continues a session of a worker of the
+/// run that Hive opened around a session that itself continues another: the run around the last
+/// is absorbed into the run of that worker, and that run into the first.
+#[test]
+fn the_runs_absorbed_into_a_run_are_listed_through_every_chain() {
+    fn case<S: Store>(make: impl Fn() -> S) {
+        let mut log = Log::new();
+        let first = log.by_hand(0, "first");
+        log.end(5, first, EndCause::Closed {}, Source::Hook);
+        let second = log.by_hand(10, "second");
+        let continues = [(DerivedHow::Resumed, "first")];
+        log.report(11, second, Source::Hook, lineage(Some(&continues)));
+        let reported = ExternalId::from_reported("helper").expect("an id");
+        let helper = Ids {
+            run: second.run,
+            agent: AgentId::worker(second.session, &reported),
+            session: SessionId::derived(&log.harness, None, &reported),
+            node: second.node,
+        };
+        let own = (Some(second.agent), Hosting::OwnSession);
+        log.agent(12, (second.run, helper.agent), own, None);
+        log.start(12, helper, Some(reported));
+        log.end(15, helper, EndCause::Closed {}, Source::Hook);
+        log.end(16, second, EndCause::Closed {}, Source::Hook);
+        let third = log.by_hand(20, "third");
+        let continues = [(DerivedHow::Resumed, "helper")];
+        log.report(21, third, Source::Hook, lineage(Some(&continues)));
+        let alone = log.by_hand(30, "alone");
+        let tree = follow(&make, &log.texts);
+
+        let runs: Vec<RunId> = tree.runs().iter().map(|run| run.id).collect();
+        assert_eq!(
+            runs,
+            [alone.run, first.run],
+            "no list shows an absorbed run: {TREE}"
+        );
+        assert_eq!(tree.run(third.run).map(|run| run.id), Some(first.run));
+        let absorbed =
+            |run: RunId| -> Vec<RunId> { tree.runs_absorbed_into(run).into_iter().collect() };
+        let mut both = vec![second.run, third.run];
+        both.sort_unstable();
+        assert_eq!(
+            absorbed(first.run),
+            both,
+            "the runs absorbed into the first, through the run of the worker: {TREE}"
+        );
+        assert_eq!(absorbed(second.run), [third.run], "{TREE}");
+        for run in [third.run, alone.run] {
+            assert_eq!(absorbed(run), [], "a run that absorbed none: {TREE}");
+        }
+    }
+    case(memory);
+}
+
 /// A resume takes back the end of its session, of its agent and of its run, whatever came first.
 #[test]
 fn a_resume_takes_back_the_ends_before_it() {
