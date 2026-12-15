@@ -1560,6 +1560,15 @@ test("the patterns that the spelling check passes over are literal strings, and 
   assert.ok(commit.test("at eba524e60123456789abcdef0123456789abcdef. Then"), "a commit inside a line of text");
   assert.equal(commit.test("0123456789abcdef0123456789abcdef012345678"), false, "41 digits are no commit");
   assert.equal(commit.test("0123456789abcdef0123456789abcdef0123456"), false, "39 digits are no commit");
+  // The id of the test kit's seed session. Its near misses are made from it, since a token of nine
+  // or seven digits is no short id, and the spelling check would read it as words.
+  const id = "01a24abd";
+  const short = patterns.find((p) => p !== commit && p.test(id));
+  assert.ok(short, "a pattern matches the short id of a session");
+  assert.ok(short.test(`the session ${id} ends`), "a short id inside a line of text");
+  assert.equal(short.test(`${id}0`), false, "nine digits are no short id");
+  assert.equal(short.test(id.slice(0, 7)), false, "seven digits are no short id");
+  assert.equal(short.test("abdicate"), false, "a word with a letter past f is no short id");
 });
 
 // ---- the twins of the examples that do not compile
