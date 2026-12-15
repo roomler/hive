@@ -98,6 +98,8 @@ pub struct Daemon {
     group: Group,
     /// The place of the program in the group.
     at: usize,
+    /// The id of the process of the program.
+    pid: u32,
     /// What its `api.json` said.
     file: ApiFile,
     /// Its home.
@@ -140,6 +142,10 @@ impl Daemon {
         let err = File::create(home.folder().join(ERR))?;
         let mut group = Group::new();
         let at = group.start_with("the daemon", command(home.folder()), out.into(), err.into())?;
+        let pid = group
+            .at(at)
+            .map(|started| started.id())
+            .ok_or_else(|| io::Error::other("the group holds no daemon at the place it gave"))?;
         let path = home.folder().join(API_FILE);
         let came = process::until(wait, TICK, || {
             // The daemon moves a whole file into place, so a file that does not read is one
@@ -166,6 +172,7 @@ impl Daemon {
                 return Ok(Self {
                     group,
                     at,
+                    pid,
                     file,
                     home,
                 });
@@ -179,6 +186,13 @@ impl Daemon {
             io::ErrorKind::TimedOut,
             format!("{failed} (it was then ended: {ended:?}); its standard error:\n{errors}"),
         ))
+    }
+
+    /// The id of the process that [`Daemon::start`] started, as the system names it: a test reads
+    /// the memory and the handles of the daemon by it. It names the process after the daemon
+    /// stopped as well, when the system may have given the id to another.
+    pub fn pid(&self) -> u32 {
+        self.pid
     }
 
     /// Stops the daemon as the process layer ends a program: its standard input ends, and it has
@@ -299,11 +313,15 @@ mod tests {
         }
     }
 
+    /// The file of the home of [`stands_for_a_daemon`] that names the id of its process.
+    const PID_FILE: &str = "pid";
+
     /// The daemon of [`a_daemon_serves_once_its_api_file_is_whole_and_stops_at_the_end_of_its_input`]:
     /// this test executable, run with this test alone, binds a port of the loopback and moves an
     /// `api.json` that names it into the home that [`HOME_VAR`] names, as the daemon does once it
-    /// is bound. At the end of its standard input it removes the file and ends with 0. It does
-    /// nothing where no home was given, as in a run of every test.
+    /// is bound, after it wrote the id of its process into [`PID_FILE`] of the home. At the end of
+    /// its standard input it removes the file and ends with 0. It does nothing where no home was
+    /// given, as in a run of every test.
     #[test]
     #[ignore = "a daemon that a test of this module runs; it serves nothing"]
     fn stands_for_a_daemon() {
@@ -311,6 +329,8 @@ mod tests {
             return;
         };
         let home = PathBuf::from(home);
+        fs::write(home.join(PID_FILE), std::process::id().to_string())
+            .unwrap_or_else(|error| panic!("the daemon of the test writes no {PID_FILE}: {error}"));
         let bound = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap_or_else(|error| panic!("the daemon of the test binds no port: {error}"));
         let port = bound
@@ -374,6 +394,35 @@ mod tests {
         let home = daemon.home().to_owned();
         drop(daemon);
         assert!(!home.exists(), "the home goes when the daemon is dropped");
+    }
+
+    #[test]
+    fn a_daemon_names_the_process_that_it_started() {
+        let mut daemon = Daemon::start_with(
+            WAIT,
+            this_test(vec![
+                stands_for_a_daemon_test(),
+                "--exact".to_owned(),
+                "--ignored".to_owned(),
+            ]),
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test does not serve: {why}"));
+        let written = fs::read_to_string(daemon.home().join(PID_FILE))
+            .expect("the daemon of the test wrote the id of its process before its api.json");
+        assert_eq!(
+            daemon.pid().to_string(),
+            written,
+            "Daemon::pid names the process that the daemon is, as it names itself"
+        );
+        assert_ne!(
+            daemon.pid(),
+            std::process::id(),
+            "the daemon is a process of its own"
+        );
+        let stopped = daemon
+            .stop(WAIT)
+            .unwrap_or_else(|why| panic!("the daemon of the test does not stop: {why}"));
+        assert_eq!(stopped.ended, Ended::Exit(0), "{}", stopped.errors);
     }
 
     #[test]

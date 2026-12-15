@@ -51,7 +51,9 @@
 //!
 //! [`LINES`] names, for every capability that an adapter can declare, the tests of the two suites
 //! that hold it. A capability with no line fails the test `every_capability_has_a_line`, so a
-//! capability added to the contract gets its test or its reason here.
+//! capability added to the contract gets its test or its reason here. A line whose tests a later
+//! block brings waits for it ([`Line::Waits`]): it names those tests, the block, and what rests
+//! until then, and it holds them as [`Line::Tests`] once they are there.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -107,6 +109,17 @@ pub enum Line {
     Tests(&'static [&'static str]),
     /// Held by no test of the two suites, for this reason, by the block named.
     Elsewhere(&'static str),
+    /// To be held by tests that a later block brings to the two suites, none of which is there
+    /// yet. Once the block brings them, the line holds them as [`Line::Tests`].
+    Waits {
+        /// The tests that will hold the capability, each by the name that it will have in
+        /// `hive_adapter::suite` or in this module.
+        tests: &'static [&'static str],
+        /// The block that brings them, by its id: `B` and two digits, as `B32`.
+        block: &'static str,
+        /// What holds the capability, or what stays open, until then.
+        rest: &'static str,
+    },
 }
 
 /// The line of every capability, in the order of [`Capability::ALL`].
@@ -1827,9 +1840,84 @@ mod tests {
             })
     }
 
+    /// Whether a text is the id of a block of the plan: `B` and two digits.
+    fn is_a_block(text: &str) -> bool {
+        text.len() == 3
+            && text.starts_with('B')
+            && text.bytes().skip(1).all(|each| each.is_ascii_digit())
+    }
+
+    /// What is wrong with the form of a line, if anything: tests that it names, none or one twice;
+    /// a reason that names no block; or a wait for what is no block, or with nothing that rests.
+    fn fault_of_form(capability: Capability, line: &Line) -> Option<String> {
+        let twice = |tests: &[&str]| {
+            let different: BTreeSet<&&str> = tests.iter().collect();
+            tests.is_empty() || different.len() != tests.len()
+        };
+        match *line {
+            Line::Tests(tests) => twice(tests).then(|| {
+                format!("the line of {capability:?} names no test, or one test twice: {tests:?}")
+            }),
+            Line::Elsewhere(reason) => (!names_a_block(reason)).then(|| {
+                format!(
+                    "the reason of {capability:?}, {reason:?}, names no block of the plan that holds the capability, as B32 names one"
+                )
+            }),
+            Line::Waits { tests, block, rest } => {
+                if twice(tests) {
+                    Some(format!(
+                        "the line of {capability:?} waits for no test, or for one test twice: {tests:?}"
+                    ))
+                } else if !is_a_block(block) {
+                    Some(format!(
+                        "the line of {capability:?} waits for {block:?}, which is no id of a block of the plan, as B32 is one"
+                    ))
+                } else {
+                    rest.trim().is_empty().then(|| {
+                        format!(
+                            "the line of {capability:?} waits for {block} and says nothing of what rests until then"
+                        )
+                    })
+                }
+            }
+        }
+    }
+
+    /// What is wrong with the tests that a line names, if anything, where `exists` says whether a
+    /// test is one of the two suites: a test that it holds the capability by that is not there,
+    /// or a test that it waits for that is there already.
+    fn fault_of_tests(
+        capability: Capability,
+        line: &Line,
+        exists: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        match *line {
+            Line::Tests(tests) => tests.iter().find(|test| !exists(test)).map(|test| {
+                format!(
+                    "the line of {capability:?} names {test}, which is no test of the suite of hive-adapter or of this suite"
+                )
+            }),
+            Line::Elsewhere(_) => None,
+            Line::Waits { tests, block, .. } => {
+                tests.iter().find(|test| exists(test)).map(|test| {
+                    format!(
+                        "the line of {capability:?} waits for {block} to bring {test}, which is a test of the suites already: the line holds it as Line::Tests"
+                    )
+                })
+            }
+        }
+    }
+
+    /// Whether a test is one of the suite of `hive-adapter` or of this suite.
+    fn a_test_of_the_suites(test: &str) -> bool {
+        let ours = crate::harness_suite!(@list @names;);
+        let theirs = hive_adapter::adapter_suite!(@names);
+        ours.iter().any(|(name, _)| *name == test) || theirs.contains(&test)
+    }
+
     /// Every capability that an adapter can declare has one line, in the order of
-    /// `Capability::ALL`: tests that hold it, or the reason why no test of the two suites does,
-    /// with the block that holds it.
+    /// `Capability::ALL`: tests that hold it, the reason why no test of the two suites does, with
+    /// the block that holds it, or the tests that a later block brings, with that block.
     #[test]
     fn every_capability_has_a_line() {
         let named: Vec<Capability> = LINES.iter().map(|(capability, _)| *capability).collect();
@@ -1839,39 +1927,78 @@ mod tests {
             "suite::LINES does not give every capability of Capability::ALL one line, in its order: a capability added to the contract gets its line there"
         );
         for (capability, line) in LINES {
-            match line {
-                Line::Tests(tests) => {
-                    let different: BTreeSet<&&str> = tests.iter().collect();
-                    assert!(
-                        !tests.is_empty() && different.len() == tests.len(),
-                        "the line of {capability:?} names no test, or one test twice: {tests:?}"
-                    );
-                }
-                Line::Elsewhere(reason) => assert!(
-                    names_a_block(reason),
-                    "the reason of {capability:?}, {reason:?}, names no block of the plan that holds the capability, as B32 names one"
-                ),
+            if let Some(fault) = fault_of_form(*capability, line) {
+                panic!("{fault}");
             }
         }
     }
 
-    /// Every test that a line names is a test of the suite of `hive-adapter` or of this suite.
+    /// Every test that a line names is a test of the suite of `hive-adapter` or of this suite,
+    /// and no test that a line waits for is one yet.
     #[test]
     fn every_line_names_a_test_that_exists() {
-        let ours: Vec<&str> = crate::harness_suite!(@list @names;)
-            .iter()
-            .map(|(name, _)| *name)
-            .collect();
-        let theirs = hive_adapter::adapter_suite!(@names);
         for (capability, line) in LINES {
-            if let Line::Tests(tests) = line {
-                for test in *tests {
-                    assert!(
-                        ours.contains(test) || theirs.contains(test),
-                        "the line of {capability:?} names {test}, which is no test of the suite of hive-adapter or of this suite"
-                    );
-                }
+            if let Some(fault) = fault_of_tests(*capability, line, a_test_of_the_suites) {
+                panic!("{fault}");
             }
         }
+    }
+
+    /// A line that waits names the tests to come, none of which is there yet, the block that
+    /// brings them, by its id, and what rests until then.
+    #[test]
+    fn a_line_that_waits_names_its_tests_its_block_and_what_rests() {
+        let waits = |tests, block, rest| Line::Waits { tests, block, rest };
+        let to_come: &[&str] = &["a_steer_mid_turn_reaches_the_harness_in_its_turn"];
+        let held = waits(
+            to_come,
+            "B32",
+            "B32 confirms against the live harness that a turn takes a steer in its middle",
+        );
+        let form = |line: &Line| fault_of_form(Capability::SteerMidTurn, line);
+        let tests =
+            |line: &Line| fault_of_tests(Capability::SteerMidTurn, line, a_test_of_the_suites);
+        assert_eq!((form(&held), tests(&held)), (None, None));
+        for (line, fault) in [
+            (waits(&[], "B32", "a rest"), "waits for no test"),
+            (
+                waits(&["one", "one"], "B32", "a rest"),
+                "or for one test twice",
+            ),
+            (
+                waits(to_come, "B321", "a rest"),
+                "which is no id of a block",
+            ),
+            (
+                waits(to_come, "the next", "a rest"),
+                "which is no id of a block",
+            ),
+            (waits(to_come, "b32", "a rest"), "which is no id of a block"),
+            (waits(to_come, "B32", " "), "says nothing of what rests"),
+        ] {
+            assert!(
+                form(&line).is_some_and(|said| said.contains(fault)),
+                "{line:?} gives {:?}, where it was to give a fault that says {fault:?}",
+                form(&line)
+            );
+        }
+        // A test that is there already is held as a test, and no longer waited for.
+        let there = waits(
+            &["a_follow_up_reaches_the_harness_as_it_takes_one"],
+            "B32",
+            "a rest",
+        );
+        assert!(
+            tests(&there).is_some_and(|said| said.contains("the line holds it as Line::Tests")),
+            "{:?}",
+            tests(&there)
+        );
+        assert_eq!(
+            tests(&Line::Tests(&[
+                "a_follow_up_reaches_the_harness_as_it_takes_one"
+            ])),
+            None
+        );
+        assert!(tests(&Line::Tests(to_come)).is_some_and(|said| said.contains("which is no test")));
     }
 }
