@@ -10,7 +10,7 @@ Nothing is built yet, and every number on this page is an estimate. [Section 5](
 - **68 blocks** in 6 phases, 12 waves. Size 601 units, of which 70.5 are fixes that daily use is expected to turn up.
 - **1,202 agent-hours**, with a range of 798 to 2,032.
 - **$12,030 in API-equivalent money** with tiers chosen by route, range $7,980 to $20,350. With every hour at `max`, as the work is done today: $16,830.
-- **23.5 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.1 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
+- **23.5 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.0 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
 - **83.5 h of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.
 <!-- /generated:facts -->
 
@@ -291,9 +291,9 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 | [B20](https://github.com/roomler/hive/issues/20) | Analyser: detectors and findings (hive-analyse) | 4 | B06 | B07 | B09, B10, B19 | 8 | 16 | $155 ($110 to $200) | 3 | A |
 | [B21](https://github.com/roomler/hive/issues/21) | Telemetry out, as a standard | 4 | B04 | B07 | B09 | 4 | 8 | $77 ($54 to $125) | 2 | B |
 | [B22](https://github.com/roomler/hive/issues/22) | Release v0: builds, per-user install, `hive doctor` | 4 | B02 | B07 | B12, B14, B15, B16, B17 | 7.5 | 15 | $155 ($92 to $310) | 3 | C |
-| [B23](https://github.com/roomler/hive/issues/23) | Nightly lanes: soak, budgets, mutation, fuzzing, the coverage ledger | 4 | B02, B06 | B07 |  | 7 | 14 | $135 ($95 to $215) | 3 | B |
+| [B23](https://github.com/roomler/hive/issues/23) | Nightly lanes: soak, budgets, mutation, fuzzing, the coverage ledger | 4 | B02, B06 | B07 | B22 | 7 | 14 | $135 ($95 to $215) | 3 | B |
 | [B24](https://github.com/roomler/hive/issues/24) | Harness canary and live smoke | 5 | B12, B13 | B07 |  | 6 | 12 | $115 ($68 to $225) | 2 | C |
-| [B25](https://github.com/roomler/hive/issues/25) | Test landscape and `hive-selftest` on real nodes | 4 | B06 | B07 | B22 | 8 | 16 | $165 ($99 to $330) | 3 | C |
+| [B25](https://github.com/roomler/hive/issues/25) | Test landscape and `hive-selftest` on real nodes | 4 | B06 | B07 | B22, B23 | 8 | 16 | $165 ($99 to $330) | 3 | C |
 | [B26](https://github.com/roomler/hive/issues/26) | Accept phase 1 · See | 6 | every block of phase 1 |  |  | 26 | 52 | $530 ($315 to $1,060) |  | C |
 
 19 blocks, size 168.5, 337 agent-hours, $3,300.
@@ -482,11 +482,11 @@ The first column of figures is the order that was decided. The two after it are 
 | Agents at work at once | Build days, one phase ahead (D25) | One phase at a time | No gate between phases | Agent slots in use |
 |---|---|---|---|---|
 | 6 throughout | 41.7 | 50.5 | 41.6 | 70 % |
-| 10 throughout | 27.1 | 37.0 | 28.7 | 65 % |
-| 16 throughout | 23.8 | 31.2 | 23.8 | 46 % |
-| 24 throughout | 23.2 | 28.7 | 23.5 | 31 % |
-| 16 while phase 1 is built, then 10 | 24.4 | 34.7 | 25.4 | 64 % |
-| **24 while phase 1 is built, then 10** | **23.5** | 33.9 | 25.2 | 60 % |
+| 10 throughout | 27.0 | 37.0 | 27.6 | 65 % |
+| 16 throughout | 23.8 | 31.1 | 23.8 | 46 % |
+| 24 throughout | 23.2 | 28.9 | 23.2 | 32 % |
+| 16 while phase 1 is built, then 10 | 24.4 | 34.6 | 25.4 | 64 % |
+| **24 while phase 1 is built, then 10** | **23.5** | 34.1 | 24.5 | 60 % |
 | no limit | 23.0 | 28.5 | 23.0 | at most 89 at once |
 <!-- /generated:calendar -->
 
@@ -499,7 +499,7 @@ With 24 while phase 1 is built, then 10:
 | **1 · See** | 2.2 | 4.2 | 7.5 |
 | **2 · Steer** | 3.3 | 7.1 | 14.5 |
 | **3 · Launch** | 7.5 | 11.6 | 17.5 |
-| **4 · Spread** | 14.5 | 17.5 | 21.5 |
+| **4 · Spread** | 14.5 | 17.4 | 21.5 |
 | **5 · Know** | 17.5 | 19.3 | 23.5 |
 
 With 10 agents throughout:
@@ -508,20 +508,20 @@ With 10 agents throughout:
 |---|---|---|---|
 | **0 · Foundations** | 0.0 | 2.5 | 2.5 (the freeze) |
 | **1 · See** | 2.5 | 7.2 | 10.2 |
-| **2 · Steer** | 5.1 | 11.1 | 18.1 |
-| **3 · Launch** | 10.7 | 14.9 | 21.1 |
-| **4 · Spread** | 18.1 | 21.0 | 25.1 |
-| **5 · Know** | 21.1 | 22.9 | 27.1 |
+| **2 · Steer** | 5.4 | 11.0 | 18.0 |
+| **3 · Launch** | 10.7 | 14.8 | 21.0 |
+| **4 · Spread** | 18.0 | 21.0 | 25.0 |
+| **5 · Know** | 21.0 | 22.8 | 27.0 |
 <!-- /generated:phaseDays -->
 
 What the calendar says:
 
 <!-- generated:reading -->
 - **The calendar is mostly days of use.** 19 of the 23.5 days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes 23.0 days.
-- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 23.5 days: 3.6 days less than with 10 agents throughout, and 0.3 more than with 24 throughout. More agents than that buy 0.5 days at most.
-- **Building one phase ahead saves 9.9 days** at 10 agents against one phase at a time, 27 % of that calendar.
-- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 25.2 days, against 23.5 with the gate. In no row of the table is it more than 0.1 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
-- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 4.2. In those 2.0 days about 344 agent-hours are worked, 172 a day against 51 a day over the whole calendar, and 20 blocks with 14 h of the person's time come to their gates. With 10 agents throughout, the same building takes 4.7 days.
+- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 23.5 days: 3.5 days less than with 10 agents throughout, and 0.3 more than with 24 throughout. More agents than that buy 0.5 days at most.
+- **Building one phase ahead saves 10.0 days** at 10 agents against one phase at a time, 27 % of that calendar.
+- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 24.5 days, against 23.5 with the gate. In no row of the table is it more than 0.1 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
+- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 4.2. In those 2.0 days about 345 agent-hours are worked, 172 a day against 51 a day over the whole calendar, and 20 blocks with 14 h of the person's time come to their gates. With 10 agents throughout, the same building takes 4.7 days.
 <!-- /generated:reading -->
 
 The width is bounded from outside, by three things the calendar does not model: the limits of the person's accounts, the hours the person has for gates, and CI. The recommended row asks the most of all three in the wide stretch, and nothing has measured yet whether the accounts carry that many agents at once. Phase 1 is the first thing that can.

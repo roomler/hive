@@ -125,7 +125,7 @@ rule = "A block adds the lines its own tools need."
 paths = [".gitignore"]
 
 [[shared]]
-rule = "The design. A block corrects the pages of what it built: an open question it settled, a sketch whose syntax it fixed. The tables between generated markers are written by `node plan/render.mjs`."
+rule = "The design. A block corrects the pages of what it built: an open question it settled, a sketch whose syntax it fixed. The tables between generated markers are written by `node plan/render.mjs`. The page of the coverage ledger, `docs/testing/ledger.md`, is written whole by `node tools/ledger/ledger.mjs write`, in every change that adds a thing which it lists."
 paths = ["docs/**", "README.md", "GLOSSARY.md"]
 
 [blocks]
@@ -162,9 +162,9 @@ B01 = [
 ]
 
 # The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B22 the recipes of a
-# release, B25 the check of the nodes and B51 the landing of a block. `.config/` is for the settings
-# of the tools that CI runs: the test runner reads its file there, and the others are told where
-# theirs is.
+# release, B23 the lanes of the night, B25 the check of the nodes and B51 the landing of a block.
+# `.config/` is for the settings of the tools that CI runs: the test runner reads its file there, and
+# the others are told where theirs is.
 #
 # The workflow of the ownership check, `.github/workflows/owners.yml`, is B02's alone: no other block
 # holds it, not even in turn. On a pull request GitHub runs it as the main branch holds it,
@@ -351,7 +351,17 @@ B22 = [
   "justfile (release)",
 ]
 
-B23 = [".github/workflows/nightly.yml (lanes)", "tools/ledger/**", "tools/budgets/**", "fuzz/**"]
+B23 = [
+  ".github/workflows/nightly.yml (lanes)",
+  "tools/ledger/**",
+  "tools/budgets/**",
+  "fuzz/**",
+  "tools/nightly/**",
+  "crates/hive-testkit/src/nightly/**",
+  "crates/hive/tests/soak/**",
+  "crates/hive/tests/fuzz/**",
+  "justfile (the nightly lanes)",
+]
 
 B24 = [".github/workflows/canary.yml", "tools/canary/**"]
 
