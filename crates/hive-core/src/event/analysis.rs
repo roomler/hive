@@ -13,15 +13,20 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::actor::Actor;
+use crate::body::BodyRef;
+use crate::cost::Count;
 use crate::decider::PersonDecider;
 use crate::finding::{
-    Finder, Finding, ProposalDecision, ProposalDecisionFields, ProposalId, ProposalVerdict,
-    ProposedChange,
+    FailureClass, Finder, Finding, FindingId, ProposalDecision, ProposalDecisionFields, ProposalId,
+    ProposalVerdict, ProposedChange, StepRef, Topic,
 };
-use crate::id::{ExternalId, WorkspaceId};
+use crate::id::{AgentId, ExternalId, RunId, WorkspaceId};
+use crate::spine::AgentRole;
 
 /// Who may record a finding or make a proposal: a detector, which is a rule, in an envelope that
 /// names no agent, or with no actor the envelope's agent that diagnosed it, which an envelope with
@@ -46,20 +51,82 @@ fn by_rule_or_agent(event: &EventFields) -> Result<Finder, EventError> {
 /// is not the envelope's: a detector's finding about one run sits in it and names none, and a
 /// finding in an envelope with no run names two or more, or none. The actor is none or a rule: the
 /// detector that found it, a rule, whose envelope names no agent, and none for a finding of the
-/// diagnosis, the envelope's agent. The agent that a finding concerns is in its data. Serialised as
-/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"statement":"sha256:...","evidence":"sha256:..."}`.
+/// diagnosis, the envelope's agent. The agent that a finding concerns is in its data.
+///
+/// In its second version a finding holds the numbers and the events it rests on, how many events
+/// it rests on in all and what it is about by the name a harness gave it, and its two bodies are
+/// optional, so that a detector records a finding that the store keeps no body of. The first
+/// version, with its two bodies and nothing of the rest, is read through the upcast as a finding
+/// that holds no number and no event and a count of 0, since it counted none. Serialised as
+/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"numbers":[{"name":"share","value":{"kind":"share","share":420000}}],"events":["<id>"],"rests_on":1,"subject":null,"statement":null,"evidence":null}`.
 impl Kind for Finding {
+    const NAME: &'static str = "analysis.finding_recorded";
+    const VERSION: Version = match Version::new(2) {
+        Some(version) => version,
+        None => Version::FIRST,
+    };
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
+    const WHO: Who = Who::Either;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// A detector or the diagnosis found it, its runs keep [`Finding::rules`], and what it rests
+    /// on keeps [`Finding::evidence`].
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        let by = by_rule_or_agent(event)?;
+        self.rules(event.run, by).map_err(EventError::Finding)?;
+        self.evidence().map_err(EventError::Finding)
+    }
+
+    /// The first version: the finding with its two bodies, no number, no event, a count of 0
+    /// events, since it counted none, and about no outside name.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: FindingV1 = read_kind(version, data)?;
+        Ok(Self {
+            id: old.id,
+            about: old.about,
+            class: old.class,
+            step: old.step,
+            role: old.role,
+            agent: old.agent,
+            runs: old.runs,
+            numbers: Vec::new(),
+            events: Vec::new(),
+            rests_on: Count::ZERO,
+            subject: None,
+            statement: Some(old.statement),
+            evidence: Some(old.evidence),
+        })
+    }
+}
+
+/// The first version of `analysis.finding_recorded`, which the reader brings up to the second
+/// through its upcast and which this build never writes: the finding with the fact in words and the
+/// numbers in words as bodies, both of them always there. Serialised as
+/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"statement":"sha256:...","evidence":"sha256:..."}`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct FindingV1 {
+    id: FindingId,
+    about: Topic,
+    class: Option<FailureClass>,
+    step: Option<StepRef>,
+    role: Option<AgentRole>,
+    agent: Option<AgentId>,
+    #[schemars(extend("uniqueItems" = true))]
+    runs: Vec<RunId>,
+    statement: BodyRef,
+    evidence: BodyRef,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for FindingV1 {}
+
+impl Kind for FindingV1 {
     const NAME: &'static str = "analysis.finding_recorded";
     const VERSION: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Either;
     const KEYING: Keying = Keying::Unkeyed;
-
-    /// A detector or the diagnosis found it, and its runs keep [`Finding::rules`].
-    fn check(&self, event: &EventFields) -> Result<(), EventError> {
-        let by = by_rule_or_agent(event)?;
-        self.rules(event.run, by).map_err(EventError::Finding)
-    }
 }
 
 /// `analysis.proposal_made`: a change to a definition was proposed, as a diff.
@@ -141,16 +208,33 @@ impl Kind for ProposalDecided {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, RUN, read, round_trip, text};
+    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, RUN, read, round_trip};
+    use crate::event::{Data, ReadEvent};
     use crate::finding::FindingError;
 
     const BODY: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
     const RULE: &str = r#"{"kind":"rule","rule":"retry-detector","project":null}"#;
 
+    /// The text of an event in the version of its kind that this build writes: the second for a
+    /// finding, and the first for the other kinds of the family.
+    fn text(id: &str, kind: &str, data: &str, actor: &str, depth: Depth) -> String {
+        let text = crate::event::tests::text(id, kind, data, actor, depth);
+        if kind == Finding::NAME {
+            text.replace(r#""version":1,"#, r#""version":2,"#)
+        } else {
+            text
+        }
+    }
+
+    /// The text of a finding of the first version.
+    fn first(data: &str, actor: &str, depth: Depth) -> String {
+        crate::event::tests::text(EVENT, Finding::NAME, data, actor, depth)
+    }
+
     #[test]
     fn a_finding_and_a_proposal_come_from_a_detector_or_the_diagnosis() {
         let finding = format!(
-            r#"{{"id":"{OTHER}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"statement":"{BODY}","evidence":"{BODY}"}}"#
+            r#"{{"id":"{OTHER}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"numbers":[],"events":[],"rests_on":0,"subject":null,"statement":"{BODY}","evidence":"{BODY}"}}"#
         );
         let change = |findings: &str| {
             format!(
@@ -278,7 +362,7 @@ mod tests {
     fn a_finding_names_whom_it_concerns_and_the_runs_it_spans() {
         let finding = |agent: &str, runs: &str| {
             format!(
-                r#"{{"id":"{OTHER}","about":"reliability","class":"work","step":null,"role":null,"agent":{agent},"runs":[{runs}],"statement":"{BODY}","evidence":"{BODY}"}}"#
+                r#"{{"id":"{OTHER}","about":"reliability","class":"work","step":null,"role":null,"agent":{agent},"runs":[{runs}],"numbers":[],"events":[],"rests_on":0,"subject":null,"statement":"{BODY}","evidence":"{BODY}"}}"#
             )
         };
         let concerned = format!(r#""{AGENT}""#);
@@ -352,6 +436,117 @@ mod tests {
 
     const RUN_A: &str = "019af463-8f9b-7001-8203-0405060708a1";
     const RUN_B: &str = "019af463-8f9b-7001-8203-0405060708b2";
+
+    /// A finding of the second version, with what it rests on and its statement.
+    fn resting(numbers: &str, events: &str, rests_on: u64, statement: &str) -> String {
+        format!(
+            r#"{{"id":"{OTHER}","about":"cost","class":null,"step":null,"role":null,"agent":"{AGENT}","runs":[],"numbers":[{numbers}],"events":[{events}],"rests_on":{rests_on},"subject":"claude-opus-4-5","statement":{statement},"evidence":null}}"#
+        )
+    }
+
+    const SHARE: &str = r#"{"name":"share","value":{"kind":"share","share":420000}}"#;
+
+    const EVIDENCE: &str =
+        "sha256:60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752";
+
+    /// A detector records a finding that holds its numbers and its events and no body, which the
+    /// store could not have kept, and the check holds what it rests on as the finding's rules say:
+    /// it names every event it rests on up to 32, never fewer and never more.
+    #[test]
+    fn a_finding_rests_on_its_numbers_and_its_events_without_a_body() {
+        let events = format!(r#""{RUN_A}","{RUN_B}""#);
+        let found = resting(SHARE, &events, 2, "null");
+        for (actor, depth) in [(RULE, Depth::Run), ("null", Depth::Agent)] {
+            let event = round_trip(&text(EVENT, Finding::NAME, &found, actor, depth));
+            let Data::AnalysisFindingRecorded(finding) = &event.data else {
+                panic!("a finding: {event:?}");
+            };
+            assert_eq!(finding.events.len(), 2);
+            assert_eq!(finding.statement, None);
+        }
+        let cases = [
+            (resting("", &events, 2, "null"), FindingError::Unsaid),
+            (
+                resting(&format!("{SHARE},{SHARE}"), "", 0, "null"),
+                FindingError::Numbers,
+            ),
+            (
+                resting(SHARE, &format!(r#""{RUN_B}","{RUN_A}""#), 2, "null"),
+                FindingError::Events,
+            ),
+            (
+                resting(SHARE, &format!(r#""{RUN_A}","{RUN_A}""#), 2, "null"),
+                FindingError::Events,
+            ),
+            (resting(SHARE, &events, 1, "null"), FindingError::Events),
+            (resting(SHARE, &events, 3, "null"), FindingError::Events),
+            (resting(SHARE, "", 17, "null"), FindingError::Events),
+        ];
+        for (data, error) in cases {
+            assert_eq!(
+                read(&text(EVENT, Finding::NAME, &data, RULE, Depth::Run)).err(),
+                Some(EventError::Finding(error)),
+                "analysis.finding_recorded {data} is read. A finding rests on a number or a statement, names each measure once, and names its events ascending and each once, every one it rests on up to 32: hold that in Finding::evidence in src/finding/mod.rs, which the kind's check calls"
+            );
+        }
+        let said = resting("", &events, 2, &format!(r#""{BODY}""#));
+        round_trip(&text(EVENT, Finding::NAME, &said, RULE, Depth::Run));
+    }
+
+    /// A finding of the first version is read through the upcast as one that holds its two bodies
+    /// and rests on nothing in the record, and it is written in the second. A text of the first
+    /// version that holds a field of the second, or lacks a body, keeps the event unread.
+    #[test]
+    fn a_finding_of_the_first_version_is_read_as_one_of_the_second() {
+        let old = format!(
+            r#"{{"id":"{OTHER}","about":"reliability","class":"work","step":null,"role":null,"agent":"{AGENT}","runs":["{RUN_A}","{RUN_B}"],"statement":"{BODY}","evidence":"{EVIDENCE}"}}"#
+        );
+        let text_v1 = first(&old, RULE, Depth::Installation);
+        let event = read(&text_v1).unwrap();
+        let Data::AnalysisFindingRecorded(finding) = &event.data else {
+            panic!("a finding: {event:?}");
+        };
+        assert!(finding.numbers.is_empty() && finding.events.is_empty());
+        assert_eq!(finding.rests_on, crate::cost::Count::ZERO);
+        assert_eq!(finding.subject, None);
+        let body = |text: &str| Some(BodyRef::try_from(text.to_owned()).unwrap());
+        assert_eq!(finding.statement, body(BODY));
+        assert_eq!(finding.evidence, body(EVIDENCE));
+        assert_eq!(event.data.version(), Finding::VERSION);
+        let written = serde_json::to_string(&event).unwrap();
+        let new = old.replace(
+            r#""statement""#,
+            r#""numbers":[],"events":[],"rests_on":0,"subject":null,"statement""#,
+        );
+        assert_eq!(
+            written,
+            text(EVENT, Finding::NAME, &new, RULE, Depth::Installation)
+        );
+        let raw = serde_json::value::RawValue::from_string(text_v1).unwrap();
+        let (read_back, stated) = ReadEvent::from_text_stated(raw).unwrap();
+        assert!(matches!(read_back, ReadEvent::Read(_)));
+        assert_eq!(stated.version, Some(Version::FIRST));
+        for broken in [
+            old.replace(r#""statement""#, r#""numbers":[],"statement""#),
+            old.replace(&format!(r#""statement":"{BODY}""#), r#""statement":null"#),
+            old.replace(&format!(r#","evidence":"{EVIDENCE}""#), ""),
+        ] {
+            assert!(
+                matches!(
+                    read(&first(&broken, RULE, Depth::Installation)),
+                    Err(EventError::Data { .. })
+                ),
+                "a finding of the first version {broken} is read. The first version holds its two bodies and no field of the second: read it through FindingV1 in src/event/analysis.rs"
+            );
+        }
+        assert!(read(&first(&new, RULE, Depth::Installation)).is_err());
+        let later = text(EVENT, Finding::NAME, &new, RULE, Depth::Installation)
+            .replace(r#""version":2,"#, r#""version":3,"#);
+        assert!(matches!(
+            later.parse::<ReadEvent>(),
+            Ok(ReadEvent::Unread(_))
+        ));
+    }
 
     #[test]
     fn only_a_person_decides_a_proposal_and_a_rejection_has_no_commit() {

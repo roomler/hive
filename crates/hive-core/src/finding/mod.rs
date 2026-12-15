@@ -4,7 +4,9 @@
 //! never changes, so [`Finding`] is a leaf type: the facts of the event finding recorded. Who
 //! recorded it (a detector as a rule, the diagnosis as an agent) and when are the envelope's, and
 //! so is the one run it comes from; the runs of a finding over several, and the agent it concerns,
-//! are its own.
+//! are its own. Its evidence is in the record: the numbers it rests on, each a measure by its name
+//! ([`Number`]), and the events it rests on, by id. The fact and the evidence in words are bodies,
+//! which a finding may hold beside them.
 //!
 //! A proposal is a change to a definition, written as a diff, with the findings behind it, the
 //! effect expected and the number that will show whether it worked. It is made, and later decided.
@@ -20,14 +22,16 @@ use core::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::account::Share;
 use crate::body::BodyRef;
 use crate::check::checked_by;
-use crate::cost::Money;
+use crate::cost::{Count, Money};
 use crate::decider::PersonDecider;
+use crate::event::EventId;
 use crate::id::{AgentId, ExternalId, ProjectId, RunId, WorkspaceId, define_id};
-use crate::name::{SwarmName, WorkflowName, WorkflowStepName};
+use crate::name::{SwarmName, WorkflowName, WorkflowStepName, define_name};
 use crate::spine::AgentRole;
-use crate::time::Timestamp;
+use crate::time::{Duration, Timestamp};
 
 define_id! {
     /// The id of a finding.
@@ -40,7 +44,7 @@ define_id! {
 }
 
 /// A fact from one run or from several, with its evidence: the facts of the event finding
-/// recorded. A leaf type.
+/// recorded, in the second version of the kind. A leaf type.
 ///
 /// Findings are kept per workflow, step and role, so that a proposal can be weighted by how often
 /// its finding recurs. The role is one of Hive, or one that a harness reported for a worker it
@@ -50,8 +54,22 @@ define_id! {
 /// is then not the envelope's run, and only the diagnosis names one run. A finding over several
 /// names them here, two or more, ascending and each once, and a finding in an envelope with no run
 /// names two or more, or none ([`Finding::rules`]). The agent it concerns is named here, since the
-/// envelope's agent is the one that found it, the diagnosis. Serialised as
-/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":{"kind":"role","role":"coordinator"},"agent":null,"runs":[],"statement":"sha256:...","evidence":"sha256:..."}`.
+/// envelope's agent is the one that found it, the diagnosis.
+///
+/// Its evidence is in the record: the numbers it rests on, each a measure by its name, each name
+/// once and at most [`Finding::NUMBERS_MOST`] of them, and first the number that it states; the
+/// count of every event it rests on; the events it rests on, by id, ascending and each once, every
+/// one of them where it rests on [`Finding::EVENTS_MOST`] or fewer, and that many where it rests
+/// on more, which the detector or the diagnosis that found it chooses; and what it is about by the
+/// name that a harness gave it, such as a tool or the spelling of a model. The fact in words and
+/// the evidence in words are bodies, which only the store makes once the sanitizer passed them, so
+/// a finding may hold neither: a detector's sentence is made from the record by the detector and
+/// is not stored. A finding holds a number or a statement at least ([`Finding::evidence`]).
+///
+/// The first version of the kind held the statement and the evidence as bodies alone, and is read
+/// as this one with no number, no event, a count of 0, since it counted none, and both bodies.
+/// Serialised as
+/// `{"id":"<id>","about":"cost","class":null,"step":null,"role":{"kind":"role","role":"coordinator"},"agent":null,"runs":[],"numbers":[{"name":"share","value":{"kind":"share","share":420000}}],"events":["<id>"],"rests_on":1,"subject":null,"statement":null,"evidence":null}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
@@ -73,13 +91,39 @@ pub struct Finding {
     /// envelope names, or about no run.
     #[schemars(extend("uniqueItems" = true))]
     pub runs: Vec<RunId>,
-    /// The fact, in words, as a body.
-    pub statement: BodyRef,
-    /// The numbers it rests on, as a body.
-    pub evidence: BodyRef,
+    /// The numbers it rests on, each a measure by its name, each name once and at most 32 of them
+    /// ([`Finding::NUMBERS_MOST`]), and first the number that it states. None for a finding that
+    /// says what it found in its statement alone.
+    #[schemars(length(max = 32))]
+    pub numbers: Vec<Number>,
+    /// The events it rests on, by id, ascending and each once: every one of them where it rests on
+    /// 32 or fewer, and 32 of them where it rests on more, which the detector or the diagnosis that
+    /// found it chooses ([`Finding::EVENTS_MOST`]). So it names the lesser of `rests_on` and 32.
+    #[schemars(length(max = 32), extend("uniqueItems" = true))]
+    pub events: Vec<EventId>,
+    /// How many events it rests on in all, those it names and those beyond 32 that it does not.
+    /// 0 says that no event was counted: for a finding that rests on its numbers or its statement
+    /// alone, and for one of the first version of the kind, which did not count its events.
+    pub rests_on: Count,
+    /// What it is about by the name that a harness or another outside system gave it, such as a
+    /// tool or the spelling of a model, or `None`.
+    pub subject: Option<ExternalId>,
+    /// The fact, in words, as a body, or `None` where the record says it alone.
+    pub statement: Option<BodyRef>,
+    /// The numbers it rests on, in words, as a body, or `None`. It may come without a statement,
+    /// beside the numbers that it puts in words.
+    pub evidence: Option<BodyRef>,
 }
 
 impl Finding {
+    /// The most events that a finding names. A finding that rests on more names this many of
+    /// them, which the detector or the diagnosis that found it chooses, and counts them all in
+    /// [`Finding::rests_on`].
+    pub const EVENTS_MOST: usize = 32;
+
+    /// The most numbers that a finding holds.
+    pub const NUMBERS_MOST: usize = 32;
+
     /// The rule of a finding's runs, given the run that its event sits in and who found it: none;
     /// two and more, ascending and each once; or one, only where the diagnosis found it in a run
     /// that is not that one (`docs/concepts/analyser.md`, guard rails). A finding about the run
@@ -96,6 +140,81 @@ impl Finding {
         }
         Ok(())
     }
+
+    /// The rules of what a finding rests on: a number or a statement at least; each measure named
+    /// once, and at most [`Finding::NUMBERS_MOST`] of them; and the events ascending and each
+    /// once, exactly the lesser of [`Finding::rests_on`] and [`Finding::EVENTS_MOST`] of them, so
+    /// that a finding names every event it rests on up to that bound, never fewer and never more.
+    pub fn evidence(&self) -> Result<(), FindingError> {
+        if self.numbers.is_empty() && self.statement.is_none() {
+            return Err(FindingError::Unsaid);
+        }
+        let mut names: Vec<&MeasureName> = self.numbers.iter().map(|number| &number.name).collect();
+        names.sort_unstable();
+        let twice = names.windows(2).any(|pair| pair[0] == pair[1]);
+        if twice || self.numbers.len() > Self::NUMBERS_MOST {
+            return Err(FindingError::Numbers);
+        }
+        let ascending = self.events.windows(2).all(|pair| pair[0] < pair[1]);
+        let counted = usize::try_from(self.rests_on.get()).unwrap_or(usize::MAX);
+        if !ascending || self.events.len() != counted.min(Self::EVENTS_MOST) {
+            return Err(FindingError::Events);
+        }
+        Ok(())
+    }
+}
+
+define_name! {
+    /// The name of a measure of a finding, which the detector or the diagnosis that found it
+    /// gives, once in a finding, such as `share` or `cache_read_share`. A label: it says what the
+    /// number is to a reader and to the words of its detector.
+    MeasureName
+}
+
+/// One number that a finding rests on: the name of the measure and its value. A leaf type.
+/// Serialised as `{"name":"share","value":{"kind":"share","share":420000}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Number {
+    /// The name of the measure.
+    pub name: MeasureName,
+    /// Its value.
+    pub value: Measure,
+}
+
+/// The value of a measure, with its unit: money, a span of time, tokens, a count, or a share in
+/// parts per million. A leaf type. Serialised with its kind:
+/// `{"kind":"money","money":70420000}` (micro-dollars), `{"kind":"duration","duration":5460000}`
+/// (milliseconds), `{"kind":"tokens","tokens":81303}`, `{"kind":"count","count":664}` or
+/// `{"kind":"share","share":308000}` (parts per million, at most the whole).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Measure {
+    /// Money.
+    Money {
+        /// The amount.
+        money: Money,
+    },
+    /// A span of time.
+    Duration {
+        /// The span.
+        duration: Duration,
+    },
+    /// Tokens of a model.
+    Tokens {
+        /// How many.
+        tokens: Count,
+    },
+    /// A count of things, such as requests or sessions.
+    Count {
+        /// How many.
+        count: Count,
+    },
+    /// A share of a whole.
+    Share {
+        /// The share, in parts per million.
+        share: Share,
+    },
 }
 
 /// Who found a finding or made a proposal, as the envelope of its event says: a detector, which is
@@ -345,6 +464,13 @@ pub enum FindingError {
     /// A proposal for the person's own file, which names no project, that a rule of a project or
     /// an agent made.
     OwnFile,
+    /// A finding with no number and no statement.
+    Unsaid,
+    /// A finding that names a measure twice, or holds more than 32 numbers.
+    Numbers,
+    /// A finding whose events are out of order or one twice, or that names fewer or more of them
+    /// than the lesser of what it rests on and 32.
+    Events,
 }
 
 impl fmt::Display for FindingError {
@@ -361,6 +487,11 @@ impl fmt::Display for FindingError {
             Self::OwnFile => {
                 "a proposal for the person's own file names no project and comes from a detector of the installation's own, never from a rule of a project or from an agent"
             }
+            Self::Unsaid => "a finding holds a number or a statement at least",
+            Self::Numbers => "a finding names each measure once, and at most 32 of them",
+            Self::Events => {
+                "a finding names the events it rests on ascending and each once: every one of them where it rests on 32 or fewer, and 32 of them where it rests on more"
+            }
         })
     }
 }
@@ -369,10 +500,12 @@ impl std::error::Error for FindingError {}
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::strategy::{
-        any_proposal_decision_fields, any_proposed_change_fields, assert_covers, config, finding,
-        kinds_without_fields, target,
+        any_finding, any_proposal_decision_fields, any_proposed_change_fields, assert_covers,
+        config, finding, kinds_without_fields, measure, target,
     };
     use proptest::prelude::*;
 
@@ -399,7 +532,7 @@ mod tests {
     #[test]
     fn a_finding_is_written_with_what_it_is_about() {
         let json = format!(
-            r#"{{"id":"{ID}","about":"reliability","class":"environment","step":{{"workflow":"episode","step":"render"}},"role":{{"kind":"role","role":"coordinator"}},"agent":"{LATER}","runs":["{ID}","{LATER}"],"statement":"{BODY}1","evidence":"{BODY}2"}}"#
+            r#"{{"id":"{ID}","about":"reliability","class":"environment","step":{{"workflow":"episode","step":"render"}},"role":{{"kind":"role","role":"coordinator"}},"agent":"{LATER}","runs":["{ID}","{LATER}"],"numbers":[{{"name":"retries","value":{{"kind":"count","count":4}}}}],"events":["{ID}","{LATER}"],"rests_on":9,"subject":"Bash","statement":"{BODY}1","evidence":"{BODY}2"}}"#
         );
         let read: Finding = serde_json::from_str(&json).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), json);
@@ -433,7 +566,7 @@ mod tests {
     fn a_finding_spans_no_run_of_its_own_or_two_and_more_in_order() {
         let found = |runs: &str| {
             let json = format!(
-                r#"{{"id":"{ID}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[{runs}],"statement":"{BODY}1","evidence":"{BODY}2"}}"#
+                r#"{{"id":"{ID}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[{runs}],"numbers":[],"events":[],"rests_on":0,"subject":null,"statement":"{BODY}1","evidence":"{BODY}2"}}"#
             );
             serde_json::from_str::<Finding>(&json).unwrap()
         };
@@ -482,6 +615,166 @@ mod tests {
                 with_runs(&runs),
                 Err(FindingError::Runs),
                 "a finding in the run {ID} with the runs [{runs}] passes Finding::rules. A finding about the run it sits in names it in the envelope alone, and one over several names two or more, ascending and each once: hold that in Finding::rules in src/finding/mod.rs and refuse a breach with FindingError::Runs"
+            );
+        }
+    }
+
+    /// A finding with what it rests on, and no statement and no evidence.
+    fn rests(numbers: &str, events: &str, rests_on: u64, statement: &str) -> Finding {
+        let json = format!(
+            r#"{{"id":"{ID}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"numbers":[{numbers}],"events":[{events}],"rests_on":{rests_on},"subject":null,"statement":{statement},"evidence":null}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[test]
+    fn a_finding_holds_its_numbers_each_with_its_unit() {
+        let values = [
+            r#"{"kind":"money","money":70420000}"#,
+            r#"{"kind":"duration","duration":5460000}"#,
+            r#"{"kind":"tokens","tokens":81303}"#,
+            r#"{"kind":"count","count":664}"#,
+            r#"{"kind":"share","share":0}"#,
+            r#"{"kind":"share","share":1000000}"#,
+        ];
+        for value in values {
+            let number = format!(r#"{{"name":"cache_read_share","value":{value}}}"#);
+            let read: Number = serde_json::from_str(&number).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), number);
+        }
+        let json = format!(
+            r#"{{"id":"{ID}","about":"cost","class":null,"step":null,"role":null,"agent":null,"runs":[],"numbers":[{{"name":"share","value":{{"kind":"share","share":420000}}}}],"events":["{ID}"],"rests_on":1,"subject":"claude-opus-4-5","statement":null,"evidence":null}}"#
+        );
+        let read: Finding = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), json);
+        assert_eq!(read.evidence(), Ok(()));
+        for value in [
+            r#"{"kind":"share","share":1000001}"#,
+            r#"{"kind":"money","count":4}"#,
+            r#"{"kind":"count","count":4,"tokens":4}"#,
+            r#"{"kind":"percent","percent":42}"#,
+            r#"{"kind":"count","count":-1}"#,
+            r#"{"kind":"count","count":9007199254740992}"#,
+            r#"{"kind":"duration","duration":1.5}"#,
+            "4",
+        ] {
+            let number = format!(r#"{{"name":"share","value":{value}}}"#);
+            assert!(
+                serde_json::from_str::<Number>(&number).is_err(),
+                "the number {number} is read. A measure holds its unit by its kind and a value of that unit alone: hold that in Measure in src/finding/mod.rs"
+            );
+        }
+        for name in ["", "Share", "cache read", "a/b"] {
+            let number = format!(r#"{{"name":"{name}","value":{{"kind":"count","count":4}}}}"#);
+            assert!(serde_json::from_str::<Number>(&number).is_err(), "{name}");
+        }
+        assert_covers(measure());
+    }
+
+    #[test]
+    fn a_finding_rests_on_a_number_or_a_statement_and_on_its_events_in_order() {
+        let share = r#"{"name":"share","value":{"kind":"share","share":420000}}"#;
+        let count = r#"{"name":"requests","value":{"kind":"count","count":664}}"#;
+        let (one, two) = (format!(r#""{ID}""#), format!(r#""{ID}","{LATER}""#));
+        let statement = format!(r#""{BODY}1""#);
+        assert_eq!(rests(share, &two, 2, "null").evidence(), Ok(()));
+        assert_eq!(rests("", "", 0, &statement).evidence(), Ok(()));
+        assert_eq!(
+            rests(&format!("{share},{count}"), "", 0, "null").evidence(),
+            Ok(())
+        );
+        assert_eq!(
+            rests("", &one, 1, "null").evidence(),
+            Err(FindingError::Unsaid),
+            "a finding with no number and no statement passes Finding::evidence. It says what it found by a number or in words: hold that in Finding::evidence in src/finding/mod.rs and refuse a breach with FindingError::Unsaid"
+        );
+        assert_eq!(
+            rests(&format!("{share},{share}"), "", 0, "null").evidence(),
+            Err(FindingError::Numbers),
+            "a finding that names the measure share twice passes Finding::evidence. Each measure is named once: hold that in Finding::evidence in src/finding/mod.rs and refuse a breach with FindingError::Numbers"
+        );
+        let other_share = r#"{"name":"share","value":{"kind":"count","count":3}}"#;
+        assert_eq!(
+            rests(&format!("{share},{count},{other_share}"), "", 0, "null").evidence(),
+            Err(FindingError::Numbers)
+        );
+        let measures = |n: usize| -> String {
+            (0..n)
+                .map(|at| format!(r#"{{"name":"m{at}","value":{{"kind":"count","count":{at}}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(
+            rests(&measures(Finding::NUMBERS_MOST), "", 0, "null").evidence(),
+            Ok(())
+        );
+        assert_eq!(
+            rests(&measures(Finding::NUMBERS_MOST + 1), "", 0, "null").evidence(),
+            Err(FindingError::Numbers),
+            "a finding that holds 33 numbers, each named once, passes Finding::evidence. It holds at most 32: hold that in Finding::evidence in src/finding/mod.rs and refuse a breach with FindingError::Numbers"
+        );
+        for (events, what) in [
+            (format!(r#""{LATER}","{ID}""#), "out of order"),
+            (format!(r#""{ID}","{ID}""#), "one twice"),
+        ] {
+            assert_eq!(
+                rests(share, &events, 2, "null").evidence(),
+                Err(FindingError::Events),
+                "a finding whose events are {what} ([{events}]) passes Finding::evidence. It names the events it rests on ascending and each once: hold that in Finding::evidence in src/finding/mod.rs and refuse a breach with FindingError::Events"
+            );
+        }
+    }
+
+    /// Ids of events, ascending: the first `n` of them.
+    fn ascending(n: usize) -> String {
+        (0..n)
+            .map(|at| format!(r#""019af463-8f9b-7001-8203-{at:012x}""#))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// A finding names every event it rests on where it rests on 32 or fewer, and 32 of them where
+    /// it rests on more: never fewer and never more. A count of 0 names none, as a finding of the
+    /// first version reads.
+    #[test]
+    fn a_finding_names_the_events_it_rests_on_up_to_32() {
+        let share = r#"{"name":"share","value":{"kind":"share","share":420000}}"#;
+        let most = Finding::EVENTS_MOST;
+        for (named, rests_on) in [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (most - 1, 31),
+            (most, 32),
+            (most, 40),
+            (most, crate::cost::MAX_EXACT),
+        ] {
+            assert_eq!(
+                rests(share, &ascending(named), rests_on, "null").evidence(),
+                Ok(()),
+                "{named} events, resting on {rests_on}"
+            );
+        }
+        for (named, rests_on) in [
+            (0, 1),
+            (0, 325),
+            (1, 2),
+            (3, 581),
+            (most - 1, 32),
+            (most - 1, 40),
+            (most - 1, crate::cost::MAX_EXACT),
+        ] {
+            assert_eq!(
+                rests(share, &ascending(named), rests_on, "null").evidence(),
+                Err(FindingError::Events),
+                "a finding that names {named} events and rests on {rests_on} passes Finding::evidence. It names every event it rests on up to 32, and 32 where it rests on more, never fewer: hold that in Finding::evidence in src/finding/mod.rs and refuse a breach with FindingError::Events"
+            );
+        }
+        for (named, rests_on) in [(1, 0), (2, 1), (most, 31), (most + 1, 33), (most + 1, 40)] {
+            assert_eq!(
+                rests(share, &ascending(named), rests_on, "null").evidence(),
+                Err(FindingError::Events),
+                "a finding that names {named} events and rests on {rests_on} passes Finding::evidence. It names no more events than it rests on, and at most 32: hold that in Finding::evidence in src/finding/mod.rs and refuse a breach with FindingError::Events"
             );
         }
     }
@@ -622,6 +915,21 @@ mod tests {
         fn a_finding_survives_its_text(finding in finding()) {
             let json = serde_json::to_string(&finding).unwrap();
             prop_assert_eq!(serde_json::from_str::<Finding>(&json).unwrap(), finding);
+        }
+
+        /// The evidence of any finding keeps its rules exactly where a number or a statement is
+        /// there, no measure is named twice and there are at most 32, and the events are ascending
+        /// and each once, as many as it rests on up to 32.
+        #[test]
+        fn the_evidence_of_a_finding_keeps_its_rules(found in any_finding()) {
+            let said = !found.numbers.is_empty() || found.statement.is_some();
+            let names: BTreeSet<&MeasureName> = found.numbers.iter().map(|n| &n.name).collect();
+            let once = names.len() == found.numbers.len() && names.len() <= 32;
+            let events: BTreeSet<EventId> = found.events.iter().copied().collect();
+            let in_order = events.iter().eq(found.events.iter());
+            let named = u64::try_from(found.events.len()).unwrap();
+            let counted = named == found.rests_on.get().min(32);
+            prop_assert_eq!(found.evidence().is_ok(), said && once && in_order && counted);
         }
 
         #[test]

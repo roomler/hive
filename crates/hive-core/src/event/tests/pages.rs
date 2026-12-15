@@ -532,6 +532,22 @@ const LISTS: &[List] = &[
         values: values::<crate::event::secret::DenyReason>,
     },
     List {
+        page: "docs/concepts/event.md",
+        place: "the row of analysis, column Carries",
+        form: Form::Text(
+            "with its `value` in `money`, a `duration`, `tokens`, a `count` or a `share` in parts per million",
+        ),
+        words: &[
+            ("`money`", "money"),
+            ("a `duration`", "duration"),
+            ("`tokens`", "tokens"),
+            ("a `count`", "count"),
+            ("a `share`", "share"),
+        ],
+        of: "Measure",
+        values: values::<crate::finding::Measure>,
+    },
+    List {
         page: "docs/concepts/sanitizer.md",
         place: "the table under The doors",
         form: Form::Table("## The doors"),

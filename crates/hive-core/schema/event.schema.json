@@ -1585,7 +1585,7 @@
           "const": "analysis.finding_recorded"
         },
         "version": {
-          "const": 1
+          "const": 2
         }
       },
       "required": [
@@ -4093,6 +4093,116 @@
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
+    "Measure": {
+      "description": "The value of a measure, with its unit: money, a span of time, tokens, a count, or a share in\nparts per million. A leaf type. Serialised with its kind:\n`{\"kind\":\"money\",\"money\":70420000}` (micro-dollars), `{\"kind\":\"duration\",\"duration\":5460000}`\n(milliseconds), `{\"kind\":\"tokens\",\"tokens\":81303}`, `{\"kind\":\"count\",\"count\":664}` or\n`{\"kind\":\"share\",\"share\":308000}` (parts per million, at most the whole).",
+      "oneOf": [
+        {
+          "description": "Money.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "money"
+            },
+            "money": {
+              "description": "The amount.",
+              "$ref": "#/$defs/Money"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "money"
+          ]
+        },
+        {
+          "description": "A span of time.",
+          "type": "object",
+          "properties": {
+            "duration": {
+              "description": "The span.",
+              "$ref": "#/$defs/Duration"
+            },
+            "kind": {
+              "type": "string",
+              "const": "duration"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "duration"
+          ]
+        },
+        {
+          "description": "Tokens of a model.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "tokens"
+            },
+            "tokens": {
+              "description": "How many.",
+              "$ref": "#/$defs/Count"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "tokens"
+          ]
+        },
+        {
+          "description": "A count of things, such as requests or sessions.",
+          "type": "object",
+          "properties": {
+            "count": {
+              "description": "How many.",
+              "$ref": "#/$defs/Count"
+            },
+            "kind": {
+              "type": "string",
+              "const": "count"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "count"
+          ]
+        },
+        {
+          "description": "A share of a whole.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "share"
+            },
+            "share": {
+              "description": "The share, in parts per million.",
+              "$ref": "#/$defs/Share"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "share"
+          ]
+        }
+      ]
+    },
+    "MeasureName": {
+      "description": "The name of a measure of a finding, which the detector or the diagnosis that found it\ngives, once in a finding, such as `share` or `cache_read_share`. A label: it says what the\nnumber is to a reader and to the words of its detector.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
     "MessageType": {
       "description": "The types of a message between agents. A worker sends `started`, `milestone`, `question`,\n`blocked` and `done` to its coordinator, and a coordinator sends `answer`, `nudge`, `pause`,\n`resume`, `stop` and `rotate` to a worker. Serialised as those words.",
       "oneOf": [
@@ -4842,6 +4952,25 @@
             "person"
           ]
         }
+      ]
+    },
+    "Number": {
+      "description": "One number that a finding rests on: the name of the measure and its value. A leaf type.\nSerialised as `{\"name\":\"share\",\"value\":{\"kind\":\"share\",\"share\":420000}}`.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The name of the measure.",
+          "$ref": "#/$defs/MeasureName"
+        },
+        "value": {
+          "description": "Its value.",
+          "$ref": "#/$defs/Measure"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
       ]
     },
     "Origin": {
@@ -6952,7 +7081,7 @@
       ]
     },
     "analysis.finding_recorded": {
-      "description": "A fact from one run or from several, with its evidence: the facts of the event finding\nrecorded. A leaf type.\n\nFindings are kept per workflow, step and role, so that a proposal can be weighted by how often\nits finding recurs. The role is one of Hive, or one that a harness reported for a worker it\nstarted, since the detectors run on runs started by hand as well. A finding about one run sits\nin that run and names it in the envelope alone, as a detector's always does. A diagnosis over\nmany runs sits in a run of its own, so a finding of it about one run names that run here, which\nis then not the envelope's run, and only the diagnosis names one run. A finding over several\nnames them here, two or more, ascending and each once, and a finding in an envelope with no run\nnames two or more, or none ([`Finding::rules`]). The agent it concerns is named here, since the\nenvelope's agent is the one that found it, the diagnosis. Serialised as\n`{\"id\":\"<id>\",\"about\":\"cost\",\"class\":null,\"step\":null,\"role\":{\"kind\":\"role\",\"role\":\"coordinator\"},\"agent\":null,\"runs\":[],\"statement\":\"sha256:...\",\"evidence\":\"sha256:...\"}`.",
+      "description": "A fact from one run or from several, with its evidence: the facts of the event finding\nrecorded, in the second version of the kind. A leaf type.\n\nFindings are kept per workflow, step and role, so that a proposal can be weighted by how often\nits finding recurs. The role is one of Hive, or one that a harness reported for a worker it\nstarted, since the detectors run on runs started by hand as well. A finding about one run sits\nin that run and names it in the envelope alone, as a detector's always does. A diagnosis over\nmany runs sits in a run of its own, so a finding of it about one run names that run here, which\nis then not the envelope's run, and only the diagnosis names one run. A finding over several\nnames them here, two or more, ascending and each once, and a finding in an envelope with no run\nnames two or more, or none ([`Finding::rules`]). The agent it concerns is named here, since the\nenvelope's agent is the one that found it, the diagnosis.\n\nIts evidence is in the record: the numbers it rests on, each a measure by its name, each name\nonce and at most [`Finding::NUMBERS_MOST`] of them, and first the number that it states; the\ncount of every event it rests on; the events it rests on, by id, ascending and each once, every\none of them where it rests on [`Finding::EVENTS_MOST`] or fewer, and that many where it rests\non more, which the detector or the diagnosis that found it chooses; and what it is about by the\nname that a harness gave it, such as a tool or the spelling of a model. The fact in words and\nthe evidence in words are bodies, which only the store makes once the sanitizer passed them, so\na finding may hold neither: a detector's sentence is made from the record by the detector and\nis not stored. A finding holds a number or a statement at least ([`Finding::evidence`]).\n\nThe first version of the kind held the statement and the evidence as bodies alone, and is read\nas this one with no number, no event, a count of 0, since it counted none, and both bodies.\nSerialised as\n`{\"id\":\"<id>\",\"about\":\"cost\",\"class\":null,\"step\":null,\"role\":{\"kind\":\"role\",\"role\":\"coordinator\"},\"agent\":null,\"runs\":[],\"numbers\":[{\"name\":\"share\",\"value\":{\"kind\":\"share\",\"share\":420000}}],\"events\":[\"<id>\"],\"rests_on\":1,\"subject\":null,\"statement\":null,\"evidence\":null}`.",
       "type": "object",
       "properties": {
         "about": {
@@ -6981,13 +7110,41 @@
             }
           ]
         },
+        "events": {
+          "description": "The events it rests on, by id, ascending and each once: every one of them where it rests on\n32 or fewer, and 32 of them where it rests on more, which the detector or the diagnosis that\nfound it chooses ([`Finding::EVENTS_MOST`]). So it names the lesser of `rests_on` and 32.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EventId"
+          },
+          "maxItems": 32,
+          "uniqueItems": true
+        },
         "evidence": {
-          "description": "The numbers it rests on, as a body.",
-          "$ref": "#/$defs/BodyRef"
+          "description": "The numbers it rests on, in words, as a body, or `None`. It may come without a statement,\nbeside the numbers that it puts in words.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BodyRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "id": {
           "description": "The finding's id, by which proposals name it.",
           "$ref": "#/$defs/FindingId"
+        },
+        "numbers": {
+          "description": "The numbers it rests on, each a measure by its name, each name once and at most 32 of them\n([`Finding::NUMBERS_MOST`]), and first the number that it states. None for a finding that\nsays what it found in its statement alone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Number"
+          },
+          "maxItems": 32
+        },
+        "rests_on": {
+          "description": "How many events it rests on in all, those it names and those beyond 32 that it does not.\n0 says that no event was counted: for a finding that rests on its numbers or its statement\nalone, and for one of the first version of the kind, which did not count its events.",
+          "$ref": "#/$defs/Count"
         },
         "role": {
           "description": "The role it is about, or `None`.",
@@ -7009,14 +7166,32 @@
           "uniqueItems": true
         },
         "statement": {
-          "description": "The fact, in words, as a body.",
-          "$ref": "#/$defs/BodyRef"
+          "description": "The fact, in words, as a body, or `None` where the record says it alone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BodyRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "step": {
           "description": "The step of a workflow it is about, or `None`.",
           "anyOf": [
             {
               "$ref": "#/$defs/StepRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subject": {
+          "description": "What it is about by the name that a harness or another outside system gave it, such as a\ntool or the spelling of a model, or `None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
             },
             {
               "type": "null"
@@ -7029,8 +7204,9 @@
         "id",
         "about",
         "runs",
-        "statement",
-        "evidence"
+        "numbers",
+        "events",
+        "rests_on"
       ]
     },
     "analysis.proposal_decided": {

@@ -21,7 +21,7 @@ use crate::event::schedule::OutputName;
 use crate::event::template::Point;
 use crate::event::tool::ToolClass;
 use crate::event::workspace::Folder;
-use crate::finding::{FindingId, ProposalId};
+use crate::finding::{FindingId, MeasureName, ProposalId};
 use crate::handle::{Handle, PatternName};
 use crate::id::{
     AccountFingerprint, AccountId, ExternalId, LoopId, PersonId, ProfileKey, ProjectId,
@@ -523,6 +523,7 @@ fn leaves() -> Vec<Leaf> {
         name_leaf::<HarnessName>(),
         name_leaf::<InputName>(),
         name_leaf::<LandscapeName>(),
+        name_leaf::<MeasureName>(),
         name_leaf::<OutputName>(),
         name_leaf::<PatternName>(),
         name_leaf::<RoleName>(),
