@@ -974,6 +974,11 @@ where
         world
     }
 
+    /// The time on the clock of the hub.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
+    }
+
     /// Gives `judge` the views that the hub answers from now: its projections and its world at the
     /// time of its clock, with the node of the home as the node that answers, or the views that
     /// stand in for them. The projections are held under their lock for the time of `judge` alone.

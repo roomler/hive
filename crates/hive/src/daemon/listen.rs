@@ -31,7 +31,10 @@
 //!    ends the pass with the rest in place. The thread drains the spool again every
 //!    [`Bounds::spool`] for as long as the daemon serves, so a hook that its shim spooled while the
 //!    daemon was busy, or after its time ran out, is taken within that time and not at the next
-//!    start. What a pass did is said once.
+//!    start. What a pass did is said once. A file that the system does not let the pass read now,
+//!    as while a program that scans files holds it, stays for the next pass, and one that did not
+//!    read in each of `MISSES` passes in a row is said once, and no hook that ends a turn waits for
+//!    it from then on, until a pass reads it (The serving).
 //!
 //! The daemon reads its `api.json` back as its clients read it (the module doc of `home.rs`, The
 //! readers). A file system that keeps no owner and no rights of its files, as a drive of Windows
@@ -73,6 +76,78 @@
 //! answer. The drain of the spool waits for the job of each hook outside the lock alike. Every
 //! answer to a request with a nonce carries the proof of it under the proof key of `api.json`
 //! (`hive_api::contract::proof`), whatever the hub answered.
+//!
+//! A hook of Claude Code at a point that ends a turn or a session, `Stop`, `StopFailure`,
+//! `Interrupt` or `SessionEnd`, comes after the hooks of the spool of its session from before it
+//! (`spool.rs`, Before a hook that ends a turn or a session). The handler reads the stamp of a
+//! hook first, and of its body only the point and the session, building none of the rest
+//! (`ends`). Once the body is read, and before the hub takes the hook, the handler hands through
+//! the drain the hooks of the spool of that session whose stamps are not later than its own to the
+//! hub ahead of it, in the order of their stamps, on a thread that may block. The hooks of other
+//! sessions need not come before it, and wait for the passes. The keeper keeps the jobs in the
+//! order in which they were handed, so the closings of the turn read what stood open with the ends
+//! that waited in the spool, and the jobs may share one commit. The handing and the serving of the
+//! hook run as a task of their own on the runtime, which the request awaits, as the wait for a job
+//! runs: a client that goes, as a shim whose time ran out, ends the request and not the task, so
+//! what was handed ahead of the hook is answered, settled and taken out of flight once, whenever
+//! the client went.
+//!
+//! The drain keeps the session of each file of the spool of Claude Code that it read, read once,
+//! since a file of the spool never changes after it is written (`Drain::sessions`): a pass keeps
+//! it as it takes the file, and after each pass reads it for each file that the pass left, as
+//! for a keeper that is busy (`Drain::learn`). The handing reads no file that the drain knows to
+//! be of another session, so an end reads the files of its own session and those that no pass read
+//! yet, and no more.
+//!
+//! Where the queue of the keeper is full, each hook handed ahead, and then the job of the hook
+//! itself, waits for room in it within the budget of the hook, counted as its shim counts it, from
+//! the time of its stamp (`budget`): the hook is not refused for the jobs that its own handing
+//! queued. A read of a file of the spool that the system refuses now, as while a program that
+//! scans files holds it, may be of a hook of the session, and is tried again within the budget. No
+//! file is read once the budget has passed.
+//!
+//! A file that the system never lets the daemon read gives no session, and would hold every end
+//! for its budget. So the passes mark a file that they did not read in each of `MISSES` passes in
+//! a row, as they say it (The start), and forget the mark once a pass reads it, which then takes
+//! its hook (`Drain::missed`). An end passes over a marked file as over a file of another session:
+//! it does not read it, and waits for nothing of it. Until the mark, an end of any session tries
+//! the read again within its budget, as above, and is answered `503` once the budget ran out; from
+//! the mark on, the hook of that file is taken by the pass that first reads it, after the ends that
+//! passed over it.
+//!
+//! Where the budget runs out first, or the hub refuses a hook ahead of it for anything but what it
+//! holds, the rest waits for a pass, and the hook is answered `503 busy` and not taken, which its
+//! shim takes as a daemon that does not answer now: it spools the hook, and a pass takes it after
+//! the hooks ahead of it, in the order of their stamps.
+//!
+//! A file of the spool whose hook was handed is in flight from the hand that queued its job until
+//! the file is settled, removed, moved aside or left for a pass (`Drain::flight`). The handing
+//! ahead of another hook and the passes of the drain leave such a file to the one that handed it,
+//! so a hook of the spool is handed once however many hooks that end a turn come at one moment, and
+//! the job of a file that they leave is in the queue ahead of theirs. A file in flight carries what
+//! became of its hook once its job ended, and a hook that ends a turn waits for that of each file
+//! of its session that it left so, within its budget.
+//!
+//! A pass and a handing read a file before they hand it, and another may put the file in flight,
+//! keep its hook, settle it and let it go in between. So a hand looks under the lock of the flight
+//! at the files in flight and then at the spool (`Drain::hand`): the file of a hook whose job was
+//! queued leaves the spool only in flight, so a file in neither was settled by another since it was
+//! read, and counts as handed by another, and settled. No job of a file of the spool is queued
+//! twice. Where a thread holds the lock of the hub and that of the flight, it took that of the hub
+//! first (`Drain`): a file in flight leaves it as its `Flying` is dropped, which may happen under
+//! the lock of the hub, so no hand waits for the hub while it holds the flight, and the stop, which
+//! joins the thread of the drain, ends.
+//!
+//! The hook is answered once its own job and those handed ahead of it ended: what must come before
+//! it is durable, and nothing else is waited for. Where a hook handed ahead of it was not taken and
+//! stays for a pass, as one whose job failed, the hook is answered `503 busy` all the same, so that
+//! its shim spools it and a pass takes it again after that one, in the order of their stamps; so
+//! too where a hook of its session that another handed stays for a pass, or is not settled within
+//! the budget of the hook. A hook refused for what it holds is moved aside, and holds no hook back.
+//! The files of the hooks handed ahead are removed after the answer, on a thread that may block,
+//! and the count of the spool is made again there (`Ahead`). The harness waits for the answer at
+//! these points, and each of its hooks has a budget of its own, so the answer waits for no write of
+//! the spool.
 //!
 //! No read of the whole log holds the lock of the hub. The page of a list of the events is read on
 //! the reader apart of the hub with no lock held, on a thread that may block, with the views lent
@@ -150,9 +225,12 @@
 //! after the frame under way (`live.rs`). The daemon takes no new connection, answers the requests
 //! under way, and ends with the code 0 once they are answered or once its grace has passed
 //! ([`Bounds::grace`]), whichever comes first: a connection that is still under way then is closed
-//! unanswered. It stops its parts in the reverse order of their starts, ends the writer thread of
-//! the store once the jobs that wait in its queue are kept, and closes the store, so that the next
-//! opening needs no check. It lets go of the lock of its home last, so that a command line that
+//! unanswered. The waits of the handings ahead of the hooks that end a turn, which poll the timers
+//! of the runtime of the serving from threads outside it, end before that runtime shuts down
+//! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start. It
+//! stops its parts in the reverse order of their starts, ends the writer thread of the store once
+//! the jobs that wait in its queue are kept, and closes the store, so that the next opening needs
+//! no check. It lets go of the lock of its home last, so that a command line that
 //! waits for the lock to be free knows that the stop is done, and a start that follows opens the
 //! store at once. `daemon.json` stays for the next start. A read of the standard input blocks and
 //! cannot be cancelled, so a thread of its own watches it, and the stop does not wait for that
@@ -160,13 +238,14 @@
 //! leaves the file, and a client that finds its port closed finds no daemon.
 
 use core::fmt;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, IoSlice, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
@@ -184,9 +263,10 @@ use hive_api::contract::error::ErrorCode;
 use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::server::events::Listing;
 use hive_api::server::{self, Answer, InstallationFacts};
-use hive_claude::adapter::ClaudeCode;
+use hive_claude::adapter::{ClaudeCode, HARNESS};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
+use hive_core::time::Timestamp;
 use hive_registry::file::Disk as FilesOnDisk;
 use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::ingest::Ingest;
@@ -194,15 +274,18 @@ use hive_store::ingest::places::Disk;
 use hive_store::log::writer::{Log, Running};
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::{OpenError, Opened, SqliteStore};
+use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, oneshot, watch};
 
 use super::defined::{Defined, Watching};
 use super::diagnostics::Diagnostics;
 use super::home::{
     NotOwn, make_own_folder, read_api_file, remove_api_file, rights_line, write_api_file,
 };
-use super::hub::{Given, HOOK_MOST, Hub, NotWritten, Parts, Request, Served};
+use super::hub::{
+    Given, HOOK_MOST, Hub, Kept as JobKept, NotWritten, Parts, Request, Served, Waiting,
+};
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
@@ -213,7 +296,7 @@ use super::parts::{self, Part, With};
 use super::paths::Own;
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Drained, SPOOL, Spooled, UNREAD};
-use super::stamp::STAMP;
+use super::stamp::{STAMP, Stamp};
 use super::telemetry::TELEMETRY_MOST;
 use super::ui;
 
@@ -802,15 +885,22 @@ pub fn serve_within(
         // Each live stream ends after the frame under way, so that the grace waits on none.
         let _ = on_the_hub(&ending, |hub| hub.end_streams()).await;
     };
-    let stopping = Arc::new(AtomicBool::new(false));
-    let drain = Drain {
+    let stopping = Arc::new(Stopping::default());
+    let drain = Arc::new(Drain {
         home: home.clone(),
         hub: Arc::clone(&hub),
         port,
         token,
         diagnostics: diagnostics.clone(),
         stopping: Arc::clone(&stopping),
-    };
+        flight: Arc::default(),
+        sessions: Mutex::default(),
+        missed: Mutex::default(),
+    });
+    let before: Before = Some({
+        let drain = Arc::clone(&drain);
+        Arc::new(move |end: &End, within: &mut Deadline| drain.ahead(end, within))
+    });
     // The ticks of the drain: one waits at most, and the stop sends one more to end the thread.
     let (tick, ticks) = mpsc::sync_channel::<()>(1);
     let served = tokio::runtime::Builder::new_multi_thread()
@@ -838,12 +928,13 @@ pub fn serve_within(
                     diagnostics.clone(),
                 ));
             }
-            let served = runtime.block_on(transport(listener, hub, proof, stopped, asked, bounds));
-            // A connection still under way after the grace is dropped, not waited for.
-            runtime.shutdown_background();
-            // The drain ends after the hook that it hands over, and leaves the rest in the spool.
-            // A tick that waits already wakes the thread as this one does.
-            stopping.store(true, Ordering::SeqCst);
+            let served = runtime.block_on(transport(
+                listener, hub, proof, stopped, asked, bounds, before,
+            ));
+            // A connection still under way after the grace is dropped, not waited for. The drain
+            // ends after the hook that it hands over, and leaves the rest in the spool. A tick
+            // that waits already wakes the thread as this one does.
+            shut_down(runtime, &stopping);
             let _ = tick.try_send(());
             if let Ok(draining) = draining {
                 let _ = draining.join();
@@ -864,6 +955,69 @@ pub fn serve_within(
     served.and(stored).and(removed).and(released)
 }
 
+/// Shuts the runtime of the serving down without waiting for what is under way, once the stop is
+/// set (the module doc, The stop): the waits of the handings ahead of the ends, which poll its
+/// timers from threads outside it, end first, so that none polls a timer of a runtime that
+/// stopped.
+fn shut_down(runtime: tokio::runtime::Runtime, stopping: &Stopping) {
+    stopping.stop();
+    runtime.shutdown_background();
+}
+
+/// Whether the daemon stops (the module doc, The stop): set before the runtime of the serving shuts
+/// down. The passes of the drain end on it, and so does each wait of a handing ahead of an end on a
+/// timer of that runtime, from a thread outside it: the stop tells the waits under way, and the
+/// runtime shuts down once the last of them ended.
+#[derive(Default)]
+struct Stopping {
+    /// Set once the stop began.
+    stops: AtomicBool,
+    /// Told to the waits under way once the stop began.
+    told: Notify,
+    /// Held for reading by each wait under way, and taken for writing by the stop once it told
+    /// them, so that the stop goes on once they ended.
+    waits: RwLock<()>,
+}
+
+impl Stopping {
+    /// Whether the stop began.
+    fn stops(&self) -> bool {
+        self.stops.load(Ordering::SeqCst)
+    }
+
+    /// Begins the stop: sets it, tells the waits under way, and returns once each of them ended.
+    fn stop(&self) {
+        self.stops.store(true, Ordering::SeqCst);
+        self.told.notify_waiters();
+        drop(self.waits.write().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Runs `wait`, which polls a timer of `runtime`, on this thread outside the runtime until it
+    /// ends: what it gave, or `None` where the stop began first, before it or while it waited, and
+    /// `wait` is then not polled again.
+    fn waited<T>(
+        &self,
+        runtime: &tokio::runtime::Handle,
+        wait: impl Future<Output = T>,
+    ) -> Option<T> {
+        let _waits = self.waits.read().unwrap_or_else(PoisonError::into_inner);
+        runtime.block_on(async {
+            let told = self.told.notified();
+            tokio::pin!(told);
+            // A stop that begins from here on is told to this wait.
+            told.as_mut().enable();
+            if self.stops() {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = told => None,
+                gave = wait => Some(gave),
+            }
+        })
+    }
+}
+
 /// Ends the writer thread of the store once the jobs that wait are kept, and closes the store, so
 /// that the next opening needs no check (the module doc, The stop).
 fn closed(running: Running) -> io::Result<()> {
@@ -874,97 +1028,759 @@ fn closed(running: Running) -> io::Result<()> {
 }
 
 /// The drain of the spool of a home into its hub (the module doc, The start and The serving).
+///
+/// Its locks are taken in one order: where a thread holds two of them, it took the lock of the hub
+/// before that of [`Drain::flight`]. A [`Flying`] that is dropped takes the lock of the flight, and
+/// one may be dropped under the lock of the hub, as where the call on the hub spawns the answer of
+/// a handing on a runtime that has shut down, which drops it at once, or where the hub panics. So
+/// [`Drain::hand`] takes the lock of the hub first, and no thread waits for the lock of the hub
+/// while it holds that of the flight: a drain thread cannot wait on a thread that waits on it, and
+/// the stop, which joins the drain thread, always ends. The locks of [`Drain::sessions`] and
+/// [`Drain::missed`] are held alone, and no other lock is taken under them.
 struct Drain {
     home: PathBuf,
+    /// The hub, whose lock comes before that of [`Drain::flight`] where a thread holds both.
     hub: Arc<Mutex<Hub<SqliteStore>>>,
     port: u16,
     token: Token,
     diagnostics: Diagnostics,
-    stopping: Arc<AtomicBool>,
+    stopping: Arc<Stopping>,
+    /// The files of the spool whose hooks are in flight: each from the hand that queued its job
+    /// until its file is settled, with what became of its hook once its job ended (the module doc,
+    /// The serving). Its lock is taken after that of the hub where a thread holds both.
+    flight: Arc<Mutex<HashMap<PathBuf, Outcome>>>,
+    /// The session of the hook of each file of the spool of Claude Code that the drain read, read
+    /// once: a file of the spool never changes after it is written (the module doc, The serving).
+    sessions: Mutex<HashMap<PathBuf, Option<String>>>,
+    /// The passes in a row that did not read each file of the spool that the last pass left, as
+    /// the system did not let them ([`passes`]). A file missed in [`MISSES`] passes in a row is
+    /// marked: the handing ahead of an end passes over it, as over a file of another session,
+    /// until a pass reads it (the module doc, The serving).
+    missed: Mutex<HashMap<PathBuf, u32>>,
+}
+
+/// What became of the hook of a file in flight once its job ended, as one that waits for it learns
+/// it: whether the hook is settled, taken or refused for what it holds, or stays for a pass. It
+/// closes without a word where the one that handed it ended without knowing.
+type Outcome = watch::Receiver<Option<bool>>;
+
+/// What became of the hand of one hook of the spool to the hub ([`Drain::hand`]).
+enum Hand {
+    /// The hub took it: its job, whose file is in flight from here on, or a whole answer that
+    /// refuses it for what it holds.
+    Given(Box<Served>),
+    /// Its file is in flight: another handed it, settles it, and says what became of it.
+    Flying(Outcome),
+    /// The queue of the keeper is full, or the keeper stopped: the hub answered `503 busy`.
+    Busy(Answer),
+}
+
+/// The files that one hand of the drain, or one handing, put in flight, which leave the files in
+/// flight of the drain once this is dropped, after they are settled ([`Drain::hand`]).
+#[derive(Default)]
+struct Flying {
+    flight: Arc<Mutex<HashMap<PathBuf, Outcome>>>,
+    /// Each file, with what tells those that wait for it what became of its hook.
+    files: Vec<(PathBuf, watch::Sender<Option<bool>>)>,
+}
+
+impl Flying {
+    /// None yet, of the files in flight `flight`.
+    fn of(flight: &Arc<Mutex<HashMap<PathBuf, Outcome>>>) -> Self {
+        Self {
+            flight: Arc::clone(flight),
+            files: Vec::new(),
+        }
+    }
+
+    /// Puts `file` in flight in `flight`, the files in flight of the drain under their lock.
+    fn add(&mut self, flight: &mut HashMap<PathBuf, Outcome>, file: &Path) {
+        let (tell, told) = watch::channel(None);
+        flight.insert(file.to_path_buf(), told);
+        self.files.push((file.to_path_buf(), tell));
+    }
+
+    /// Tells those that wait for the files in flight whether the hook of each is settled,
+    /// `settled`, in the order in which the files were put in flight. A file of which it says
+    /// nothing is told nothing, and its outcome closes once this is dropped.
+    fn tell(&self, settled: impl IntoIterator<Item = bool>) {
+        for ((_, tell), settled) in self.files.iter().zip(settled) {
+            tell.send_replace(Some(settled));
+        }
+    }
+}
+
+impl Drop for Flying {
+    fn drop(&mut self) {
+        let mut flight = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
+        for (file, _) in &self.files {
+            flight.remove(file);
+        }
+    }
+}
+
+/// Whether what became of a hook settles it: taken, or refused for what it holds, which moves its
+/// file aside and holds no hook back (the module doc, The serving).
+fn settles(taken: &io::Result<()>) -> bool {
+    taken.as_ref().map_or_else(
+        |error| error.kind() == io::ErrorKind::InvalidData,
+        |()| true,
+    )
 }
 
 impl Drain {
-    /// Drains the spool at once and at each of `ticks`, until the daemon stops ([`passes`]).
-    fn run(self, ticks: &mpsc::Receiver<()>) {
+    /// Drains the spool at once and at each of `ticks`, until the daemon stops ([`passes`]), and
+    /// counts the passes in a row that missed each file ([`Drain::missed`]).
+    fn run(&self, ticks: &mpsc::Receiver<()>) {
         passes(
             &self.home,
             ticks,
-            &self.stopping,
-            |hook, body| self.take(hook, body),
+            &self.stopping.stops,
+            &self.missed,
+            || self.pass(),
             |line| self.diagnostics.say(line),
         );
     }
 
-    /// Hands one hook of the spool to the hub, as the shim posts it: its job on the writer of the
-    /// store is waited for outside the lock of the hub, as the job of a posted hook is, so that the
-    /// drain holds no request back while the store commits.
-    fn take(&self, hook: &Spooled, body: &[u8]) -> io::Result<()> {
-        if self.stopping.load(Ordering::SeqCst) {
+    /// Whether the passes of the drain missed the file of `hook` in each of [`MISSES`] passes in a
+    /// row, as the system did not let them read it, so that the handing ahead of an end passes over
+    /// it (the module doc, The serving).
+    fn marked(&self, hook: &Spooled) -> bool {
+        self.missed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hook.file)
+            .is_some_and(|passes| *passes >= MISSES)
+    }
+
+    /// One pass of the drain: takes what the spool holds ([`Drain::take`]), and then reads once
+    /// the session of each hook of Claude Code that it left and the drain does not know yet
+    /// ([`Drain::learn`]).
+    fn pass(&self) -> io::Result<Drained> {
+        let drained = spool::drain_holding(&self.home, |hook, body| self.take(hook, body));
+        self.learn();
+        drained
+    }
+
+    /// Reads once the session of each hook of Claude Code in the spool that the drain does not know
+    /// yet, as those that a pass left for a keeper that is busy, and forgets the files that went
+    /// (the module doc, The serving): an end then reads no file that the drain knows to be of
+    /// another session. A file that does not read now is read at a later pass, or by an end. The
+    /// reads end once the daemon stops.
+    fn learn(&self) {
+        let Ok(hooks) = spool::waiting(&self.home) else {
+            return;
+        };
+        let listed: HashSet<&Path> = hooks.iter().map(|hook| hook.file.as_path()).collect();
+        let unknown: Vec<&Spooled> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            sessions.retain(|file, _| listed.contains(file.as_path()));
+            hooks
+                .iter()
+                .filter(|hook| hook.harness == HARNESS && !sessions.contains_key(&hook.file))
+                .collect()
+        };
+        for hook in unknown {
+            if self.stopping.stops() {
+                return;
+            }
+            if let Ok(body) = spool::read(hook) {
+                self.learned(hook, &body);
+            }
+        }
+    }
+
+    /// Keeps the session of the hook of the file of `hook`, which holds `body`, and gives it.
+    fn learned(&self, hook: &Spooled, body: &[u8]) -> Option<String> {
+        let session = member(body, "session_id");
+        if hook.harness == HARNESS {
+            self.sessions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(hook.file.clone(), session.clone());
+        }
+        session
+    }
+
+    /// The session of the hook of the file of `hook`, where the drain read it before.
+    fn session_of(&self, hook: &Spooled) -> Option<Option<String>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&hook.file)
+            .cloned()
+    }
+
+    /// Hands one hook of the spool to the hub, as the shim posts it, and gives what the hub gave
+    /// without waiting for its job (the module doc, The serving). A file in flight is not handed
+    /// again: what becomes of its hook comes instead. Nor is a file that left the spool: another
+    /// put it in flight after this one read it, and kept it, settled it and let it go, so it
+    /// counts as handed by another, and settled. The file of a hook whose job the hub queued is in
+    /// flight from then on, and `flying` holds it there until it is dropped. The looks at the files
+    /// in flight and at the spool, and the hand, are made under the lock of those files, taken
+    /// after that of the hub ([`Drain`]), so that a hook is handed once however many hand it at
+    /// one moment, and the job of a file in flight is in the queue of the keeper ahead of whatever
+    /// is handed after the look. A daemon that stops, and an answer that refuses the hook for
+    /// anything but what it holds or a busy keeper, are an error.
+    fn hand(&self, hook: &Spooled, body: &[u8], flying: &mut Flying) -> io::Result<Hand> {
+        if self.stopping.stops() {
             return Err(io::Error::other("the daemon stops"));
         }
         let host = format!("127.0.0.1:{}", self.port);
         let bearer = format!("Bearer {}", self.token.as_str());
         let stamp = hook.stamp.text();
         let path = format!("/hooks/{}", hook.harness);
-        let hub = || self.hub.lock().unwrap_or_else(PoisonError::into_inner);
-        let served = hub().serve(&Request {
+        // The lock of the hub first, and then that of the flight (the order of `Drain`).
+        let mut hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut flight = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(outcome) = flight.get(&hook.file) {
+            return Ok(Hand::Flying(outcome.clone()));
+        }
+        // The file of a hook whose job was queued leaves the spool only in flight, once it is
+        // settled, so one that is neither in flight nor in the spool was settled by another since
+        // this one read it (the module doc, The serving).
+        if matches!(hook.file.try_exists(), Ok(false)) {
+            return Ok(Hand::Flying(watch::channel(Some(true)).1));
+        }
+        let served = hub.serve(&Request {
             method: "POST",
             path: &path,
             query: "",
             headers: &[("Host", &host), ("Authorization", &bearer), (STAMP, &stamp)],
             body,
         });
-        let answer = match served {
+        drop(hub);
+        match served {
             Served::Waits(waiting) => {
-                let kept = waiting.kept_now();
-                hub().answer_kept(kept)
+                flying.add(&mut flight, &hook.file);
+                Ok(Hand::Given(Box::new(Served::Waits(waiting))))
             }
-            Served::Whole(answer) | Served::Stop(answer) => answer,
+            Served::Whole(answer) | Served::Stop(answer) => match taken(&answer) {
+                Err(_) if answer.status == 503 => Ok(Hand::Busy(answer)),
+                Err(error) if error.kind() != io::ErrorKind::InvalidData => Err(error),
+                _ => Ok(Hand::Given(Box::new(Served::Whole(answer)))),
+            },
             // A hook is answered whole or through its job, and never with a file, a stream or a
             // list.
-            Served::Asset(_) | Served::Stream(_) | Served::List(_) => {
-                server::refuse(ErrorCode::Internal)
-            }
-        };
-        match answer.status {
-            200..=299 => Ok(()),
-            // A hook refused for what it holds is refused again at every drain.
-            400..=499 => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the hub refused it with {}", answer.status),
+            Served::Asset(_) | Served::Stream(_) | Served::List(_) => Err(io::Error::other(
+                "the hub answered a hook with neither a job nor an answer",
             )),
-            status => Err(io::Error::other(format!("the hub answered {status}"))),
+        }
+    }
+
+    /// Takes one hook of the spool in a pass: keeps its session ([`Drain::learned`]), hands it to
+    /// the hub ([`Drain::hand`]) and waits for its job on this thread, outside the lock of the hub,
+    /// as the job of a posted hook is waited for, so that the drain holds no request back while the
+    /// store commits. What became of it is told to those that wait for its file once its job
+    /// ended, and the file stays in flight in what this gives beside it, until the pass settled
+    /// it ([`spool::drain_holding`]). A hook whose file is in flight is left to the one that handed
+    /// it ([`spool::flying`]), and a busy keeper ends the pass.
+    fn take(&self, hook: &Spooled, body: &[u8]) -> (io::Result<()>, Flying) {
+        self.learned(hook, body);
+        let mut flying = Flying::of(&self.flight);
+        let handed = match self.hand(hook, body, &mut flying) {
+            Ok(handed) => handed,
+            Err(error) => return (Err(error), flying),
+        };
+        let answer = match handed {
+            Hand::Given(served) => match *served {
+                Served::Waits(waiting) => {
+                    let kept = waiting.kept_now();
+                    self.hub
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .answer_kept(kept)
+                }
+                Served::Whole(answer) | Served::Stop(answer) => answer,
+                Served::Asset(_) | Served::Stream(_) | Served::List(_) => {
+                    server::refuse(ErrorCode::Internal)
+                }
+            },
+            Hand::Busy(answer) => answer,
+            Hand::Flying(_) => return (Err(spool::flying()), flying),
+        };
+        let taken = taken(&answer);
+        flying.tell([settles(&taken)]);
+        (taken, flying)
+    }
+
+    /// Hands the hooks of the spool of the session of `end`, a hook that ends a turn or a session,
+    /// whose stamps are not later than its own to the hub ahead of it (the module doc, The
+    /// serving), with the settling of their files, which says what it took as a pass does, and the
+    /// hooks of that session that another hands now, which the end waits for. A file that the
+    /// drain knows to be of another session is not read, and no file is read once `within`, the
+    /// deadline of the budget of `end`, has passed, which cuts the handing: the rest waits for a
+    /// pass. A hook for which the queue of the keeper has no room waits for room, and a read that
+    /// the system refuses now is tried again, until `within`. A spool that holds nothing of the
+    /// session from before the hook is `None`. It runs on a thread of the runtime that may block.
+    fn ahead(&self, end: &End, within: &mut Deadline) -> Option<Ahead> {
+        let mut hands = HandsAhead {
+            drain: self,
+            end,
+            within,
+            runtime: tokio::runtime::Handle::try_current().ok(),
+            flying: Flying::of(&self.flight),
+            waits: Vec::new(),
+        };
+        let handed = spool::hand_until(&self.home, &end.stamp, &mut hands);
+        let HandsAhead { flying, waits, .. } = hands;
+        match handed {
+            Ok((handed, _)) if handed.is_empty() && waits.is_empty() => None,
+            Ok((handed, given)) => {
+                let (home, diagnostics) = (self.home.clone(), self.diagnostics.clone());
+                Some(Ahead {
+                    cut: handed.cut(),
+                    given,
+                    waits,
+                    flying,
+                    settle: Box::new(move |taken| {
+                        if let Some(line) = drained_line(&home, &handed.settle(taken)) {
+                            diagnostics.say(line);
+                        }
+                    }),
+                })
+            }
+            Err(error) => {
+                if let Some(line) = drained_line(&self.home, &Err(error)) {
+                    self.diagnostics.say(line);
+                }
+                None
+            }
         }
     }
 }
 
-/// Drains the spool of `home` through `take` at once, and again at each of `ticks`, until
-/// `stopping` is set or the ticks end: a pass takes what the spool holds, and finds nothing in an
-/// empty spool. A take that fails for anything but what the hook holds, as the `503` of a keeper
-/// that is busy, ends that pass alone, and a later pass takes its file. A pass that took or moved
-/// files says so through `say`; one that ended with files in place says why, once, until a pass
-/// ends otherwise, so that a keeper that stays busy for a while is said once (the module doc, The
-/// start).
+/// The handing of the hooks of the spool ahead of one end through its drain ([`Drain::ahead`]):
+/// what it reads and hands of each hook, the files that it put in flight, and the hooks of the
+/// session of the end that another hands now, whose outcomes the end waits for (the module doc,
+/// The serving).
+struct HandsAhead<'a> {
+    drain: &'a Drain,
+    end: &'a End,
+    /// The deadline of the budget of the end.
+    within: &'a mut Deadline,
+    /// The runtime whose timers the waits poll, from this thread outside it.
+    runtime: Option<tokio::runtime::Handle>,
+    flying: Flying,
+    waits: Vec<Outcome>,
+}
+
+impl HandsAhead<'_> {
+    /// Whether the budget of the end is left and the daemon serves, after a pause of `pause` where
+    /// it is given ([`paused`]), or at once. A handing for which either fails ends, and the rest
+    /// waits for a pass.
+    fn left(&mut self, pause: Option<Duration>) -> bool {
+        let Some(runtime) = self.runtime.as_ref() else {
+            return false;
+        };
+        let within = &mut *self.within;
+        self.drain
+            .stopping
+            .waited(runtime, async move {
+                match pause {
+                    Some(pause) => paused(within, pause).await,
+                    None => std::future::poll_fn(|cx| Poll::Ready(!within.passed(cx))).await,
+                }
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl spool::Handing<Served> for HandsAhead<'_> {
+    fn look(&mut self, hook: &Spooled, refused: Option<&io::Error>) -> io::Result<bool> {
+        // The hooks of other harnesses, and those that the drain knows to be of other sessions,
+        // need not come before the end and wait for the passes: they are not read.
+        if hook.harness != HARNESS {
+            return Ok(false);
+        }
+        let known = self.drain.session_of(hook);
+        if known
+            .as_ref()
+            .is_some_and(|session| *session != self.end.session)
+        {
+            return Ok(false);
+        }
+        // Nor is a file that the passes did not read in each of `MISSES` passes in a row, whose
+        // session no read gave: the end passes over it, and tries no read of it again.
+        if self.drain.marked(hook) {
+            return Ok(false);
+        }
+        // No file is read past the budget. A read that the system refused now may be of a hook of
+        // the session of the end, and is tried again after a pause, within the budget.
+        if !self.left(refused.map(|_| READ_AGAIN_AFTER)) {
+            return Err(io::Error::other(if refused.is_some() {
+                "the system did not let the handing read a hook of the spool within the budget of a hook that ends a turn or a session"
+            } else {
+                "the budget of a hook that ends a turn or a session ran out before the hooks of the spool ahead of it were read"
+            }));
+        }
+        // A hook of the session that another hands now is waited for, and not read.
+        if known.is_some()
+            && let Some(outcome) = self
+                .drain
+                .flight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&hook.file)
+        {
+            self.waits.push(outcome.clone());
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<Served>> {
+        // The hooks of other sessions need not come before the end, and wait for the passes.
+        if self.drain.learned(hook, body) != self.end.session {
+            return Ok(None);
+        }
+        loop {
+            match self.drain.hand(hook, body, &mut self.flying)? {
+                Hand::Given(served) => return Ok(Some(*served)),
+                Hand::Flying(outcome) => {
+                    self.waits.push(outcome);
+                    return Ok(None);
+                }
+                Hand::Busy(_) => {
+                    if !self.left(Some(ROOM_AFTER)) {
+                        return Err(io::Error::other(
+                            "the budget of a hook that ends a turn or a session ran out while the queue of the store was full",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How long the handing ahead of a hook that ends a turn or a session waits before it asks the
+/// keeper again for room in its queue (the module doc, The serving).
+const ROOM_AFTER: Duration = Duration::from_millis(5);
+
+/// How long the handing ahead of a hook that ends a turn or a session waits before it reads again a
+/// file of the spool whose read the system refused now (the module doc, The serving).
+const READ_AGAIN_AFTER: Duration = Duration::from_millis(10);
+
+/// Waits `pause`, or until `within` has passed: whether `within` is still to come.
+async fn paused(within: &mut Deadline, pause: Duration) -> bool {
+    tokio::select! {
+        biased;
+        () = &mut *within => false,
+        () = Deadline::after(pause) => true,
+    }
+}
+
+/// What the answer of the hub to a hook of the spool says of it: taken, refused for what it holds
+/// (an error of the kind `InvalidData`), or not taken now, which a later pass tries again.
+fn taken(answer: &Answer) -> io::Result<()> {
+    match answer.status {
+        200..=299 => Ok(()),
+        // A hook refused for what it holds is refused again at every drain.
+        400..=499 => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the hub refused it with {}", answer.status),
+        )),
+        status => Err(io::Error::other(format!("the hub answered {status}"))),
+    }
+}
+
+/// The hooks of the spool from before a hook that ends a turn or a session, handed to the hub
+/// ahead of it (the module doc, The serving): what the hub gave each, in the order of their
+/// stamps, whether the handing ended before the last of them, the hooks of its session that
+/// another hands, and the settling of their files, which is told what became of each once they are
+/// kept, after the answer.
+struct Ahead {
+    /// What the hub gave each hook: its job, or a whole answer.
+    given: Vec<Served>,
+    /// Whether the handing ended before the last hook of the session from before the end, as where
+    /// the budget of the end ran out: the rest waits for a pass.
+    cut: bool,
+    /// What becomes of each hook of the session from before the end that another hands now.
+    waits: Vec<Outcome>,
+    /// The files of the hooks whose jobs it queued, in flight until they are settled.
+    flying: Flying,
+    /// Settles the files of the hooks with what became of each, in the order of `given`.
+    settle: Box<dyn FnOnce(Vec<io::Result<()>>) + Send>,
+}
+
+impl Ahead {
+    /// Waits for the jobs of the hooks handed ahead, outside the lock of the hub, and answers each
+    /// on the hub, so that the views catch up with it: what became of each, which those that wait
+    /// for their files learn at once, with the settling of their files. A call on the hub that
+    /// panicked says nothing of the hooks, and leaves their files to a pass.
+    async fn kept<S>(self, hub: &Arc<Mutex<Hub<S>>>) -> Settling
+    where
+        S: Store + Send + 'static,
+        S::Reader: Reader + Send + Sync,
+    {
+        let Self {
+            given,
+            waits,
+            flying,
+            settle,
+            ..
+        } = self;
+        let handed = given.len();
+        // The files in flight are those of the jobs, in the order of `given`.
+        let jobs: Vec<bool> = given
+            .iter()
+            .map(|given| matches!(given, Served::Waits(_)))
+            .collect();
+        let mut became = Vec::with_capacity(handed);
+        for given in given {
+            became.push(match given {
+                Served::Waits(waiting) => Became::Kept(waiting.kept().await),
+                Served::Whole(answer) | Served::Stop(answer) => Became::Answered(answer),
+                Served::Asset(_) | Served::Stream(_) | Served::List(_) => {
+                    Became::Answered(server::refuse(ErrorCode::Internal))
+                }
+            });
+        }
+        let taken = on_the_hub(hub, move |hub| {
+            became
+                .into_iter()
+                .map(|became| {
+                    taken(&match became {
+                        Became::Kept(kept) => hub.answer_kept(kept),
+                        Became::Answered(answer) => answer,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        flying.tell(
+            taken
+                .iter()
+                .zip(&jobs)
+                .filter(|(_, job)| **job)
+                .map(|(taken, _)| settles(taken)),
+        );
+        Settling {
+            handed,
+            taken,
+            waits,
+            flying,
+            settle,
+        }
+    }
+}
+
+/// What became of a hook handed ahead: its job, kept or not, or the whole answer of the hub.
+enum Became {
+    /// The job, as the keeper ended it.
+    Kept(JobKept),
+    /// The answer that the hub gave the hook in place of a job.
+    Answered(Answer),
+}
+
+/// The hooks handed ahead of a hook, once their jobs ended and the hub answered each: what became
+/// of each, the hooks of its session that another hands, and the settling of their files.
+struct Settling {
+    handed: usize,
+    taken: Vec<io::Result<()>>,
+    waits: Vec<Outcome>,
+    flying: Flying,
+    settle: Box<dyn FnOnce(Vec<io::Result<()>>) + Send>,
+}
+
+impl Settling {
+    /// Whether a hook handed ahead stays for a later pass: not taken, and not refused for what it
+    /// holds, which moves it aside. The hook that it came ahead of is then answered `503` (the
+    /// module doc, The serving).
+    fn left(&self) -> bool {
+        self.taken.len() < self.handed || !self.taken.iter().all(settles)
+    }
+
+    /// Whether each hook of the session from before the hook that another hands is settled, waited
+    /// for until `within`, the deadline of the budget of the hook, has passed (the module doc, The
+    /// serving). One that stays for a pass, one whose outcome closed without a word, and one whose
+    /// outcome did not come within the budget leave the hook to a pass after it.
+    async fn others(&mut self, within: Option<Deadline>) -> bool {
+        let waits = std::mem::take(&mut self.waits);
+        let settled = async move {
+            for mut outcome in waits {
+                if !matches!(
+                    outcome.wait_for(Option::is_some).await.as_deref(),
+                    Ok(Some(true))
+                ) {
+                    return false;
+                }
+            }
+            true
+        };
+        match within {
+            Some(mut within) => tokio::select! {
+                biased;
+                settled = settled => settled,
+                () = &mut within => false,
+            },
+            None => settled.await,
+        }
+    }
+
+    /// Settles the files of the spool by what became of each hook, on a thread that may block. The
+    /// files leave the files in flight once they are settled.
+    async fn settled(self) {
+        let Self {
+            taken,
+            flying,
+            settle,
+            ..
+        } = self;
+        let _ = tokio::task::spawn_blocking(move || {
+            settle(taken);
+            drop(flying);
+        })
+        .await;
+    }
+}
+
+/// What the handler does with a hook that ends a turn or a session before the hub takes it: the
+/// drain hands the hooks of the spool of its session from before it to the hub ahead of it, within
+/// the deadline of its budget (the module doc, The serving). A handler of a test has none, or one
+/// of its own.
+type Before = Option<HandAhead>;
+
+/// The handing of [`Before`].
+type HandAhead = Arc<dyn Fn(&End, &mut Deadline) -> Option<Ahead> + Send + Sync>;
+
+/// A hook of Claude Code with a stamp at a point that ends a turn or a session ([`ends`]).
+struct End {
+    /// Its stamp.
+    stamp: Stamp,
+    /// The harness's own id of its session, where its input names one.
+    session: Option<String>,
+    /// Its budget, counted from the time of its stamp ([`budget`]).
+    budget: Duration,
+}
+
+impl End {
+    /// What is left of its budget at `now`, counted as its shim counts it: from the time of its
+    /// stamp, the moment at which the system made the shim's process. A stamp whose time is not
+    /// before `now` has all of it.
+    fn left(&self, now: Timestamp) -> Duration {
+        let spent = now.since(self.stamp.at).map_or(Duration::ZERO, |spent| {
+            Duration::from_millis(spent.as_millis())
+        });
+        self.budget.saturating_sub(spent)
+    }
+}
+
+/// The points of Claude Code that end a turn or a session, by the names that the harness writes in
+/// `hook_event_name`: the points that the harness waits for.
+const ENDS: [&str; 4] = ["Stop", "StopFailure", "Interrupt", "SessionEnd"];
+
+/// The budget of the hook of `point`, one of [`ENDS`], which its shim (block B12) counts from the
+/// moment at which the system made its process: the hooks of `SessionEnd` share 1.5 seconds (the
+/// page "Hooks reference" of Claude Code, "Timeouts"), and setup gives the hook of each other such
+/// point 5 seconds. Any other point is `None`.
+fn budget(point: &str) -> Option<Duration> {
+    match point {
+        "SessionEnd" => Some(Duration::from_millis(1500)),
+        point if ENDS.contains(&point) => Some(Duration::from_secs(5)),
+        _ => None,
+    }
+}
+
+/// A hook of Claude Code with a stamp at a point that ends a turn or a session, `Stop`,
+/// `StopFailure`, `Interrupt` or `SessionEnd`, the points that the harness waits for ([`ENDS`]),
+/// before which the handler takes the hooks of the spool of its session from before it (the module
+/// doc, The serving). Any other request is `None`, and so is a hook without a stamp, which no stamp
+/// of the spool can be held against. The stamp is read first, and of the body only the point and,
+/// at such a point, the session, none of the rest built.
+fn ends(own: Option<&Own<'_>>, headers: &[(&str, &str)], body: &[u8]) -> Option<End> {
+    if !matches!(own, Some(Own::Hook { harness }) if *harness == HARNESS) {
+        return None;
+    }
+    let stamp = Stamp::read(headers).ok().flatten()?;
+    // Most hooks end nothing, and are not read as one.
+    let holds = |word: &[u8]| body.windows(word.len()).any(|part| part == word);
+    if !(holds(b"Stop") || holds(b"Interrupt") || holds(b"SessionEnd")) {
+        return None;
+    }
+    let budget = budget(&member(body, "hook_event_name")?)?;
+    Some(End {
+        stamp,
+        session: member(body, "session_id"),
+        budget,
+    })
+}
+
+/// The text of the member `name` of the object `body`, read without the rest of the body: its
+/// other members are kept raw, and none of them is built. A body that is no object, and a member
+/// that is not there or holds no text, is `None`.
+fn member(body: &[u8], name: &str) -> Option<String> {
+    #[cfg(test)]
+    tests::MEMBERS.with(|members| members.set(members.get() + 1));
+    let members: BTreeMap<String, &RawValue> = serde_json::from_slice(body).ok()?;
+    serde_json::from_str(members.get(name)?.get()).ok()
+}
+
+/// Drains the spool of `home` through `pass`, one pass of the drain ([`Drain::pass`]), at once, and
+/// again at each of `ticks`, until `stopping` is set or the ticks end: a pass takes what the spool
+/// holds, and finds nothing in an empty spool. A take that fails for anything but what the hook
+/// holds, as the `503` of a keeper that is busy, ends that pass alone, and a later pass takes its
+/// file. A pass that took or moved files says so through `say`; one that ended with files in place
+/// says why, once, until a pass ends otherwise, so that a keeper that stays busy for a while is
+/// said once (the module doc, The start). A pass that went through the spool counts in `misses` the
+/// passes in a row that did not read each file that the system did not let them read, and a file
+/// missed in each of [`MISSES`] passes in a row is said once ([`missed`]).
 fn passes(
     home: &Path,
     ticks: &mpsc::Receiver<()>,
     stopping: &AtomicBool,
-    mut take: impl FnMut(&Spooled, &[u8]) -> io::Result<()>,
+    misses: &Mutex<HashMap<PathBuf, u32>>,
+    mut pass: impl FnMut() -> io::Result<Drained>,
     mut say: impl FnMut(String),
 ) {
     let mut left = None;
     while !stopping.load(Ordering::SeqCst) {
-        let drained = spool::drain(home, &mut take);
+        let drained = pass();
         let line = drained_line(home, &drained);
         let again = drained.is_err() && line == left;
         if let Some(line) = line.clone().filter(|_| !again) {
             say(line);
+        }
+        if let Ok(drained) = &drained {
+            let lines = missed(
+                &mut misses.lock().unwrap_or_else(PoisonError::into_inner),
+                &drained.left,
+            );
+            for line in lines {
+                say(line);
+            }
         }
         left = line.filter(|_| drained.is_err());
         if ticks.recv().is_err() {
             return;
         }
     }
+}
+
+/// The passes in a row in which the system did not let the drain read a file of the spool, after
+/// which the daemon says it once, and the handing ahead of an end passes over the file until a pass
+/// reads it (the module doc, The start and The serving).
+const MISSES: u32 = 3;
+
+/// Counts one more pass in a row for each file that the pass left unread, `left`, forgets the
+/// files that it read or that went, and gives the line that says a file once it did not read in
+/// [`MISSES`] passes in a row (the module doc, The start). The count goes on past it, so that the
+/// file stays marked ([`Drain::marked`]) until a pass reads it.
+fn missed(misses: &mut HashMap<PathBuf, u32>, left: &[(PathBuf, io::ErrorKind)]) -> Vec<String> {
+    misses.retain(|file, _| left.iter().any(|(unread, _)| unread == file));
+    let mut lines = Vec::new();
+    for (file, kind) in left {
+        let passes = misses.entry(file.clone()).or_default();
+        *passes = passes.saturating_add(1);
+        if *passes == MISSES {
+            lines.push(format!(
+                "hive daemon: the system did not let the drain read the file {} of the spool in {MISSES} passes in a row ({kind}), so it stays for a later pass, and no hook that ends a turn or a session waits for it until it reads",
+                file.display()
+            ));
+        }
+    }
+    lines
 }
 
 /// The tick of the drain of the spool: every `every` ([`Bounds::spool`]), the thread of the drain
@@ -1029,12 +1845,15 @@ fn drained_line(home: &Path, drained: &io::Result<Drained>) -> Option<String> {
         Ok(Drained {
             taken: 0,
             unread: 0,
+            ..
         }) => None,
-        Ok(Drained { taken, unread: 0 }) => Some(format!(
+        Ok(Drained {
+            taken, unread: 0, ..
+        }) => Some(format!(
             "hive daemon: took {taken} hooks from the spool {}",
             spool.display()
         )),
-        Ok(Drained { taken, unread }) => Some(format!(
+        Ok(Drained { taken, unread, .. }) => Some(format!(
             "hive daemon: took {taken} hooks from the spool {}, and moved {unread} files that do not read into {UNREAD}/ beside them",
             spool.display()
         )),
@@ -1095,6 +1914,7 @@ async fn transport(
     stopped: impl Future<Output = ()> + Send + 'static,
     asked: Arc<Notify>,
     bounds: Bounds,
+    before: Before,
 ) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let listener = Listening {
@@ -1107,7 +1927,8 @@ async fn transport(
         let hub = Arc::clone(&hub);
         let proof = Arc::clone(&proof);
         let asked = Arc::clone(&asked);
-        async move { answer(&hub, &proof, &asked, request).await }
+        let before = before.clone();
+        async move { answer(&hub, &proof, &asked, &before, request).await }
     });
     let (began, beginning) = oneshot::channel::<()>();
     let stopped = async move {
@@ -1234,12 +2055,171 @@ enum Handed {
     Answering(tokio::task::JoinHandle<Option<Answer>>),
 }
 
+/// Hands the hooks of the spool of the session of `end` ahead of it through `before`, on a thread
+/// that may block, within the budget of `end` on the clock of the hub (the module doc, The
+/// serving): what the handing gave, and the deadline of the budget, within which the job of `end`
+/// waits for room too.
+async fn handed_ahead<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    before: &HandAhead,
+    end: End,
+) -> (Option<Ahead>, Option<Deadline>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let now = on_the_hub(hub, |hub| hub.now()).await;
+    let mut within = Deadline::after(now.map_or(end.budget, |now| end.left(now)));
+    let before = Arc::clone(before);
+    match tokio::task::spawn_blocking(move || {
+        let ahead = before(&end, &mut within);
+        (ahead, within)
+    })
+    .await
+    {
+        Ok((ahead, within)) => (ahead, Some(within)),
+        Err(_) => (None, None),
+    }
+}
+
+/// The answer to a hook whose job the hub queued, once its job and those of the hooks handed
+/// ahead of it ended (the module doc, The serving): the answer of the hub, or `503 busy` where a
+/// hook handed ahead of it stays for a later pass, or a hook of its session that another hands is
+/// not settled within `within`, the deadline of its budget, so that its shim spools it and a pass
+/// takes it after that one, in the order of their stamps. The files of the spool are settled after
+/// the answer, which never waits for them.
+async fn answered_after<S>(
+    hub: Arc<Mutex<Hub<S>>>,
+    waiting: Waiting,
+    ahead: Option<Ahead>,
+    within: Option<Deadline>,
+) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let settling = match ahead {
+        Some(ahead) => Some(ahead.kept(&hub).await),
+        None => None,
+    };
+    let kept = waiting.kept().await;
+    let answer = on_the_hub(&hub, move |hub| hub.answer_kept(kept)).await;
+    let Some(mut settling) = settling else {
+        return answer;
+    };
+    let left = settling.left() || !settling.others(within).await;
+    tokio::spawn(settling.settled());
+    match answer {
+        Some(answer) if left && (200..300).contains(&answer.status) => {
+            Some(server::refuse(ErrorCode::Busy))
+        }
+        answer => answer,
+    }
+}
+
+/// Serves the request `owned` with its body `body` on the hub: what the hub served, or the task
+/// that waits for its job and answers it, spawned as the job is handed over. Where the request is
+/// a hook that ends a turn or a session, `ending` hands the hooks of the spool of its session from
+/// before it to the hub first, and its job waits for room within its budget (the module doc, The
+/// serving). `None` where a call on the hub panicked.
+async fn served<S>(
+    hub: Arc<Mutex<Hub<S>>>,
+    owned: Arc<Owned>,
+    body: Vec<u8>,
+    ending: Option<(HandAhead, End)>,
+) -> Option<Handed>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let runtime = tokio::runtime::Handle::current();
+    let (mut ahead, mut within) = match ending {
+        Some((before, end)) => handed_ahead(&hub, &before, end).await,
+        None => (None, None),
+    };
+    // A handing that ended before the last of those hooks leaves the rest to a pass, and this hook
+    // too, which comes after them.
+    if let Some(cut) = ahead.take_if(|ahead| ahead.cut) {
+        let after = Arc::clone(&hub);
+        runtime.spawn(async move { cut.kept(&after).await.settled().await });
+        return Some(Handed::Served(Box::new(Served::Whole(server::refuse(
+            ErrorCode::Busy,
+        )))));
+    }
+    // The job of a hook or of telemetry is waited for outside the lock of the hub, so that the
+    // requests in flight share one commit of the store (`keep.rs`, Jobs in flight). The wait and
+    // the answer run as a task of their own, spawned under the call on the hub as it hands the job
+    // over: a client that goes at any moment, the moment of the hand over included, ends the
+    // request and not the task, so the views catch up and the live streams wake after every kept
+    // job (the module doc).
+    let body = Arc::new(body);
+    loop {
+        let (owned, body, spawning, after) = (
+            Arc::clone(&owned),
+            Arc::clone(&body),
+            runtime.clone(),
+            Arc::clone(&hub),
+        );
+        let (handing, budget) = (ahead.take(), within.take());
+        let served = on_the_hub(&hub, move |hub| {
+            let headers = owned.headers();
+            let served = hub.serve(&Request {
+                method: &owned.method,
+                path: &owned.path,
+                query: &owned.query,
+                headers: &headers,
+                body: &body,
+            });
+            match served {
+                Served::Waits(waiting) => Ok(Handed::Answering(
+                    spawning.spawn(answered_after(after, waiting, handing, budget)),
+                )),
+                // The jobs of the hooks handed ahead of this one may hold the room of the queue.
+                Served::Whole(answer) if answer.status == 503 && handing.is_some() => {
+                    Err(Box::new((handing, budget, answer)))
+                }
+                served => {
+                    if let Some(handing) = handing {
+                        spawning.spawn(async move { handing.kept(&after).await.settled().await });
+                    }
+                    Ok(Handed::Served(Box::new(served)))
+                }
+            }
+        })
+        .await;
+        match served {
+            Some(Ok(handed)) => return Some(handed),
+            Some(Err(held)) => {
+                let (handing, budget, answer) = *held;
+                // It waits for room within its budget, and is answered `503` once that ran out,
+                // which leaves it to a pass after the hooks handed ahead of it.
+                within = budget;
+                if let Some(within) = within.as_mut()
+                    && paused(within, ROOM_AFTER).await
+                {
+                    ahead = handing;
+                    continue;
+                }
+                if let Some(handing) = handing {
+                    let after = Arc::clone(&hub);
+                    runtime.spawn(async move { handing.kept(&after).await.settled().await });
+                }
+                return Some(Handed::Served(Box::new(Served::Whole(answer))));
+            }
+            None => return None,
+        }
+    }
+}
+
 /// The answer to one request, with the proof of its nonce: the refusal of the door, or the answer
-/// of the hub to the request with its body (the module doc, The serving).
+/// of the hub to the request with its body, once the jobs of the hooks of the spool that `before`
+/// hands ahead of it ended where the request is a hook that ends a turn or a session (the module
+/// doc, The serving).
 async fn answer<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     proof: &ProofKey,
     stopping: &Notify,
+    before: &Before,
     request: axum::extract::Request,
 ) -> Response
 where
@@ -1309,32 +2289,27 @@ where
             .map_or_else(|_| over(), |read| read.to_vec())
     };
     let answering = pace.begin(Phase::Answer);
-    // The job of a hook or of telemetry is waited for outside the lock of the hub, so that the
-    // requests in flight share one commit of the store (`keep.rs`, Jobs in flight). The wait and
-    // the answer run as a task of their own, spawned under the call on the hub as it hands the job
-    // over: a client that goes at any moment, the moment of the hand over included, ends the
-    // request and not the task, so the views catch up and the live streams wake after every kept
-    // job (the module doc).
-    let runtime = tokio::runtime::Handle::current();
-    let after = Arc::clone(hub);
-    let handed = on_the_hub(hub, move |hub| {
-        let headers = owned.headers();
-        let served = hub.serve(&Request {
-            method: &owned.method,
-            path: &owned.path,
-            query: &owned.query,
-            headers: &headers,
-            body: &body,
-        });
-        match served {
-            Served::Waits(waiting) => Handed::Answering(runtime.spawn(async move {
-                let kept = waiting.kept().await;
-                on_the_hub(&after, move |hub| hub.answer_kept(kept)).await
-            })),
-            served => Handed::Served(Box::new(served)),
-        }
-    })
-    .await;
+    // A hook that ends a turn or a session comes after the hooks of the spool of its session from
+    // before it, which the drain hands to the hub ahead of it within the budget of the hook (the
+    // module doc, The serving).
+    let ending = before
+        .as_ref()
+        .zip(ends(own.as_ref(), &owned.headers(), &body))
+        .map(|(before, end)| (Arc::clone(before), end));
+    let hands = ending.is_some();
+    let serving = served(Arc::clone(hub), Arc::clone(&owned), body, ending);
+    // The handing ahead of such a hook and its serving run as a task of their own, which the
+    // request awaits: a client that goes ends the request and not the task, so what was handed
+    // ahead of it is answered, settled and taken out of flight once, whenever the client went.
+    let handed = if hands {
+        tokio::runtime::Handle::current()
+            .spawn(serving)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        serving.await
+    };
     let answered = match handed {
         Some(Handed::Answering(task)) => match task.await {
             Ok(Some(answer)) => response(answer, proven, closes),
@@ -1972,7 +2947,9 @@ async fn input_ended() {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::net::{Ipv4Addr, Shutdown, TcpStream};
+    use std::num::NonZeroUsize;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -1989,8 +2966,8 @@ mod tests {
     use hive_core::time::Timestamp;
     use hive_rules::contract::{Answer as RuleAnswer, Point};
     use hive_store::contract::{
-        Appended, BlobError, Blobs, Claim, MemoryReader, MemoryStore, Passed, Position, StoreId,
-        Writer,
+        Appended, BlobError, Blobs, Claim, Entry, MemoryReader, MemoryStore, Passed, Position,
+        Scope, StoreId, Writer,
     };
     use hive_store::ingest::Home;
     use hive_testkit::runner::home::Home as TestHome;
@@ -2210,7 +3187,7 @@ mod tests {
             .body(Body::empty())
             .expect("a request");
         let proof = ProofKey::from_bytes([3; 32]);
-        runtime.block_on(answer(hub, &proof, &Notify::new(), request))
+        runtime.block_on(answer(hub, &proof, &Notify::new(), &None, request))
     }
 
     /// The places of the streams of `hub` that are free now.
@@ -2530,7 +3507,7 @@ mod tests {
                 .expect("a request");
             let proof = ProofKey::from_bytes([3; 32]);
             let (status, body) = runtime.block_on(async {
-                let served = answer(&hub, &proof, &Notify::new(), request).await;
+                let served = answer(&hub, &proof, &Notify::new(), &None, request).await;
                 let status = served.status().as_u16();
                 let body = axum::body::to_bytes(served.into_body(), usize::MAX)
                     .await
@@ -3085,6 +4062,16 @@ mod tests {
     /// handed to its writer thread, and its `api.json` written, whose hub reads the hooks of
     /// Claude Code through `adapter` alone.
     fn started_reading(home: &TestHome, adapter: Arc<dyn Adapter>) -> Started {
+        started_reading_queued(home, adapter, QUEUE_OF_JOBS)
+    }
+
+    /// A daemon of a test started as [`started_reading`] starts one, whose writer of the store
+    /// takes at most `queue` jobs into its queue.
+    fn started_reading_queued(
+        home: &TestHome,
+        adapter: Arc<dyn Adapter>,
+        queue: NonZeroUsize,
+    ) -> Started {
         let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
         let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
         let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(7));
@@ -3129,7 +4116,7 @@ mod tests {
             },
         );
         let running = hub
-            .hand_over(|store| Log::start(store, QUEUE_OF_JOBS))
+            .hand_over(|store| Log::start(store, queue))
             .expect("the writer of the store starts");
         write_api_file(
             home.folder(),
@@ -3331,7 +4318,7 @@ mod tests {
         request.extensions_mut().insert(ConnectInfo(pace.clone()));
         let asking = runtime.spawn({
             let (hub, proof) = (Arc::clone(&hub), started.proof.clone());
-            async move { answer(&hub, &proof, &Notify::new(), request).await }
+            async move { answer(&hub, &proof, &Notify::new(), &None, request).await }
         });
         assert!(
             comes(|| phase(pace.now()) == Phase::Body),
@@ -3367,6 +4354,34 @@ mod tests {
         format!(
             r#"{{"hook_event_name":"SessionStart","session_id":"{session}","cwd":"/work/shop","source":"startup"}}"#
         )
+    }
+
+    /// The input of a hook of the worker `w1` of the session `session` of Claude Code at
+    /// `point`, `SubagentStart` or `SubagentStop`.
+    fn of_worker(point: &str, session: &str) -> String {
+        format!(
+            r#"{{"hook_event_name":"{point}","session_id":"{session}","agent_id":"w1","agent_type":"Explore"}}"#
+        )
+    }
+
+    /// The input of the end of the session `session` of Claude Code, as its hook gives it.
+    fn session_end(session: &str) -> String {
+        format!(r#"{{"hook_event_name":"SessionEnd","session_id":"{session}","reason":"other"}}"#)
+    }
+
+    /// The kinds of the events on a page of the log that are among `kinds`, in the order of the
+    /// log.
+    fn in_order(page: &[u8], kinds: &[&str]) -> Vec<String> {
+        let page: serde_json::Value =
+            serde_json::from_slice(page).expect("the page of the log reads");
+        page["items"]
+            .as_array()
+            .expect("the items of a page")
+            .iter()
+            .filter_map(|item| item["event"]["kind"].as_str())
+            .filter(|kind| kinds.contains(kind))
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The events of `kind` on a page of the log, as a client reads them.
@@ -3528,14 +4543,17 @@ mod tests {
                     &folder,
                     &ticks,
                     &stopping,
-                    |_, _| {
-                        count += 1;
-                        let _ = taking.send(count);
-                        if count < 3 {
-                            Err(io::Error::other("the hub answered 503"))
-                        } else {
-                            Ok(())
-                        }
+                    &Mutex::default(),
+                    || {
+                        spool::drain(&folder, |_, _| {
+                            count += 1;
+                            let _ = taking.send(count);
+                            if count < 3 {
+                                Err(io::Error::other("the hub answered 503"))
+                            } else {
+                                Ok(())
+                            }
+                        })
                     },
                     |line| {
                         let _ = saying.send(line);
@@ -3623,6 +4641,1834 @@ mod tests {
             "each hook taken from the spool opened its run"
         );
         stop_serving(stop, &served);
+    }
+
+    /// Before a live hook that ends a session, the daemon takes the hooks of the spool from before
+    /// it in the order of their stamps (the module doc, The serving): the end of a worker that
+    /// waited in the spool is kept ahead of the end of its session, its file goes once the
+    /// `SessionEnd` is answered, and a hook of the spool from after the `SessionEnd` waits for a
+    /// pass of the drain.
+    #[test]
+    fn a_hook_that_ends_a_turn_takes_the_hooks_of_the_spool_from_before_it_first() {
+        let home = TestHome::new("ends-after-spool").expect("a home of the test");
+        let spooled = |n: u8, input: &str| {
+            let kept = spool::keep(
+                home.folder(),
+                "claude-code",
+                &stamp_of(n),
+                input.as_bytes(),
+                &spool::BOUND,
+            );
+            assert!(matches!(kept, Ok(spool::Kept::File(_))), "{kept:?}");
+        };
+        let waiting = || {
+            spool::waiting(home.folder())
+                .map(|hooks| hooks.into_iter().map(|hook| hook.stamp).collect::<Vec<_>>())
+                .unwrap_or_else(|why| panic!("the spool does not list: {why}"))
+        };
+        // A hook spooled before the start shows when the first pass ran, and no tick follows it.
+        spooled(1, &session_start("early"));
+        let started = started(&home);
+        let (port, token) = (started.port, started.token.clone());
+        let (stop, served) = serving_within(
+            started,
+            Bounds {
+                spool: NEVER,
+                ..Bounds::DAEMON
+            },
+        );
+        assert!(
+            comes(|| waiting().is_empty()),
+            "the first pass did not drain the spool"
+        );
+        let post = |n: u8, input: &str| {
+            let (status, body) = raw(
+                port,
+                &format!(
+                    "POST /hooks/claude-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{STAMP}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{input}",
+                    token.as_str(),
+                    stamp_of(n).text(),
+                    input.len()
+                ),
+            );
+            assert_eq!(status, 200, "{input}: {}", String::from_utf8_lossy(&body));
+        };
+        post(2, &session_start("ending"));
+        post(3, &of_worker("SubagentStart", "ending"));
+        // The end of the worker waits in the spool, as that of a shim whose time ran out; a hook
+        // fired after the `SessionEnd` waits there too.
+        spooled(5, &of_worker("SubagentStop", "ending"));
+        spooled(7, &session_start("later"));
+        post(6, &session_end("ending"));
+        let log = Client::find(home.folder())
+            .and_then(|client| client.ask("GET", "/v1/events?limit=1000", b"", WAIT))
+            .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
+        assert_eq!(
+            in_order(&log.body, &["agent.finished", "session.ended"]),
+            ["agent.finished", "session.ended"],
+            "the spooled end of the worker is kept ahead of the end of its session"
+        );
+        assert!(
+            comes(|| waiting() == [stamp_of(7)]),
+            "the hook from before the SessionEnd was taken and its file went, and the one from after it waits: {:?}",
+            waiting()
+        );
+        stop_serving(stop, &served);
+    }
+
+    /// A hook that ends a turn or a session, here a `SessionEnd`, is answered once its own job and
+    /// the jobs of the hooks of the spool handed ahead of it are kept, and the files of those hooks
+    /// are settled after the answer, which never waits for them (the module doc, The serving). The
+    /// drain of the test hands the end of a worker ahead of the `SessionEnd` as the drain of the
+    /// daemon does, and its settling waits until the test lets it go: the `SessionEnd` is answered
+    /// while it waits, and the log then holds the end of the worker, kept ahead of the end of the
+    /// session.
+    #[test]
+    fn a_hook_that_ends_a_turn_is_answered_before_the_files_of_the_hooks_ahead_of_it_are_settled() {
+        let home = TestHome::new("answered-ahead").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
+        let host = format!("127.0.0.1:{}", started.port);
+        let bearer = format!("Bearer {}", started.token.as_str());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let request = |n: u8, input: String| {
+            axum::extract::Request::builder()
+                .method("POST")
+                .uri("/hooks/claude-code")
+                .header("Host", &host)
+                .header("Authorization", &bearer)
+                .header(STAMP, stamp_of(n).text())
+                .header("Content-Type", "application/json")
+                .body(Body::from(input))
+                .expect("a request of the test")
+        };
+        // The settling tells the test what became of the hook handed ahead, and then waits until
+        // the test lets it go, or goes.
+        let (told, telling) = mpsc::channel::<Vec<io::Result<()>>>();
+        let (release, released) = mpsc::channel::<()>();
+        let held = Mutex::new(Some((told, released)));
+        let before: Before = Some({
+            let (hub, host, bearer) = (Arc::clone(&hub), host.clone(), bearer.clone());
+            let end = of_worker("SubagentStop", "ending");
+            Arc::new(move |_: &End, _: &mut Deadline| {
+                let (told, released) =
+                    held.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+                let stamp = stamp_of(5).text();
+                let given = hub
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .serve(&Request {
+                        method: "POST",
+                        path: "/hooks/claude-code",
+                        query: "",
+                        headers: &[("Host", &host), ("Authorization", &bearer), (STAMP, &stamp)],
+                        body: end.as_bytes(),
+                    });
+                Some(Ahead {
+                    given: vec![given],
+                    cut: false,
+                    waits: Vec::new(),
+                    flying: Flying::default(),
+                    settle: Box::new(move |taken| {
+                        let _ = told.send(taken);
+                        let _ = released.recv();
+                    }),
+                })
+            })
+        });
+        for (n, input) in [
+            (2, session_start("ending")),
+            (3, of_worker("SubagentStart", "ending")),
+        ] {
+            let answered = runtime.block_on(answer(
+                &hub,
+                &proof,
+                &Notify::new(),
+                &before,
+                request(n, input),
+            ));
+            assert_eq!(answered.status(), StatusCode::OK);
+        }
+        let (answered, answers) = mpsc::channel();
+        runtime.spawn({
+            let (hub, proof, before, end) = (
+                Arc::clone(&hub),
+                proof.clone(),
+                before.clone(),
+                request(6, session_end("ending")),
+            );
+            async move {
+                let response = answer(&hub, &proof, &Notify::new(), &before, end).await;
+                let _ = answered.send(response.status());
+            }
+        });
+        let status = answers.recv_timeout(WAIT).unwrap_or_else(|why| {
+            panic!("the SessionEnd is not answered {WAIT:?} after it came, while the settling of the files of the hook ahead of it waits: the answer waits for the files of the spool ({why})")
+        });
+        assert_eq!(status, StatusCode::OK);
+        let taken = telling
+            .recv_timeout(WAIT)
+            .expect("the hook ahead of the SessionEnd is settled");
+        assert!(
+            matches!(taken.as_slice(), [Ok(())]),
+            "the hook ahead of the SessionEnd was taken: {taken:?}"
+        );
+        let (_, page) = asked(&started, "GET", "/v1/events?limit=1000", b"");
+        assert_eq!(
+            in_order(&page, &["agent.finished", "session.ended"]),
+            ["agent.finished", "session.ended"],
+            "the end of the worker handed ahead was kept ahead of the end of its session"
+        );
+        drop(release);
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    thread_local! {
+        /// The bodies of which this thread read a member ([`member`]).
+        pub(super) static MEMBERS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A hook of Claude Code with a stamp at one of the four points that the harness waits for is
+    /// one that ends a turn or a session, with its session and the budget of its point, and nothing
+    /// else is: another point, a hook without a stamp, the hook of another harness and a status
+    /// line. The stamp is read first, so the body of a hook without one is not read, and of the body
+    /// only the point and the session are read: a member that no number of Rust holds, past the
+    /// range of `f64`, keeps no end from being one.
+    #[test]
+    fn only_a_stamped_hook_of_a_point_that_waits_ends_a_turn_or_a_session() {
+        let stamp = stamp_of(1).text();
+        let stamped = [(STAMP, stamp.as_str())];
+        let hook = Some(Own::Hook {
+            harness: "claude-code",
+        });
+        let input = |point: &str| format!(r#"{{"hook_event_name":"{point}","session_id":"s"}}"#);
+        let read = |own: Option<&Own<'_>>, headers: &[(&str, &str)], body: &[u8]| {
+            ends(own, headers, body).map(|end| (end.stamp, end.session, end.budget))
+        };
+        let ended = |budget: u64| {
+            Some((
+                stamp_of(1),
+                Some("s".to_owned()),
+                Duration::from_millis(budget),
+            ))
+        };
+        for (point, budget) in [
+            ("Stop", 5000),
+            ("StopFailure", 5000),
+            ("Interrupt", 5000),
+            ("SessionEnd", 1500),
+        ] {
+            assert_eq!(
+                read(hook.as_ref(), &stamped, input(point).as_bytes()),
+                ended(budget),
+                "{point}"
+            );
+        }
+        for point in [
+            "PreToolUse",
+            "SubagentStop",
+            "PostToolUse",
+            "UserPromptSubmit",
+        ] {
+            assert_eq!(
+                read(hook.as_ref(), &stamped, input(point).as_bytes()),
+                None,
+                "{point}"
+            );
+        }
+        let stop = input("Stop");
+        let members = MEMBERS.with(Cell::get);
+        assert_eq!(read(hook.as_ref(), &[], stop.as_bytes()), None, "no stamp");
+        assert_eq!(
+            MEMBERS.with(Cell::get),
+            members,
+            "the body of a hook without a stamp is not read"
+        );
+        for other in [
+            Own::Hook { harness: "another" },
+            Own::StatusLine {
+                harness: "claude-code",
+            },
+        ] {
+            assert_eq!(read(Some(&other), &stamped, stop.as_bytes()), None);
+        }
+        assert_eq!(read(None, &stamped, stop.as_bytes()), None);
+        assert_eq!(
+            read(hook.as_ref(), &stamped, br#"{"hook_event_name":"Stop""#),
+            None,
+            "an input that does not read"
+        );
+        assert_eq!(
+            read(
+                hook.as_ref(),
+                &stamped,
+                br#"{"hook_event_name":"Stop","session_id":"s","tool_response":{"size":1e400}}"#
+            ),
+            ended(5000),
+            "the rest of the body is not built"
+        );
+    }
+
+    /// The budget of a hook that ends a turn or a session counts from the time of its stamp, as its
+    /// shim counts it: what is left of it at a later time, and all of it at a time before the stamp.
+    #[test]
+    fn the_budget_of_an_end_counts_from_the_time_of_its_stamp() {
+        let at =
+            |millis: i64| Timestamp::from_unix_millis(1_893_456_000_000 + millis).expect("a time");
+        let end = |point: &str| End {
+            stamp: Stamp {
+                at: at(0),
+                seed: [1; SEED_BYTES],
+            },
+            session: None,
+            budget: budget(point).expect("a point that ends a turn or a session"),
+        };
+        let millis = Duration::from_millis;
+        assert_eq!(end("SessionEnd").left(at(0)), millis(1500));
+        assert_eq!(end("SessionEnd").left(at(400)), millis(1100));
+        assert_eq!(
+            end("SessionEnd").left(at(-250)),
+            millis(1500),
+            "a stamp later than the clock has all of it"
+        );
+        assert_eq!(end("Stop").left(at(4999)), millis(1));
+        assert_eq!(end("Interrupt").left(at(9000)), Duration::ZERO);
+        assert_eq!(budget("SubagentStop"), None);
+    }
+
+    /// The adapter of Claude Code, whose observation of an input of the session `held` says that it
+    /// began and then waits until the test lets it go: the job of such a hook holds the writer of
+    /// the store meanwhile, as a commit that stalls does, while the jobs of other sessions that came
+    /// before it pass. One made by [`HeldFor::matching`] holds the inputs that hold given text, and
+    /// observes through a given adapter.
+    struct HeldFor {
+        adapter: Arc<dyn Adapter>,
+        named: String,
+        began: Mutex<mpsc::Sender<()>>,
+        released: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl HeldFor {
+        /// The adapter that holds the jobs of `held`, the end that lets them go, and the channel
+        /// that says each job that began to wait.
+        fn of(held: &'static str) -> (Self, mpsc::Sender<()>, mpsc::Receiver<()>) {
+            Self::matching(
+                &format!(r#""session_id":"{held}""#),
+                Arc::new(ClaudeCode::observing()),
+            )
+        }
+
+        /// The adapter that holds the jobs of the inputs that hold `named`, and observes through
+        /// `adapter`, with the end that lets them go and the channel that says each job that began
+        /// to wait.
+        fn matching(
+            named: &str,
+            adapter: Arc<dyn Adapter>,
+        ) -> (Self, mpsc::Sender<()>, mpsc::Receiver<()>) {
+            let (began, beginning) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let adapter = Self {
+                adapter,
+                named: named.to_owned(),
+                began: Mutex::new(began),
+                released: Mutex::new(released),
+            };
+            (adapter, release, beginning)
+        }
+    }
+
+    impl Adapter for HeldFor {
+        fn declaration(&self) -> &Declaration {
+            self.adapter.declaration()
+        }
+
+        fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+            let named = self.named.as_bytes();
+            if input.bytes.windows(named.len()).any(|part| part == named) {
+                let _ = self
+                    .began
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(());
+                let _ = self
+                    .released
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv_timeout(WAIT);
+            }
+            self.adapter.observe(input, cx)
+        }
+
+        fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+            self.adapter.reply(point, answer, tested)
+        }
+
+        fn control(&self) -> Option<&dyn Control> {
+            self.adapter.control()
+        }
+    }
+
+    /// The adapter of Claude Code, whose job panics at an input of the worker `w-fails`, as a job
+    /// that the keeper loses: the hub answers its hook `500`.
+    struct Failing(ClaudeCode);
+
+    impl Adapter for Failing {
+        fn declaration(&self) -> &Declaration {
+            self.0.declaration()
+        }
+
+        fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+            let fails = br#""agent_id":"w-fails""#;
+            assert!(
+                !input.bytes.windows(fails.len()).any(|part| part == fails),
+                "the job of the worker w-fails is lost"
+            );
+            self.0.observe(input, cx)
+        }
+
+        fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+            self.0.reply(point, answer, tested)
+        }
+
+        fn control(&self) -> Option<&dyn Control> {
+            self.0.control()
+        }
+    }
+
+    /// The stamp of the `n`th hook of a test of the handing ahead of an end: `n` milliseconds after
+    /// the time of the clock of the daemons of the tests, so that the budget of an end is all left.
+    fn stamp_at(n: u32) -> Stamp {
+        let mut seed = [0_u8; SEED_BYTES];
+        seed[..4].copy_from_slice(&n.to_be_bytes());
+        Stamp {
+            at: Timestamp::from_unix_millis(1_893_456_000_000 + i64::from(n)).expect("a time"),
+            seed,
+        }
+    }
+
+    /// Keeps `input` in the spool of a test under `stamp`, as the shim keeps a hook that it could not
+    /// hand over.
+    fn spooled_at(home: &TestHome, stamp: &Stamp, input: &str) {
+        let kept = spool::keep(
+            home.folder(),
+            "claude-code",
+            stamp,
+            input.as_bytes(),
+            &spool::BOUND,
+        );
+        assert!(matches!(kept, Ok(spool::Kept::File(_))), "{kept:?}");
+    }
+
+    /// The input of a hook of the worker `worker` of the session `session` of Claude Code at
+    /// `point`.
+    fn of_worker_named(point: &str, session: &str, worker: &str) -> String {
+        format!(
+            r#"{{"hook_event_name":"{point}","session_id":"{session}","agent_id":"{worker}","agent_type":"Explore"}}"#
+        )
+    }
+
+    /// The input of the end of a turn of the session `session` of Claude Code.
+    fn turn_end(session: &str) -> String {
+        format!(r#"{{"hook_event_name":"Stop","session_id":"{session}","stop_hook_active":false}}"#)
+    }
+
+    /// The drain of a started daemon of a test, as `serve_within` makes it.
+    fn drain_of(home: &TestHome, started: &Started) -> Arc<Drain> {
+        Arc::new(Drain {
+            home: home.folder().to_owned(),
+            hub: Arc::clone(&started.hub),
+            port: started.port,
+            token: started.token.clone(),
+            diagnostics: Diagnostics::new().0,
+            stopping: Arc::default(),
+            flight: Arc::default(),
+            sessions: Mutex::default(),
+            missed: Mutex::default(),
+        })
+    }
+
+    /// The handing ahead of an end through `drain`, as `serve_within` gives it to the handler.
+    fn before_of(drain: &Arc<Drain>) -> Before {
+        let drain = Arc::clone(drain);
+        Some(Arc::new(move |end: &End, within: &mut Deadline| {
+            drain.ahead(end, within)
+        }))
+    }
+
+    /// A hook of Claude Code with `stamp`, as the shim posts it to a started daemon of a test.
+    fn hook_of(started: &Started, stamp: &Stamp, input: String) -> axum::extract::Request {
+        axum::extract::Request::builder()
+            .method("POST")
+            .uri("/hooks/claude-code")
+            .header("Host", format!("127.0.0.1:{}", started.port))
+            .header(
+                "Authorization",
+                format!("Bearer {}", started.token.as_str()),
+            )
+            .header(STAMP, stamp.text())
+            .header("Content-Type", "application/json")
+            .body(Body::from(input))
+            .expect("a request of the test")
+    }
+
+    /// Answers `request` on `runtime` through the handler, with the handing `before`, as a task of
+    /// its own: the channel on which its status comes.
+    fn answering(
+        runtime: &tokio::runtime::Runtime,
+        started: &Started,
+        before: &Before,
+        request: axum::extract::Request,
+    ) -> mpsc::Receiver<StatusCode> {
+        let (answered, answers) = mpsc::channel();
+        let (hub, proof, before) = (
+            Arc::clone(&started.hub),
+            started.proof.clone(),
+            before.clone(),
+        );
+        runtime.spawn(async move {
+            let response = answer(&hub, &proof, &Notify::new(), &before, request).await;
+            let _ = answered.send(response.status());
+        });
+        answers
+    }
+
+    /// The kinds of the events of the log of a started daemon of a test, in the order of the log,
+    /// with the kind of each event that names a worker marked `worker`: `agent.started worker`.
+    fn logged(started: &Started) -> Vec<String> {
+        let reader = started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reader_apart();
+        let mut kinds = Vec::new();
+        let mut after = None;
+        loop {
+            let page = reader
+                .read(
+                    &Scope::All,
+                    after.as_ref(),
+                    NonZeroUsize::new(1000).expect("a limit"),
+                )
+                .expect("the log reads");
+            for entry in &page.entries {
+                if let Entry::Event(stored) = entry {
+                    let event: serde_json::Value =
+                        serde_json::from_str(stored.text.get()).expect("an event reads");
+                    let kind = event["kind"].as_str().unwrap_or_default();
+                    kinds.push(if event["data"]["worker"].is_object() {
+                        format!("{kind} worker")
+                    } else {
+                        kind.to_owned()
+                    });
+                }
+            }
+            if !page.more {
+                return kinds;
+            }
+            after = page.until;
+        }
+    }
+
+    /// The files in flight of `drain`.
+    fn in_flight(drain: &Drain) -> usize {
+        drain
+            .flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// With more hooks of one session in the spool than the queue of the keeper takes, and a writer
+    /// that stalls on the first of them (the review of #365): once a pass learned their session,
+    /// the end of another session reads and hands none of them and is answered at once, and the
+    /// end of the spooled session waits for room within its budget. That one is answered `503` once
+    /// its budget ran out and a pass takes it after the hooks ahead of it, or is answered once they
+    /// are kept: its events come after theirs either way.
+    #[test]
+    fn an_end_hands_the_spool_of_its_own_session_alone_and_keeps_its_order() {
+        let home = TestHome::new("big-spool").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::of("spooled");
+        let started = started_reading(&home, Arc::new(held));
+        let n: u32 = 1400;
+        spooled_at(&home, &stamp_at(1), &session_start("spooled"));
+        for i in 2..=n {
+            let worker = format!("w{i}");
+            let input = of_worker_named("SubagentStart", "spooled", &worker);
+            spooled_at(&home, &stamp_at(i), &input);
+        }
+        let drain = drain_of(&home, &started);
+        // A pass that left them learns their session, as one does after a keeper that is busy.
+        drain.learn();
+        let before = before_of(&drain);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let other = hook_of(&started, &stamp_at(n + 2), session_end("other"));
+        let status = answering(&runtime, &started, &before, other)
+            .recv_timeout(WAIT)
+            .expect("the end of another session is answered while the spooled session is held");
+        assert_eq!(status, StatusCode::OK, "the end of another session");
+        assert_eq!(
+            beginning.try_iter().count(),
+            0,
+            "the end of another session handed none of the hooks of the spooled session"
+        );
+        let end = hook_of(&started, &stamp_at(n + 1), session_end("spooled"));
+        let status = answering(&runtime, &started, &before, end)
+            .recv_timeout(WAIT)
+            .expect("the end of the spooled session is answered within its budget");
+        drop(release);
+        assert!(
+            comes(|| in_flight(&drain) == 0),
+            "the hooks handed ahead of the end are settled once the writer goes on"
+        );
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            // Its shim spools it, and a pass takes it after the rest, in the order of the stamps.
+            spooled_at(&home, &stamp_at(n + 1), &session_end("spooled"));
+            let drained = drain.pass();
+            assert!(
+                drained.as_ref().is_ok_and(|drained| drained.taken >= 1),
+                "{drained:?}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK, "the end of the spooled session");
+        }
+        assert!(
+            spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty()),
+            "every hook of the spool is taken"
+        );
+        let kinds = logged(&started);
+        let started_workers = kinds
+            .iter()
+            .filter(|kind| *kind == "agent.started worker")
+            .count();
+        assert_eq!(started_workers, n as usize - 1, "every worker started once");
+        assert!(
+            kinds
+                .iter()
+                .rposition(|kind| kind == "agent.started worker")
+                < kinds.iter().rposition(|kind| kind == "session.ended"),
+            "the end of the spooled session is kept after the hooks of its spool ({status}): {:?}",
+            &kinds[kinds.len().saturating_sub(4)..]
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// The hooks handed ahead of an end, and then its own job, wait for room in the queue of the
+    /// keeper where the jobs of its own handing filled it: once the writer goes on, the end is
+    /// answered, and not refused for its own handing.
+    #[test]
+    fn an_end_waits_for_room_for_the_hooks_that_it_hands_and_is_not_refused_for_them() {
+        let home = TestHome::new("room").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::of("spooled");
+        let started = started_reading_queued(
+            &home,
+            Arc::new(held),
+            NonZeroUsize::new(1).expect("a queue"),
+        );
+        for i in 1..=4 {
+            let worker = format!("w{i}");
+            let input = of_worker_named("SubagentStart", "spooled", &worker);
+            spooled_at(&home, &stamp_at(i), &input);
+        }
+        let drain = drain_of(&home, &started);
+        let before = before_of(&drain);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let answers = answering(
+            &runtime,
+            &started,
+            &before,
+            hook_of(&started, &stamp_at(5), turn_end("spooled")),
+        );
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the first hook handed ahead of the end holds the writer");
+        // A hook of another session is refused once the queue is full: the handing waits for room.
+        let host = format!("127.0.0.1:{}", started.port);
+        let bearer = format!("Bearer {}", started.token.as_str());
+        let probe = of_worker_named("SubagentStart", "probe", "p1");
+        assert!(
+            comes(|| {
+                let served = started
+                    .hub
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .serve(&Request {
+                        method: "POST",
+                        path: "/hooks/claude-code",
+                        query: "",
+                        headers: &[("Host", &host), ("Authorization", &bearer)],
+                        body: probe.as_bytes(),
+                    });
+                matches!(served, Served::Whole(answer) if answer.status == 503)
+            }),
+            "the queue of the keeper fills"
+        );
+        drop(release);
+        let status = answers
+            .recv_timeout(WAIT)
+            .expect("the end is answered once the writer goes on");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the end waited for room for the hooks of its own handing"
+        );
+        assert!(
+            comes(|| in_flight(&drain) == 0
+                && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty())),
+            "the hooks handed ahead are taken and their files go"
+        );
+        let kinds = logged(&started);
+        assert!(
+            kinds
+                .iter()
+                .filter(|kind| *kind == "agent.started worker")
+                .count()
+                >= 4,
+            "the four workers of the spool started, and the hook of another session where it had room: {kinds:?}"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// Two ends of one session that come while the jobs of the hooks of the spool handed ahead of
+    /// the first wait hand each of those hooks once (the review of #365), and a pass of the drain in
+    /// the meantime takes none of them: each is in flight until its job ended and its file is
+    /// settled.
+    #[test]
+    fn the_hooks_of_the_spool_in_flight_are_handed_once_however_many_ends_come() {
+        let home = TestHome::new("in-flight").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::of("a");
+        let started = started_reading(&home, Arc::new(held));
+        let n: u32 = 10;
+        for i in 1..=n {
+            let worker = format!("w{i}");
+            spooled_at(
+                &home,
+                &stamp_at(i),
+                &of_worker_named("SubagentStart", "a", &worker),
+            );
+        }
+        let drain = drain_of(&home, &started);
+        let (handed, handings) = mpsc::channel::<()>();
+        let handed = Mutex::new(handed);
+        let before: Before = Some({
+            let drain = Arc::clone(&drain);
+            Arc::new(move |end: &End, within: &mut Deadline| {
+                let ahead = drain.ahead(end, within);
+                let _ = handed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(());
+                ahead
+            })
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let mut answers = Vec::new();
+        for (input, i) in [(turn_end("a"), n + 1), (session_end("a"), n + 2)] {
+            answers.push(answering(
+                &runtime,
+                &started,
+                &before,
+                hook_of(&started, &stamp_at(i), input),
+            ));
+            handings
+                .recv_timeout(WAIT)
+                .expect("the handing ahead of the end ran");
+        }
+        let pass = {
+            let drain = Arc::clone(&drain);
+            thread::spawn(move || drain.pass())
+        };
+        let passed = pass.join().expect("the pass ends");
+        assert!(
+            passed
+                .as_ref()
+                .is_ok_and(|passed| passed.taken == 0 && passed.unread == 0),
+            "a pass takes none of the hooks in flight: {passed:?}"
+        );
+        drop(release);
+        for answers in answers {
+            let status = answers.recv_timeout(WAIT).expect("each end is answered");
+            assert_eq!(status, StatusCode::OK);
+        }
+        assert!(
+            comes(|| in_flight(&drain) == 0
+                && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty())),
+            "the files go once"
+        );
+        let jobs = beginning.try_iter().count();
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert_eq!(
+            jobs,
+            n as usize + 2,
+            "each hook of the spool is one job, and each end one"
+        );
+    }
+
+    /// Where a hook handed ahead of an end stays for a later pass, as one whose job was lost, the
+    /// end is answered `503`, so that its shim spools it and a pass takes it after that one; a hook
+    /// refused for what it holds is moved aside, and holds no end back.
+    #[test]
+    fn an_end_after_a_hook_ahead_of_it_that_stays_for_a_pass_is_answered_503() {
+        let home = TestHome::new("ahead-fails").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(Failing(ClaudeCode::observing())));
+        let input = of_worker_named("SubagentStart", "s", "w-fails");
+        spooled_at(&home, &stamp_at(1), &input);
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let end = hook_of(&started, &stamp_at(2), session_end("s"));
+        let status = answering(&runtime, &started, &before_of(&drain), end)
+            .recv_timeout(WAIT)
+            .expect("the end is answered");
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the job of the hook ahead of the end was lost"
+        );
+        assert!(
+            comes(|| in_flight(&drain) == 0),
+            "the hook ahead is settled"
+        );
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(1),
+            "the hook whose job was lost stays for a pass"
+        );
+        let refused: Before = Some(Arc::new(|_: &End, _: &mut Deadline| {
+            Some(Ahead {
+                given: vec![Served::Whole(server::refuse(ErrorCode::BadBody))],
+                cut: false,
+                waits: Vec::new(),
+                flying: Flying::default(),
+                settle: Box::new(|_| {}),
+            })
+        }));
+        let end = hook_of(&started, &stamp_at(3), session_end("t"));
+        let status = answering(&runtime, &started, &refused, end)
+            .recv_timeout(WAIT)
+            .expect("the end is answered");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "a hook refused for what it holds holds no end back"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// The stamp of the `n`th hook of a test of the handing ahead of an end, `back` before the time
+    /// of the clock of the daemons of the tests and `n` milliseconds after that: an end of it has
+    /// that much less of its budget left.
+    fn stamp_back(n: u32, back: Duration) -> Stamp {
+        let back = i64::try_from(back.as_millis()).expect("a short time");
+        Stamp {
+            at: Timestamp::from_unix_millis(1_893_456_000_000 + i64::from(n) - back)
+                .expect("a time"),
+            ..stamp_at(n)
+        }
+    }
+
+    /// The handing ahead of an end through `drain`, as [`before_of`] gives it, which says how many
+    /// files of the spool each handing read. Where `late` is set, it first waits until the deadline
+    /// of the budget of its end has passed.
+    fn counting(drain: &Arc<Drain>, late: bool) -> (Before, mpsc::Receiver<u64>) {
+        let (read, reads) = mpsc::channel();
+        let read = Mutex::new(read);
+        let drain = Arc::clone(drain);
+        let before: Before = Some(Arc::new(move |end: &End, within: &mut Deadline| {
+            if late {
+                tokio::runtime::Handle::current().block_on(&mut *within);
+            }
+            let from = spool::testing::reads();
+            let ahead = drain.ahead(end, within);
+            let _ = read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(spool::testing::reads() - from);
+            ahead
+        }));
+        (before, reads)
+    }
+
+    /// The number of starts of workers in the log of a started daemon of a test.
+    fn workers_started(started: &Started) -> usize {
+        logged(started)
+            .iter()
+            .filter(|kind| *kind == "agent.started worker")
+            .count()
+    }
+
+    /// A client that goes while its end hands the hooks of the spool ahead of it, as a shim whose
+    /// time ran out (the narrow check of #365), leaves the handing and the serving of the end to
+    /// their task: each hook handed is kept once, its file is settled and leaves the files in
+    /// flight, and no pass takes it again.
+    #[test]
+    fn an_end_whose_client_goes_while_it_hands_still_settles_what_it_handed_once() {
+        let home = TestHome::new("goes-ahead").expect("a home of the test");
+        let (held, release, beginning) =
+            HeldFor::matching(r#""agent_id":"w"#, Arc::new(ClaudeCode::observing()));
+        let started = started_reading_queued(
+            &home,
+            Arc::new(held),
+            NonZeroUsize::new(1).expect("a queue"),
+        );
+        for i in 1..=3 {
+            let worker = format!("w{i}");
+            spooled_at(
+                &home,
+                &stamp_at(i),
+                &of_worker_named("SubagentStart", "s", &worker),
+            );
+        }
+        let drain = drain_of(&home, &started);
+        let before = before_of(&drain);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
+        let request = hook_of(&started, &stamp_at(4), turn_end("s"));
+        let client = runtime.spawn(async move {
+            answer(&hub, &proof, &Notify::new(), &before, request)
+                .await
+                .status()
+        });
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the first hook handed holds the writer");
+        // The client goes while the handing waits for room, as a shim whose time ran out.
+        client.abort();
+        drop(release);
+        let settled = comes(|| {
+            in_flight(&drain) == 0
+                && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty())
+        });
+        assert!(
+            settled,
+            "the hooks handed are settled and leave the files in flight once the client went: {} in flight, {:?} in the spool",
+            in_flight(&drain),
+            spool::waiting(home.folder()).map(|hooks| hooks.len())
+        );
+        let passed = drain.pass();
+        assert!(
+            passed.as_ref().is_ok_and(|passed| passed.taken == 0),
+            "a pass takes none of them again: {passed:?}"
+        );
+        let workers = workers_started(&started);
+        let jobs = 1 + beginning.try_iter().count();
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert_eq!(workers, 3, "each hook handed is kept");
+        assert_eq!(jobs, 3, "each hook handed is one job, taken once");
+    }
+
+    /// An end reads no file of the spool that the drain knows to be of another session, and none
+    /// once its budget ran out (the narrow check of #365). A pass that the keeper refused at its
+    /// first hook leaves the hooks of two sessions in the spool, and reads the session of each once.
+    /// The end of a session with nothing spooled then reads none of their files and is answered,
+    /// the end of the session with one hook spooled reads that one alone, a file spooled later is
+    /// read by the first end that meets it alone, and an end whose budget ran out reads none and is
+    /// answered `503`. The bound is a count of reads, which holds on a machine at any load: no end
+    /// of the test hands more than one hook within its budget.
+    #[test]
+    fn an_end_reads_no_file_of_another_session_that_the_drain_knows_and_none_past_its_budget() {
+        let home = TestHome::new("reads-of-ends").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::of("held");
+        let started = started_reading_queued(
+            &home,
+            Arc::new(held),
+            NonZeroUsize::new(1).expect("a queue"),
+        );
+        let n: u32 = 100;
+        for i in 1..=n {
+            let worker = format!("w{i}");
+            let input = of_worker_named("SubagentStart", "spooled", &worker);
+            spooled_at(&home, &stamp_at(i), &input);
+        }
+        let one = of_worker_named("SubagentStart", "one", "o1");
+        spooled_at(&home, &stamp_at(n + 1), &one);
+        let drain = drain_of(&home, &started);
+        let host = format!("127.0.0.1:{}", started.port);
+        let bearer = format!("Bearer {}", started.token.as_str());
+        let serve = |input: &str| {
+            started
+                .hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .serve(&Request {
+                    method: "POST",
+                    path: "/hooks/claude-code",
+                    query: "",
+                    headers: &[("Host", &host), ("Authorization", &bearer)],
+                    body: input.as_bytes(),
+                })
+        };
+        // One job holds the writer and another fills the queue of the keeper, which then refuses
+        // the first hook of the pass.
+        let first = serve(&session_start("held"));
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the job of the first holds the writer");
+        let second = serve(&of_worker_named("SubagentStart", "held", "h1"));
+        let from = spool::testing::reads();
+        let passed = drain.pass();
+        let pass_read = spool::testing::reads() - from;
+        assert!(
+            passed
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("503")),
+            "the keeper refused the first hook of the pass: {passed:?}"
+        );
+        assert_eq!(
+            pass_read,
+            u64::from(n + 1),
+            "the pass read each file of the spool once"
+        );
+        drop(release);
+        for given in [first, second] {
+            if let Served::Waits(waiting) = given {
+                drop(waiting.kept_now());
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let (before, reads) = counting(&drain, false);
+        let ask = |n: u32, input: String| {
+            let status = answering(
+                &runtime,
+                &started,
+                &before,
+                hook_of(&started, &stamp_at(n), input),
+            )
+            .recv_timeout(WAIT)
+            .expect("the end is answered");
+            let read = reads.recv_timeout(WAIT).expect("the handing ran");
+            (status, read)
+        };
+        assert_eq!(
+            ask(n + 2, session_end("other")),
+            (StatusCode::OK, 0),
+            "the end of a session with nothing spooled reads no file of the spool"
+        );
+        assert_eq!(
+            ask(n + 3, turn_end("one")),
+            (StatusCode::OK, 1),
+            "the end of the session with one hook spooled reads that one alone"
+        );
+        assert!(
+            comes(|| spool::waiting(home.folder())
+                .is_ok_and(|hooks| hooks.len() == usize::try_from(n).expect("a count"))),
+            "the hook handed is taken, and the others stay"
+        );
+        spooled_at(
+            &home,
+            &stamp_at(n + 4),
+            &of_worker_named("SubagentStart", "spooled", "late"),
+        );
+        assert_eq!(
+            ask(n + 5, session_end("other")),
+            (StatusCode::OK, 1),
+            "a file that no pass read yet is read by the first end that meets it"
+        );
+        assert_eq!(
+            ask(n + 6, session_end("another")),
+            (StatusCode::OK, 0),
+            "and by no other"
+        );
+        // An end whose budget ran out reads no file, and is answered `503`.
+        let back = Duration::from_secs(2);
+        spooled_at(
+            &home,
+            &stamp_back(1, back),
+            &of_worker_named("SubagentStart", "unknown", "u1"),
+        );
+        let (late, late_reads) = counting(&drain, true);
+        let status = answering(
+            &runtime,
+            &started,
+            &late,
+            hook_of(&started, &stamp_back(2, back), session_end("unknown")),
+        )
+        .recv_timeout(WAIT)
+        .expect("the late end is answered");
+        let read = late_reads.recv_timeout(WAIT).expect("the handing ran");
+        assert_eq!(
+            (status, read),
+            (StatusCode::SERVICE_UNAVAILABLE, 0),
+            "an end whose budget ran out reads no file"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// The handing ahead of an end through `drain`, as [`before_of`] gives it, whose thread
+    /// refuses the next `reads` reads of the spool as the system refuses the read of a file that
+    /// another program holds.
+    fn refusing(drain: &Arc<Drain>, reads: u32) -> Before {
+        let drain = Arc::clone(drain);
+        Some(Arc::new(move |end: &End, within: &mut Deadline| {
+            spool::testing::refuse_reads(reads, io::ErrorKind::WouldBlock);
+            let ahead = drain.ahead(end, within);
+            spool::testing::refuse_reads(0, io::ErrorKind::WouldBlock);
+            ahead
+        }))
+    }
+
+    /// A read of a hook of the spool ahead of an end that the system refuses now, as while a
+    /// program that scans files holds it, is tried again within the budget of the end (the narrow
+    /// check of #365): a hook that reads again is handed ahead of the end, which is answered once
+    /// it is kept, and one that does not read within the budget cuts the handing, so that the end
+    /// is answered `503` and the hook stays in place for a pass.
+    #[test]
+    fn a_hook_ahead_of_an_end_whose_read_is_refused_now_is_read_again_within_the_budget() {
+        let home = TestHome::new("read-again").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        spooled_at(
+            &home,
+            &stamp_at(1),
+            &of_worker_named("SubagentStart", "s", "w1"),
+        );
+        let end = hook_of(&started, &stamp_at(2), turn_end("s"));
+        let status = answering(&runtime, &started, &refusing(&drain, 2), end)
+            .recv_timeout(WAIT)
+            .expect("the end is answered");
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            comes(|| spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty())),
+            "the hook read at the third read was handed ahead of the end, taken, and its file went"
+        );
+        assert_eq!(workers_started(&started), 1, "the hook handed is kept");
+        // A hook that does not read within the budget of the end: 200 ms of it are left.
+        let back = Duration::from_millis(1300);
+        spooled_at(
+            &home,
+            &stamp_back(3, back),
+            &of_worker_named("SubagentStart", "s", "w2"),
+        );
+        let end = hook_of(&started, &stamp_back(4, back), session_end("s"));
+        let status = answering(&runtime, &started, &refusing(&drain, u32::MAX), end)
+            .recv_timeout(WAIT)
+            .expect("the end is answered");
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a hook ahead of the end that does not read within its budget cuts the handing"
+        );
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(1),
+            "the hook stays for a pass"
+        );
+        assert!(
+            !home
+                .folder()
+                .join(SPOOL)
+                .join("claude-code")
+                .join(UNREAD)
+                .exists(),
+            "nothing is moved aside"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// An end waits for a hook of its session from before it that another hands now (the narrow
+    /// check of #365). Where the job of that hook fails, the end is answered `503`, as the end that
+    /// handed it is, so that its shim spools it and a pass takes it after that hook. Where the hook
+    /// is not settled within the budget of the end, the end is answered `503` too, and where it is,
+    /// the end is answered.
+    #[test]
+    fn an_end_waits_for_a_hook_of_its_session_that_another_hands_and_is_answered_503_where_it_stays()
+     {
+        let home = TestHome::new("waits-for-another").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::matching(
+            r#""agent_id":"w-"#,
+            Arc::new(Failing(ClaudeCode::observing())),
+        );
+        let started = started_reading(&home, Arc::new(held));
+        let drain = drain_of(&home, &started);
+        let (handed, handings) = mpsc::channel::<()>();
+        let handed = Mutex::new(handed);
+        let before: Before = Some({
+            let drain = Arc::clone(&drain);
+            Arc::new(move |end: &End, within: &mut Deadline| {
+                let ahead = drain.ahead(end, within);
+                let _ = handed
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .send(());
+                ahead
+            })
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        spooled_at(
+            &home,
+            &stamp_at(1),
+            &of_worker_named("SubagentStart", "s", "w-fails"),
+        );
+        let first = answering(
+            &runtime,
+            &started,
+            &before,
+            hook_of(&started, &stamp_at(2), turn_end("s")),
+        );
+        handings.recv_timeout(WAIT).expect("the first end handed");
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the hook handed ahead of the first end holds the writer");
+        let second = answering(
+            &runtime,
+            &started,
+            &before,
+            hook_of(&started, &stamp_at(3), session_end("s")),
+        );
+        handings
+            .recv_timeout(WAIT)
+            .expect("the second end found the hook in flight");
+        drop(release);
+        for (end, answers) in [("first", first), ("second", second)] {
+            let status = answers.recv_timeout(WAIT).expect("each end is answered");
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the {end} end comes after a hook whose job was lost"
+            );
+        }
+        assert!(
+            comes(|| in_flight(&drain) == 0),
+            "the hook ahead is settled"
+        );
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(1),
+            "the hook whose job was lost stays for a pass"
+        );
+        // A hook of the session that another hands, whose outcome the test holds: an end with 200
+        // ms of its budget left is answered `503`, and one after the hook settled is answered.
+        let back = Duration::from_millis(1300);
+        spooled_at(
+            &home,
+            &stamp_back(4, back),
+            &of_worker_named("SubagentStart", "t", "x1"),
+        );
+        let file = spool::waiting(home.folder())
+            .expect("the spool lists")
+            .into_iter()
+            .find(|hook| hook.stamp == stamp_back(4, back))
+            .expect("the hook is spooled")
+            .file;
+        let mut flying = Flying::of(&drain.flight);
+        flying.add(
+            &mut drain.flight.lock().unwrap_or_else(PoisonError::into_inner),
+            &file,
+        );
+        let late = answering(
+            &runtime,
+            &started,
+            &before,
+            hook_of(&started, &stamp_back(5, back), session_end("t")),
+        );
+        handings.recv_timeout(WAIT).expect("the late end handed");
+        assert_eq!(
+            late.recv_timeout(WAIT).expect("the late end is answered"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the hook ahead was not settled within the budget of the end"
+        );
+        flying.tell([true]);
+        let after = answering(
+            &runtime,
+            &started,
+            &before,
+            hook_of(&started, &stamp_at(6), turn_end("t")),
+        );
+        handings.recv_timeout(WAIT).expect("the end handed");
+        assert_eq!(
+            after.recv_timeout(WAIT).expect("the end is answered"),
+            StatusCode::OK,
+            "the hook ahead is settled"
+        );
+        drop(flying);
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// A file of the spool leaves the files in flight only once it left the spool (the narrow
+    /// check of #365), so that no handing reads it and hands it again in between: each file that a
+    /// pass takes, and each that an end hands, is still in flight at the moment it is removed.
+    #[test]
+    fn a_file_of_the_spool_leaves_the_flight_only_once_it_left_the_spool() {
+        let home = TestHome::new("leaves-flight").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        let drain = drain_of(&home, &started);
+        let (told, telling) = mpsc::channel::<(PathBuf, bool)>();
+        let watch = {
+            let flight = Arc::clone(&drain.flight);
+            spool::testing::watch_leaving(home.folder(), move |file| {
+                let flying = flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains_key(file);
+                let _ = told.send((file.to_path_buf(), flying));
+            })
+        };
+        for i in 1..=2 {
+            let worker = format!("w{i}");
+            spooled_at(
+                &home,
+                &stamp_at(i),
+                &of_worker_named("SubagentStart", "s", &worker),
+            );
+        }
+        let passed = drain.pass();
+        assert!(
+            passed.as_ref().is_ok_and(|passed| passed.taken == 2),
+            "{passed:?}"
+        );
+        spooled_at(
+            &home,
+            &stamp_at(3),
+            &of_worker_named("SubagentStart", "s", "w3"),
+        );
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let end = hook_of(&started, &stamp_at(4), turn_end("s"));
+        let status = answering(&runtime, &started, &before_of(&drain), end)
+            .recv_timeout(WAIT)
+            .expect("the end is answered");
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            comes(|| in_flight(&drain) == 0
+                && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty())),
+            "the hook handed ahead of the end is settled"
+        );
+        drop(watch);
+        let left: Vec<(PathBuf, bool)> = telling.try_iter().collect();
+        assert_eq!(left.len(), 3, "three files left the spool: {left:?}");
+        assert!(
+            left.iter().all(|(_, flying)| *flying),
+            "each file was in flight when it left the spool: {left:?}"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// A stop that begins while a handing ahead of an end waits for room in the queue of the keeper
+    /// ends that wait before the runtime of the serving shuts down (the narrow check of #365), so
+    /// that no wait polls a timer of a runtime that stopped: the handing ends, cut, with no panic,
+    /// and the rest of the spool waits for the next start. A wait of the test beside it, told as
+    /// the waits of the handings are, finds the runtime still running a task: the stop told the
+    /// waits before it shut the runtime down, which a race of the threads of the runtime with the
+    /// stop would hide from the handing alone.
+    #[test]
+    fn a_stop_ends_the_waits_of_a_handing_before_the_runtime_shuts_down() {
+        let home = TestHome::new("stop-waits").expect("a home of the test");
+        let (held, release, beginning) = HeldFor::of("s");
+        let started = started_reading_queued(
+            &home,
+            Arc::new(held),
+            NonZeroUsize::new(1).expect("a queue"),
+        );
+        for i in 1..=3 {
+            let worker = format!("w{i}");
+            spooled_at(
+                &home,
+                &stamp_at(i),
+                &of_worker_named("SubagentStart", "s", &worker),
+            );
+        }
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let handing = {
+            let (drain, runtime) = (Arc::clone(&drain), runtime.handle().clone());
+            thread::spawn(move || {
+                let _entered = runtime.enter();
+                let end = End {
+                    stamp: stamp_at(4),
+                    session: Some("s".to_owned()),
+                    budget: WAIT,
+                };
+                let mut within = Deadline::after(WAIT);
+                drain.ahead(&end, &mut within).map(|ahead| ahead.cut)
+            })
+        };
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the first hook handed holds the writer");
+        assert!(
+            comes(|| in_flight(&drain) == 2),
+            "the second hook is queued, and the third waits for room"
+        );
+        // The wait of the test holds the stop, as a wait of a handing does, until it has seen
+        // whether a task spawned once it was told still runs.
+        let (waits, waiting) = mpsc::channel();
+        let open = {
+            let (stopping, runtime) = (Arc::clone(&drain.stopping), runtime.handle().clone());
+            thread::spawn(move || {
+                let _waits = stopping
+                    .waits
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let _ = waits.send(());
+                runtime.block_on(async {
+                    let told = stopping.told.notified();
+                    tokio::pin!(told);
+                    told.as_mut().enable();
+                    if !stopping.stops() {
+                        told.await;
+                    }
+                });
+                let (ran, runs) = mpsc::channel();
+                drop(runtime.spawn(async move {
+                    let _ = ran.send(());
+                }));
+                runs.recv_timeout(WAIT).is_ok()
+            })
+        };
+        waiting
+            .recv_timeout(WAIT)
+            .expect("the wait of the test began");
+        shut_down(runtime, &drain.stopping);
+        let ended = handing.join();
+        let open = open.join();
+        drop(release);
+        closed(started.running).expect("the store of the test closes");
+        assert!(
+            matches!(open, Ok(true)),
+            "the runtime still ran a task once the stop told the waits: {open:?}"
+        );
+        assert!(
+            matches!(ended, Ok(Some(true))),
+            "the handing ended, cut, with no panic: {ended:?}"
+        );
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(3),
+            "the spool waits for the next start"
+        );
+    }
+
+    /// A file of the spool that the system does not let the drain read in each of [`MISSES`] passes
+    /// in a row is said once, stays in place, and is taken once it reads.
+    #[test]
+    fn a_file_of_the_spool_that_does_not_read_for_several_passes_is_said_once() {
+        let home = TestHome::new("missed").expect("a home of the test");
+        let input = session_start("missed");
+        spooled_at(&home, &stamp_at(1), &input);
+        let (saying, said) = mpsc::channel::<String>();
+        let (taking, takes) = mpsc::channel::<()>();
+        // No tick waits: a send ends once the thread of the drain waits for it, after its pass.
+        let (tick, ticks) = mpsc::sync_channel::<()>(0);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let draining = {
+            let (folder, stopping) = (home.folder().to_path_buf(), Arc::clone(&stopping));
+            thread::spawn(move || {
+                spool::testing::refuse_reads(MISSES + 1, io::ErrorKind::WouldBlock);
+                passes(
+                    &folder,
+                    &ticks,
+                    &stopping,
+                    &Mutex::default(),
+                    || {
+                        spool::drain(&folder, |_, _| {
+                            let _ = taking.send(());
+                            Ok(())
+                        })
+                    },
+                    |line| {
+                        let _ = saying.send(line);
+                    },
+                );
+            })
+        };
+        for pass in 1..=MISSES + 2 {
+            tick.send(())
+                .unwrap_or_else(|why| panic!("the drain ended at pass {pass}: {why}"));
+        }
+        stopping.store(true, Ordering::SeqCst);
+        drop(tick);
+        draining.join().expect("the drain ends at the stop");
+        let said: Vec<String> = said.try_iter().collect();
+        let missed: Vec<&String> = said
+            .iter()
+            .filter(|line| line.contains("did not let the drain read"))
+            .collect();
+        assert_eq!(missed.len(), 1, "the file is said once: {said:?}");
+        assert!(
+            missed[0].contains(&format!("{MISSES} passes")),
+            "{missed:?}"
+        );
+        assert_eq!(
+            takes.try_iter().count(),
+            1,
+            "the pass after the refused reads took the hook"
+        );
+        assert!(
+            spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty()),
+            "the file went once it read"
+        );
+        assert!(
+            !home
+                .folder()
+                .join(SPOOL)
+                .join("claude-code")
+                .join(UNREAD)
+                .exists(),
+            "nothing is moved aside"
+        );
+    }
+
+    /// The passes in a row in which the passes of `drain` missed `file`, as the system did not let
+    /// them read it.
+    fn misses_of(drain: &Drain, file: &Path) -> u32 {
+        drain
+            .missed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(file)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// The handing ahead of an end through `drain`, as [`before_of`] gives it, whose thread the
+    /// system lets read no file of the spool, as where another program holds the files for good,
+    /// and which says how many reads of the spool each handing made.
+    fn refusing_every_read(drain: &Arc<Drain>) -> (Before, mpsc::Receiver<u64>) {
+        let (read, reads) = mpsc::channel();
+        let read = Mutex::new(read);
+        let drain = Arc::clone(drain);
+        let before: Before = Some(Arc::new(move |end: &End, within: &mut Deadline| {
+            spool::testing::refuse_reads(u32::MAX, io::ErrorKind::WouldBlock);
+            let from = spool::testing::reads();
+            let ahead = drain.ahead(end, within);
+            let _ = read
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .send(spool::testing::reads() - from);
+            spool::testing::refuse_reads(0, io::ErrorKind::WouldBlock);
+            ahead
+        }));
+        (before, reads)
+    }
+
+    /// A file of the spool that the system never lets the daemon read holds the ends of other
+    /// sessions only until the passes of the drain marked it (the second narrow check of #365, its
+    /// test turned around). Before the mark, an end of another session tries the read of the file
+    /// again for the whole of its budget and is answered `503`, after each pass that missed it.
+    /// Once the passes missed it in each of [`MISSES`] passes in a row, an end of another session
+    /// passes over it, as over a file of another session: it reads no file of the spool and is
+    /// answered `200`, as a handing that reads nothing is, at `SessionEnd` and at `Stop` alike,
+    /// each with the whole of its budget. The file stays for a pass. The bound is a count of reads.
+    #[test]
+    fn a_file_that_never_reads_holds_the_ends_only_until_the_passes_marked_it() {
+        let home = TestHome::new("never-reads").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        // A hook of the session `a`, from before every end of the test.
+        spooled_at(
+            &home,
+            &stamp_back(1, Duration::from_secs(60)),
+            &of_worker_named("SubagentStart", "a", "w1"),
+        );
+        let file = spool::waiting(home.folder())
+            .expect("the spool lists")
+            .into_iter()
+            .next()
+            .expect("the hook is spooled")
+            .file;
+        let drain = drain_of(&home, &started);
+        let (before, reads) = refusing_every_read(&drain);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let ask = |stamp: &Stamp, input: String| {
+            let status = answering(&runtime, &started, &before, hook_of(&started, stamp, input))
+                .recv_timeout(WAIT)
+                .expect("the end is answered");
+            let read = reads.recv_timeout(WAIT).expect("the handing ran");
+            (status, read)
+        };
+        // The passes of the drain run on a thread of their own, whose every read of the spool the
+        // system refuses. No tick waits: a send ends once the thread of the drain waits for it,
+        // after its pass, and the next pass waits for the next send.
+        let (tick, ticks) = mpsc::sync_channel::<()>(0);
+        let draining = {
+            let drain = Arc::clone(&drain);
+            thread::spawn(move || {
+                spool::testing::refuse_reads(u32::MAX, io::ErrorKind::WouldBlock);
+                drain.run(&ticks);
+            })
+        };
+        // 500 ms of the budget of each end before the mark, a `SessionEnd`, are left: time enough
+        // for its first read on a busy machine.
+        let back = Duration::from_millis(1000);
+        for pass in 1..MISSES {
+            assert!(
+                comes(|| misses_of(&drain, &file) == pass),
+                "pass {pass} of the drain missed the file: {} passes in a row",
+                misses_of(&drain, &file)
+            );
+            let (status, read) = ask(
+                &stamp_back(10 + pass, back),
+                session_end(&format!("before-{pass}")),
+            );
+            assert!(
+                status == StatusCode::SERVICE_UNAVAILABLE && read >= 1,
+                "before the mark, after pass {pass}, an end of another session tries the read of the file for its budget and is answered 503: {status} after {read} reads"
+            );
+            tick.send(()).expect("the drain waits for its tick");
+        }
+        assert!(
+            comes(|| misses_of(&drain, &file) == MISSES),
+            "pass {MISSES} of the drain missed the file: {} passes in a row",
+            misses_of(&drain, &file)
+        );
+        for (n, input) in [(20, session_end("b")), (21, turn_end("c"))] {
+            assert_eq!(
+                ask(&stamp_at(n), input),
+                (StatusCode::OK, 0),
+                "once the passes marked the file, an end of another session reads no file of the spool and is answered"
+            );
+        }
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(1),
+            "the file stays for a pass"
+        );
+        drain.stopping.stop();
+        drop(tick);
+        let ended = draining.join();
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert!(ended.is_ok(), "the drain ends at the stop");
+    }
+
+    /// The handing ahead of an end through the drain that runs one pass of the drain between its
+    /// read of the first file that it hands and its hand of that file: the seam of the spool
+    /// between the two ([`spool::Handing`]), where another may take the file whole.
+    struct PassBetween<'a> {
+        hands: HandsAhead<'a>,
+        passed: Option<io::Result<Drained>>,
+    }
+
+    impl spool::Handing<Served> for PassBetween<'_> {
+        fn look(&mut self, hook: &Spooled, refused: Option<&io::Error>) -> io::Result<bool> {
+            self.hands.look(hook, refused)
+        }
+
+        fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<Served>> {
+            if self.passed.is_none() {
+                self.passed = Some(self.hands.drain.pass());
+            }
+            self.hands.hand(hook, body)
+        }
+    }
+
+    /// A hook of the spool that a handing ahead of an end read, and that a pass then put in
+    /// flight, kept, settled and let go of before the handing handed it, is not handed again (the
+    /// second narrow check of #365, L1): its file left the spool, so it counts as handed by
+    /// another, and settled. The window between the read of the handing and its hand is held
+    /// through the seam of the spool there, and the hook is one job, queued once.
+    #[test]
+    fn a_hook_that_a_pass_took_after_a_handing_read_it_is_not_handed_again() {
+        let home = TestHome::new("read-then-taken").expect("a home of the test");
+        let (held, release, beginning) =
+            HeldFor::matching(r#""agent_id":"w"#, Arc::new(ClaudeCode::observing()));
+        // No job is held: each job of a worker that begins is counted.
+        drop(release);
+        let started = started_reading(&home, Arc::new(held));
+        spooled_at(
+            &home,
+            &stamp_at(1),
+            &of_worker_named("SubagentStart", "s", "w1"),
+        );
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let (given, waits, passed) = {
+            let _entered = runtime.enter();
+            let end = End {
+                stamp: stamp_at(2),
+                session: Some("s".to_owned()),
+                budget: WAIT,
+            };
+            let mut within = Deadline::after(WAIT);
+            let mut handing = PassBetween {
+                hands: HandsAhead {
+                    drain: &drain,
+                    end: &end,
+                    within: &mut within,
+                    runtime: Some(runtime.handle().clone()),
+                    flying: Flying::of(&drain.flight),
+                    waits: Vec::new(),
+                },
+                passed: None,
+            };
+            let handed = spool::hand_until(home.folder(), &end.stamp, &mut handing);
+            let PassBetween { hands, passed } = handing;
+            let given = handed.map(|(_, given)| given.len());
+            (given, hands.waits, passed)
+        };
+        let settled: Vec<Option<bool>> = waits.iter().map(|outcome| *outcome.borrow()).collect();
+        let jobs = beginning.try_iter().count();
+        let workers = workers_started(&started);
+        let flying = in_flight(&drain);
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert!(
+            passed
+                .as_ref()
+                .is_some_and(|passed| passed.as_ref().is_ok_and(|passed| passed.taken == 1)),
+            "the pass took the hook whole between the read of the handing and its hand: {passed:?}"
+        );
+        assert_eq!(
+            given.ok(),
+            Some(0),
+            "the handing hands no hook whose file left the spool"
+        );
+        assert_eq!(
+            settled,
+            vec![Some(true)],
+            "the hook counts as handed by another, and settled"
+        );
+        assert_eq!(flying, 0, "no file is left in flight");
+        assert_eq!((jobs, workers), (1, 1), "the hook is one job, kept once");
+    }
+
+    /// A hand of the drain takes the lock of the hub before that of the files in flight (the
+    /// second narrow check of #365, L2), so that a `Flying` dropped under the lock of the hub,
+    /// which takes the lock of the flight, never waits on a hand that waits for the hub. The test
+    /// holds the lock of the flight while a pass hands a hook: the hand holds the lock of the hub
+    /// as it waits for that of the flight, and takes the hook once the test lets the flight go.
+    #[test]
+    fn a_hand_of_the_drain_takes_the_lock_of_the_hub_before_that_of_the_flight() {
+        let home = TestHome::new("lock-order").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        spooled_at(
+            &home,
+            &stamp_at(1),
+            &of_worker_named("SubagentStart", "s", "w1"),
+        );
+        let drain = drain_of(&home, &started);
+        let flight = Arc::clone(&drain.flight);
+        let held = flight.lock().unwrap_or_else(PoisonError::into_inner);
+        let passing = {
+            let drain = Arc::clone(&drain);
+            thread::spawn(move || drain.pass().map(|passed| passed.taken))
+        };
+        let hub_first = comes(|| started.hub.try_lock().is_err());
+        drop(held);
+        let passed = passing.join();
+        closed(started.running).expect("the store of the test closes");
+        assert!(
+            hub_first,
+            "the hand held the lock of the hub while it waited for that of the flight"
+        );
+        assert!(
+            matches!(passed, Ok(Ok(1))),
+            "the pass took the hook once the flight was free: {passed:?}"
+        );
+    }
+
+    /// A handing that is cut after it handed hooks ahead of its end, as where the budget of the
+    /// end runs out while the queue of the keeper is full (the second narrow check of #365, L3):
+    /// the end is answered `503`, and each hook that the handing handed is still answered and kept
+    /// once, its file settled and out of flight, so that a pass takes the rest alone and none of
+    /// them again.
+    #[test]
+    fn a_handing_cut_after_it_handed_hooks_still_answers_and_settles_them() {
+        let home = TestHome::new("cut-after-hands").expect("a home of the test");
+        let (held, release, beginning) =
+            HeldFor::matching(r#""agent_id":"w"#, Arc::new(ClaudeCode::observing()));
+        let started = started_reading_queued(
+            &home,
+            Arc::new(held),
+            NonZeroUsize::new(1).expect("a queue"),
+        );
+        // 2 s of the budget of the end, a `Stop`, are left.
+        let back = Duration::from_secs(3);
+        for i in 1..=3 {
+            let worker = format!("w{i}");
+            spooled_at(
+                &home,
+                &stamp_back(i, back),
+                &of_worker_named("SubagentStart", "s", &worker),
+            );
+        }
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let end = hook_of(&started, &stamp_back(4, back), turn_end("s"));
+        let answers = answering(&runtime, &started, &before_of(&drain), end);
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the first hook handed holds the writer");
+        assert!(
+            comes(|| in_flight(&drain) == 2),
+            "the second hook is queued, and the third waits for room"
+        );
+        assert_eq!(
+            answers.recv_timeout(WAIT).expect("the end is answered"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the budget of the end ran out while the third hook waited for room, which cut the handing"
+        );
+        drop(release);
+        let settled = comes(|| {
+            in_flight(&drain) == 0
+                && spool::waiting(home.folder()).is_ok_and(|hooks| hooks.len() == 1)
+        });
+        assert!(
+            settled,
+            "the two hooks handed are kept, and their files settled and out of flight: {} in flight, {:?} in the spool",
+            in_flight(&drain),
+            spool::waiting(home.folder()).map(|hooks| hooks.len())
+        );
+        let passed = drain.pass();
+        assert!(
+            passed.as_ref().is_ok_and(|passed| passed.taken == 1),
+            "a pass takes the third hook alone, and none of the two again: {passed:?}"
+        );
+        let workers = workers_started(&started);
+        let jobs = 1 + beginning.try_iter().count();
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+        assert_eq!(workers, 3, "each hook is kept");
+        assert_eq!(jobs, 3, "each hook is one job, taken once");
     }
 
     /// A connection to the daemon of a test, its reads held to [`WAIT`], a socket timeout.

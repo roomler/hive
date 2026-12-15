@@ -308,6 +308,22 @@ pub(super) fn every_event(daemon: &impl Server) -> BTreeMap<AnyUuid, Value> {
     events_after(daemon, None)
 }
 
+/// Every event of the daemon in the order of the log, as a new reader lists them, page after page.
+pub(super) fn every_event_in_order(daemon: &impl Server) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut target = "/v1/events?limit=1000".to_owned();
+    loop {
+        let (status, body) = ask(daemon, "GET", &target, "");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let page: EventPage = serde_json::from_slice(&body).expect("a page of events");
+        events.extend(page.items.iter().map(kept));
+        let Some(next) = page.next else {
+            return events;
+        };
+        target = format!("/v1/events?limit=1000&after={}", next.as_str());
+    }
+}
+
 /// The events of the daemon after the cursor `after`, or every event, as a reader that lists them
 /// gets them, page after page.
 pub(super) fn events_after(daemon: &impl Server, after: Option<&str>) -> BTreeMap<AnyUuid, Value> {

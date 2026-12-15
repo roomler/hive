@@ -15,9 +15,38 @@
 //! the same events under the same ids. A file that does not read is moved to
 //! `<home>/spool/<harness>/unread/` and said once, never taken again and never lost.
 //!
+//! A file does not read where its name holds no stamp, or where what it holds does not read as the
+//! user's own file (an error of the kind `InvalidData`, the module doc of `home.rs`). A read that
+//! the system refuses for now, as it does while a program that scans files holds a new file for an
+//! instant, is no such file: the pass leaves it in place for the next pass, says it in what it
+//! did ([`Drained::left`]), and goes on.
+//!
 //! A take that refuses the hook for what it holds (an error of the kind `InvalidData`) moves its
-//! file aside as one that does not read. Any other error of a take ends the pass with the file in
-//! place, as a keeper that is busy or stopping gives one: the next pass takes it.
+//! file aside as one that does not read. A take that says that the hook is handed now by another
+//! ([`flying`]) leaves its file to that one, and the pass goes on. Any other error of a take ends
+//! the pass with the file in place, as a keeper that is busy or stopping gives one: the next pass
+//! takes it. What a take holds beside what became of its hook, as the daemon holds its file in
+//! flight, is let go once the file is removed, moved aside or left ([`drain_holding`]).
+//!
+//! # Before a hook that ends a turn or a session
+//!
+//! The closings that the adapter of Claude Code makes at the end of a turn read what Hive took of
+//! the turn before (`hive_adapter::Known::standing`), and the end of a call that waited in the
+//! spool would come after them. So before the hub takes the hook of a point that ends a turn or a
+//! session, the daemon hands the hooks of the spool of its session whose stamps are not later than
+//! its stamp to the keeper ahead of it, in the order of their stamps ([`hand_until`], from the
+//! handler of `listen.rs`, The serving). A hook of the spool with a later stamp was fired after
+//! that point, and a hook of another session need not come before it: both wait for the next pass.
+//! The one that hands ([`Handing`]) is asked before each read whether to read a file at all, so
+//! that a file that it knows to be of another session is never read, and again after a read that
+//! the system refused now, whether to read it again. The files that do not read by their names are
+//! left to the passes of the drain.
+//!
+//! The answer to that hook waits for what must come before it, and not for the files of the spool:
+//! the jobs of the hooks handed and its own are kept in the order in which they were handed, and
+//! may share one commit, and the files are removed and the counts made again once the hook is
+//! answered ([`Handed::settle`]). A daemon that ends between the answer and the removal takes the
+//! files again, which gives the same events under the same ids.
 //!
 //! # The bound
 //!
@@ -199,12 +228,40 @@ pub struct Spooled {
 }
 
 /// What a drain did.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Drained {
     /// The hooks taken, whose files were removed.
     pub taken: u64,
     /// The files that did not read, moved aside.
     pub unread: u64,
+    /// The files that the system did not let the drain read now, left in place for the next pass,
+    /// each with the kind of the error of its read.
+    pub left: Vec<(PathBuf, io::ErrorKind)>,
+}
+
+/// The error of a take that says that another hands the hook now, as the handing ahead of a hook
+/// that ends a turn does: the pass leaves its file to that one, and goes on (the module doc).
+#[must_use]
+pub fn flying() -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, "another hands the hook now")
+}
+
+/// Reads the body of a hook of the spool: at most the bound of the input of a hook, where the file
+/// is the user's own (the module doc of `home.rs`, The readers). A test counts the reads of its
+/// thread ([`testing::reads`]), and refuses the next of them through [`testing::refuse_reads`].
+fn read_body(file: &Path) -> io::Result<Vec<u8>> {
+    #[cfg(test)]
+    if let Some(refused) = testing::read() {
+        return Err(refused);
+    }
+    read_own(file, SPOOLED_MOST)
+}
+
+/// Reads the body of the hook `hook` of the spool, as a pass reads it: one whose content does not
+/// read is an error of the kind `InvalidData`, and one that the system does not let the daemon read
+/// now an error of another kind.
+pub fn read(hook: &Spooled) -> io::Result<Vec<u8>> {
+    read_body(&hook.file)
 }
 
 /// A name of a harness that names one folder of the spool and nothing above it.
@@ -342,6 +399,16 @@ pub fn drain(
     home: &Path,
     mut take: impl FnMut(&Spooled, &[u8]) -> io::Result<()>,
 ) -> io::Result<Drained> {
+    drain_holding(home, |hook, body| (take(hook, body), ()))
+}
+
+/// Takes every hook of the spool as [`drain`] does, with `take` giving beside what became of each
+/// hook what it holds of it, which is let go once the file of the hook is removed, moved aside or
+/// left: the daemon holds the file in flight so until it is settled (the module doc).
+pub fn drain_holding<G>(
+    home: &Path,
+    mut take: impl FnMut(&Spooled, &[u8]) -> (io::Result<()>, G),
+) -> io::Result<Drained> {
     let (hooks, unread) = scanned(home)?;
     let harnesses: Vec<String> = {
         let mut names: Vec<String> = hooks.iter().map(|hook| hook.harness.clone()).collect();
@@ -361,11 +428,184 @@ pub fn drain(
     drained
 }
 
-/// Takes the hooks of a drain, and moves the files that do not read aside.
-fn taken(
+/// What [`hand_until`] asks of the one that hands the hooks of the spool ahead of a hook that ends
+/// a turn or a session (the module doc, Before a hook that ends a turn or a session).
+pub trait Handing<W> {
+    /// Whether to read the file of `hook` and hand its hook, asked before each read of it: a hook
+    /// that it leaves as it is, as one that it knows to be of another session, is not read. After
+    /// a read that the system refused now, `refused` is its error, and the answer says whether to
+    /// read the file again. An error ends the handing, and the rest waits for a pass.
+    ///
+    /// # Errors
+    ///
+    /// What ended the handing, as a budget that ran out.
+    fn look(&mut self, hook: &Spooled, refused: Option<&io::Error>) -> io::Result<bool>;
+
+    /// Gives the hook `hook`, whose file holds `body`, to the keeper and returns without waiting
+    /// for its batch, or gives `None` for a hook that it leaves as it is, as one of another session
+    /// or one that another hands now. An error ends the handing, and the rest waits for a pass.
+    ///
+    /// # Errors
+    ///
+    /// What ended the handing, as a keeper that stays busy past a budget.
+    fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<W>>;
+}
+
+/// Hands with `handing` the hooks of the spool whose stamps are not later than `last` by their
+/// time, in the order of their stamps, and leaves the later ones and the files that do not read by
+/// their names to the next drain (the module doc, Before a hook that ends a turn or a session). Two
+/// points that the system made within one tick of its timer bear one time, so a hook of the time
+/// of `last` is handed. Each file is read only where `handing` looks at it and asks for it
+/// ([`Handing::look`]), and read again after a read that the system refused now only where it asks
+/// again. What `handing` gave each hook comes back in the order of the hooks, with their files,
+/// which stay until the batches are kept ([`Handed::settle`]). A file whose content does not read
+/// is moved aside at the settling, and one that a pass took and removed meanwhile is passed over.
+pub fn hand_until<W>(
+    home: &Path,
+    last: &Stamp,
+    handing: &mut impl Handing<W>,
+) -> io::Result<(Handed, Vec<W>)> {
+    let (hooks, _) = scanned(home)?;
+    let mut handed = Handed {
+        home: home.to_path_buf(),
+        ..Handed::default()
+    };
+    let mut given = Vec::new();
+    'hooks: for hook in hooks.into_iter().filter(|hook| hook.stamp.at <= last.at) {
+        let mut refused = None;
+        let body = loop {
+            match handing.look(&hook, refused.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => continue 'hooks,
+                Err(error) => {
+                    handed.ended = Some(error);
+                    break 'hooks;
+                }
+            }
+            match read_body(&hook.file) {
+                Ok(body) => break body,
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    handed.counted(&hook.harness);
+                    handed.unread.push(hook.file);
+                    continue 'hooks;
+                }
+                // A file that a pass took and removed is no error.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue 'hooks,
+                // One that the system does not let the daemon read now: `handing` says whether to
+                // read it again.
+                Err(error) => refused = Some(error),
+            }
+        };
+        match handing.hand(&hook, &body) {
+            Ok(Some(gave)) => {
+                handed.counted(&hook.harness);
+                handed.files.push(hook.file);
+                given.push(gave);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                handed.ended = Some(error);
+                break;
+            }
+        }
+    }
+    Ok((handed, given))
+}
+
+/// The hooks of the spool that [`hand_until`] handed over, whose files stay until
+/// [`Handed::settle`] is told what became of each.
+#[derive(Debug, Default)]
+pub struct Handed {
+    /// The home of the spool.
+    home: PathBuf,
+    /// The file of each hook handed, in the order in which it was handed.
+    files: Vec<PathBuf>,
+    /// The files that did not read, moved aside at the settling.
+    unread: Vec<PathBuf>,
+    /// What ended the handing before the last hook: the rest waits for a pass.
+    ended: Option<io::Error>,
+    /// The harnesses whose spools are counted again at the settling.
+    harnesses: Vec<String>,
+}
+
+impl Handed {
+    /// Whether the spool held nothing from before the hook: no hook was handed, and nothing is
+    /// left to settle.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.unread.is_empty() && self.ended.is_none()
+    }
+
+    /// Whether an error of the hand ended the handing before the last hook from before the stamp,
+    /// so that the rest waits for a pass.
+    #[must_use]
+    pub fn cut(&self) -> bool {
+        self.ended.is_some()
+    }
+
+    /// Counts the spool of `harness` again at the settling.
+    fn counted(&mut self, harness: &str) {
+        if !self.harnesses.iter().any(|counted| counted == harness) {
+            self.harnesses.push(harness.to_owned());
+        }
+    }
+
+    /// Settles the hooks handed once their batches are kept, as [`drain`] settles a hook that it
+    /// took, and makes the counts of their spools again: `taken` says what became of each hook, in
+    /// the order in which it was handed. The file of a hook taken is removed, that of a hook
+    /// refused for what it holds is moved aside with the files that did not read, and any other
+    /// stays for a pass, as does one of which `taken` says nothing. The first error that left a
+    /// file, or that ended the handing, is the answer.
+    pub fn settle(self, taken: impl IntoIterator<Item = io::Result<()>>) -> io::Result<Drained> {
+        let settled = settled(self.files, self.unread, self.ended, taken);
+        for harness in &self.harnesses {
+            let _ = recount(&self.home, harness);
+        }
+        settled
+    }
+}
+
+/// Removes or moves aside the files of the hooks handed by what became of each (`Handed::settle`).
+fn settled(
+    files: Vec<PathBuf>,
+    unread: Vec<PathBuf>,
+    ended: Option<io::Error>,
+    taken: impl IntoIterator<Item = io::Result<()>>,
+) -> io::Result<Drained> {
+    let mut drained = Drained::default();
+    let mut left = ended;
+    let mut taken = taken.into_iter();
+    for file in files {
+        match taken
+            .next()
+            .unwrap_or_else(|| Err(io::Error::other("its take said nothing")))
+        {
+            Ok(()) => {
+                remove(&file)?;
+                drained.taken += 1;
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                aside(&file)?;
+                drained.unread += 1;
+            }
+            Err(error) => {
+                left.get_or_insert(error);
+            }
+        }
+    }
+    for file in unread {
+        aside(&file)?;
+        drained.unread += 1;
+    }
+    left.map_or(Ok(drained), Err)
+}
+
+/// Takes the hooks of a drain, and moves the files that do not read aside. What `take` holds of a
+/// hook is let go once its file is removed, moved aside or left.
+fn taken<G>(
     hooks: Vec<Spooled>,
     unread: Vec<PathBuf>,
-    take: &mut impl FnMut(&Spooled, &[u8]) -> io::Result<()>,
+    take: &mut impl FnMut(&Spooled, &[u8]) -> (io::Result<()>, G),
 ) -> io::Result<Drained> {
     let mut drained = Drained::default();
     for file in unread {
@@ -373,17 +613,23 @@ fn taken(
         drained.unread += 1;
     }
     for hook in hooks {
-        let body = match read_own(&hook.file, SPOOLED_MOST) {
+        let body = match read_body(&hook.file) {
             Ok(body) => body,
-            // A file that a drain before this one took and removed is no error.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                 aside(&hook.file)?;
                 drained.unread += 1;
                 continue;
             }
+            // A file that a drain before this one took and removed is no error.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // One that the system does not let the drain read now waits for the next pass.
+            Err(error) => {
+                drained.left.push((hook.file, error.kind()));
+                continue;
+            }
         };
-        match take(&hook, &body) {
+        let (took, held) = take(&hook, &body);
+        match took {
             Ok(()) => {
                 remove(&hook.file)?;
                 drained.taken += 1;
@@ -392,10 +638,96 @@ fn taken(
                 aside(&hook.file)?;
                 drained.unread += 1;
             }
+            // Another hands the hook now, and settles its file.
+            Err(error) if error.kind() == io::ErrorKind::ResourceBusy => {}
             Err(error) => return Err(error),
         }
+        // Let go once the file is settled, and not before.
+        drop(held);
     }
     Ok(drained)
+}
+
+/// The seams of the spool, for the tests of the daemon: a test counts the reads of its thread and
+/// refuses the next of them, as the system refuses the read of a file that another program holds,
+/// and is told of each file of the spool of its home that leaves the spool, at that moment.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::cell::Cell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    thread_local! {
+        /// How many reads of the spool this thread refuses next, and with which kind of error.
+        static REFUSED: Cell<(u32, Option<io::ErrorKind>)> = const { Cell::new((0, None)) };
+        /// The reads of the spool that this thread made, refused or not.
+        static READS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// What a test is told of each file of the spool of a home that leaves the spool, on the thread
+    /// that removed it or moved it aside, right after.
+    type Told = Box<dyn Fn(&Path) + Send>;
+
+    /// The homes whose files a test is told of, with what it is told.
+    static LEAVING: Mutex<Vec<(PathBuf, Told)>> = Mutex::new(Vec::new());
+
+    /// Refuses the next `reads` reads of the spool on this thread with an error of `kind`.
+    pub(crate) fn refuse_reads(reads: u32, kind: io::ErrorKind) {
+        REFUSED.with(|refused| refused.set((reads, Some(kind))));
+    }
+
+    /// The reads of the spool that this thread made.
+    pub(crate) fn reads() -> u64 {
+        READS.with(Cell::get)
+    }
+
+    /// Counts a read of the spool on this thread, and gives its error where it is refused.
+    pub(super) fn read() -> Option<io::Error> {
+        READS.with(|reads| reads.set(reads.get() + 1));
+        REFUSED.with(|refused| match refused.get() {
+            (left @ 1.., Some(kind)) => {
+                refused.set((left - 1, Some(kind)));
+                Some(io::Error::new(kind, "the test refuses the read"))
+            }
+            _ => None,
+        })
+    }
+
+    /// Tells `told` of each file of the spool of `home` that leaves the spool, removed or moved
+    /// aside, right after it left, on the thread that moved it, until the watch is dropped.
+    pub(crate) fn watch_leaving(home: &Path, told: impl Fn(&Path) + Send + 'static) -> Watch {
+        LEAVING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((home.to_path_buf(), Box::new(told)));
+        Watch(home.to_path_buf())
+    }
+
+    /// The watch of a home of [`watch_leaving`], which ends once dropped.
+    pub(crate) struct Watch(PathBuf);
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            LEAVING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(home, _)| *home != self.0);
+        }
+    }
+
+    /// Tells the watch of its home that `file` left the spool.
+    pub(super) fn left(file: &Path) {
+        for (home, told) in LEAVING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+        {
+            if file.starts_with(home) {
+                told(file);
+            }
+        }
+    }
 }
 
 /// Moves a file of a harness's folder into the folder of the unread beside it.
@@ -407,7 +739,11 @@ fn aside(file: &Path) -> io::Result<()> {
     make_own_folder(&unread)?;
     match fs::rename(file, unread.join(name)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+        _ => {
+            #[cfg(test)]
+            testing::left(file);
+            Ok(())
+        }
     }
 }
 
@@ -415,7 +751,11 @@ fn aside(file: &Path) -> io::Result<()> {
 fn remove(file: &Path) -> io::Result<()> {
     match fs::remove_file(file) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
+        _ => {
+            #[cfg(test)]
+            testing::left(file);
+            Ok(())
+        }
     }
 }
 
@@ -516,6 +856,23 @@ mod tests {
         Token::from_bytes([7; 32])
     }
 
+    /// A handing of a test that reads every file before the stamp and hands it through its closure,
+    /// and leaves a file that the system does not let it read now to a pass.
+    struct Every<F>(F);
+
+    impl<W, F> Handing<W> for Every<F>
+    where
+        F: FnMut(&Spooled, &[u8]) -> io::Result<Option<W>>,
+    {
+        fn look(&mut self, _: &Spooled, refused: Option<&io::Error>) -> io::Result<bool> {
+            Ok(refused.is_none())
+        }
+
+        fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<W>> {
+            (self.0)(hook, body)
+        }
+    }
+
     /// Posts one stamped hook to the hub, as the socket hands one on, and gives its status.
     fn posted(hub: &mut Hub<MemoryStore>, harness: &str, stamp: &Stamp, body: &[u8]) -> u16 {
         let host = format!("127.0.0.1:{PORT}");
@@ -614,7 +971,8 @@ mod tests {
             drained,
             Drained {
                 taken: 3,
-                unread: 0
+                unread: 0,
+                left: Vec::new()
             }
         );
         assert!(
@@ -660,7 +1018,8 @@ mod tests {
             drained,
             Drained {
                 taken: 3,
-                unread: 0
+                unread: 0,
+                left: Vec::new()
             }
         );
         let all = events(&reader);
@@ -705,7 +1064,8 @@ mod tests {
             first,
             Drained {
                 taken: 1,
-                unread: 2
+                unread: 2,
+                left: Vec::new()
             },
             "a file of no stamp and a hook refused for what it holds are moved aside"
         );
@@ -807,6 +1167,175 @@ mod tests {
             matches!(room, Ok(Kept::File(_))),
             "the drain made the count again: {room:?}"
         );
+    }
+
+    /// Before a hook that ends a turn or a session, the daemon hands the hooks of the spool whose
+    /// stamps are not later than its stamp by their time, in the order of their stamps, a hook of
+    /// the same time among them whatever its seed, and leaves the later ones and the files that do
+    /// not read by their names. The files of the hooks handed stay until they are settled, which
+    /// removes those taken, moves aside one refused for what it holds, leaves one whose take failed
+    /// otherwise, and makes the count of the spool again.
+    #[test]
+    fn the_hooks_handed_until_a_stamp_are_those_from_before_it_and_their_files_go_once_settled() {
+        let home = Home::new("spool-until").expect("a home of the test");
+        for n in [3, 1, 4, 2] {
+            kept(home.folder(), "claude-code", &stamp(n), b"{}");
+        }
+        let same_time = Stamp {
+            seed: [9; SEED_BYTES],
+            ..stamp(2)
+        };
+        kept(home.folder(), "claude-code", &same_time, b"{}");
+        let folder = home.folder().join(SPOOL).join("claude-code");
+        fs::write(folder.join("left.txt"), b"{}").expect("a file is written");
+        let listed = || -> Vec<Stamp> {
+            waiting(home.folder())
+                .expect("the spool lists")
+                .into_iter()
+                .map(|hook| hook.stamp)
+                .collect()
+        };
+        let (handed, given) = hand_until(
+            home.folder(),
+            &stamp(2),
+            &mut Every(|hook: &Spooled, _: &[u8]| Ok(Some(hook.stamp))),
+        )
+        .expect("the spool hands");
+        assert_eq!(
+            given,
+            [stamp(1), stamp(2), same_time],
+            "the hooks up to the time of the stamp, in the order of the stamps"
+        );
+        assert_eq!(
+            listed(),
+            [stamp(1), stamp(2), same_time, stamp(3), stamp(4)],
+            "the files of the hooks handed stay until they are settled"
+        );
+        let settled = handed.settle([
+            Ok(()),
+            Err(io::Error::other("the hub answered 503")),
+            Err(io::Error::new(io::ErrorKind::InvalidData, "refused")),
+        ]);
+        assert!(
+            settled
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("503")),
+            "a take that failed but for what its hook holds is said: {settled:?}"
+        );
+        assert_eq!(
+            listed(),
+            [stamp(2), stamp(3), stamp(4)],
+            "the hook taken goes, the one whose take failed stays for a pass, and the later hooks wait"
+        );
+        let unread: Vec<String> = fs::read_dir(folder.join(UNREAD))
+            .expect("the folder of the unread")
+            .map(|file| {
+                file.expect("a file")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            unread,
+            [format!("{}.{ENDING}", same_time.text())],
+            "the hook refused for what it holds moves aside"
+        );
+        assert!(
+            folder.join("left.txt").exists(),
+            "a file that does not read is left to the passes of the drain"
+        );
+        assert_eq!(
+            count_of(home.folder(), "claude-code")
+                .map(|count| count.files)
+                .ok(),
+            Some(3),
+            "the count is made again"
+        );
+        let (none, given) = hand_until(
+            home.folder(),
+            &stamp(0),
+            &mut Every(|_: &Spooled, _: &[u8]| Ok(Some(()))),
+        )
+        .expect("the spool hands");
+        assert!(none.is_empty() && given.is_empty(), "nothing before");
+        let (busy, given) = hand_until(
+            home.folder(),
+            &stamp(4),
+            &mut Every(|hook: &Spooled, _: &[u8]| {
+                if hook.stamp == stamp(3) {
+                    Err(io::Error::other("the hub answered 503"))
+                } else {
+                    Ok(Some(hook.stamp))
+                }
+            }),
+        )
+        .expect("the spool hands");
+        assert_eq!(given, [stamp(2)], "a hand that fails ends the handing");
+        assert!(busy.cut(), "the handing was cut");
+        let settled = busy.settle([Ok(())]);
+        assert!(
+            settled
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("503")),
+            "the error that ended the handing is said: {settled:?}"
+        );
+        assert_eq!(listed(), [stamp(3), stamp(4)], "the rest waits for a pass");
+    }
+
+    /// A file that the system does not let the drain read now, as while a program that scans files
+    /// holds it, stays in place and is said in what the pass did: the next pass takes it once it
+    /// reads. A handing ahead of a hook that ends a turn that does not ask to read it again leaves
+    /// it as it is. Only a file whose content does not read is moved aside.
+    #[test]
+    fn a_read_that_the_system_refuses_now_leaves_the_file_for_the_next_pass() {
+        let home = Home::new("spool-refused").expect("a home of the test");
+        let (mut daemon, _) = hub();
+        let mut files = Vec::new();
+        for (stamp, body) in hooks() {
+            files.push(kept(home.folder(), "claude-code", &stamp, body.as_bytes()));
+        }
+        let unread = home.folder().join(SPOOL).join("claude-code").join(UNREAD);
+        testing::refuse_reads(1, io::ErrorKind::WouldBlock);
+        let (handed, given) = hand_until(
+            home.folder(),
+            &stamp(1),
+            &mut Every(|hook: &Spooled, _: &[u8]| Ok(Some(hook.stamp))),
+        )
+        .expect("the spool hands");
+        assert!(
+            handed.is_empty() && given.is_empty(),
+            "a handing that does not ask to read it again leaves a file that it may not read now"
+        );
+        drop(handed.settle(Vec::new()));
+        assert!(!unread.exists(), "nothing is moved aside");
+        testing::refuse_reads(1, io::ErrorKind::WouldBlock);
+        let first = drain(home.folder(), into(&mut daemon)).expect("the spool drains");
+        assert_eq!(
+            (first.taken, first.unread, first.left.clone()),
+            (2, 0, vec![(files[0].clone(), io::ErrorKind::WouldBlock)]),
+            "the pass leaves the file that it may not read now, and takes the rest"
+        );
+        assert!(files[0].exists() && !unread.exists(), "the file stays");
+        let second = drain(home.folder(), into(&mut daemon)).expect("the spool drains again");
+        assert_eq!(
+            (second.taken, second.unread, second.left.len()),
+            (1, 0, 0),
+            "the next pass takes it"
+        );
+        assert!(
+            waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty()),
+            "every hook was taken"
+        );
+        let other = kept(home.folder(), "claude-code", &stamp(9), b"{}");
+        testing::refuse_reads(1, io::ErrorKind::InvalidData);
+        let third = drain(home.folder(), into(&mut daemon)).expect("the spool drains");
+        assert_eq!(
+            (third.taken, third.unread),
+            (0, 1),
+            "a file whose content does not read is moved aside"
+        );
+        assert!(!other.exists() && unread.exists());
     }
 
     #[test]
