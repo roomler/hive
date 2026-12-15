@@ -21,11 +21,14 @@
 //! may hold it all the same: the next opening then recovers it, with the files of its bodies,
 //! which the store keeps until then (`SqliteStore::commit_group`). The writer takes every job
 //! that waits when it starts a group, so a busy store commits many jobs at once and an idle one
-//! commits each at once, and no timer gathers them. No call of the store waits for real time, or
-//! on another program: the writer's connection takes again at once, a bounded number of times, a
-//! lock that another connection holds for a moment (below), and every other connection of the
-//! store waits for no lock (`busy_timeout` 0). The opening runs `quick_check` where the last
-//! writer did not stop cleanly ([`SqliteStore::close`]).
+//! commits each at once, and no timer gathers them. No call of the store sleeps or sets a timer.
+//! Every connection of the store but the writer's waits for no lock (`busy_timeout` 0). The
+//! writer's connection takes again, a bounded number of times, a lock that another connection
+//! holds for a moment (below). The tries are counted, not timed, and their time is the
+//! scheduler's: under a millisecond on an idle processor and up to about a second under heavy
+//! load. So a call of the writer can wait that long on another program that holds the lock,
+//! before it is refused. The opening runs `quick_check` where the last writer did not stop
+//! cleanly ([`SqliteStore::close`]).
 //!
 //! No commit copies the journal into the file: a checkpointer of the store does that beside the
 //! writer, on a connection and a thread of its own, and the writer copies the rest itself only
@@ -2720,7 +2723,7 @@ mod tests {
         assert_eq!(
             number(&store.connection, "PRAGMA busy_timeout"),
             0,
-            "no call waits"
+            "a handler, not a timeout, bounds the writer's tries (SQLite reads 0 under any handler)"
         );
         refused_as_busy(&home, "while the first is idle");
         store.begin_group().expect("a group begins");

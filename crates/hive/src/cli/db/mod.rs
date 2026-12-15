@@ -173,6 +173,7 @@ fn synced(file: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroUsize;
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::process::ExitCode;
     use std::sync::mpsc::channel;
@@ -183,7 +184,7 @@ mod tests {
     use hive_store::contract::{Counts, Position, Reader, Scope, Store, StoreId, Writer};
     use hive_store::log::writer::Log;
     use hive_store::sqlite::local::Roots;
-    use hive_store::sqlite::{FILE, SqliteStore};
+    use hive_store::sqlite::{FILE, LOCK, SqliteStore};
     use hive_testkit::golden::samples::Sample;
     use hive_testkit::runner::home::Home;
 
@@ -263,6 +264,195 @@ mod tests {
     /// The bytes of a file.
     fn bytes(file: &Path) -> Vec<u8> {
         std::fs::read(file).unwrap_or_else(|error| panic!("{} reads: {error}", file.display()))
+    }
+
+    /// Every name under a folder, a folder's with a `/` at its end, each with the bytes of its file,
+    /// or none for a folder and for a file that `unread` names.
+    fn folder_of(home: &Path, unread: &[&str]) -> BTreeMap<String, Vec<u8>> {
+        let mut found = BTreeMap::new();
+        let mut folders = vec![home.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            let entries = std::fs::read_dir(&folder)
+                .unwrap_or_else(|error| panic!("{} reads: {error}", folder.display()));
+            for entry in entries {
+                let path = entry.expect("an entry of the folder reads").path();
+                let name = path
+                    .strip_prefix(home)
+                    .expect("an entry is under the home")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.is_dir() {
+                    found.insert(format!("{name}/"), Vec::new());
+                    folders.push(path);
+                } else if unread.contains(&name.as_str()) {
+                    found.insert(name, Vec::new());
+                } else {
+                    found.insert(name, bytes(&path));
+                }
+            }
+        }
+        found
+    }
+
+    /// The names that are in one of two folders and not in the other, or whose bytes differ.
+    fn differing<'a>(
+        before: &'a BTreeMap<String, Vec<u8>>,
+        after: &'a BTreeMap<String, Vec<u8>>,
+    ) -> Vec<&'a str> {
+        let mut names: Vec<&str> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|name| before.get(*name) != after.get(*name))
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// Runs `hive db check` in a home, holds that it says nothing is wrong, and gives the folder
+    /// of the home before the check and after it, without the bytes of the files that `unread`
+    /// names.
+    fn checked(
+        home: &Path,
+        unread: &[&str],
+    ) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+        let before = folder_of(home, unread);
+        let said = db(home, &["check"]);
+        assert_eq!(
+            said.code,
+            ExitCode::SUCCESS,
+            "{}{}",
+            said.output,
+            said.errors
+        );
+        assert!(
+            said.output.ends_with("nothing is wrong\n"),
+            "{}",
+            said.output
+        );
+        (before, folder_of(home, unread))
+    }
+
+    /// Copies the store of a home that a writer holds open into another folder: the index, the
+    /// journal and the file, in that order, so that each copy is of a moment no earlier than the
+    /// one before it. Once the writer closes, the copy is what a writer leaves that stops without
+    /// a close: the file, and beside it a journal that holds what the file does not.
+    fn left_by_a_writer(home: &Path, into: &Path) {
+        for name in [
+            format!("{FILE}-shm"),
+            format!("{FILE}-wal"),
+            FILE.to_owned(),
+        ] {
+            let file = into.join(&name);
+            std::fs::write(&file, bytes(&home.join(&name)))
+                .unwrap_or_else(|error| panic!("{} is written: {error}", file.display()));
+        }
+    }
+
+    /// `hive db check` leaves the folder of the store as it found it, whether a writer holds the
+    /// store open or not, and where one stopped without a close: the same names, and each file
+    /// with the same bytes. Of a store that no writer holds open, it removes the journal and the
+    /// index of it that SQLite made for the check. Of a store that a writer holds open, it leaves
+    /// the writer's journal and index, and every file keeps its bytes. Of a store that a writer
+    /// left with its journal, it leaves that journal, which a connection that may write would copy
+    /// into the file and remove as it closed, and the file keeps its bytes. The bytes of two files
+    /// are not read there: the index, which is memory that SQLite shares between the connections
+    /// of the store and in which every reader marks its read, and the file of the writer's lock,
+    /// which Windows does not let another handle read while the writer holds it.
+    #[test]
+    fn db_check_leaves_the_folder_of_the_store_as_it_found_it() {
+        let home = Home::new("db-check-leaves").expect("a home of the kit");
+        let left = Home::new("db-check-left").expect("a home of the kit");
+        let texts = ep7();
+        let mut store = store_of(home.folder());
+        store
+            .append(texts[..512].to_vec())
+            .expect("a batch of ep-7 is appended");
+        store.close().expect("the store closes");
+        let (journal, index) = (format!("{FILE}-wal"), format!("{FILE}-shm"));
+
+        let (before, after) = checked(home.folder(), &[]);
+        assert!(
+            !before.contains_key(&journal) && !before.contains_key(&index),
+            "a store that is closed has no journal and no index: {:?}",
+            before.keys()
+        );
+        assert_eq!(
+            differing(&before, &after),
+            Vec::<&str>::new(),
+            "a check of a store that is closed changes these names"
+        );
+
+        let mut store = store_of(home.folder());
+        store
+            .append(texts[512..1024].to_vec())
+            .expect("a batch of ep-7 is appended");
+        let (before, after) = checked(home.folder(), &[&index, LOCK]);
+        assert!(
+            before.contains_key(&journal) && before.contains_key(&index),
+            "a store that a writer holds open has its journal and its index: {:?}",
+            before.keys()
+        );
+        assert_eq!(
+            differing(&before, &after),
+            Vec::<&str>::new(),
+            "a check beside a writer changes these names"
+        );
+        left_by_a_writer(home.folder(), left.folder());
+        store.close().expect("the store closes");
+
+        let (before, after) = checked(left.folder(), &[&index]);
+        assert!(
+            before.get(&journal).is_some_and(|bytes| !bytes.is_empty()),
+            "a writer that stopped without a close left its journal: {:?}",
+            before.keys()
+        );
+        assert_eq!(
+            differing(&before, &after),
+            Vec::<&str>::new(),
+            "a check of a store that a writer left with its journal changes these names"
+        );
+    }
+
+    /// On Linux and macOS, where the file of the store is a symbolic link, SQLite keeps the
+    /// journal beside the file that the link leads to, and `hive db check` leaves that journal and
+    /// that file as it found them: a connection that may write would copy the journal into the
+    /// file and remove it as it closed. The folder of the link keeps its one name.
+    #[cfg(unix)]
+    #[test]
+    fn db_check_through_a_link_leaves_the_journal_beside_its_file() {
+        let home = Home::new("db-check-link").expect("a home of the kit");
+        let kept = Home::new("db-check-link-kept").expect("a home of the kit");
+        let written = Home::new("db-check-link-written").expect("a home of the kit");
+        let mut store = store_of(written.folder());
+        store
+            .append(ep7()[..512].to_vec())
+            .expect("a batch of ep-7 is appended");
+        left_by_a_writer(written.folder(), kept.folder());
+        store.close().expect("the store closes");
+        std::os::unix::fs::symlink(kept.folder().join(FILE), home.folder().join(FILE))
+            .expect("the link is made");
+        let (journal, index) = (format!("{FILE}-wal"), format!("{FILE}-shm"));
+
+        let before = folder_of(kept.folder(), &[&index]);
+        let (linked, after_linked) = checked(home.folder(), &[]);
+        let after = folder_of(kept.folder(), &[&index]);
+        assert!(
+            before.get(&journal).is_some_and(|bytes| !bytes.is_empty()),
+            "the file that the link leads to has a journal beside it: {:?}",
+            before.keys()
+        );
+        assert_eq!(
+            differing(&before, &after),
+            Vec::<&str>::new(),
+            "a check through a link changes these names beside the file it leads to"
+        );
+        assert_eq!(
+            differing(&linked, &after_linked),
+            Vec::<&str>::new(),
+            "a check through a link changes these names beside the link"
+        );
     }
 
     /// A backup refuses a name that a file holds, and leaves that file as it was, and it refuses
