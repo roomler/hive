@@ -44,8 +44,10 @@ impl Entropy for SystemEntropy {
 }
 
 /// A deadline of real time, ready once its wait has passed: the one timer of the daemon. Its socket
-/// sets one for the head and the body of a request, for a close in stages and for the grace of a
-/// stop (the module doc of `listen.rs`). It runs on the timer of the runtime of tokio.
+/// sets one for the head and the body of a request, for a close in stages, for the grace of a stop,
+/// for the tick that closes the runs whose sessions ended (the module doc of `listen.rs`), and for
+/// the next scan of the files of the registry (`defined.rs`). It runs on the timer of the runtime
+/// of tokio.
 pub struct Deadline(Pin<Box<tokio::time::Sleep>>);
 
 impl Deadline {
@@ -70,6 +72,19 @@ impl Future for Deadline {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         self.0.as_mut().poll(cx)
     }
+}
+
+/// Waits `wait` of real time on the thread that calls it: the one wait of real time outside the
+/// runtime. A start pauses between two reads of its `api.json` that the system did not let it read
+/// (the module doc of `listen.rs`, The start), and a command line between two looks at the daemon
+/// that it waits for (`command.rs`), each a bounded count of pauses, so no code reads a clock to
+/// know how long it waited.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the one wait of real time outside the runtime, which the start and the command line count"
+)]
+pub fn pause(wait: Duration) {
+    std::thread::sleep(wait);
 }
 
 /// The 32 random bytes of a token.

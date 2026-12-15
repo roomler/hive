@@ -1,0 +1,338 @@
+//! The start at logon, without rights of an administrator: `hive daemon install` and `uninstall`.
+//!
+//! - **Windows:** a scheduled task of the user, started at the user's logon, in the root folder of
+//!   the Task Scheduler, registered with `schtasks.exe /Create /XML`.
+//! - **macOS:** a LaunchAgent at `~/Library/LaunchAgents/<label>.plist`, registered with
+//!   `launchctl bootstrap gui/<uid>`.
+//! - **Linux:** a systemd user unit at `$XDG_CONFIG_HOME/systemd/user/<unit>`, or under
+//!   `~/.config/systemd/user/`, registered with `systemctl --user enable --now`.
+//!
+//! Every entry runs the program that ran `install`, by its full path, as
+//! `hive daemon --detached`, with `HIVE_HOME` set where the home is not the default one. The name
+//! of an entry holds the name of its home ([`Entry::name`]): `hive-daemon` for `~/.hive`, and
+//! `hive-daemon-<eight hexadecimal digits>` of a hash of the path of any other home, so two homes
+//! of one user have two entries and the tests of three systems run side by side.
+//!
+//! The rules that keep it working on the machines people have:
+//!
+//! - **No elevation.** The task runs as the user, with the least rights, on the user's own logon
+//!   trigger. The agent lives in the user's session. The unit is a user unit. Nothing is written
+//!   outside the user's own folders and the user's own tasks.
+//! - **It starts, and keeps running.** The task starts on battery and stays on battery, has no
+//!   limit of time (the default limit of a task ends it after three days), starts no second
+//!   instance, and starts again after a failure, three times a minute apart. The agent and the
+//!   unit start again after a failure and not after a clean stop.
+//! - **Install starts it now.** `install` starts the daemon at once where none runs, as the next
+//!   logon would, and is done when it answers. Run twice, it writes the same entry and is done.
+//! - **Uninstall leaves no entry.** It stops the daemon, unregisters and removes every file that
+//!   `install` wrote, and is done where nothing was installed. The data and the logs of the home
+//!   stay.
+//! - **Linux, lingering.** A user unit ends at logout unless lingering is on (`loginctl`).
+//!   `install` says so where it is off, and `hive doctor` (block B22) says it again with
+//!   [`linux::lingering`]. A system without a manager of the user, as a container or WSL without
+//!   systemd, is said and left: `install` ends with 1 and writes nothing.
+//!
+//! The text of each entry is a pure function of the program, the home and the user, so each is
+//! held to its snapshot on every system ([`windows::task_xml`], [`macos::plist`],
+//! [`linux::unit()`]), and the registration runs on its own system alone.
+//!
+//! - **One home, one name.** The entry of a home is made from the full paths of the program and of
+//!   the home as the system names them ([`Entry::of`]), so a home written in other capitals on
+//!   Windows, or through `.`, has the one entry.
+//! - **A home that is served already.** An entry that starts while another daemon serves its home
+//!   ends with 0 (`command.rs`), so no entry starts again and again after what is no failure.
+//!
+//! The snapshots lie in `snapshots/` beside this module. The tests that register an entry with the
+//! system, `tests/daemon/logon.rs`, run only where the variable `HIVE_LOGON_TESTS` is `1`, as the
+//! job of the merge queue sets it.
+
+pub mod linux;
+pub mod macos;
+pub mod windows;
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::home::make_own_folder;
+
+/// The name of the entries of the default home.
+pub const NAME: &str = "hive-daemon";
+
+/// The entry of one home.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Entry {
+    /// The program that the entry runs, by its full path.
+    pub program: PathBuf,
+    /// The home.
+    pub home: PathBuf,
+    /// Whether the home is the default one, `~/.hive`, so that the entry sets no `HIVE_HOME`.
+    pub default_home: bool,
+}
+
+impl Entry {
+    /// The name of the entry: [`NAME`] for the default home, and `hive-daemon-<hash>` for another.
+    pub fn name(&self) -> String {
+        if self.default_home {
+            NAME.to_owned()
+        } else {
+            format!("{NAME}-{:08x}", fnv(self.home.to_string_lossy().as_bytes()))
+        }
+    }
+}
+
+/// What `install` or `uninstall` found and did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Done {
+    /// The entry was written and registered.
+    Installed,
+    /// The entry was there already, as it would be written.
+    AlreadyInstalled,
+    /// The entry was unregistered and its files removed.
+    Uninstalled,
+    /// There was no entry.
+    NothingInstalled,
+}
+
+/// A warning that `install` says beside its result.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Warning {
+    /// Linux: lingering is off, so the daemon ends at logout.
+    NoLingering,
+}
+
+/// What the system has of the entry of a home now.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Installed {
+    /// No entry.
+    No,
+    /// An entry that runs `program`.
+    Yes {
+        /// The program that it runs.
+        program: PathBuf,
+    },
+}
+impl Entry {
+    /// The entry of `home` for the program at `program`: both by their full paths as the system
+    /// names them, so that one home has one name however it is written, and the home made where it
+    /// is missing. The home is the default one where it is `.hive` in the folder of the user.
+    pub fn of(program: &Path, home: &Path) -> io::Result<Self> {
+        make_own_folder(home)?;
+        let home = plain(fs::canonicalize(home)?);
+        let program = plain(fs::canonicalize(program)?);
+        let default_home = std::env::home_dir()
+            .and_then(|user| fs::canonicalize(user.join(".hive")).ok())
+            .is_some_and(|default| plain(default) == home);
+        Ok(Self {
+            program,
+            home,
+            default_home,
+        })
+    }
+}
+
+/// A full path as a person writes it: on Windows without the prefix `\\?\` that the system gives a
+/// path that it made full, where the path is one of a drive or a share without it.
+fn plain(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(drive) if drive.as_bytes().get(1) == Some(&b':') => PathBuf::from(drive),
+        _ => path,
+    }
+}
+
+/// Writes and registers the entry of the home on this system, and starts the daemon where none
+/// runs: the command that calls it waits until the daemon answers.
+pub fn install(entry: &Entry) -> io::Result<(Done, Vec<Warning>)> {
+    #[cfg(windows)]
+    return windows::register(entry);
+    #[cfg(target_os = "macos")]
+    return macos::register(entry);
+    #[cfg(target_os = "linux")]
+    return linux::register(entry);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    return Err(no_entry(entry));
+}
+
+/// Unregisters the entry of the home and removes every file of it. The command that calls it stops
+/// the daemon of the home then.
+pub fn uninstall(entry: &Entry) -> io::Result<Done> {
+    #[cfg(windows)]
+    return windows::unregister(entry);
+    #[cfg(target_os = "macos")]
+    return macos::unregister(entry);
+    #[cfg(target_os = "linux")]
+    return linux::unregister(entry);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    return Err(no_entry(entry));
+}
+
+/// What this system has of the entry of a home.
+pub fn installed(entry: &Entry) -> io::Result<Installed> {
+    #[cfg(windows)]
+    return windows::installed(entry);
+    #[cfg(target_os = "macos")]
+    return macos::installed(entry);
+    #[cfg(target_os = "linux")]
+    return linux::installed(entry);
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    return Err(no_entry(entry));
+}
+
+/// The error of a system on which Hive starts no daemon at logon.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+fn no_entry(entry: &Entry) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "this system has no start at logon that Hive knows: start the daemon of {} with hive daemon start",
+            entry.home.display()
+        ),
+    )
+}
+
+/// The folder of the user, where the entries of macOS and Linux lie.
+pub fn user_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Whether `home` is the default home of the user.
+pub fn is_default_home(home: &Path, user: &Path) -> bool {
+    home == user.join(".hive")
+}
+
+/// Runs a tool of the system with `args`, and gives its standard output where it ended with 0.
+/// Where it did not, the error names the tool, its code and what it wrote on its standard error.
+#[cfg_attr(
+    not(any(windows, target_os = "macos", target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "no system tool runs where Hive registers no entry"
+    )
+)]
+fn system<I, S>(tool: &str, args: I) -> io::Result<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let ran = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| io::Error::new(error.kind(), format!("{tool} did not run: {error}")))?;
+    if ran.status.success() {
+        return Ok(String::from_utf8_lossy(&ran.stdout).into_owned());
+    }
+    let said = String::from_utf8_lossy(&ran.stderr);
+    let said = if said.trim().is_empty() {
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    } else {
+        said.into_owned()
+    };
+    Err(io::Error::other(format!(
+        "{tool} ended with {}: {}",
+        ran.status,
+        said.trim()
+    )))
+}
+
+/// FNV-1a of 32 bits, for the name of the entry of a home that is not the default one.
+fn fnv(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+    })
+}
+
+/// The entries of the snapshots, beside the files that hold their texts: a home that is not the
+/// default one, in a folder with a space and a sign that each format escapes.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
+    use super::Entry;
+
+    /// The folder of the snapshots of the entries.
+    pub(crate) fn snapshots() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("daemon")
+            .join("install")
+            .join("snapshots")
+    }
+
+    /// An entry of an invented home and program, with the paths of one system.
+    pub(crate) fn entry(program: &str, home: &str) -> Entry {
+        Entry {
+            program: PathBuf::from(program),
+            home: PathBuf::from(home),
+            default_home: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_testkit::runner::home::Home;
+
+    use super::*;
+
+    #[test]
+    fn two_homes_have_two_names_and_the_default_home_the_plain_one() {
+        let entry = |home: &str, default_home| Entry {
+            program: PathBuf::from("hive"),
+            home: PathBuf::from(home),
+            default_home,
+        };
+        assert_eq!(entry("a", true).name(), NAME);
+        assert_ne!(entry("a", false).name(), entry("b", false).name());
+        let named = entry("a", false).name();
+        assert!(
+            named.len() == NAME.len() + 9
+                && named
+                    .bytes()
+                    .skip(NAME.len() + 1)
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "another home is named hive-daemon and eight hexadecimal digits: {named}"
+        );
+    }
+
+    #[test]
+    fn one_home_written_two_ways_has_one_entry() {
+        let home = Home::new("entry-of").expect("a home of the test");
+        let program = std::env::current_exe().expect("a program");
+        let inner = home.folder().join("inner");
+        let first = Entry::of(&program, &inner).expect("the entry of a home that is made");
+        let again =
+            Entry::of(&program, &home.folder().join(".").join("inner")).expect("the same home");
+        assert_eq!(first, again, "one home has one entry however it is written");
+        assert!(inner.is_dir(), "the home is made");
+        assert!(
+            !first.default_home,
+            "a home of a test is not the default one"
+        );
+        assert!(
+            first.home.is_absolute() && !first.home.to_string_lossy().starts_with(r"\\?\"),
+            "the home is full, as a person writes it: {}",
+            first.home.display()
+        );
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(inner.to_string_lossy().to_uppercase());
+            let shouted = Entry::of(&program, &upper).expect("the same home in capitals");
+            assert_eq!(
+                shouted.name(),
+                first.name(),
+                "a home written in other capitals on Windows has the one name"
+            );
+        }
+    }
+}

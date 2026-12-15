@@ -1,44 +1,76 @@
 //! The server of the API: what a request that passed the door is answered with.
 //!
-//! This module holds no socket. It takes what passed the door ([`Passed`]) with the query and the
-//! body of the request and the state of the daemon at that moment ([`State`]), and gives the
-//! status, the headers and the body of the answer ([`Answer`]). The daemon carries the bytes
-//! (`hive::daemon`), so a test asks the server without a port, and the way the bytes travel can
-//! change without a change here.
+//! This module holds no socket. It takes what passed the door ([`Passed`]) with the query, the
+//! headers and the body of the request and the state of the daemon at that moment ([`State`]), and
+//! gives the status, the headers and the body of the answer ([`Answer`]), or, for the live stream,
+//! the stream that the daemon drives on the connection ([`Answered::Stream`]), and for the list of
+//! the events, the list whose page the daemon reads with no lock held ([`Answered::List`]). The
+//! daemon carries the bytes (`hive::daemon`), so a test asks the server without a port, and the
+//! way the bytes travel can change without a change here.
 //!
 //! A route is answered in the order of the contract (`contract/routes.rs`): the values of its
 //! path, its query, its body, and then the route itself. The first step that refuses decides the
 //! answer.
 //!
-//! The walking skeleton serves the resources of [`SERVES`], and `GET /v1/installation` names them
-//! from that list and from nothing else. A route of a resource that this build does not serve is
-//! answered `501 not_built` as soon as the door has found it, before its values, its query and its
-//! body, as a path under a reserved resource is. Block B14 serves the rest, the live stream among
-//! it.
+//! Every resource of phase 1 is served ([`SERVES`]) but one: the router, which this build answers
+//! `501 not_built` until the join with block B19, which builds it. `GET /v1/installation` names the
+//! resources served from that list and from nothing else. The views come from [`read::Views`],
+//! unnarrowed and in the order of each route, and the server filters, narrows and pages them itself
+//! (`lists.rs`). The events come from the store's reader (`events.rs`), the stream from
+//! `stream.rs`, and the two routes that change the door from `codes.rs`. A route of a resource that
+//! a build does not serve is answered `501 not_built` as soon as the door has found it, before its
+//! values, its query and its body, as a path under a reserved resource is.
+//!
+//! The routes of a later phase reach the server through the one list of the daemon
+//! (`hive::daemon::parts`): a crate that serves a resource gives a function that answers its
+//! routes, and the daemon names it there.
 
+pub mod codes;
+pub mod events;
+pub mod lists;
+pub mod read;
+pub mod stream;
 pub mod views;
 
 use std::collections::BTreeSet;
 
-use hive_core::id::{NodeId, PersonId, ProjectId, RunId};
-use hive_core::spine::Project;
+use hive_core::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId};
 use hive_core::time::Timestamp;
-use hive_store::projections::tree::Tree;
+use hive_store::contract::{Reader, StoreId};
 use serde::Serialize;
 
-use crate::contract::cursor::{Cursor, PageToken};
-use crate::contract::door::{Passed, Reached, headers, no_body, refusal, refused};
+use crate::contract::cost::{self, CostBy, CostKey, CostTable};
+use crate::contract::cursor::{AnyUuid, Cursor};
+use crate::contract::door::{Door, Passed, Reached, headers, no_body, refusal, refused};
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{
-    self, BadParameter, FromPairs, NoQuery, Paging, ProjectSet, RunsQuery,
+    self, AgentsQuery, CostQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, PlacementsQuery,
+    ProjectsQuery, RunsQuery, SessionsQuery,
 };
 use crate::contract::resource::Resource;
 use crate::contract::routes::{Method, Route, path_value};
-use crate::contract::views::{ApiVersion, Installation, One, Page};
+use crate::contract::views::{ActorView, ApiVersion, Installation, One, Page, Uses};
 use crate::contract::{MAJOR, REVISION};
 
-/// The resources that this build serves.
-pub const SERVES: &[Resource] = &[Resource::Installation, Resource::Runs];
+use lists::{Order, Place, within};
+
+/// The resources that this build serves: every resource of phase 1 but the router
+/// ([`Resource::Router`]), which it serves from the join with block B19.
+pub const SERVES: &[Resource] = &[
+    Resource::Installation,
+    Resource::Actor,
+    Resource::Projects,
+    Resource::Runs,
+    Resource::Agents,
+    Resource::Sessions,
+    Resource::Events,
+    Resource::Placements,
+    Resource::Accounts,
+    Resource::Nodes,
+    Resource::Cost,
+    Resource::Codes,
+    Resource::Open,
+];
 
 /// The content type of every body of the API.
 pub const JSON: &str = "application/json";
@@ -52,6 +84,21 @@ pub struct Answer {
     pub headers: Vec<(&'static str, String)>,
     /// The body.
     pub body: Vec<u8>,
+}
+
+/// What a request is answered with: an answer whole, the live stream, or the list of the events.
+#[derive(Debug)]
+pub enum Answered {
+    /// An answer whole.
+    Whole(Answer),
+    /// `GET /v1/events/live`: the stream, which the daemon answers `200` with the headers of every
+    /// answer and the content type of the stream, or `503 busy` where it serves
+    /// `STREAMS_MOST` streams already.
+    Stream(stream::Stream),
+    /// `GET /v1/events` with its query checked: the daemon reads its page on a reader of its own,
+    /// with the views lent for each judgement alone, and answers what
+    /// [`events::Listing::answer`] gives, so that no read of the log holds its views.
+    List(events::Listing),
 }
 
 /// What the daemon says of its installation, which no event and no constant of this build says:
@@ -70,18 +117,33 @@ pub struct InstallationFacts {
 }
 
 /// What the daemon knows when it answers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct State<'a> {
     /// What the daemon says of its installation.
     pub installation: &'a InstallationFacts,
-    /// The tree, as the projection holds it.
-    pub tree: &'a Tree,
-    /// The project tree: the projects that the home knows.
-    pub projects: &'a [Project],
-    /// The cursor of the last event that the tree reflects.
+    /// Every view, as of `cursor`.
+    pub views: &'a dyn read::Views,
+    /// The reader of the store, for the events.
+    pub reader: &'a dyn Reader,
+    /// The store, whose id a cursor of an empty log names.
+    pub store: StoreId,
+    /// The cursor of the last event that the views reflect.
     pub cursor: &'a Cursor,
     /// The time of the answer.
     pub at: Timestamp,
+}
+
+/// One request that passed the door, as the server takes it.
+#[derive(Debug)]
+pub struct Asking<'a> {
+    /// What passed the door.
+    pub passed: Passed<'a>,
+    /// The query, without its `?`.
+    pub query: &'a str,
+    /// The headers, for the start of a stream.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// The body.
+    pub body: &'a [u8],
 }
 
 /// The answer to a request that the door refused.
@@ -96,92 +158,344 @@ pub fn problem(problem: &Problem, allow: &[Method]) -> Answer {
     with_body(status, headers(status, allow), problem)
 }
 
-/// The answer to a request that passed the door, with the query of the request without its `?`,
-/// and its body.
-pub fn answer(passed: Passed<'_>, query: &str, body: &[u8], state: &State<'_>) -> Answer {
-    let (route, params) = match passed.reach() {
-        Reached::Credential { route, params, .. } | Reached::Code { route, params } => {
-            (route, params)
-        }
+/// The answer to a request that passed the door. The two routes that change the door are
+/// answered with `door`, and with 32 bytes of the system's randomness that `draw` gives where one
+/// of them asks.
+pub fn answer(
+    asking: Asking<'_>,
+    state: &State<'_>,
+    door: &mut Door,
+    draw: &mut dyn FnMut() -> Option<[u8; 32]>,
+) -> Answered {
+    let Asking {
+        passed,
+        query,
+        headers,
+        body,
+    } = asking;
+    let (route, params, actor) = match passed.reach() {
+        Reached::Credential {
+            route,
+            params,
+            actor,
+        } => (route, params, Some(actor)),
+        Reached::Code { route, params } => (route, params, None),
         Reached::Refused {
             problem: refusal,
             allow,
-        } => return problem(&refusal, &allow),
+        } => return Answered::Whole(problem(&refusal, &allow)),
     };
     if !SERVES.contains(&route.resource) {
-        return problem(&not_built(route), &[]);
+        return Answered::Whole(problem(&not_built(route), &[]));
     }
-    match served(route, &params, query, body, state) {
-        Ok(answer) => answer,
-        Err(refusal) => problem(&refusal, &[]),
-    }
+    let served = match route.id {
+        "events.live" => match live(route, query, headers, body, state) {
+            Ok(stream) => return Answered::Stream(stream),
+            Err(refusal) => Err(refusal),
+        },
+        "events.list" => match listing(route, query, body, state) {
+            Ok(listing) => return Answered::List(listing),
+            Err(refusal) => Err(refusal),
+        },
+        "codes.make" | "open.redeem" => read::<NoQuery>(route, query).and_then(|NoQuery| {
+            let bytes = draw().ok_or_else(|| {
+                Problem::new(ErrorCode::Internal, "The system gave no random bytes.")
+            })?;
+            match &actor {
+                Some(actor) => codes::make(actor, body, door, bytes, state.at),
+                None => codes::redeem(body, door, bytes, state.at),
+            }
+        }),
+        _ => served(route, &params, actor.as_ref(), query, body, state),
+    };
+    Answered::Whole(served.unwrap_or_else(|refusal| problem(&refusal, &[])))
 }
 
-/// The steps of a route of a resource that this build serves, after the door.
+/// `GET /v1/events/live`: its query, its body, and the stream after the cursor where it starts.
+fn live(
+    route: &Route,
+    query: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    state: &State<'_>,
+) -> Result<stream::Stream, Problem> {
+    let live: LiveQuery = read(route, query)?;
+    no_body(body)?;
+    lists::expanded(live.project.as_ref(), state.views.projects())?;
+    // The newest event of the log is the one that the views reflect: the hub catches its
+    // projections up before it answers.
+    let newest = events::position_of(state.cursor, state.store)
+        .ok()
+        .flatten();
+    stream::Stream::open(headers, &live, state.store, newest.as_ref())
+}
+
+/// `GET /v1/events`: its query and its body, and the list that they ask for, checked by the
+/// views (`events::Listing::of`).
+fn listing(
+    route: &Route,
+    query: &str,
+    body: &[u8],
+    state: &State<'_>,
+) -> Result<events::Listing, Problem> {
+    let query = read(route, query)?;
+    no_body(body)?;
+    events::Listing::of(&query, state)
+}
+
+/// The steps of a route of a resource that this build serves, after the door, but the stream, the
+/// list of the events and the routes of the door.
 fn served(
     route: &'static Route,
     params: &[(&'static str, &str)],
+    actor: Option<&hive_core::actor::Actor>,
     query: &str,
     body: &[u8],
     state: &State<'_>,
 ) -> Result<Answer, Problem> {
+    let views = state.views;
     match route.id {
         "installation.get" => {
             read::<NoQuery>(route, query)?;
             no_body(body)?;
             Ok(ok(&installation(state.installation)))
         }
+        "actor.get" => {
+            read::<NoQuery>(route, query)?;
+            no_body(body)?;
+            let actor = actor.ok_or_else(|| refusal(ErrorCode::TokenMissing))?;
+            Ok(ok(&ActorView {
+                actor: actor.clone(),
+            }))
+        }
+        "projects.list" => {
+            let query: ProjectsQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .project_views()
+                .into_iter()
+                .filter(|view| within(set.as_ref(), view.project.id))
+                .collect();
+            Ok(ok(&whole(state, set, items)))
+        }
         "runs.list" => {
             let query: RunsQuery = read(route, query)?;
             no_body(body)?;
-            let set = query
-                .project
-                .as_ref()
-                .map(|set| {
-                    set.expand(state.projects)
-                        .map_err(|unknown| ProjectSet::unknown(unknown).problem())
-                })
-                .transpose()?;
-            let items = views::runs(state)
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .runs()
                 .into_iter()
                 .filter(|view| {
                     within(set.as_ref(), view.run.project)
                         && query
                             .ended
                             .is_none_or(|ended| view.run.end.is_some() == ended)
+                        && query.ended_since.is_none_or(|since| {
+                            view.run.end.as_ref().is_some_and(|end| end.at >= since)
+                        })
                         && query
                             .name
                             .as_ref()
                             .is_none_or(|name| *name == view.run.name)
                 })
                 .collect();
-            let (items, next) = page(items, &query.paging, |view| {
-                (view.run.started_at, view.run.id)
+            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
+                Place::of(Some(view.run.started_at), view.run.id.as_bytes())
             })?;
             Ok(ok(&Page {
-                cursor: state.cursor.clone(),
-                at: state.at,
-                narrowed: set.map(|set| set.into_iter().collect()),
-                items,
                 next,
+                ..whole(state, set, items)
             }))
         }
         "runs.get" => {
             let run: RunId = path_value(params, "run").map_err(|why| why.problem())?;
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            let view = views::run(state, run).ok_or_else(no_run)?;
+            let view = views
+                .runs()
+                .into_iter()
+                .find(|view| view.run.id == run)
+                .ok_or_else(|| not_found("run"))?;
             Ok(ok(&one(state, view)))
         }
         "runs.tree" => {
             let run: RunId = path_value(params, "run").map_err(|why| why.problem())?;
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            let tree = views::run_tree(state, run).ok_or_else(no_run)?;
+            let tree = views.run_tree(run).ok_or_else(|| not_found("run"))?;
             Ok(ok(&one(state, tree)))
         }
-        // A route of a resource of SERVES that this build does not answer. A test holds every
-        // route of such a resource to an answer.
+        "agents.list" => {
+            let query: AgentsQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .agents()
+                .into_iter()
+                .filter(|view| {
+                    within(set.as_ref(), view.project)
+                        && query.run.is_none_or(|run| run == view.agent.run)
+                        && query
+                            .name
+                            .as_ref()
+                            .is_none_or(|name| *name == view.agent.name)
+                })
+                .collect();
+            let (items, next) = lists::page(items, &query.paging, Order::OldestFirst, |view| {
+                Place::of(view.started_at, view.agent.id.as_bytes())
+            })?;
+            Ok(ok(&Page {
+                next,
+                ..whole(state, set, items)
+            }))
+        }
+        "agents.get" | "agents.uses" => {
+            let agent: AgentId = path_value(params, "agent").map_err(|why| why.problem())?;
+            read::<NoQuery>(route, query)?;
+            no_body(body)?;
+            let view = views
+                .agents()
+                .into_iter()
+                .find(|view| view.agent.id == agent)
+                .ok_or_else(|| not_found("agent"))?;
+            if route.id == "agents.get" {
+                return Ok(ok(&one(state, view)));
+            }
+            let uses = views.uses(agent).unwrap_or(Uses { tools: Vec::new() });
+            Ok(ok(&one(state, uses)))
+        }
+        "sessions.list" => {
+            let query: SessionsQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .sessions()
+                .into_iter()
+                .filter(|view| {
+                    within(set.as_ref(), view.project)
+                        && query.run.is_none_or(|run| run == view.run)
+                        && query.agent.is_none_or(|agent| agent == view.session.agent)
+                        && query
+                            .node
+                            .is_none_or(|node| node == view.session.placement.node())
+                        && query
+                            .state
+                            .as_ref()
+                            .is_none_or(|states| states.contains(&view.state))
+                        && query
+                            .needs_you
+                            .is_none_or(|needs| needs == view.needs_you())
+                })
+                .collect();
+            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
+                Place::of(Some(view.session.started_at), view.session.id.as_bytes())
+            })?;
+            Ok(ok(&Page {
+                next,
+                ..whole(state, set, items)
+            }))
+        }
+        "sessions.get" => {
+            let session: SessionId = path_value(params, "session").map_err(|why| why.problem())?;
+            read::<NoQuery>(route, query)?;
+            no_body(body)?;
+            let view = views
+                .sessions()
+                .into_iter()
+                .find(|view| view.session.id == session)
+                .ok_or_else(|| not_found("session"))?;
+            Ok(ok(&one(state, view)))
+        }
+        "placements.list" => {
+            let query: PlacementsQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .placements()
+                .into_iter()
+                .filter(|view| {
+                    within(set.as_ref(), view.project)
+                        && query.run.is_none_or(|run| run == view.run)
+                        && query.session.is_none_or(|session| session == view.session)
+                })
+                .collect();
+            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
+                Place::of(Some(view.at), view.event.as_bytes())
+            })?;
+            Ok(ok(&Page {
+                next,
+                ..whole(state, set, items)
+            }))
+        }
+        "accounts.list" => {
+            let query: MarkedQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let mut items = views.accounts();
+            if let Some(set) = &set {
+                let today = CostQuery {
+                    by: vec![CostBy::Account],
+                    from: Some(views.today()),
+                    to: Some(views.today()),
+                    ..CostQuery::default()
+                };
+                let projects: Vec<ProjectId> = set.iter().copied().collect();
+                let (rows, _) = cost::table(&views.cost_lines(), &today, Some(&projects))
+                    .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
+                for item in &mut items {
+                    let account = [CostKey::Account {
+                        account: Some(item.reference.clone()),
+                    }];
+                    let row = rows.iter().find(|row| row.key == account);
+                    item.narrowed_today = Some(row.map(|row| row.amounts.cost).unwrap_or_default());
+                }
+            }
+            Ok(ok(&whole(state, set, items)))
+        }
+        "nodes.list" => {
+            let query: MarkedQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let mut items = views.nodes();
+            if let Some(set) = &set {
+                let sessions = views.sessions();
+                for item in &mut items {
+                    let live = sessions.iter().filter(|view| {
+                        view.session.end.is_none()
+                            && view.session.placement.node() == item.node
+                            && set.contains(&view.project)
+                    });
+                    item.narrowed_sessions = Some(u32::try_from(live.count()).unwrap_or(u32::MAX));
+                }
+            }
+            Ok(ok(&whole(state, set, items)))
+        }
+        "cost.get" => {
+            let query: CostQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let projects: Option<Vec<ProjectId>> =
+                set.as_ref().map(|set| set.iter().copied().collect());
+            let (rows, total) = cost::table(&views.cost_lines(), &query, projects.as_deref())
+                .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
+            Ok(ok(&CostTable {
+                cursor: state.cursor.clone(),
+                at: state.at,
+                narrowed: projects,
+                zone: state.installation.zone.clone(),
+                by: query.by,
+                rows,
+                total,
+            }))
+        }
+        "events.get" => {
+            let id: AnyUuid = path_value(params, "event").map_err(|why| why.problem())?;
+            read::<NoQuery>(route, query)?;
+            no_body(body)?;
+            Ok(ok(&events::one(id, state)?))
+        }
+        // Every route of a resource of SERVES is answered above: a test holds each to an answer.
         _ => Err(not_built(route)),
     }
 }
@@ -217,8 +531,9 @@ fn not_built(route: &Route) -> Problem {
     )
 }
 
-fn no_run() -> Problem {
-    Problem::new(ErrorCode::NotFound, "No run has this id.")
+/// The refusal of an id that names no `what`, in the words of both servers.
+fn not_found(what: &str) -> Problem {
+    Problem::new(ErrorCode::NotFound, format!("No {what} has this id."))
 }
 
 /// The query of a route, read by the reader of the route in the table and then as `Q`.
@@ -232,62 +547,15 @@ fn read<Q: FromPairs>(route: &Route, query: &str) -> Result<Q, Problem> {
     Q::from_pairs(&pairs).map_err(|why| why.problem())
 }
 
-/// Whether a project is in the expanded set, or the request named none.
-fn within(set: Option<&BTreeSet<ProjectId>>, project: ProjectId) -> bool {
-    set.is_none_or(|set| set.contains(&project))
-}
-
-/// One page of a list that runs newest first, by a time and then by an id, both descending: the
-/// items after the place that the token of the paging names, at most its limit, with the token of
-/// the place of the last one where more follow. A token names a place in the order of the list,
-/// `p.<milliseconds>.<id>`, and never a row, so the next page starts after that place whether the
-/// row that stood there is still there or not (`contract/cursor.rs`).
-fn page<T>(
-    items: Vec<T>,
-    paging: &Paging,
-    place: impl Fn(&T) -> (Timestamp, RunId),
-) -> Result<(Vec<T>, Option<PageToken>), Problem> {
-    let mut items: Vec<T> = match &paging.next {
-        None => items,
-        Some(token) => {
-            let named = named_place(token).ok_or_else(|| {
-                BadParameter::new(
-                    "next",
-                    "the token names no place of the list: hand back the next of a page as it came, or start from the first page",
-                )
-                .problem()
-            })?;
-            items
-                .into_iter()
-                .filter(|item| place(item) < named)
-                .collect()
-        }
-    };
-    let limit = usize::try_from(paging.limit).unwrap_or(usize::MAX);
-    let more = items.len() > limit;
-    items.truncate(limit);
-    let next = match items.last() {
-        Some(last) if more => Some(
-            PageToken::try_from(token_of(place(last)))
-                .map_err(|_| Problem::new(ErrorCode::Internal, "A page token was not made."))?,
-        ),
-        _ => None,
-    };
-    Ok((items, next))
-}
-
-fn token_of((at, id): (Timestamp, RunId)) -> String {
-    format!("p.{}.{id}", at.unix_millis())
-}
-
-/// The place that a token of this server names, or `None` for a text that no page of it made.
-fn named_place(token: &PageToken) -> Option<(Timestamp, RunId)> {
-    let (millis, id) = token.as_str().strip_prefix("p.")?.split_once('.')?;
-    let place = (
-        Timestamp::from_unix_millis(millis.parse().ok()?).ok()?,
-        id.parse().ok()?,
-    );
-    (token_of(place) == token.as_str()).then_some(place)
+/// A whole list, with no page after it, narrowed by `set`.
+fn whole<T>(state: &State<'_>, set: Option<BTreeSet<ProjectId>>, items: Vec<T>) -> Page<T> {
+    Page {
+        cursor: state.cursor.clone(),
+        at: state.at,
+        narrowed: set.map(|set| set.into_iter().collect()),
+        items,
+        next: None,
+    }
 }
 
 fn one<T>(state: &State<'_>, item: T) -> One<T> {
@@ -299,7 +567,12 @@ fn one<T>(state: &State<'_>, item: T) -> One<T> {
 }
 
 fn ok<T: Serialize>(body: &T) -> Answer {
-    with_body(200, headers(200, &[]), body)
+    json(200, body)
+}
+
+/// The answer of `status` with `body` and the headers of every answer.
+pub(crate) fn json<T: Serialize>(status: u16, body: &T) -> Answer {
+    with_body(status, headers(status, &[]), body)
 }
 
 fn with_body<T: Serialize>(

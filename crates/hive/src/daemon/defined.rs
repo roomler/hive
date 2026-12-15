@@ -1,0 +1,664 @@
+//! What the files of the person define, in the daemon: the registry of definition files of block
+//! B11 (`hive_registry`), which the daemon loads at its start and scans on its own runtime and
+//! clock, and from which it takes the world of its views and what each run is filed under.
+//!
+//! # The start
+//!
+//! The start loads the registry over the home with every kind of this build
+//! (`hive_registry::kinds::every`) before it makes the hub ([`Watching::load`]), and gives the hub
+//! what the files define ([`Defined`]):
+//!
+//! - the world of the views: the project tree of the registry, with the project that the home
+//!   keeps for unfiled work first, as the views of the kit hold it; the context window of each
+//!   model that the price table names, by which the context of a session has its share; and the
+//!   time for which a node counts as online after its last report, which no file names
+//!   (`hub::ONLINE_AFTER_REPORT_MS`). A model whose window no table names gives its session no
+//!   share, as before;
+//! - the price table: the home's laid over the shipped one (`hive_registry::kinds::prices::of`),
+//!   by which cost prices each request;
+//! - the folders that declare a project, by which the ingest files the run of a session that the
+//!   person started by hand ([`Declared`], block B09's `Declarations`).
+//!
+//! # The scan
+//!
+//! A task on the runtime of the daemon (`listen.rs`) waits until the time of the clock of the
+//! daemon that the registry names for its next scan ([`Watching::due_in`]), on the timer of the
+//! daemon (`sources::Deadline`), and scans every root at the time of the clock on a thread that
+//! may block ([`Watching::scan`]). Where a definition, a problem or a root changed, the hub takes
+//! what the new snapshot defines (`Hub::define`). The task ends with the serving, before the parts
+//! stop. A clock that a correction moved back holds no scan back for longer than the interval of
+//! the scans (`hive_registry::version::SCAN_EVERY_MS`).
+//!
+//! # A checkout that a session starts in
+//!
+//! Where the observation of a hook says that a session starts in a folder of the node of the home,
+//! the hub asks the registry of the checkout that holds that folder before the run of the session
+//! is filed ([`Watching::checkouts`], `Hub::watch_checkouts`): its canonical path is searched
+//! upwards for `.hive/project.toml` (`hive_registry::file::repository_of`, which passes over the
+//! person's folder and the folder of the home), and a checkout that it finds becomes a root of the
+//! registry (`Registry::add_repository`, whose doc asks the daemon for this call). The job of the
+//! hook files the run by what the snapshot then declares. The next scan gives the hub the world of
+//! that snapshot, with the projects of the checkout, as it gives a change of a file. A folder that
+//! no checkout holds adds nothing.
+//!
+//! # A run keeps what it started with
+//!
+//! A snapshot never changes, and the hub hands the declarations of the snapshot that stands when a
+//! hook comes to the job of that hook. The ingest files a run once, when it opens it: so a run
+//! keeps the project that the files declared at its start, whatever changes on disk later, and a
+//! run that opens after a scan takes what the new files declare (B11's checklist, line 3). No event
+//! that the daemon writes in phase 1 names the version of a definition: the events that do, a plan
+//! and the use of a template, are written by the blocks that start runs from definitions, from the
+//! snapshot of their run.
+//!
+//! What the daemon says of the files names how many changed and how many problems they have, and
+//! never what a file holds, since a file may hold a secret: `hive check` names each problem.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hive_api::server::read::World;
+use hive_core::clock::Clock;
+use hive_core::cost::PriceTable;
+use hive_core::id::{NodeId, ProjectId};
+use hive_core::place::Folder;
+use hive_core::place::Spelling;
+use hive_core::placement::DialSetting;
+use hive_registry::file::{Files, Standing, repository_of};
+use hive_registry::kinds::{self, prices, project};
+use hive_registry::registry::{Registry, Snapshot};
+use hive_registry::version::SCAN_EVERY_MS;
+use hive_store::ingest::Home;
+use hive_store::ingest::attribute::Declarations;
+use hive_store::ingest::places::Resolve;
+
+use super::hub::{Checkouts, first_world, unfiled};
+
+/// What the files of the person define for the hub at one time (the module doc).
+#[derive(Clone)]
+pub struct Defined {
+    /// The world of the views: the project tree, the windows of the models, and the time for which
+    /// a node counts as online.
+    pub world: World,
+    /// The price table, or `None` where no table loads.
+    pub prices: Option<PriceTable>,
+    /// The folders that declare a project.
+    pub declarations: Arc<dyn Declarations>,
+}
+
+impl Defined {
+    /// What `snapshot` defines for the home `ids`, its folders resolved and spelled on `places`,
+    /// the file system of the node of the home.
+    pub fn of(snapshot: &Snapshot, ids: Home, places: &dyn Resolve) -> Self {
+        let home = unfiled(ids.unfiled);
+        let mut projects = vec![home];
+        projects.extend(
+            project::tree(snapshot)
+                .projects
+                .into_iter()
+                .filter(|project| project.id != ids.unfiled),
+        );
+        let list = prices::of(snapshot);
+        let windows = list
+            .as_ref()
+            .map(|list| {
+                list.windows
+                    .iter()
+                    .filter_map(|(model, window)| {
+                        DialSetting::from_reported(model)
+                            .ok()
+                            .map(|model| (model, *window))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            world: World {
+                projects: vec![(None, projects)],
+                windows,
+                ..first_world()
+            },
+            prices: list.map(|list| list.table),
+            declarations: Arc::new(Declared::of(snapshot, ids.node, places)),
+        }
+    }
+}
+
+/// The folders that the project files of a snapshot declare on the node of the home, each by the
+/// key of its spelling on that node, resolved where it resolves (B11's `declarations`, B09's
+/// `place`). A folder that two files declare is the first one's, in the order of the snapshot. A
+/// folder of another node, which a file names by the name of that node, is not the home's to file:
+/// the home files only the runs of its own node (`hive_store::ingest::attribute`).
+#[derive(Clone, Debug)]
+pub struct Declared {
+    node: NodeId,
+    folders: BTreeMap<String, ProjectId>,
+}
+
+impl Declared {
+    /// The folders that `snapshot` declares on the node `node`, resolved and spelled on `places`.
+    pub fn of(snapshot: &Snapshot, node: NodeId, places: &dyn Resolve) -> Self {
+        let mut folders = BTreeMap::new();
+        for declaration in project::declarations(snapshot) {
+            if declaration.node.is_some() {
+                continue;
+            }
+            let resolved = places.resolve(&declaration.folder).resolved;
+            let spelling = Spelling::of(
+                places.system(),
+                resolved.as_ref().unwrap_or(&declaration.folder),
+            );
+            folders
+                .entry(spelling.key().to_owned())
+                .or_insert(declaration.project);
+        }
+        Self { node, folders }
+    }
+}
+
+impl Declarations for Declared {
+    fn declared(&self, node: NodeId, folder: &Spelling) -> Option<ProjectId> {
+        if node != self.node {
+            return None;
+        }
+        self.folders.get(folder.key()).copied()
+    }
+}
+
+/// The registry of the home as the daemon keeps it: loaded at the start, scanned on the clock of
+/// the daemon, and given the checkouts that sessions start in (the module doc).
+pub struct Watching {
+    registry: Arc<Mutex<Registry>>,
+    ids: Home,
+    clock: Arc<dyn Clock>,
+    files: Arc<dyn Files>,
+    places: Arc<dyn Resolve>,
+    home: PathBuf,
+    /// How many checkouts the registry was given since its load ([`Watching::checkouts`]).
+    added: Arc<AtomicU64>,
+    /// How many of them the last scan gave the hub.
+    given: u64,
+}
+
+impl Watching {
+    /// Loads the registry over the home `home` at the time of `clock`, reading the files through
+    /// `files` and resolving the folders that they declare on `places`.
+    pub fn load(
+        home: &Path,
+        ids: Home,
+        clock: Arc<dyn Clock>,
+        files: Arc<dyn Files>,
+        places: Arc<dyn Resolve>,
+    ) -> Self {
+        let mut registry = Registry::new(kinds::every(), home);
+        registry.load(files.as_ref(), clock.now());
+        Self {
+            registry: Arc::new(Mutex::new(registry)),
+            ids,
+            clock,
+            files,
+            places,
+            home: home.to_owned(),
+            added: Arc::default(),
+            given: 0,
+        }
+    }
+
+    /// The registry, its lock taken. A scan or a checkout that panicked leaves the registry as
+    /// it stood, which a snapshot never changes.
+    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The snapshot that stands.
+    fn current(&self) -> Arc<Snapshot> {
+        self.registry().current()
+    }
+
+    /// What the files define now.
+    pub fn defined(&self) -> Defined {
+        Defined::of(&self.current(), self.ids, self.places.as_ref())
+    }
+
+    /// What the daemon says of the files as they stand, at the start: their problems where they
+    /// have any, and nothing where they have none.
+    pub fn said(&self) -> Option<String> {
+        problems_line(&self.current())
+    }
+
+    /// The checkouts that sessions start in, which the hub asks before it files a run (the module
+    /// doc, A checkout that a session starts in), for the person whose folder is `person`, which
+    /// is no checkout.
+    pub fn checkouts(&self, person: Option<PathBuf>) -> Arc<dyn Checkouts> {
+        Arc::new(Below {
+            registry: Arc::clone(&self.registry),
+            added: Arc::clone(&self.added),
+            node: self.ids.node,
+            files: Arc::clone(&self.files),
+            places: Arc::clone(&self.places),
+            home: self.home.clone(),
+            person,
+            declared: Mutex::new(None),
+        })
+    }
+
+    /// How long until the next scan is due by the clock: nothing where it is due, and never more
+    /// than the interval of the scans, so that a clock moved back holds no scan back.
+    pub fn due_in(&self) -> std::time::Duration {
+        let (next, now) = (self.registry().next_scan(), self.clock.now());
+        let millis = u64::try_from(next.unix_millis().saturating_sub(now.unix_millis()))
+            .unwrap_or(0)
+            .min(SCAN_EVERY_MS);
+        std::time::Duration::from_millis(millis)
+    }
+
+    /// Scans every root at the time of the clock. What the files define where anything changed,
+    /// or where a checkout was added since the scan before, with what the daemon says of it, and
+    /// `None` where neither came.
+    pub fn scan(&mut self) -> Option<(Defined, String)> {
+        let changed = self.registry().scan(self.files.as_ref(), self.clock.now());
+        let added = self.added.load(Ordering::SeqCst);
+        let checkouts = added.saturating_sub(self.given);
+        self.given = added;
+        let (snapshot, mut line) = match changed {
+            Some(changed) => {
+                let files = changed.files.len();
+                (
+                    changed.snapshot,
+                    format!(
+                        "hive daemon: the definition files changed ({files} of them), and each run that starts from now on takes them"
+                    ),
+                )
+            }
+            None if checkouts > 0 => (
+                self.current(),
+                format!(
+                    "hive daemon: sessions started in {checkouts} checkouts with definition files, which the registry reads from now on"
+                ),
+            ),
+            None => return None,
+        };
+        if let Some(problems) = problems_line(&snapshot) {
+            line = format!("{line}; {problems}");
+        }
+        Some((Defined::of(&snapshot, self.ids, self.places.as_ref()), line))
+    }
+}
+
+/// The checkouts that sessions start in, over the registry of a [`Watching`] (the module doc, A
+/// checkout that a session starts in).
+struct Below {
+    registry: Arc<Mutex<Registry>>,
+    added: Arc<AtomicU64>,
+    node: NodeId,
+    files: Arc<dyn Files>,
+    places: Arc<dyn Resolve>,
+    home: PathBuf,
+    person: Option<PathBuf>,
+    /// The declarations of the last snapshot that a question gave, by that snapshot.
+    declared: Mutex<Option<Of>>,
+}
+
+/// The declarations of a snapshot, made once for it.
+type Of = (Arc<Snapshot>, Arc<dyn Declarations>);
+
+impl Checkouts for Below {
+    fn below(&self, folder: &Folder) -> Option<Arc<dyn Declarations>> {
+        let files = self.files.as_ref();
+        let canonical = files
+            .canonical(Path::new(folder.as_str()))
+            .ok()
+            .filter(|canonical| matches!(files.standing(canonical), Ok(Standing::Folder)))?;
+        let checkout = repository_of(files, &canonical, &self.home, self.person.as_deref())?;
+        let snapshot = {
+            let mut registry = self.registry.lock().unwrap_or_else(PoisonError::into_inner);
+            let known = registry.repositories().len();
+            let snapshot = registry.add_repository(&checkout, files);
+            if registry.repositories().len() > known {
+                self.added.fetch_add(1, Ordering::SeqCst);
+            }
+            snapshot
+        };
+        let mut declared = self.declared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((of, declarations)) = declared.as_ref()
+            && Arc::ptr_eq(of, &snapshot)
+        {
+            return Some(Arc::clone(declarations));
+        }
+        let declarations: Arc<dyn Declarations> =
+            Arc::new(Declared::of(&snapshot, self.node, self.places.as_ref()));
+        *declared = Some((snapshot, Arc::clone(&declarations)));
+        Some(declarations)
+    }
+}
+
+/// What the daemon says of the problems of a snapshot, or `None` where it has none. It names how
+/// many there are, and never what a file holds.
+fn problems_line(snapshot: &Snapshot) -> Option<String> {
+    match snapshot.problems().len() {
+        0 => None,
+        problems => Some(format!(
+            "hive daemon: the definition files have {problems} problems, which hive check names; a file that no longer loads keeps its last good definition"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::clock::SimulatedClock;
+    use hive_core::id::{PersonId, RANDOM_BYTES};
+    use hive_core::place::Folder;
+    use hive_core::time::{Duration, Timestamp};
+    use hive_registry::file::Disk as FilesOnDisk;
+    use hive_registry::version::VERIFY_EVERY;
+    use hive_store::ingest::places::Disk;
+    use hive_testkit::runner::home::Home as TestHome;
+
+    use super::*;
+
+    /// The first time of the tests.
+    fn start() -> Timestamp {
+        Timestamp::from_unix_millis(1_893_456_000_000).expect("a time")
+    }
+
+    /// The ids of the home of a test.
+    fn ids() -> Home {
+        Home {
+            node: NodeId::new(start(), [0x11; RANDOM_BYTES]),
+            person: PersonId::new(start(), [0x12; RANDOM_BYTES]),
+            unfiled: ProjectId::new(start(), [0x13; RANDOM_BYTES]),
+        }
+    }
+
+    /// The id of a project of the tests, by its number.
+    fn project_id(n: u8) -> String {
+        format!("019af463-8f9b-700{n}-8203-040506070809")
+    }
+
+    /// Writes the file `path`, its folders made, below `folder`.
+    fn write(folder: &Path, path: &str, text: &str) {
+        let file = path
+            .split('/')
+            .fold(folder.to_owned(), |file, name| file.join(name));
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).expect("the folders of a file of a test");
+        }
+        std::fs::write(&file, text).expect("a file of a test");
+    }
+
+    /// A project kept in the home under `name`, with its id `n` and a workspace in `folder`.
+    fn keep_project(home: &Path, name: &str, n: u8, folder: &Path) {
+        write(
+            home,
+            &format!("projects/{name}/project.toml"),
+            &format!(
+                "id = \"{}\"\n\n[[workspace]]\npath = {}\n",
+                project_id(n),
+                toml_text(folder)
+            ),
+        );
+    }
+
+    /// A folder as a TOML string.
+    fn toml_text(folder: &Path) -> String {
+        format!("'{}'", folder.display())
+    }
+
+    /// The registry of the home of a test, on its disk and on the simulated clock.
+    fn watching(home: &Path, clock: &Arc<SimulatedClock>) -> Watching {
+        Watching::load(
+            home,
+            ids(),
+            Arc::clone(clock) as Arc<dyn Clock>,
+            Arc::new(FilesOnDisk),
+            Arc::new(Disk),
+        )
+    }
+
+    /// The folder `folder` spelled on this node.
+    fn spelled(folder: &Path) -> Spelling {
+        let folder = Folder::new(folder.display().to_string()).expect("a folder");
+        let resolved = Disk.resolve(&folder).resolved;
+        Spelling::of(Disk.system(), resolved.as_ref().unwrap_or(&folder))
+    }
+
+    /// The names of the projects of the tree of a world.
+    fn names(world: &World) -> Vec<String> {
+        world
+            .projects
+            .last()
+            .map(|(_, tree)| {
+                tree.iter()
+                    .map(|project| project.name.as_str().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_registry_of_the_home_gives_its_projects_after_the_unfiled_one_its_prices_and_windows() {
+        let home = TestHome::new("defined").expect("a home of the test");
+        let work = home.folder().join("work");
+        std::fs::create_dir_all(&work).expect("the folder of the work");
+        keep_project(home.folder(), "shop", 1, &work);
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let watching = watching(home.folder(), &clock);
+        assert_eq!(
+            watching.said(),
+            None,
+            "the files of the test have no problem"
+        );
+        let defined = watching.defined();
+        assert_eq!(names(&defined.world), ["unfiled", "shop"]);
+        assert_eq!(
+            defined.world.projects[0].1[0],
+            unfiled(ids().unfiled),
+            "the project for unfiled work is the home's own"
+        );
+        let shipped = prices::of(&watching.current()).expect("the shipped table loads");
+        assert_eq!(
+            defined.prices,
+            Some(shipped.table),
+            "the shipped table prices"
+        );
+        assert!(
+            !shipped.windows.is_empty() && defined.world.windows.len() == shipped.windows.len(),
+            "the shipped table names the windows of its models, and each is the window of a model"
+        );
+        for (model, window) in &defined.world.windows {
+            assert_eq!(
+                shipped.windows.get(model.reported().as_ref()),
+                Some(window),
+                "the window of {model:?}"
+            );
+        }
+        assert_eq!(
+            defined.world.online_after,
+            first_world().online_after,
+            "no file names how long a node counts as online"
+        );
+    }
+
+    #[test]
+    fn a_folder_that_a_project_declares_files_the_sessions_below_it_on_the_home_s_node_alone() {
+        let home = TestHome::new("declared").expect("a home of the test");
+        let work = home.folder().join("work");
+        let deep = work.join("deep");
+        std::fs::create_dir_all(&deep).expect("the folders of the work");
+        keep_project(home.folder(), "shop", 1, &work);
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let defined = watching(home.folder(), &clock).defined();
+        let shop: ProjectId = project_id(1).parse().expect("an id");
+        let declarations = defined.declarations;
+        assert_eq!(
+            declarations.declared(ids().node, &spelled(&work)),
+            Some(shop),
+            "the folder of the workspace"
+        );
+        assert_eq!(
+            hive_store::ingest::attribute::project_of(
+                declarations.as_ref(),
+                ids().node,
+                &spelled(&deep),
+                ids().unfiled
+            ),
+            shop,
+            "a folder below the workspace"
+        );
+        assert_eq!(
+            declarations.declared(ids().node, &spelled(home.folder())),
+            None,
+            "a folder above it"
+        );
+        let other = NodeId::new(start(), [0x21; RANDOM_BYTES]);
+        assert_eq!(
+            declarations.declared(other, &spelled(&work)),
+            None,
+            "the folder on another node"
+        );
+    }
+
+    #[test]
+    fn a_scan_comes_at_the_time_that_the_registry_names_and_gives_what_changed() {
+        let home = TestHome::new("scanned").expect("a home of the test");
+        let work = home.folder().join("work");
+        std::fs::create_dir_all(&work).expect("the folder of the work");
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let mut watching = watching(home.folder(), &clock);
+        let every = std::time::Duration::from_millis(SCAN_EVERY_MS);
+        assert_eq!(
+            watching.due_in(),
+            every,
+            "the first scan comes one interval after the load"
+        );
+        assert!(watching.scan().is_none(), "nothing changed");
+        keep_project(home.folder(), "shop", 1, &work);
+        clock.advance(Duration::from_millis(SCAN_EVERY_MS).expect("an interval"));
+        // A file written within the same tick of the file system is found by the full reading of
+        // every VERIFY_EVERYth scan at the latest.
+        let mut scanned = None;
+        for _ in 0..VERIFY_EVERY {
+            if let Some(changed) = watching.scan() {
+                scanned = Some(changed);
+                break;
+            }
+        }
+        let (defined, said) = scanned.expect("a scan finds the new project");
+        assert_eq!(names(&defined.world), ["unfiled", "shop"]);
+        assert!(said.contains("1 of them"), "{said}");
+        assert!(
+            !said.contains(&project_id(1)) && !said.contains("shop"),
+            "what the daemon says names nothing that a file holds: {said}"
+        );
+        assert_eq!(
+            defined.declarations.declared(ids().node, &spelled(&work)),
+            Some(project_id(1).parse().expect("an id"))
+        );
+    }
+
+    #[test]
+    fn a_clock_moved_back_holds_no_scan_back_past_the_interval() {
+        let home = TestHome::new("moved").expect("a home of the test");
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let watching = watching(home.folder(), &clock);
+        let every = std::time::Duration::from_millis(SCAN_EVERY_MS);
+        clock.set(Timestamp::from_unix_millis(1_000).expect("a time long before"));
+        assert_eq!(watching.due_in(), every, "the wait is the interval at most");
+        clock.set(
+            start()
+                .checked_add(Duration::from_millis(SCAN_EVERY_MS * 3).expect("three intervals"))
+                .expect("a time"),
+        );
+        assert_eq!(
+            watching.due_in(),
+            std::time::Duration::ZERO,
+            "a scan that is due waits for nothing"
+        );
+    }
+
+    /// A session that starts in a folder below a checkout that no root names yet has the checkout
+    /// added before its run is filed: the declarations that the question gives file the folder
+    /// under the project of the checkout, the next scan gives the hub the world with that project,
+    /// and a folder that no checkout holds adds nothing.
+    #[test]
+    fn a_checkout_that_a_session_starts_in_is_added_before_its_run_is_filed() {
+        let home = TestHome::new("checkout").expect("a home of the test");
+        let checkout = home.folder().join("clone");
+        let deep = checkout.join("src").join("deep");
+        std::fs::create_dir_all(&deep).expect("the folders of the checkout");
+        let elsewhere = home.folder().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("a folder outside the checkout");
+        write(
+            &checkout,
+            ".hive/project.toml",
+            &format!("id = \"{}\"\nname = \"clone\"\n", project_id(2)),
+        );
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let mut watching = watching(&home.folder().join("hive-home"), &clock);
+        assert_eq!(names(&watching.defined().world), ["unfiled"]);
+        // The person's folder is passed over, as the daemon passes it over: its `.hive` is not
+        // read.
+        let checkouts = watching.checkouts(std::env::home_dir());
+        let folder = |path: &Path| Folder::new(path.display().to_string()).expect("a folder");
+        assert!(
+            checkouts.below(&folder(&elsewhere)).is_none(),
+            "a folder that no checkout holds adds nothing"
+        );
+        let declarations = checkouts
+            .below(&folder(&deep))
+            .expect("the folder is below a checkout");
+        let clone: ProjectId = project_id(2).parse().expect("an id");
+        assert_eq!(
+            hive_store::ingest::attribute::project_of(
+                declarations.as_ref(),
+                ids().node,
+                &spelled(&deep),
+                ids().unfiled
+            ),
+            clone,
+            "a folder below the checkout is filed under the project of the checkout"
+        );
+        assert_eq!(
+            watching.registry().repositories().len(),
+            1,
+            "the checkout is a root of the registry"
+        );
+        assert!(
+            checkouts.below(&folder(&checkout)).is_some(),
+            "a second session in the checkout is filed the same way"
+        );
+        assert_eq!(
+            watching.registry().repositories().len(),
+            1,
+            "a checkout is added once"
+        );
+        let (defined, said) = watching
+            .scan()
+            .expect("the scan after a checkout was added gives the hub its world");
+        assert_eq!(names(&defined.world), ["unfiled", "clone"]);
+        assert!(said.contains("1 checkouts"), "{said}");
+        assert!(!said.contains("clone"), "{said}");
+        assert!(
+            watching.scan().is_none(),
+            "a checkout is given the hub once"
+        );
+    }
+
+    #[test]
+    fn a_file_with_an_error_is_said_by_the_count_of_its_problems_alone() {
+        let home = TestHome::new("problems").expect("a home of the test");
+        write(
+            home.folder(),
+            "projects/shop/project.toml",
+            "id = \"secret-word\"\n",
+        );
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let said = watching(home.folder(), &clock)
+            .said()
+            .expect("a file with an error is said");
+        assert!(said.contains("problems"), "{said}");
+        assert!(!said.contains("secret-word"), "{said}");
+    }
+}

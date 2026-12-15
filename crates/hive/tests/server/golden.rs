@@ -1,0 +1,287 @@
+//! The golden views of the test kit as the server reads its views (`server::read::Views`): a golden
+//! log in a store of its own, and the views of one of its checkpoints, so that the server answers
+//! from what the mock of the kit answers from.
+//!
+//! The test of the server (`tests/server`) and the test of the examples (`tests/daemon`) share it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use hive_api::contract::cost::CostLine;
+use hive_api::contract::query::Day;
+use hive_api::contract::views::{
+    AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionView,
+    Uses,
+};
+use hive_api::server::InstallationFacts;
+use hive_api::server::read::Views;
+use hive_core::id::{AgentId, ProjectId, RunId};
+use hive_core::spine::Project;
+use hive_store::contract::{Appended, MemoryStore, Position, StoreId, Writer};
+use hive_testkit::mock_api::golden::{Checkpoint, GoldenLog};
+
+/// The golden logs of the kit: the seed log of the mock, and every log of the kit's own folder.
+pub fn logs() -> Vec<(PathBuf, GoldenLog)> {
+    let seed = hive_testkit::mock_api::seed::folder();
+    let mut folders = vec![seed];
+    if let Ok(entries) = std::fs::read_dir(hive_testkit::golden::logs()) {
+        let mut more: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.join(hive_testkit::golden::format::EVENTS).is_file())
+            .collect();
+        more.sort();
+        folders.extend(more);
+    }
+    folders
+        .into_iter()
+        .map(|folder| {
+            let log = GoldenLog::read(&folder)
+                .unwrap_or_else(|why| panic!("the golden log {} reads: {why}", folder.display()));
+            (folder, log)
+        })
+        .collect()
+}
+
+/// A golden log in a store, and the position that each of its lines took.
+pub struct Logged {
+    /// The log.
+    pub log: Arc<GoldenLog>,
+    /// The store, which holds the first `appended` lines.
+    pub store: MemoryStore,
+    /// The position of each line appended, by its number from 1, or `None` for a line that the
+    /// store kept out.
+    pub positions: Vec<Option<Position>>,
+}
+
+impl Logged {
+    /// A store of the id `store` with the first `lines` lines of `log`, each appended alone.
+    pub fn new(log: Arc<GoldenLog>, store: StoreId, lines: u32) -> Self {
+        let mut logged = Self {
+            log,
+            store: MemoryStore::new(store),
+            positions: Vec::new(),
+        };
+        logged.append_to(lines);
+        logged
+    }
+
+    /// Appends the lines of the log up to `lines`.
+    pub fn append_to(&mut self, lines: u32) {
+        let from = self.positions.len();
+        let to = usize::try_from(lines).unwrap_or(usize::MAX);
+        for text in &self.log.texts[from..to] {
+            let appended = self
+                .store
+                .append(vec![text.clone()])
+                .unwrap_or_else(|why| panic!("the store takes the line {text}: {why}"));
+            let position = match appended.as_slice() {
+                [Appended::New(position) | Appended::Replaced { position, .. }] => Some(*position),
+                _ => None,
+            };
+            self.positions.push(position);
+        }
+    }
+
+    /// The newest position of the store.
+    pub fn newest(&self) -> Option<Position> {
+        self.positions.iter().rev().find_map(|position| *position)
+    }
+
+    /// The views of the checkpoint that a server answers from with what the store holds.
+    pub fn views(&self) -> Golden {
+        let released = u32::try_from(self.positions.len()).unwrap_or(u32::MAX);
+        Golden::new(
+            Arc::clone(&self.log),
+            self.log.checkpoint(released).after,
+            self.positions.clone(),
+        )
+    }
+}
+
+/// The views of one checkpoint of a golden log.
+#[derive(Clone)]
+pub struct Golden {
+    log: Arc<GoldenLog>,
+    /// The checkpoint, by its index.
+    at: usize,
+    /// The project tree of each checkpoint.
+    trees: Vec<Vec<Project>>,
+    positions: Vec<Option<Position>>,
+}
+
+impl Golden {
+    /// The views of the checkpoint whose `after` is `after`, with the positions of the lines.
+    pub fn new(log: Arc<GoldenLog>, after: u32, positions: Vec<Option<Position>>) -> Self {
+        let at = log
+            .views
+            .checkpoints
+            .iter()
+            .position(|checkpoint| checkpoint.after == after)
+            .unwrap_or_else(|| panic!("the log has a checkpoint after {after} events"));
+        let trees = log
+            .views
+            .checkpoints
+            .iter()
+            .map(|checkpoint| {
+                checkpoint
+                    .views
+                    .projects
+                    .iter()
+                    .map(|view| view.project.clone())
+                    .collect()
+            })
+            .collect();
+        Self {
+            log,
+            at,
+            trees,
+            positions,
+        }
+    }
+
+    /// The checkpoint.
+    pub fn checkpoint(&self) -> &Checkpoint {
+        &self.log.views.checkpoints[self.at]
+    }
+
+    /// What the log says of its installation.
+    pub fn installation(&self) -> InstallationFacts {
+        let facts = &self.log.views.installation;
+        InstallationFacts {
+            node: facts.node,
+            person: facts.person,
+            zone: facts.zone.clone(),
+        }
+    }
+
+    fn views(&self) -> &hive_testkit::mock_api::golden::Views {
+        &self.checkpoint().views
+    }
+}
+
+impl Views for Golden {
+    fn projects(&self) -> &[Project] {
+        &self.trees[self.at]
+    }
+
+    /// The tree of the first checkpoint at or past the line of the position, as the mock judges an
+    /// event (`GoldenLog::standing`).
+    fn projects_at(&self, position: &Position) -> &[Project] {
+        let line = self
+            .positions
+            .iter()
+            .position(|at| at.as_ref() == Some(position))
+            .map_or(u32::MAX, |index| {
+                u32::try_from(index + 1).unwrap_or(u32::MAX)
+            });
+        let standing = self.log.standing(line).after;
+        let index = self
+            .log
+            .views
+            .checkpoints
+            .iter()
+            .position(|checkpoint| checkpoint.after == standing)
+            .unwrap_or(self.at);
+        &self.trees[index]
+    }
+
+    fn project_of(&self, run: RunId) -> Option<ProjectId> {
+        let last = self.log.views.checkpoints.last()?;
+        [&self.views().runs, &last.views.runs]
+            .into_iter()
+            .flatten()
+            .find(|view| view.run.id == run)
+            .map(|view| view.run.project)
+    }
+
+    fn project_views(&self) -> Vec<ProjectView> {
+        self.views().projects.clone()
+    }
+
+    fn runs(&self) -> Vec<RunView> {
+        self.views().runs.clone()
+    }
+
+    /// A run with its agents, each parent before its children and siblings in the order of the
+    /// list, and their sessions, by agent in that order and then by generation, as the mock makes
+    /// it.
+    fn run_tree(&self, run: RunId) -> Option<RunTree> {
+        let views = self.views();
+        let run = views.runs.iter().find(|view| view.run.id == run)?.clone();
+        let of_run: Vec<&AgentView> = views
+            .agents
+            .iter()
+            .filter(|view| view.agent.run == run.run.id)
+            .collect();
+        let mut agents = Vec::new();
+        let mut stack: Vec<&AgentView> = of_run
+            .iter()
+            .rev()
+            .filter(|view| view.agent.parent.is_none())
+            .copied()
+            .collect();
+        while let Some(agent) = stack.pop() {
+            agents.push(agent.clone());
+            stack.extend(
+                of_run
+                    .iter()
+                    .rev()
+                    .filter(|view| view.agent.parent == Some(agent.agent.id))
+                    .copied(),
+            );
+        }
+        let mut sessions = Vec::new();
+        for agent in &agents {
+            let mut its: Vec<SessionView> = views
+                .sessions
+                .iter()
+                .filter(|view| view.session.agent == agent.agent.id)
+                .cloned()
+                .collect();
+            its.sort_by_key(|view| view.session.generation);
+            sessions.extend(its);
+        }
+        Some(RunTree {
+            run,
+            agents,
+            sessions,
+        })
+    }
+
+    fn agents(&self) -> Vec<AgentView> {
+        self.views().agents.clone()
+    }
+
+    fn uses(&self, agent: AgentId) -> Option<Uses> {
+        self.views()
+            .uses
+            .iter()
+            .find(|uses| uses.agent == agent)
+            .map(|uses| uses.uses.clone())
+    }
+
+    fn sessions(&self) -> Vec<SessionView> {
+        self.views().sessions.clone()
+    }
+
+    fn placements(&self) -> Vec<PlacementView> {
+        self.views().placements.clone()
+    }
+
+    fn accounts(&self) -> Vec<AccountView> {
+        self.views().accounts.clone()
+    }
+
+    fn nodes(&self) -> Vec<NodeView> {
+        self.views().nodes.clone()
+    }
+
+    fn cost_lines(&self) -> Vec<CostLine> {
+        self.views().cost_lines.clone()
+    }
+
+    fn today(&self) -> Day {
+        self.checkpoint().today.clone()
+    }
+}

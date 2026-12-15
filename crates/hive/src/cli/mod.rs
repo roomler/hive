@@ -35,11 +35,9 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
+use crate::daemon::command;
 use crate::daemon::home::here;
-use crate::daemon::listen::{self, Config};
-use crate::daemon::sources::{SystemClock, SystemEntropy};
 
 /// What the command line prints where it does not know its words.
 pub const USAGE: &str =
@@ -101,19 +99,7 @@ fn run_with(
             output,
             errors,
         ),
-        ["daemon"] | ["daemon", "--until-stdin-ends"] => {
-            let config = Config {
-                home,
-                until_stdin_ends: words.len() == 2,
-            };
-            match listen::run(&config, Arc::new(SystemClock), Arc::new(SystemEntropy)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    let _ = writeln!(errors, "hive daemon: {error}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        ["daemon", rest @ ..] => command::run(&home, rest, output, errors),
         _ => {
             let _ = errors.write_all(USAGE.as_bytes());
             ExitCode::from(2)

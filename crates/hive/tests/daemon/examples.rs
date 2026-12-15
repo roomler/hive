@@ -1,0 +1,523 @@
+//! The real server against every request and response example of the contract
+//! (`hive_testkit::mock_api::check`), the first line of the checklist of the block, and the views
+//! of the real daemon against the golden views of the kit.
+//!
+//! Each test starts the daemon in the process of the test, in a home of its own whose store holds
+//! the lines of a golden log, each appended alone in the order of the log, on the simulated clock
+//! of the kit at the time of a checkpoint (`listen::start_given`). The daemon serves on a thread
+//! of the test until the test stops it.
+//!
+//! The check of the examples runs twice: on the stand-in (`Given::stand_in`), the golden views of
+//! the seed at its last checkpoint, with the events of the seed from the daemon's own store; and on
+//! the daemon's own views, in the world of the seed (`seed_world`), whose log states the model and
+//! the account of its sessions (#269). Each run holds that the check left out exactly the resources
+//! that this build does not serve: the router's, until the join with block B19 (#248). The views of
+//! the daemon's own projections are held to the golden views at every checkpoint of every golden
+//! log and of the seed (`views_match_the_golden_views_at_every_checkpoint`).
+
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration as Wait;
+
+use hive::cli::client::read_answer;
+use hive::daemon::diagnostics::Diagnostics;
+use hive::daemon::hub::{Given, ONLINE_AFTER_REPORT_MS};
+use hive::daemon::ids::write_ids;
+use hive::daemon::listen::{Config, Started, serve, start_given};
+use hive_api::contract::views::{
+    AccountView, AgentView, NodeView, Page, PlacementView, ProjectView, RunView, SessionView,
+};
+use hive_api::server::read::World;
+use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::cost::Count;
+use hive_core::placement::DialSetting;
+use hive_core::time::{Duration, Timestamp};
+use hive_store::contract::{Appended, Position, Writer};
+use hive_store::ingest::Home as Ids;
+use hive_store::sqlite::SqliteStore;
+use hive_store::sqlite::local::Roots;
+use hive_testkit::golden::standing::seed_world;
+use hive_testkit::mock_api::check::{DEV_ORIGIN, run_bounded_asking};
+use hive_testkit::mock_api::golden::{Checkpoint, GoldenLog};
+use hive_testkit::runner::bench;
+use hive_testkit::runner::home::Home;
+use serde::de::DeserializeOwned;
+use tokio::sync::oneshot;
+
+use crate::golden::Golden;
+
+/// The most that a test waits for each step: a socket and channel timeout far past what a step
+/// takes, which only a failure reaches.
+const WAIT: Wait = Wait::from_secs(60);
+
+/// The time of the last checkpoint of the seed, at which the examples of the contract are written.
+const SEED_AT: &str = "2026-12-06T10:00:00.000Z";
+
+/// The windows of the bench whose readings are used up at a time that the kit does not state,
+/// which the daemon states at their first whole reading: by the log and the checkpoint, as the
+/// test of the server holds them (`tests/server/projected.rs`, `USED_UP`).
+const USED_UP: &[(&str, u32, &str)] = &[
+    ("export-214", 3442, "2030-01-04T21:13:00.000Z"),
+    ("export-214", 3820, "2030-01-04T21:13:00.000Z"),
+    ("export-214", 4332, "2030-01-04T21:13:00.000Z"),
+];
+
+/// Appends to the store of `home` the lines `from..to` of `log`, each alone in the order of the
+/// log, the store made with the ids drawn at `at` where it is new, and gives the position that each
+/// line took, or `None` for a line that the store kept out. The store closes before the daemon
+/// opens it.
+fn append(home: &Path, log: &GoldenLog, lines: core::ops::Range<usize>) -> Vec<Option<Position>> {
+    let clock = SimulatedClock::new(Timestamp::MIN);
+    let made = draw(&clock, &SeededEntropy::new(11)).expect("seeded entropy draws");
+    let mut store = SqliteStore::open(
+        home,
+        made,
+        &Roots::of_this_process(),
+        hive::cli::db::pause(),
+    )
+    .unwrap_or_else(|why| panic!("the store of the home opens: {why}"))
+    .store;
+    let positions = log.texts[lines]
+        .iter()
+        .map(|text| {
+            let appended = store
+                .append(vec![text.clone()])
+                .unwrap_or_else(|why| panic!("the store takes the line {text}: {why}"));
+            match appended.as_slice() {
+                [Appended::New(position) | Appended::Replaced { position, .. }] => Some(*position),
+                _ => None,
+            }
+        })
+        .collect();
+    store
+        .close()
+        .unwrap_or_else(|why| panic!("the store closes: {why}"));
+    positions
+}
+
+/// A daemon of a test, serving on a thread until the test stops it.
+struct Serving {
+    port: u16,
+    token: String,
+    proof: String,
+    stop: Option<oneshot::Sender<()>>,
+    end: mpsc::Receiver<std::io::Result<()>>,
+}
+
+impl Serving {
+    /// The daemon of `home` started at `at`, in the mode of development where `dev`, its hub given
+    /// `beside`, serving on a thread.
+    fn start(home: &Path, at: Timestamp, dev: bool, beside: Given) -> Self {
+        let started: Started = start_given(
+            &Config {
+                home: home.to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: dev.then(|| DEV_ORIGIN.to_owned()),
+            },
+            Arc::new(SimulatedClock::new(at)),
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+            beside,
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
+        let (port, token, proof) = (
+            started.port,
+            started.token.as_str().to_owned(),
+            started.proof.text(),
+        );
+        let (stop, stops) = oneshot::channel::<()>();
+        let (ended, end) = mpsc::channel();
+        thread::spawn(move || {
+            let served = serve(started, async move {
+                let _ = stops.await;
+            });
+            let _ = ended.send(served);
+        });
+        Self {
+            port,
+            token,
+            proof,
+            stop: Some(stop),
+            end,
+        }
+    }
+
+    /// The body of `GET target`, answered `200`, read as `T`.
+    fn get<T: DeserializeOwned>(&self, target: &str) -> T {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port))
+            .unwrap_or_else(|why| panic!("no connection to the daemon of the test: {why}"));
+        stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+        stream.set_write_timeout(Some(WAIT)).expect("a timeout");
+        let request = format!(
+            "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            self.port, self.token
+        );
+        stream
+            .write_all(request.as_bytes())
+            .unwrap_or_else(|why| panic!("GET {target}: the request is not written: {why}"));
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        let answered = read_answer(&answer).unwrap_or_else(|| {
+            panic!(
+                "GET {target}: the answer does not read: {}",
+                String::from_utf8_lossy(&answer)
+            )
+        });
+        assert_eq!(
+            answered.status,
+            200,
+            "GET {target}: {}",
+            String::from_utf8_lossy(&answered.body)
+        );
+        serde_json::from_slice(&answered.body)
+            .unwrap_or_else(|why| panic!("GET {target}: the body is JSON: {why}"))
+    }
+
+    /// Every item of a list that pages, page after page.
+    fn all<T: DeserializeOwned>(&self, path: &str) -> Vec<T> {
+        let mut items = Vec::new();
+        let mut target = format!("{path}?limit=1000");
+        loop {
+            let page: Page<T> = self.get(&target);
+            items.extend(page.items);
+            let Some(next) = page.next else { break };
+            target = format!("{path}?limit=1000&next={}", next.as_str());
+        }
+        items
+    }
+
+    /// Stops the daemon, and waits within [`WAIT`] until its serving ended well.
+    fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.end
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|why| panic!("the serving did not end within {WAIT:?}: {why}"))
+            .unwrap_or_else(|why| panic!("the serving ended badly: {why}"));
+    }
+}
+
+/// The seed log of the mock.
+fn seed() -> GoldenLog {
+    GoldenLog::read(&hive_testkit::mock_api::seed::folder()).unwrap_or_else(|why| panic!("{why}"))
+}
+
+/// The ids of a home of a node that no golden log names, so that the node that answers is no node
+/// of a log, and every node of a log is judged by its reports, as the kit judges it.
+fn own_ids(log: &GoldenLog) -> Ids {
+    Ids {
+        node: hive_core::id::NodeId::new(Timestamp::MIN, [0x5a; hive_core::id::RANDOM_BYTES]),
+        person: log.views.installation.person,
+        unfiled: hive_core::id::ProjectId::new(Timestamp::MIN, [0x5b; hive_core::id::RANDOM_BYTES]),
+    }
+}
+
+/// The ids of a home whose node and person are those of the installation of `log`, as the
+/// examples of the contract name them.
+fn ids_of(log: &GoldenLog, unfiled: hive_core::id::ProjectId) -> Ids {
+    Ids {
+        node: log.views.installation.node,
+        person: log.views.installation.person,
+        unfiled,
+    }
+}
+
+/// Runs the whole check of the examples against the daemon of a test under the bounds that end it
+/// well within the three minutes of nextest (#164), stops the daemon, and holds that the check
+/// found no failure and left out exactly the router's resource, which this build does not serve
+/// until the join with block B19 (#248).
+fn checked(serving: Serving) {
+    let (failures, asked) = run_bounded_asking(
+        &format!("127.0.0.1:{}", serving.port),
+        &serving.token,
+        &serving.proof,
+        Wait::from_secs(10),
+        Wait::from_secs(120),
+    );
+    serving.stop();
+    assert!(
+        failures.is_empty(),
+        "{} failures of the check:\n{}",
+        failures.len(),
+        failures
+            .iter()
+            .map(|failure| format!("{}: {}", failure.place, failure.what))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(
+        asked.unserved,
+        std::collections::BTreeSet::from(["router"]),
+        "the resources that the check left out, as this build does not serve them"
+    );
+}
+
+#[test]
+fn the_real_server_satisfies_every_example_of_the_contract() {
+    let home = Home::new("examples").expect("a home of the test");
+    let log = seed();
+    let last = log.views.checkpoints.last().expect("a last checkpoint");
+    let unfiled = last.views.projects[0].project.id;
+    write_ids(home.folder(), &ids_of(&log, unfiled)).expect("the ids of the home are written");
+    let positions = append(home.folder(), &log, 0..log.texts.len());
+    let after = last.after;
+    let at: Timestamp = SEED_AT.parse().expect("a time");
+    assert_eq!(
+        last.at, at,
+        "the examples are written at the last checkpoint of the seed"
+    );
+    let stand_in = Golden::new(Arc::new(log), after, positions);
+    let serving = Serving::start(
+        home.folder(),
+        at,
+        true,
+        Given {
+            stand_in: Some(Arc::new(stand_in)),
+            ..Given::default()
+        },
+    );
+    checked(serving);
+}
+
+#[test]
+fn the_real_server_satisfies_every_example_of_the_contract_on_its_own_views() {
+    let home = Home::new("examples-own").expect("a home of the test");
+    let log = seed();
+    let last = log.views.checkpoints.last().expect("a last checkpoint");
+    write_ids(
+        home.folder(),
+        &ids_of(&log, last.views.projects[0].project.id),
+    )
+    .expect("the ids of the home are written");
+    append(home.folder(), &log, 0..log.texts.len());
+    let (world, prices) = seed_world_of();
+    let serving = Serving::start(
+        home.folder(),
+        last.at,
+        true,
+        Given {
+            world,
+            prices: Some(prices),
+            ..Given::default()
+        },
+    );
+    checked(serving);
+}
+
+/// The world of the seed as the kit states it, and its price table.
+fn seed_world_of() -> (World, hive_core::cost::PriceTable) {
+    let stated = seed_world();
+    let world = World {
+        projects: vec![(None, stated.projects.clone())],
+        accounts: stated.accounts.clone(),
+        nodes: stated
+            .nodes
+            .iter()
+            .map(|(node, name)| (*node, name.as_ref().map(ToString::to_string)))
+            .collect(),
+        online_after: stated.online_for,
+        windows: stated.windows.clone(),
+    };
+    (world, stated.prices)
+}
+
+/// The world in which the bench plays a log at a checkpoint: the projects of the checkpoint, the
+/// accounts and the nodes of the first checkpoint, the windows of the models of the bench, and a
+/// node online for the hour after its last report, as the test of the server makes it.
+fn bench_world(log: &GoldenLog, checkpoint: &Checkpoint) -> World {
+    let first = &log.views.checkpoints[0];
+    World {
+        projects: vec![(
+            None,
+            checkpoint
+                .views
+                .projects
+                .iter()
+                .map(|view| view.project.clone())
+                .collect(),
+        )],
+        accounts: first
+            .views
+            .accounts
+            .iter()
+            .filter_map(|view| view.account.clone())
+            .collect(),
+        nodes: first
+            .views
+            .nodes
+            .iter()
+            .map(|view| (view.node, view.name.as_ref().map(ToString::to_string)))
+            .collect(),
+        online_after: Duration::from_millis(ONLINE_AFTER_REPORT_MS).expect("an hour"),
+        windows: bench::MODELS
+            .iter()
+            .map(|model| {
+                (
+                    DialSetting::from_reported(model.name).expect("a model of the bench"),
+                    Count::new(model.window).expect("a window is a count"),
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The golden logs of the kit's own folder, by name.
+fn bench_logs() -> Vec<(String, PathBuf)> {
+    let mut folders: Vec<(String, PathBuf)> = std::fs::read_dir(hive_testkit::golden::logs())
+        .expect("the folder of the golden logs reads")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.join(hive_testkit::golden::format::EVENTS).is_file())
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (name, path)
+        })
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// The views of a list without what no projection counts yet: the tasks of runs and agents.
+fn without_tasks(runs: Vec<RunView>, agents: Vec<AgentView>) -> (Vec<RunView>, Vec<AgentView>) {
+    (
+        runs.into_iter()
+            .map(|view| RunView {
+                tasks: None,
+                ..view
+            })
+            .collect(),
+        agents
+            .into_iter()
+            .map(|view| AgentView {
+                tasks: None,
+                ..view
+            })
+            .collect(),
+    )
+}
+
+/// The daemon, started on its own store and its own projections at each checkpoint of each golden
+/// log of the kit, answers the golden views of the checkpoint over its socket: the projects, the
+/// runs, the agents, the sessions, the placements, the accounts with their limits, and the nodes.
+/// The store of its home grows by the lines of each checkpoint while the daemon is stopped, and the
+/// daemon rebuilds its projections from it at its start, in the world of the bench and with its
+/// price table. Its node is a node of its own, which no log names (`own_ids`), so that every node
+/// of a log is judged by its reports, as the kit judges it.
+///
+/// The seed is held as the test of the server holds it, in its own world: every view but the tasks
+/// of runs and agents, so the runs that it ends in no order of their starts and the agent of
+/// `promo-3` that runs in two sessions (#278), with what each session runs with, which states the
+/// model and the account that the seed log reports after each start (#269).
+#[test]
+fn views_match_the_golden_views_at_every_checkpoint() {
+    let mut used_up = Vec::new();
+    for (name, folder) in bench_logs() {
+        let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+        let home = Home::new("views").expect("a home of the test");
+        write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+        let mut appended = 0;
+        for checkpoint in &log.views.checkpoints {
+            let case = format!("{name} after {} events", checkpoint.after);
+            let to = checkpoint.after as usize;
+            append(home.folder(), &log, appended..to);
+            appended = to;
+            let serving = Serving::start(
+                home.folder(),
+                checkpoint.at,
+                false,
+                Given {
+                    world: bench_world(&log, checkpoint),
+                    prices: Some(bench::prices(Timestamp::MIN)),
+                    ..Given::default()
+                },
+            );
+            let views = &checkpoint.views;
+            let projects: Page<ProjectView> = serving.get("/v1/projects");
+            assert_eq!(projects.items, views.projects, "the projects of {case}");
+            let (runs, agents) = without_tasks(
+                serving.all::<RunView>("/v1/runs"),
+                serving.all::<AgentView>("/v1/agents"),
+            );
+            let (golden_runs, golden_agents) =
+                without_tasks(views.runs.clone(), views.agents.clone());
+            assert_eq!(runs, golden_runs, "the runs of {case}");
+            assert_eq!(agents, golden_agents, "the agents of {case}");
+            let sessions: Vec<SessionView> = serving.all("/v1/sessions");
+            assert_eq!(sessions, views.sessions, "the sessions of {case}");
+            let placements: Vec<PlacementView> = serving.all("/v1/placements");
+            assert_eq!(placements, views.placements, "the placements of {case}");
+            let mut accounts: Page<AccountView> = serving.get("/v1/accounts");
+            for account in &mut accounts.items {
+                for limit in &mut account.limits {
+                    if let Some(at) = limit.used_up_at.take() {
+                        used_up.push((name.clone(), checkpoint.after, at));
+                    }
+                }
+            }
+            assert_eq!(accounts.items, views.accounts, "the accounts of {case}");
+            let nodes: Page<NodeView> = serving.get("/v1/nodes");
+            assert_eq!(nodes.items, views.nodes, "the nodes of {case}");
+            serving.stop();
+        }
+    }
+    let stated: Vec<(String, u32, Timestamp)> = USED_UP
+        .iter()
+        .map(|(name, after, at)| ((*name).to_owned(), *after, at.parse().expect("a time")))
+        .collect();
+    assert_eq!(
+        used_up, stated,
+        "a window read whole is used up at its first whole reading, where the kit states no time"
+    );
+
+    let log = seed();
+    let home = Home::new("views-seed").expect("a home of the test");
+    write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+    let (world, prices) = seed_world_of();
+    let mut appended = 0;
+    let mut placed = 0;
+    for checkpoint in &log.views.checkpoints {
+        let case = format!("the seed after {} events", checkpoint.after);
+        let to = checkpoint.after as usize;
+        append(home.folder(), &log, appended..to);
+        appended = to;
+        let serving = Serving::start(
+            home.folder(),
+            checkpoint.at,
+            false,
+            Given {
+                world: world.clone(),
+                prices: Some(prices.clone()),
+                ..Given::default()
+            },
+        );
+        let views = &checkpoint.views;
+        let projects: Page<ProjectView> = serving.get("/v1/projects");
+        assert_eq!(projects.items, views.projects, "the projects of {case}");
+        let (runs, agents) = without_tasks(
+            serving.all::<RunView>("/v1/runs"),
+            serving.all::<AgentView>("/v1/agents"),
+        );
+        let (golden_runs, golden_agents) = without_tasks(views.runs.clone(), views.agents.clone());
+        assert_eq!(runs, golden_runs, "the runs of {case}");
+        assert_eq!(agents, golden_agents, "the agents of {case}");
+        let sessions: Vec<SessionView> = serving.all("/v1/sessions");
+        assert_eq!(sessions, views.sessions, "the sessions of {case}");
+        let placements: Vec<PlacementView> = serving.all("/v1/placements");
+        assert_eq!(placements, views.placements, "the placements of {case}");
+        placed += placements.len();
+        let accounts: Page<AccountView> = serving.get("/v1/accounts");
+        assert_eq!(accounts.items, views.accounts, "the accounts of {case}");
+        let nodes: Page<NodeView> = serving.get("/v1/nodes");
+        assert_eq!(nodes.items, views.nodes, "the nodes of {case}");
+        serving.stop();
+    }
+    assert!(placed > 0, "the seed decides placements");
+}

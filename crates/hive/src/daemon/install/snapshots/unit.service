@@ -1,0 +1,12 @@
+[Unit]
+Description=The Hive daemon of the home /home/dev/Work "100%%" & Play/hive home
+
+[Service]
+Type=simple
+ExecStart="/opt/hive tools/bin/hive" daemon --detached
+Environment="HIVE_HOME=/home/dev/Work \"100%%\" & Play/hive home"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+futures-core.workspace = true
 getrandom.workspace = true
 hive-adapter = { path = "../hive-adapter" }
 hive-api = { path = "../hive-api" }
@@ -27,9 +28,13 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
 hive-testkit = { path = "../hive-testkit" }
+proptest.workspace = true
+serde.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
