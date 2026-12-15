@@ -63,6 +63,18 @@ const RECORDING: &str = "HIVE_RECORDING";
 /// forked has, holds nothing and stays empty.
 const ROLE: Class = Class::Name(Sort::Person);
 
+/// The class of the names of the tools that lead the list of tools on offer, which the transcript
+/// keeps under `attachment.leadingTools[]`.
+///
+/// A skill or a command of a plugin stands there as `<plugin>:<name>`, and the plugin is a name
+/// that a person or a project chose: the class of a tool keeps a name in that form whole, as it
+/// replaces only the server of a tool of the form `mcp__<server>__<tool>`. The kit has no class
+/// that replaces the part before `:` alone, so the whole name is of the class of a name, as a role
+/// is: each name becomes an invented name of the sort of a project, the same name the same in
+/// every file, so that two tools stay two. The harness's own words that may stand there are
+/// replaced with them, which the reading of the transcript does not need.
+const LEADING: Class = Class::Name(Sort::Project);
+
 /// The line of the recorder of the hooks, and the fields of the input of each point.
 const HOOK: &[(&str, Class)] = &[
     ("point", Class::Keep),
@@ -476,7 +488,7 @@ const TRANSCRIPT: &[(&str, Class)] = &[
     ("attachment.managedPr", Class::Keep),
     ("attachment.systemPrompt[]", Class::Text),
     ("attachment.reminderFold", Class::Keep),
-    ("attachment.leadingTools[]", Class::Tool),
+    ("attachment.leadingTools[]", LEADING),
     ("attachment.echoWireToolInputs", Class::Keep),
     ("attachment.contextRendering", Class::Text),
     ("attachment.tools[].name", Class::Tool),
@@ -807,6 +819,32 @@ fn a_recording_becomes_the_first_fixtures() {
     );
     // The scrub passed: what it wrote stays, for the person to read before it is committed.
     written.0.clear();
+}
+
+/// A name of a plugin among the leading tools is replaced: each name of the form
+/// `<plugin>:<name>` becomes an invented name, the same name the same, and no part of it stays.
+#[test]
+fn the_plugin_of_a_leading_tool_is_replaced() {
+    let mut scrubber = Scrubber::new(rules(), Vec::new());
+    let mut report = Report::default();
+    let line = r#"{"type":"attachment","attachment":{"type":"deferred_tools_delta","leadingTools":["a-plugin:a-skill","a-plugin:another","a-plugin:a-skill"]}}"#;
+    let scrubbed = scrubber
+        .line(line, &mut report)
+        .unwrap_or_else(|why| panic!("the line scrubs: {why:?}"));
+    let value: Value = serde_json::from_str(&scrubbed).unwrap();
+    let leading: Vec<&str> = value["attachment"]["leadingTools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        leading,
+        ["shop-backend", "media", "shop-backend"],
+        "{scrubbed}"
+    );
+    assert!(!scrubbed.contains("a-plugin"), "{scrubbed}");
+    assert_eq!(report.replaced.get(&LEADING), Some(&3), "{report:?}");
 }
 
 #[test]
