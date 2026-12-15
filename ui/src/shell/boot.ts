@@ -10,8 +10,18 @@
 // Once the door is open, the shell loads the project tree, unnarrowed, which the filter of the
 // head draws, and loads it again at the pace of the page whenever the live stream marks the lists
 // stale. Until a first tree comes, it is asked again after `RETRY_MS`. Where the daemon ends the
-// credential, on any request or on the stream, the page forgets it and closes the door. Where the
-// daemon does not answer at the start, the page says so.
+// credential, on any request or on the stream, the page forgets it and closes the door, and a page
+// that is closed asks nothing more. Where the daemon does not answer at the start, the page says so.
+//
+// Every tab of the origin shares the credential ([`./door/credential.ts`]). A tab whose door is
+// closed takes the one that another tab kept, and loads again with it, whatever the order in which
+// the event of the storage and the answers that the tab still waits for come: the page forgets the
+// credential that the daemon refused and no other, and a door that closes while the page holds a
+// credential that is not the refused one loads the page again with it. Once a tab is told that
+// another tab found a credential refused, it never sends it: where another tab empties the storage
+// of the one that this tab holds, the page drops it and closes its door, as a refusal would. A page
+// that closed so while it went through the door with a code loads again with the credential that
+// the code gave.
 //
 // Only a page that is shown holds a stream ([`./live/store.ts`]): a page that starts hidden, as a
 // tab opened in the background, is paused from its first load until it is shown.
@@ -100,15 +110,23 @@ export function boot(window: Window, clock: PageClock = browserClock): Page {
   // Read before `enter` takes the code out of the address.
   const opening = codeOf(window.location.hash) !== null;
 
-  /** Closes the door: the stream stops, and the credential that the daemon refused is forgotten. */
+  /** Closes the door: the stream stops, and no load of the tree waits. The credential that the
+   * daemon refused is forgotten already, by the client of the API or by the door, which forget that
+   * one alone. A credential that the page holds still is not the refused one: the page took it from
+   * another tab, or a code gave it, after the refused request left, and the page loads again with
+   * it. */
   function close(why: Closed): void {
-    const token = credential.token();
-    if (token !== null) credential.forget(token);
     cancelTree?.();
     cancelTree = null;
+    pacer?.stop();
     live.stop(true);
     page.booted.value = { state: "closed", why };
+    if (credential.token() !== null) window.location.reload();
   }
+
+  /** Whether the door stands closed now: an event of the storage, or an answer that the page
+   * waited for, may have closed it meanwhile. */
+  const closedNow = (): boolean => page.booted.value.state === "closed";
 
   /** Whether an error is the end of the credential, which closes the door. */
   function ended(error: unknown): boolean {
@@ -138,6 +156,8 @@ export function boot(window: Window, clock: PageClock = browserClock): Page {
   /** Whether a tree of projects came, against which the choice of the address is judged. */
   let tree = false;
   let cancelTree: (() => void) | null = null;
+  /** The pace of the loads of the tree, once the door is open. */
+  let pacer: Pacer | null = null;
 
   /** Settles the choice of the address against the tree, and takes out of the address what the
    * tree does not hold. */
@@ -182,11 +202,17 @@ export function boot(window: Window, clock: PageClock = browserClock): Page {
       return;
     }
     if (!door.open) {
-      page.booted.value = { state: "closed", why: door.why };
+      close(door.why);
+      return;
+    }
+    // Another tab emptied the storage of the credential that the page held while a code went
+    // through the door, and the page closed: it loads again with the credential that the code gave.
+    if (closedNow()) {
+      close("ended");
       return;
     }
     await loadProjects();
-    if (page.booted.value.state === "closed") return;
+    if (closedNow()) return;
     if (tree) choose(opening);
     watch(
       () => page.router.address.value,
@@ -199,9 +225,10 @@ export function boot(window: Window, clock: PageClock = browserClock): Page {
       if (text === null) window.localStorage.removeItem(CHOSEN_KEY);
       else window.localStorage.setItem(CHOSEN_KEY, text);
     });
-    const pacer = new Pacer(clock, loadProjects);
+    const paced = new Pacer(clock, loadProjects);
+    pacer = paced;
     live.subscribe((mark) => {
-      if (mark.all || mark.lists) pacer.want(mark);
+      if (mark.all || mark.lists) paced.want(mark);
     });
     watch(live.state, (state) => {
       if (state === "ended" && page.booted.value.state === "open") close("ended");
@@ -227,8 +254,10 @@ export function boot(window: Window, clock: PageClock = browserClock): Page {
   }
 
   void start();
-  window.addEventListener("storage", () => {
-    if (credential.adopt() && page.booted.value.state === "closed") window.location.reload();
+  window.addEventListener("storage", (event) => {
+    const change = credential.adopt(event);
+    if (change === "dropped") close("ended");
+    else if (change === "taken" && page.booted.value.state === "closed") window.location.reload();
   });
   window.addEventListener("visibilitychange", () => (window.document.hidden ? live.hidden() : live.shown()));
   if (window.document.hidden) live.hidden();

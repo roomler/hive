@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { Api, type Send } from "../../src/api/client.ts";
-import { Credential, KEY, type Store } from "../../src/shell/door/credential.ts";
+import { CHOSEN_KEY, Credential, KEY, type Store } from "../../src/shell/door/credential.ts";
 import { codeOf, enter } from "../../src/shell/door/open.ts";
 
 class MapStore implements Store {
@@ -130,12 +130,35 @@ test("a tab takes the credential that another tab kept, and keeps a newer one wh
   const second = new Credential(store);
   first.keep("t1");
   assert.equal(second.token(), null);
-  assert.equal(second.adopt(), true, "the event storage brings the credential of the other tab");
+  assert.equal(second.adopt({ key: KEY, oldValue: null, newValue: "t1" }), "taken", "the event storage brings the credential of the other tab");
   assert.equal(second.token(), "t1");
-  assert.equal(second.adopt(), false, "what it holds is no news");
+  assert.equal(second.adopt({ key: KEY, oldValue: null, newValue: "t1" }), null, "what it holds is no news");
   second.keep("t2");
   first.forget("t1");
   assert.equal(store.getItem(KEY), "t2", "a refusal of the old credential leaves the newer one in the storage");
-  store.removeItem(KEY);
-  assert.equal(first.adopt(), false, "a storage emptied by another tab brings nothing");
+});
+
+test("a tab drops the credential that another tab found refused and emptied the storage of, and a tab that holds another keeps it", () => {
+  const store = new MapStore();
+  store.setItem(KEY, "t2");
+  const other = new Credential(store);
+  store.setItem(KEY, "t1");
+  const first = new Credential(store);
+  const second = new Credential(store);
+  let ended = 0;
+  second.onEnded(() => (ended += 1));
+  first.refused("t1");
+  assert.equal(store.getItem(KEY), null, "the tab that the daemon refused empties the storage");
+  const emptied = { key: KEY, oldValue: "t1", newValue: null };
+  assert.equal(second.adopt({ key: CHOSEN_KEY, oldValue: "t1", newValue: null }), null, "a change of another key ends nothing");
+  assert.equal(second.adopt({ key: null, oldValue: null, newValue: null }), null, "a storage cleared names no credential");
+  assert.equal(second.token(), "t1");
+  assert.equal(second.adopt(emptied), "dropped", "a tab drops the credential that another tab found refused");
+  assert.equal(second.token(), null);
+  assert.equal(ended, 1, "its end is told as a refusal is");
+  assert.equal(second.adopt(emptied), null, "a credential that the tab no longer holds ends nothing");
+  assert.equal(ended, 1);
+  assert.equal(other.adopt({ key: KEY, oldValue: "t2", newValue: "t1" }), null, "a change that did not empty the storage drops nothing");
+  assert.equal(other.adopt(emptied), null, "a tab that holds another credential keeps it");
+  assert.equal(other.token(), "t2");
 });
