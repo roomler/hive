@@ -1,4 +1,17 @@
 //! The placement family: the router decided a placement.
+//!
+//! A decision is for the agent of its envelope, in the session of its envelope. Where that agent is
+//! the agent of the session, as its `session.started` names it, the decision is the session's own.
+//! Where it is another agent, it is the decision of a worker hosted in that session: a worker that a
+//! harness started inside the session of another agent, as Claude Code starts its native workers,
+//! which has no session of its own and whose own events sit in its host's session under its own
+//! agent. A router decides such a worker once, when the worker's start is taken, at any level.
+//!
+//! The data is the same for both, and no rule of the kind tells them apart, since an event does
+//! not say which agent its session belongs to. A reader that takes a decision as the session's
+//! holds the agent of its envelope against the session's start, and a reader that keys decisions
+//! by the session alone takes a worker's decision for its host's. A decision that names the agent
+//! of its session reads as the session's own.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -84,7 +97,8 @@ impl Kind for Decided {
     /// The choice keeps the rules of a chosen placement: an account that the strategy `priority`
     /// or `most-headroom` or the person chose is one that the person listed, a reason without a
     /// source of the account names no account, a tier is not lowered to itself, and no tier is
-    /// lowered to `max`.
+    /// lowered to `max`. The agent of the envelope is the session's or a worker hosted in it, which
+    /// no rule here can tell apart (the module doc).
     fn check(&self, _event: &EventFields) -> Result<(), EventError> {
         self.placement.placement().map(|_| ())
     }
@@ -107,7 +121,9 @@ pub enum Level {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{EVENT, read, round_trip, text};
+    use crate::event::Data;
+    use crate::event::tests::{AGENT, EVENT, SESSION, read, round_trip, text};
+    use crate::id::{AgentId, ExternalId, SessionId};
     use crate::spine::SpineError;
 
     const PLACE: &str = r#""harness":"claude-code","node":"019af463-8f9b-7005-8203-040506070809","workspace":"019af463-8f9b-7006-8203-040506070809""#;
@@ -179,5 +195,45 @@ mod tests {
             .unwrap_err(),
             EventError::Spine(SpineError::DowngradedToSame)
         );
+    }
+
+    /// A decision for a worker hosted in the session names the worker as the agent of its envelope,
+    /// in the session of its envelope, and is the same data as a decision of the session: at each
+    /// of the three levels it reads and writes back as it came, in the first version of the kind,
+    /// and nothing in the event tells it from the session's, which a reader learns from the start
+    /// of the session (the module doc).
+    #[test]
+    fn a_decision_for_a_worker_hosted_in_the_session_names_the_worker_as_its_agent() {
+        let session: SessionId = serde_json::from_str(&format!(r#""{SESSION}""#)).unwrap();
+        let harness_id = ExternalId::try_from("a3f9c2e17b6d04e58".to_owned()).unwrap();
+        let worker = AgentId::worker(session, &harness_id);
+        for level in ["shadow", "advise", "enforce"] {
+            let data = format!(
+                r#"{{"placement":{},"level":"{level}"}}"#,
+                chosen("standard", "null")
+            );
+            let of_the_session = round_trip(&text(
+                EVENT,
+                "placement.decided",
+                &data,
+                "null",
+                Depth::Session,
+            ));
+            let text_of_the_worker =
+                text(EVENT, "placement.decided", &data, "null", Depth::Session).replace(
+                    &format!(r#""agent":"{AGENT}""#),
+                    &format!(r#""agent":"{worker}""#),
+                );
+            let of_the_worker = round_trip(&text_of_the_worker);
+            assert!(text_of_the_worker.contains(r#""version":1,"#), "{level}");
+            assert_eq!(of_the_worker.agent, Some(worker), "{level}");
+            assert_eq!(of_the_worker.session, Some(session), "{level}");
+            assert_eq!(of_the_worker.data.version(), Version::FIRST, "{level}");
+            assert_eq!(of_the_worker.data, of_the_session.data, "{level}");
+            assert!(
+                matches!(of_the_worker.data, Data::PlacementDecided(_)),
+                "{level}"
+            );
+        }
     }
 }
