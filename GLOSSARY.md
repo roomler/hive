@@ -343,3 +343,7 @@ _Avoid_: recommendation, suggestion, auto-fix
 **Scrubber**:
 The door of the test kit through which a recording of a real session of a harness enters the repository as a fixture. It keeps the structure, the keys that its rules name and the words of the harness that they keep, replaces every other key and every name, path and text with invented ones and every secret with a mark, and fails where its output still holds a planted value, a name that the computer that runs it gives of itself, or a name that the person lists. A recording is scrubbed on the computer that made it, so that the names it looks for are those of the computer of the recording. It is no part of Hive at run time.
 _Avoid_: sanitizer, which keeps secrets out of what a model reads and Hive stores; redactor, anonymiser
+
+**Performance budget**:
+A bound or a trend that a measure of speed, size or use is held to, such as the round trip of a hook, the latency of the API or the memory of the daemon over a simulated week. A measure that leaves its bound, or is worse than its trend, fails the night.
+_Avoid_: budget alone, which is a cap on spending

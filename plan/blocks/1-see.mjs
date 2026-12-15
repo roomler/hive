@@ -568,7 +568,7 @@ export default [
   {
     id: "B23",
     title: "Nightly lanes: soak, budgets, mutation, fuzzing, the coverage ledger",
-    phase: 1, area: "test", klass: "B", mix: "standard", lanes: 3, person: 20, deps: ["B02", "B06"],
+    phase: 1, area: "test", klass: "B", mix: "standard", lanes: 3, person: 20, deps: ["B02", "B06"], after: ["B22"],
     goal: "The checks that are too slow for every change, and the one list that says what has a test and what does not.",
     tasks: [
       [1, "Soak: a simulated week through a real daemon, with thousands of sessions and millions of events. Memory, open handles, file size and query times stay inside budgets."],
@@ -588,7 +588,7 @@ export default [
       ["static", "The ledger's generator has tests: a kind with a test, without one, and with a written reason."],
       ["integration", "Each lane against its seeded fault, on a branch."],
     ],
-    needs: ["B02 and B06. Gate: the contract freeze (B07)."],
+    needs: ["B02 and B06. Gate: the contract freeze (B07). Joins with B22, which holds the `justfile` before it."],
     open: [
       ["How long may the night take?", "Two hours on hosted runners. What does not fit moves to a weekly lane."],
       ["How does another block add its target to a lane?", "By its folder. A lane runs what it finds under a folder that every crate may have, so that a block adds a file of its own and no line of the workflow. Where a tool wants one file that names every target, as the manifest of a fuzzing package does, that file is asked for as a shared path in the ownership map, with a contract change."],
@@ -630,7 +630,7 @@ export default [
   {
     id: "B25",
     title: "Test landscape and `hive-selftest` on real nodes",
-    phase: 1, area: "test", klass: "C", mix: "platform", lanes: 3, person: 120, deps: ["B06"], after: ["B22"], labels: ["platform", "nodes"],
+    phase: 1, area: "test", klass: "C", mix: "platform", lanes: 3, person: 120, deps: ["B06"], after: ["B22", "B23"], labels: ["platform", "nodes"],
     goal: "The nodes that no hosted runner resembles (a locked-down laptop, a server nobody is logged into) take part in every phase's checks, through a carrier that already reaches them.",
     tasks: [
       [1, "The test landscape: a file under `~/.hive/landscapes/` that lists test nodes by the names the person gave them, with tags for system, kind of session, network, and managed or not. The repository holds a version without names."],
@@ -660,7 +660,7 @@ export default [
       ["node", "The selftest across the test landscape."],
     ],
     needs: [
-      "B06. Joins with B22, whose build it delivers.",
+      "B06. Joins with B22, whose build it delivers, and with B23, after which it holds the `justfile`.",
       "Nodes in a Roomler organisation of the person's own, tagged and enabled by the person. An organisation of throwaway virtual machines for what must not be tried on a machine somebody uses: uninstall, restart, sleep and wake, a full disk.",
     ],
     platforms: [

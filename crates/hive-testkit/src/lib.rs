@@ -7,6 +7,7 @@ pub mod canary;
 pub mod fake;
 pub mod golden;
 pub mod mock_api;
+pub mod nightly;
 pub mod nodes;
 pub mod proxy;
 pub mod runner;
