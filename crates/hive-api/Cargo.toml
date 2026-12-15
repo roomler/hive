@@ -18,9 +18,11 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+toml.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
+hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true
 regex.workspace = true

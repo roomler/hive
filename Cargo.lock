@@ -561,12 +561,14 @@ version = "0.0.0"
 dependencies = [
  "hive-core",
  "hive-store",
+ "hive-testkit",
  "proptest",
  "regex",
  "schemars",
  "serde",
  "serde_json",
  "sha2",
+ "toml",
  "uuid",
 ]
 
