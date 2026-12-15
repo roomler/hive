@@ -1,0 +1,8 @@
+transcripts read: 2, lines: 400
+read     assistant                        2.1.348      190
+read     user                             2.1.348      200
+unknown  system/a_new_note                2.1.348      4
+unknown  system/a_new_note                2.1.349      1
+unknown  a-kind-whose-name-is-longer-than-its-column 2.1.349      2
+no line                                                1
+skipped 8 of 400 lines: 2.00 %, at or above 0.50 %: give each shape that is not known a ticket

@@ -1,0 +1,36 @@
+{
+  "cursor": "m1.c4a7.20",
+  "at": "2030-01-07T08:15:40.000Z",
+  "narrowed": null,
+  "zone": "UTC",
+  "by": ["project"],
+  "rows": [
+    {
+      "key": [{ "by": "project", "project": "01938000-0000-7000-8000-0000000c4a77" }],
+      "amounts": {
+        "cost": { "money": 30000, "unpriced": 1 },
+        "requests": 5,
+        "tokens": { "input": 1500, "output": 1200, "cache_read": 40000, "cache_write": [{ "lifetime": 300000, "tokens": 8000 }] },
+        "cold_starts": 1,
+        "cold_start_cost": { "money": 10000, "unpriced": 0 }
+      }
+    },
+    {
+      "key": [{ "by": "project", "project": "01938000-0000-7000-8000-00000000b00c" }],
+      "amounts": {
+        "cost": { "money": 11250, "unpriced": 0 },
+        "requests": 2,
+        "tokens": { "input": 650, "output": 640, "cache_read": 21200, "cache_write": [] },
+        "cold_starts": 0,
+        "cold_start_cost": { "money": 0, "unpriced": 0 }
+      }
+    }
+  ],
+  "total": {
+    "cost": { "money": 41250, "unpriced": 1 },
+    "requests": 7,
+    "tokens": { "input": 2150, "output": 1840, "cache_read": 61200, "cache_write": [{ "lifetime": 300000, "tokens": 8000 }] },
+    "cold_starts": 1,
+    "cold_start_cost": { "money": 10000, "unpriced": 0 }
+  }
+}

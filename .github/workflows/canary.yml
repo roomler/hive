@@ -1,0 +1,193 @@
+# The harness canary and the live smoke (block B24).
+#
+# One session of the newest release of the harness on each system of the night, on an API account
+# under a cap: its recording is scrubbed into a fixture by the adapter's own test and compared with
+# the adapter's fixtures, Hive's check reads its transcript, and Hive's totals are compared with the
+# provider's. It runs on a schedule and by hand, and never on a change: no pull request, no queue
+# and no push starts it, so no gate waits on it and no change of a branch reaches its key.
+# docs/testing.md says where it runs and who pays. tools/canary/workflow.test.mjs holds this file
+# to its rules.
+
+name: canary
+
+on:
+  schedule:
+    # Every night on Linux, and on Sunday on the three systems (tools/canary/main.mjs, SCHEDULES).
+    - cron: "41 3 * * 1-6"
+    - cron: "41 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "The systems of the sessions"
+        type: choice
+        options: [linux, all]
+        default: linux
+
+permissions: {}
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE: "24"
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      standing: ${{ steps.plan.outputs.standing }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      cap: ${{ steps.plan.outputs.cap }}
+    steps:
+      - name: Check out the main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: The newest release of the harness, and the systems and the cap of the night
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          SYSTEMS: ${{ inputs.systems }}
+        run: node tools/canary/main.mjs plan
+
+  session:
+    name: session (${{ matrix.system }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    environment: canary
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Build Hive, and the pseudo-terminal of the test kit
+        run: cargo build --locked --release -p hive -p hive-testkit --bin hive --bin hive-pty
+      - name: The bench, the release of the harness in it, and Hive's setup
+        env:
+          RELEASE: ${{ needs.plan.outputs.release }}
+        run: node tools/canary/main.mjs install "$RUNNER_TEMP/canary"
+      - name: One session under the guard
+        # A re-run of the night starts no session and says so: the night's cap is spent once, and a
+        # run by hand holds a cap of its own (tools/canary/main.mjs, attemptOf).
+        env:
+          HIVE_CANARY_API_KEY: ${{ secrets.CANARY_API_KEY }}
+          CAP: ${{ needs.plan.outputs.cap }}
+        run: node tools/canary/main.mjs session "$RUNNER_TEMP/canary"
+      - name: The fixture of the night, by the adapter's own test
+        if: ${{ !cancelled() }}
+        run: node tools/canary/main.mjs scrub "$RUNNER_TEMP/canary"
+      - name: The night of the session, and its shapes against the adapter's fixtures
+        if: ${{ !cancelled() }}
+        env:
+          STANDING: ${{ needs.plan.outputs.standing }}
+        run: node tools/canary/main.mjs shapes "$RUNNER_TEMP/canary"
+      - name: Keep what the session found, its recording scrubbed and Hive's output searched for the key
+        # out/ is the one way out of the job, and only what the step of the session searched for the
+        # key, or what the steps after it made of that, enters it (tools/canary/report.mjs, OUT).
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-${{ matrix.system }}
+          path: ${{ runner.temp }}/canary/out
+          if-no-files-found: error
+          retention-days: 30
+
+  provider:
+    name: provider
+    runs-on: ubuntu-24.04
+    environment: canary-provider
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Check out the main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Hive's totals of the nights before against the provider's, day by day
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEDERATION: ${{ vars.CANARY_FEDERATION }}
+        run: node tools/canary/main.mjs provider "$RUNNER_TEMP/provider"
+      - name: Keep the comparison
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-provider
+          path: ${{ runner.temp }}/provider/out
+          if-no-files-found: error
+          retention-days: 30
+
+  report:
+    name: report
+    needs: [plan, session, provider]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out the main branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Take what the sessions and the comparison kept
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: canary-*
+          path: ${{ runner.temp }}/night
+      - name: The verdict, the one ticket of each finding, and the raise
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          STANDING: ${{ needs.plan.outputs.standing }}
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+        run: node tools/canary/main.mjs report "$RUNNER_TEMP/night"
+      - name: Keep the raise of the tested file that a green night proposes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: raise
+          path: ${{ runner.temp }}/night/raise
+          if-no-files-found: ignore
+          retention-days: 30

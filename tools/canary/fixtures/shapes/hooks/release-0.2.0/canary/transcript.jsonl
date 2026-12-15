@@ -1,0 +1,4 @@
+{"type":"permission-mode","permissionMode":"default","sessionId":"a0a0a0a0-0000-400a-8aa0-0a0aa00a0001"}
+{"type":"user","uuid":"00000000-0000-4000-8000-000000000001","parentUuid":null,"sessionId":"a0a0a0a0-0000-400a-8aa0-0a0aa00a0001","timestamp":"2030-01-07T08:00:00.000Z","message":{"role":"user","content":"alder birch"}}
+{"type":"assistant","uuid":"00000000-0000-4000-8000-000000000002","parentUuid":"00000000-0000-4000-8000-000000000001","sessionId":"a0a0a0a0-0000-400a-8aa0-0a0aa00a0001","timestamp":"2030-01-07T08:00:01.000Z","message":{"role":"assistant","model":"claude-haiku-0-1","content":[{"type":"text","text":"cedar"}],"usage":{"input_tokens":120,"output_tokens":8}}}
+{"type":"system","subtype":"turn_duration","uuid":"00000000-0000-4000-8000-000000000003","sessionId":"a0a0a0a0-0000-400a-8aa0-0a0aa00a0001","timestamp":"2030-01-07T08:00:02.000Z","durationMs":1800}

@@ -1,0 +1,8 @@
+{
+  "harness": "claude-code",
+  "surfaces": [
+    "transcript"
+  ],
+  "system": "linux",
+  "version": "0.1.0"
+}

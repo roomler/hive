@@ -1,0 +1,8 @@
+transcripts read: 2, lines: 31
+read     assistant                        2.1.348      12
+read     user                             2.1.348      11
+passed   ai-title                         2.1.348      1
+passed   permission-mode                  2.1.348      1
+passed   system/turn_duration             2.1.348      3
+read     user                             -            3
+skipped 0 of 31 lines: 0.00 %
