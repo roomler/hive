@@ -2,6 +2,8 @@
 //! decision from the ledger of shadow mode, and its two costs and its drift from its requests as
 //! the projection of cost (B10) keeps them. The daemon makes each item of `router.sessions` with
 //! [`view_of`], from the ledger and the projection of cost; nothing here reads a store or a clock.
+//! The item is made by its constructor, `RouterSessionView::new`, and never by its fields, so that
+//! this code builds unchanged as the view gains a member.
 //!
 //! - **The decision** is the first that the ledger holds for the session, by its time and then its
 //!   id, as its event holds it, with its level. Where it holds none and the writer of shadow mode
@@ -137,19 +139,19 @@ fn view_with(
             })
         })
         .transpose()?;
-    Ok(Some(RouterSessionView {
+    Ok(Some(RouterSessionView::new(
         session,
-        agent: facts.agent,
-        run: facts.run,
-        project: facts.project,
-        role: facts.role,
-        started_at: facts.started_at,
+        facts.agent,
+        facts.run,
+        facts.project,
+        facts.role,
+        facts.started_at,
         decision,
-        requests: count_of(requests.len())?,
-        measured: measured(requests)?,
+        count_of(requests.len())?,
+        measured(requests)?,
         prediction,
-        drift: Some(drift_of(requests, spellings)?),
-    }))
+        Some(drift_of(requests, spellings)?),
+    )))
 }
 
 /// The measured cost of a session's requests: the sum of those whose cost is known, with the
