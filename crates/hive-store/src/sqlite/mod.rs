@@ -21,9 +21,18 @@
 //! may hold it all the same: the next opening then recovers it, with the files of its bodies,
 //! which the store keeps until then (`SqliteStore::commit_group`). The writer takes every job
 //! that waits when it starts a group, so a busy store commits many jobs at once and an idle one
-//! commits each at once, and no timer gathers them. `busy_timeout` is 0: no call of the store
-//! waits on another program. The opening runs `quick_check` where the last writer did not stop
-//! cleanly ([`SqliteStore::close`]).
+//! commits each at once, and no timer gathers them. No call of the store waits for real time, or
+//! on another program: the writer's connection takes again at once, a bounded number of times, a
+//! lock that another connection holds for a moment (below), and every other connection of the
+//! store waits for no lock (`busy_timeout` 0). The opening runs `quick_check` where the last
+//! writer did not stop cleanly ([`SqliteStore::close`]).
+//!
+//! No commit copies the journal into the file: a checkpointer of the store does that beside the
+//! writer, on a connection and a thread of its own, and the writer copies the rest itself only
+//! where a stream of commits never pauses for it (`checkpoint`). A connection that reads the
+//! journal beside the writer, the checkpointer's, a reader's or one of another program, takes the
+//! lock of the writer for a moment where it reads the head of the index of the journal while a
+//! commit writes it, so the writer's connection takes such a lock again, from its opening on.
 //!
 //! # One writer for as long as it lives
 //!
@@ -64,6 +73,7 @@ pub mod schema;
 
 mod append;
 mod bodies;
+mod checkpoint;
 #[cfg(test)]
 mod kill;
 #[cfg(test)]
@@ -128,6 +138,9 @@ pub struct SqliteStore {
     /// The group of the writer thread that is open, where one is: an append is then a savepoint
     /// inside it, and otherwise a transaction of its own.
     group: Option<Group>,
+    /// The checkpoints of the journal, and the checkpointer once it started. Its drop stops the
+    /// checkpointer and closes its connection before the connection that writes closes.
+    checkpoints: checkpoint::Checkpoints,
     /// The connections of readers that were let go. They drop before the connection that writes,
     /// so that it is the last to close, and the close of the store takes them first.
     idle: Idle,
@@ -388,9 +401,12 @@ impl SqliteStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let connection = Connection::open_with_flags(&file, flags).map_err(failed)?;
-        // rusqlite waits five seconds for a lock by default, which would be a wait for real time.
-        connection.busy_timeout(Duration::ZERO).map_err(failed)?;
+        let mut connection = Connection::open_with_flags(&file, flags).map_err(failed)?;
+        // rusqlite waits five seconds for a lock by default, which would be a wait for real time:
+        // the writer takes again at once a lock that another connection holds for a moment
+        // (`checkpoint`), and a lock held for longer refuses the call after a bounded number of
+        // tries.
+        checkpoint::tries_again(&mut connection).map_err(failed)?;
         // Nothing is written before the file is judged, so a file that is refused stays as it was.
         let found = Found::of(&connection).map_err(failed)?;
         let new = found.tables == 0;
@@ -478,6 +494,7 @@ impl SqliteStore {
             store: Self {
                 id,
                 blobs,
+                checkpoints: checkpoint::Checkpoints::new(file.clone(), care.synced),
                 file,
                 group: None,
                 idle: Idle::default(),
@@ -532,7 +549,8 @@ impl SqliteStore {
     /// [`SqliteStore::open_for_a_test`] syncs nothing already. Only a test build has it: every
     /// store that the daemon opens syncs each commit, as the opening sets it.
     #[cfg(test)]
-    pub(crate) fn sync_off(&self) -> Result<(), StoreError> {
+    pub(crate) fn sync_off(&mut self) -> Result<(), StoreError> {
+        self.checkpoints.sync_off();
         self.connection
             .pragma_update(None, "synchronous", "OFF")
             .map_err(StoreError::new)
@@ -556,16 +574,15 @@ impl SqliteStore {
             return work(&self.connection, &mut self.blobs);
         }
         self.begin_group().map_err(stored)?;
-        match work(&self.connection, &mut self.blobs) {
-            Ok(value) => {
-                self.commit_group().map_err(stored)?;
-                Ok(value)
-            }
+        let done = match work(&self.connection, &mut self.blobs) {
+            Ok(value) => self.commit_group().map(|()| value).map_err(stored),
             Err(error) => {
                 self.rollback_group();
                 Err(error)
             }
-        }
+        };
+        self.after_group();
+        done
     }
 
     /// Stops the writer cleanly: the mark that the next opening needs no check, and a checkpoint
@@ -576,9 +593,13 @@ impl SqliteStore {
             mut blobs,
             lock,
             idle,
+            checkpoints,
             ..
         } = self;
-        // The connections that readers let go close first, so that the writer's is the last.
+        // The checkpointer ends after the pass that it is in, and its connection and those that
+        // readers let go close first, so that the writer's is the last: its checkpoint below then
+        // finds the lock of the checkpoint free.
+        drop(checkpoints);
         drop(idle);
         let closed = closed(connection, &mut blobs);
         // The lock of the writer ends once its connection is closed, and not before.
@@ -702,6 +723,17 @@ impl SqliteStore {
         }
     }
 
+    /// What the writer does after a group, once its callers are answered: it reads the journal,
+    /// wakes the checkpointer each time that the journal grew by its bound, and copies the rest
+    /// itself where a stream of groups never let the checkpointer copy it whole (`checkpoint`). It
+    /// does nothing while a group or a transaction is open, and nothing of it fails the group,
+    /// which is done.
+    pub(crate) fn after_group(&mut self) {
+        if self.group.is_none() && self.connection.is_autocommit() {
+            self.checkpoints.after_group(&self.connection);
+        }
+    }
+
     /// Rolls the group back, and leaves no transaction open, whatever it finds: a group whose
     /// transaction SQLite already rolled back, or no group at all. The files of the puts of the
     /// group whose rows went with it go, but for those that a failed commit left to the sweep.
@@ -771,9 +803,11 @@ impl Found {
 }
 
 /// Sets the connection that writes as the store needs it: the journal of write-ahead, a commit
-/// that returns once the journal is on the disk, and the foreign keys of the schema. A connection
-/// that is not `synced`, which only a test opens ([`Care`]), syncs nothing from its first
-/// statement, the switch to the journal of write-ahead included.
+/// that returns once the journal is on the disk and copies nothing of it into the file, a file of
+/// the journal cut back to [`checkpoint::LIMIT`] bytes at the first commit after the journal
+/// starts again, and the foreign keys of the schema. A connection that is not `synced`, which
+/// only a test opens ([`Care`]), syncs nothing from its first statement, the switch to the journal
+/// of write-ahead included.
 fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), OpenError> {
     let failed = |error| opening(file, error);
     if !synced {
@@ -795,6 +829,13 @@ fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), Open
             true => "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;",
             false => "PRAGMA foreign_keys = ON;",
         })
+        .map_err(failed)?;
+    // The checkpointer copies the journal beside the writer (`checkpoint`), and no commit does.
+    connection
+        .execute_batch(&format!(
+            "PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = {};",
+            checkpoint::LIMIT
+        ))
         .map_err(failed)?;
     if cfg!(target_os = "macos") {
         // On macOS `fsync` leaves the data in the cache of the drive: `F_FULLFSYNC` flushes it.

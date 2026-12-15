@@ -17,6 +17,11 @@
 //! and its `done` is dropped without a call, which a oneshot channel reports as a sender that went
 //! away. A `done` that panics stops neither the thread nor the answers after it.
 //!
+//! No commit copies the journal into the database file. Once the jobs of a group are answered, the
+//! thread wakes the checkpointer of the store each time that the journal grew by its bound, and
+//! copies the rest itself only where a stream of groups never let the checkpointer copy it whole
+//! (`SqliteStore::after_group`).
+//!
 //! Where the transaction of a group fails, at its beginning, at a savepoint or at its commit, the
 //! whole group is rolled back in the store as it stands, and every job of it is answered with the
 //! error, so that no job is told that it was written when it may not have been. A commit that
@@ -269,6 +274,8 @@ fn run_group(store: &mut SqliteStore, jobs: Vec<Job>) {
         let _ = catch_unwind(AssertUnwindSafe(|| finish(ended.as_ref().map(|_| ()))));
     }
     reached!(Answered);
+    // Once its callers are answered: the journal, which the checkpointer copies beside the writer.
+    store.after_group();
 }
 
 #[cfg(test)]

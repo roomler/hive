@@ -78,6 +78,8 @@ The database was measured on `ep-7`, the golden log of the twelve hours of conte
 
 **Durable when answered.** An append is answered once the commit of its group is on the disk: the journal is synced at every commit (`synchronous=FULL`), and on macOS the drive is asked to flush it as well. One commit for each batch takes about 600 batches a second here, under the target of a thousand hook requests a second. With eight batches in flight, which the writer thread commits in groups, it takes 1,600 to 1,900 a second.
 
+**No commit copies the journal.** A checkpoint copies the journal into the file and syncs the file, which a slow disk takes hundreds of milliseconds over, and SQLite by itself runs one inside a commit every 1,000 pages. The store runs it beside the writer instead, from a connection and a thread of its own, once for each 1,000 pages that the journal grows by. Beside a writer that never pauses, such a checkpoint never copies the whole journal, so from 10,000 pages the writer copies the rest itself. A read held open keeps the journal until it ends. The file of the journal is cut back to 8 MiB once the journal starts again.
+
 **Event data stays JSON.**
 
 - The store keeps each text byte for byte, so a binary form would be a second copy beside it, not a replacement.
