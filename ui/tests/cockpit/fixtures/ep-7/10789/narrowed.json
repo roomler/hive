@@ -10,7 +10,7 @@
    "answer": {
     "api": {
      "major": 1,
-     "revision": 2
+     "revision": 3
     },
     "build": "0.0.0",
     "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
@@ -30,7 +30,8 @@
      "cost",
      "codes",
      "open",
-     "router"
+     "router",
+     "findings"
     ],
     "reserved": [
      "inbox",
