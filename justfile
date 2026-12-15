@@ -58,20 +58,21 @@ plan: docs-check
     node --test plan/*.test.mjs
     node plan/owners.mjs lint
 
-# The web UI: a clean install from the lock file, the types of the API, the type check, the tests and
-# the build. The install runs no script: none of ui/package.json, which is shared among blocks, and
-# none of a package. The two tools are called by their files in that install. npm is not asked to
-# find them: it looks for a program of that name in ui/package.json first, and runs what a block
-# wrote there. The packages come from that install alone: the ownership check refuses every path
-# under the name node_modules.
+# The web UI: a clean install from the lock file, the types of the API, the type check, the tests,
+# the build, its budget and the tests of the build. The install runs no script: none of
+# ui/package.json, which is shared among blocks, and none of a package. The two tools are called by
+# their files in that install. npm is not asked to find them: it looks for a program of that name in
+# ui/package.json first, and runs what a block wrote there. The packages come from that install
+# alone: the ownership check refuses every path under the name node_modules.
 #
 # The generator writes ui/src/api/generated.ts from crates/hive-api/openapi.json, a file that git
 # ignores, so it runs before the type check: the page is checked against the document as the change
 # holds it. The second type check, of tsconfig.node.json, is of what runs under Node: the generator,
 # the configuration of Vite and the tests. Node runs the generator and the tests from the checkout
-# by their files, and expands the pattern of the tests itself. A test of the build, *.built.ts,
-# reads what the build wrote in ui/dist, so those tests run after it. A run that finds none passes.
-[doc("The web UI: a clean install from the lock file that runs no script, the types of the API from its document, the type check of the page and of what runs under Node, the tests, the build and the tests of the build.")]
+# by their files, and expands the pattern of the tests itself. The check of the build holds it to its
+# budget, its policy and its own origin. A test of the build, *.built.ts, reads what the build wrote
+# in ui/dist, so those tests run after it. A run that finds none passes.
+[doc("The web UI: a clean install from the lock file that runs no script, the types of the API from its document, the type check of the page and of what runs under Node, the tests, the build, its budget and the tests of the build.")]
 [working-directory("ui")]
 ui:
     npm ci --ignore-scripts --no-audit --no-fund
@@ -80,7 +81,38 @@ ui:
     node node_modules/vue-tsc/bin/vue-tsc.js --noEmit -p tsconfig.node.json
     node --import ./tests/kit/setup.ts --test "tests/**/*.test.ts"
     node node_modules/vite/bin/vite.js build
+    node tests/shell/budget.ts
     node --import ./tests/kit/setup.ts --test "tests/**/*.built.ts"
+
+# The engine of a browser for the flows of the web UI, chromium, firefox or webkit, installed by the
+# program of playwright-core in the install, into the folder that PLAYWRIGHT_BROWSERS_PATH names,
+# outside the checkout. Without that folder the recipe stops before the install: the program would
+# choose a folder in the profile of the person. Of Chromium it installs the shell without a window,
+# which is all that the flows start. The version of each engine is the one that the version of
+# playwright-core in the lock file names. It needs the network.
+[doc("The engine of a browser for the flows of the web UI, chromium, firefox or webkit, into the folder that PLAYWRIGHT_BROWSERS_PATH names. Needs the network.")]
+[working-directory("ui")]
+ui-browsers engine:
+    npm ci --ignore-scripts --no-audit --no-fund
+    node node_modules/playwright-core/cli.js install {{ if env("PLAYWRIGHT_BROWSERS_PATH", "") == "" { error("PLAYWRIGHT_BROWSERS_PATH names no folder: name one outside the checkout") } else if engine == "chromium" { "chromium-headless-shell" } else if engine =~ '^(firefox|webkit)$' { engine } else { error("the engine is chromium, firefox or webkit") } }}
+
+# The flows of the web UI in the browser of one engine, which `just ui-browsers <engine>` installed
+# into the folder that PLAYWRIGHT_BROWSERS_PATH names: after the checks of `just ui`, cargo builds
+# the mock of the API. The recorded answers of the Cockpit, from which its tests render the panels
+# without a server, are held to what the mock answers now: `record.ts --check` writes nothing and
+# fails where one differs. Node then runs each flow against the mock and the preview of the build. A
+# flow starts the engine without a window, in a profile of its own in a temporary folder, and ends
+# what it started. The engine reaches the network of the loopback alone. The parameter names the
+# engine to the flows as HIVE_ENGINE, and HIVE_PICTURES, a folder outside the checkout, asks for the
+# pictures of the sample runs for the person. The flows run in one process, which ends every server
+# that it started where it is cut. Node ends with success where the pattern matches no file, so a
+# test of the scripts holds that it matches one that git tracks.
+[doc("The flows of the web UI in the browser of one engine, chromium, firefox or webkit, against the mock of the API, after the checks of just ui and a check of the recorded answers of the Cockpit against the mock. Needs cargo, and just ui-browsers <engine> before it.")]
+[working-directory("ui")]
+ui-ends $HIVE_ENGINE: ui
+    cargo build --locked --package hive-testkit --bin hive-mock-api
+    node tests/kit/record.ts --check
+    node --import ./tests/kit/setup.ts --test --test-isolation=none "tests/**/*.ends.ts"
 
 # Node expands the pattern itself, at any depth, and passes over every folder named node_modules.
 # The quotes keep `sh` from expanding it, and Node takes them off where `cmd.exe` hands them over.
