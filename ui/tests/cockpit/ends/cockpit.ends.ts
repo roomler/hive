@@ -1,0 +1,678 @@
+// The browser flows of the Cockpit, run by `just ui-ends <engine>` against the mock or the daemon
+// (`../../kit/ends/servers.ts`), on the four sample runs of the cockpit mock, `export-214`, `ep-7`,
+// `nightly-import` and `ep-8-plan`, the filter on `project-moved`, the one golden log with a tree of
+// projects, and the figures of Cache on `cache`, the one whose sessions hold a cache that goes cold.
+// A flow that the engine cannot run is a failure, never a test passed over.
+//
+// Each flow compares the page with the oracle (`../../kit/ends/oracle.ts`), which asks the API
+// itself, and waits for a state of the page within the bound of the kit, never for a span of time.
+// The page makes its figures at the time of its answers, the time of the checkpoint, and moves
+// them on at the next whole minute of that time; the oracle gives the page at both times, so no
+// flow depends on the time of the machine, nor on when the minute turns while it looks. The browser
+// runs in a zone that no golden log names, so none depends on the zone of the machine either.
+//
+// Each time a flow finds the page equal to the oracle, it holds that the page asked the runs that
+// ended today since the start of the day of the answers in the zone of the installation, the time
+// that the oracle asked them since (D48). No golden log of the kit holds a run that started before
+// its day and ended in it: in each the zone is UTC and every run that ended started on the day it
+// ended. So what such a run shows is held by the model test of the Cockpit, on answers of its own.
+// Where the oracle asked whether any run ever ended, since the page held nothing else (D49), the
+// flow holds that the page asked it too, and where the oracle did not, that the last load of the
+// page did not. No golden log holds a day after its runs, so the model test of the Cockpit holds
+// what the page shows on such a day.
+//
+// With `HIVE_PICTURES=<folder outside the checkout>`, the first flow writes a picture of each
+// checkpoint of the sample runs, with every ended run of the day opened, in the light and the dark
+// scheme, into the folder of its engine there, for the person's comparison with the mock that they
+// reviewed (D12). It writes none where the variable is not set, and refuses a folder inside the
+// checkout: no picture enters the repository.
+
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { PAGE_POLICY, POLICY } from "../../../src/shell/door/policy.ts";
+import { nextMinute } from "../../../src/shell/words.ts";
+import { BOUND_MS, type Browser, engineOf, type Tab, type Table } from "../../kit/ends/driver.ts";
+import { cockpit, type Expected, NOTHING_SENTENCE, openButtons, PARTS } from "../../kit/ends/oracle.ts";
+import { launch } from "../../kit/ends/playwright.ts";
+import { chosen, opening, type Server, server } from "../../kit/ends/servers.ts";
+
+/** The golden logs of the sample runs. */
+export const SAMPLES = ["export-214", "ep-7", "nightly-import", "ep-8-plan"] as const;
+
+/** The golden log with a tree of projects, on which the filter narrows. */
+const TREE = "project-moved";
+
+/** The golden log whose sessions hold a cache that goes warm and cold, whose rows of Cache and cells
+ * of a cache the flow of the figures holds, at checkpoints between two whole minutes too. */
+const CACHE = "cache";
+
+/** The engine of this run. */
+const ENGINE = engineOf(process.env.HIVE_ENGINE);
+
+/** The root of the checkout. */
+const ROOT = fileURLToPath(new URL("../../../..", import.meta.url));
+
+
+/** The folder of the pictures of this engine, outside the checkout, or `null`. */
+const PICTURES = picturesFolder(process.env.HIVE_PICTURES);
+
+function picturesFolder(value: string | undefined): string | null {
+  if (value === undefined || value === "") return null;
+  const inside = relative(ROOT, value);
+  if (!isAbsolute(value) || inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
+    throw new Error("HIVE_PICTURES names a folder in full outside the checkout: a picture never enters the repository");
+  }
+  return join(value, ENGINE);
+}
+
+/** Writes a picture of the page in each scheme, where pictures are asked for. */
+async function pictures(tab: Tab, name: string): Promise<void> {
+  if (PICTURES === null) return;
+  mkdirSync(PICTURES, { recursive: true });
+  for (const scheme of ["light", "dark"] as const) {
+    await tab.scheme(scheme);
+    await tab.picture(join(PICTURES, `${name}-${scheme}.png`));
+  }
+  await tab.scheme("light");
+}
+
+/** The checkpoints of a golden log, by `after`, with their time, in their order. */
+function timed(log: string): { after: number; at: string }[] {
+  const views = JSON.parse(readFileSync(join(ROOT, "crates", "hive-testkit", "logs", log, "views.json"), "utf8")) as {
+    checkpoints: { after: number; at: string }[];
+  };
+  return views.checkpoints;
+}
+
+/** The checkpoints of a golden log, by `after`, in their order. */
+function checkpoints(log: string): number[] {
+  return timed(log).map((checkpoint) => checkpoint.after);
+}
+
+/** A server on `log` and a browser of the engine, both ended when `body` ends or fails. At the
+ * end, no request of any tab went to another origin, none reached the network past the loopback,
+ * no script of the page failed, and the page broke no rule of its policy. */
+async function within(log: string, body: (server: Server, browser: Browser, tabs: Tab[]) => Promise<void>): Promise<void> {
+  const running = await server(log);
+  try {
+    const browser = await launch(ENGINE);
+    const tabs: Tab[] = [];
+    try {
+      await body(running, browser, tabs);
+      for (const tab of tabs) {
+        assert.deepEqual(tab.refused(), [], "the page asked another origin");
+        assert.deepEqual(tab.errors(), [], "a script of the page failed");
+        assert.deepEqual(tab.violations(), [], "the page broke its policy");
+      }
+      assert.deepEqual(browser.leaks(), [], "a request reached the network past the loopback");
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await running.stop();
+  }
+}
+
+/** A new tab of the browser on the server's origin, kept for the checks at the end. */
+async function tabOf(running: Server, browser: Browser, tabs: Tab[]): Promise<Tab> {
+  const tab = await browser.tab(running.origin);
+  tabs.push(tab);
+  return tab;
+}
+
+/** Releases the log of the mock to a checkpoint. */
+async function release(running: Server, after: number): Promise<void> {
+  if (running.release === undefined) throw new Error("this flow steps through a log, which only the mock does");
+  await running.release(after);
+}
+
+/** Opens the Cockpit with a new code, as `hive open` does. */
+async function open(running: Server, tab: Tab, projects: string[] | null = null): Promise<void> {
+  await tab.goto(opening("cockpit", await running.code(), projects));
+}
+
+/** Waits until the page shows what the oracle gives, and gives that. */
+async function shows(tab: Tab, running: Server, projects: string[] | null = null, opened?: ReadonlySet<string>): Promise<Expected> {
+  const expected = await cockpit(running, { projects, ...(opened === undefined ? {} : { opened }) });
+  // The page shows its answers at their time, or, where the minute of that time turned before the
+  // engine looked, at the next whole minute.
+  await tab.until(expected.shown, expected.next);
+  const ended = tab
+    .requests()
+    .map((sent) => new URL(sent.target))
+    .filter((url) => url.pathname === "/v1/runs" && url.searchParams.get("ended") === "true");
+  // The page of one with no time, which asks whether any run ever ended, is asked after the list
+  // of the runs that ended today, and only by a load that holds nothing else (D49).
+  const ever = (url: URL): boolean => url.searchParams.get("limit") === "1" && !url.searchParams.has("ended_since");
+  const today = ended.filter((url) => !ever(url)).at(-1);
+  assert.equal(today?.searchParams.get("ended_since"), expected.endedSince, "the page asks the runs that ended since the start of its day");
+  if (expected.everAsked) assert.ok(ever(ended.at(-1)!), "the page, holding nothing else, asks last whether any run ever ended");
+  else assert.ok(ended.length > 0 && !ever(ended.at(-1)!), "the page, holding something, asks nothing more");
+  return expected;
+}
+
+/** Opens the tree of every ended run of today by its button, and waits for the page to show them. */
+async function openEnded(tab: Tab, running: Server, expected: Expected, projects: string[] | null = null): Promise<void> {
+  if (expected.ended.length === 0) return;
+  for (const button of openButtons(expected)) await tab.click(button);
+  await shows(tab, running, projects, new Set(expected.ended));
+}
+
+/** The id of a project of the server by its path. */
+async function projectAt(running: Server, path: string): Promise<string> {
+  const projects = (await running.ask("/v1/projects")) as { items: { path: string; project: { id: string } }[] };
+  const found = projects.items.find((view) => view.path === path);
+  if (found === undefined) throw new Error(`no project at ${path}`);
+  return found.project.id;
+}
+
+/** The selector of the box of a project in the filter. */
+const box = (project: string): string => `#filter-list label[data-id="${project}"] input`;
+
+/** The button of the filter. */
+const FILTER = ".head .filter > button.named";
+
+test("each panel shows the numbers of the API for every sample run at every checkpoint, and for the caches", async () => {
+  // The cache log holds checkpoints between two whole minutes, at which the page makes its figures
+  // at the time of its answers and not at the minute below it.
+  assert.ok(timed(CACHE).some((checkpoint) => Date.parse(checkpoint.at) % 60_000 !== 0), "a checkpoint between two whole minutes");
+  for (const log of [...SAMPLES, CACHE]) {
+    await within(log, async (running, browser, tabs) => {
+      const tab = await tabOf(running, browser, tabs);
+      let opened = false;
+      for (const after of checkpoints(log)) {
+        await release(running, after);
+        if (opened) await tab.reload();
+        else await open(running, tab);
+        opened = true;
+        const expected = await shows(tab, running);
+        await openEnded(tab, running, expected);
+        await pictures(tab, `${log}-${after}`);
+      }
+    });
+  }
+});
+
+test("the page at each checkpoint equals its snapshot of roles and names", async (t) => {
+  for (const log of SAMPLES) {
+    await t.test(log, async (t: TestContext) => {
+      await within(log, async (running, browser, tabs) => {
+        const tab = await tabOf(running, browser, tabs);
+        let opened = false;
+        for (const after of checkpoints(log)) {
+          await release(running, after);
+          if (opened) await tab.reload();
+          else await open(running, tab);
+          opened = true;
+          await shows(tab, running);
+          t.assert.snapshot(`${log} after ${after}\n${await tab.aria("main")}`, { serializers: [(text) => String(text)] });
+        }
+      });
+    });
+  }
+});
+
+test("the page moves its figures on at the next whole minute of the daemon's time", async () => {
+  // The checkpoint of the cache log nearest before a whole minute, which the page reaches within
+  // the bound of one wait.
+  const [checkpoint] = timed(CACHE).sort((a, b) => nextMinute(Date.parse(a.at)) - Date.parse(a.at) - (nextMinute(Date.parse(b.at)) - Date.parse(b.at)));
+  const left = nextMinute(Date.parse(checkpoint!.at)) - Date.parse(checkpoint!.at);
+  assert.ok(left < BOUND_MS / 2, `the minute turns ${left} ms after the checkpoint`);
+  await within(CACHE, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoint!.after);
+    await open(running, tab);
+    const expected = await shows(tab, running);
+    assert.notDeepEqual(expected.next, expected.shown, "the minute changes what the page shows");
+    // The page shows the next minute once the daemon's time reached it, and not a minute after its
+    // load.
+    await tab.until(expected.next);
+  });
+});
+
+test("a log released while the page is open ends on the figures of its last checkpoint", async () => {
+  for (const log of SAMPLES) {
+    await within(log, async (running, browser, tabs) => {
+      const tab = await tabOf(running, browser, tabs);
+      const [first, ...rest] = checkpoints(log);
+      await release(running, first!);
+      await open(running, tab);
+      await shows(tab, running);
+      for (const after of rest) {
+        await release(running, after);
+        await shows(tab, running);
+      }
+      const documents = tab.requests().filter((sent) => sent.page === "" && new URL(sent.target).pathname.startsWith("/ui/"));
+      assert.equal(documents.length, 1, "the page was loaded once, and every later figure came by the live stream");
+    });
+  }
+});
+
+test("the filter set to one project changes every panel and survives a reload", async () => {
+  await within(TREE, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(TREE).at(-1)!);
+    await open(running, tab);
+    const whole = await shows(tab, running);
+    const billing = await projectAt(running, "internal/billing");
+    await tab.click(FILTER);
+    await tab.click(box(billing));
+    await tab.waitAddress(`/ui/cockpit?project=${billing}`);
+    const narrowed = await shows(tab, running, [billing]);
+    // The tree log narrows Needs you, Runs with their agents and Spend, the titles that count them,
+    // and the head that names the choice. It holds no account and no cache, which a sample run
+    // below holds.
+    changes(whole, narrowed, [PARTS.head, PARTS.titles, PARTS.needs, PARTS.runs, PARTS.agents, PARTS.spend]);
+    await tab.reload();
+    assert.equal(await tab.address(), `/ui/cockpit?project=${billing}`);
+    await shows(tab, running, [billing]);
+  });
+  for (const log of SAMPLES) {
+    await within(log, async (running, browser, tabs) => {
+      const tab = await tabOf(running, browser, tabs);
+      await release(running, checkpoints(log).at(-1)!);
+      await open(running, tab);
+      const whole = await shows(tab, running);
+      const project = (await projectsOf(running))[0]!;
+      await tab.click(FILTER);
+      await tab.click(box(project));
+      await tab.waitAddress(`/ui/cockpit?project=${project}`);
+      const narrowed = await shows(tab, running, [project]);
+      // A sample run holds one project, so its panels show the same rows narrowed, but for the
+      // head, and for Limits, which keep each window whole and add the share of the chosen
+      // project, where the log knows an account.
+      const accounts = whole.shown.find((one) => one.table === PARTS.limits)!.rows.length;
+      changes(whole, narrowed, accounts > 0 ? [PARTS.head, PARTS.limits] : [PARTS.head]);
+      await tab.reload();
+      await shows(tab, running, [project]);
+    });
+  }
+});
+
+/** Holds that the oracle narrowed changes each of `parts` against the whole, and no other: the
+ * page, which shows the oracle's rows, changes them as well. */
+function changes(whole: Expected, narrowed: Expected, parts: Table[]): void {
+  const changed = whole.shown.filter((one, at) => JSON.stringify(one.rows) !== JSON.stringify(narrowed.shown[at]?.rows)).map((one) => one.table.name);
+  assert.deepEqual(changed, parts.map((part) => part.name), "the narrowing changes these parts of the page");
+}
+
+/** The ids of the projects of the server, in the order of its tree. */
+async function projectsOf(running: Server): Promise<string[]> {
+  const projects = (await running.ask("/v1/projects")) as { items: { project: { id: string } }[] };
+  return projects.items.map((view) => view.project.id);
+}
+
+test("the filter holds across the tabs and going back restores the choice before", async () => {
+  await within(TREE, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(TREE).at(-1)!);
+    await open(running, tab);
+    await shows(tab, running);
+    const internal = await projectAt(running, "internal");
+    const website = await projectAt(running, "clients/website");
+    await tab.click(FILTER);
+    await tab.click(box(internal));
+    await tab.waitAddress(`/ui/cockpit?project=${internal}`);
+    await shows(tab, running, [internal]);
+    await tab.click(box(website));
+    await tab.waitAddress(`/ui/cockpit?project=${internal},${website}`);
+    await shows(tab, running, [internal, website]);
+    await tab.press("Escape");
+    // The link of a tab keeps the choice: the Cockpit is the one tab that is built.
+    assert.deepEqual(await tab.texts("nav.tabs a"), ["Cockpit"]);
+    assert.equal(await tab.attribute("nav.tabs a", "href"), `/ui/cockpit?project=${internal},${website}`);
+    await tab.click("nav.tabs a");
+    await tab.waitAddress(`/ui/cockpit?project=${internal},${website}`);
+    await shows(tab, running, [internal, website]);
+    await tab.back();
+    await tab.waitAddress(`/ui/cockpit?project=${internal}`);
+    await shows(tab, running, [internal]);
+    await tab.back();
+    await tab.waitAddress("/ui/cockpit");
+    await shows(tab, running);
+  });
+});
+
+test("where within a tab the address is stands through the door, the filter, a reload and Back, and the link of a tab goes to its start", async () => {
+  await within(TREE, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(TREE).at(-1)!);
+    // The Cockpit names nothing within itself, and shows the same wherever within it the address is.
+    const inside = "/ui/cockpit/r%201/a1";
+    await tab.goto(`${inside}#code=${encodeURIComponent(await running.code())}`);
+    await shows(tab, running);
+    assert.equal(await tab.address(), inside, "the code leaves, and the path stays");
+    const billing = await projectAt(running, "internal/billing");
+    await tab.click(FILTER);
+    await tab.click(box(billing));
+    await tab.waitAddress(`${inside}?project=${billing}`);
+    await shows(tab, running, [billing]);
+    await tab.reload();
+    assert.equal(await tab.address(), `${inside}?project=${billing}`);
+    await shows(tab, running, [billing]);
+    assert.equal(await tab.attribute("nav.tabs a", "href"), `/ui/cockpit?project=${billing}`);
+    await tab.click("nav.tabs a");
+    await tab.waitAddress(`/ui/cockpit?project=${billing}`);
+    await shows(tab, running, [billing]);
+    await tab.back();
+    await tab.waitAddress(`${inside}?project=${billing}`);
+    await shows(tab, running, [billing]);
+    await tab.back();
+    await tab.waitAddress(inside);
+    await shows(tab, running);
+    // An address within a tab that is not shown stands for the start of the first tab shown.
+    await tab.goto(`/ui/elsewhere/r1?project=${billing}`);
+    await tab.waitAddress(`/ui/cockpit?project=${billing}`);
+    await shows(tab, running, [billing]);
+  });
+});
+
+test("the page makes no request outside its origin and works with the network cut", async () => {
+  for (const log of SAMPLES) {
+    await within(log, async (running, browser, tabs) => {
+      const tab = await tabOf(running, browser, tabs);
+      const [first, ...rest] = checkpoints(log);
+      await release(running, first!);
+      await open(running, tab);
+      await shows(tab, running);
+      await release(running, rest.at(-1)!);
+      await shows(tab, running);
+      const origins = new Set(tab.requests().map((sent) => new URL(sent.target).origin));
+      assert.deepEqual([...origins], [running.origin], "every request of the page went to its own origin");
+      assert.ok(
+        tab.requests().some((sent) => new URL(sent.target).pathname === "/v1/events/live"),
+        "the page followed the live stream through its own origin",
+      );
+    });
+  }
+});
+
+test("the page carries its policy, and the daemon sends it as a header", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await shows(tab, running);
+    assert.equal(
+      await tab.attribute('head > meta[http-equiv="Content-Security-Policy"]', "content"),
+      PAGE_POLICY,
+      "the build writes the policy into the page",
+    );
+    assert.equal(await tab.run<number>('document.head.querySelector(\'meta[http-equiv="Content-Security-Policy"]\') === document.head.firstElementChild ? 1 : 0'), 1, "the policy stands first in the head");
+    if (chosen() === "daemon") assert.equal(tab.headers()["content-security-policy"], POLICY, "the daemon sends the policy as a header");
+    // The engine holds the page to its policy: a connection to another origin and an inline script
+    // are refused before they leave the page, and the engine says which rule refused them.
+    const refused = await tab.run<{ fetched: string; script: boolean; rules: string[] }>(`new Promise((done) => {
+      const rules = [];
+      document.addEventListener("securitypolicyviolation", (event) => rules.push(event.effectiveDirective));
+      const script = document.createElement("script");
+      script.textContent = "window.hiveInline = true";
+      document.head.append(script);
+      fetch("http://127.0.0.2:9/", { cache: "no-store" }).then(
+        () => done({ fetched: "answered", script: window.hiveInline === true, rules }),
+        () => setTimeout(() => done({ fetched: "refused", script: window.hiveInline === true, rules }), 0),
+      );
+    })`);
+    assert.equal(refused.fetched, "refused");
+    assert.equal(refused.script, false, "an inline script did not run");
+    assert.ok(refused.rules.includes("connect-src"), `the policy refused the connection: ${refused.rules.join(", ")}`);
+    assert.ok(refused.rules.some((rule) => rule.startsWith("script-src")), `the policy refused the inline script: ${refused.rules.join(", ")}`);
+    assert.deepEqual(tab.refused(), [], "the connection that the policy refused never left the page");
+    // The kit saw both, and the page itself broke no rule before them.
+    const seen = tab.violations();
+    assert.deepEqual(seen.map((violation) => violation.split(" ")[0]!.replace(/-elem$/, "")).sort(), ["connect-src", "script-src"], `the kit sees each breach: ${seen.join(", ")}`);
+  });
+});
+
+test("every control is reached with the keyboard in the order of the page, with its ring drawn", async () => {
+  await within("nightly-import", async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints("nightly-import").at(-1)!);
+    await open(running, tab);
+    const expected = await shows(tab, running);
+    assert.ok(expected.ended.length > 0, "the checkpoint holds an ended run, whose button the walk reaches");
+    const names = (await running.ask("/v1/runs?ended=true&limit=50")) as { items: { run: { id: string; name: string } }[] };
+    const ended = expected.ended.map((id) => `button ${names.items.find((view) => view.run.id === id)!.run.name}`);
+    const controls = ["link Skip to the tab", "button projects: all", "link Cockpit", ...ended];
+    // WebKit walks the buttons and the boxes alone, as Safari does where the person did not ask
+    // for every item: its walk holds every control of the page but the links.
+    const want = browser.walksLinks ? controls : controls.filter((control) => !control.startsWith("link "));
+    const walked: string[] = [];
+    for (let step = 0; step < want.length; step += 1) {
+      await tab.press("Tab");
+      const focus = await tab.focused();
+      walked.push(`${focus.role} ${focus.name}`);
+      assert.ok(focus.ringed, `the ring of the focus is drawn on ${focus.role} ${focus.name}`);
+    }
+    assert.deepEqual(walked, want, "the walk reaches every control in the order of the page");
+    await tab.press("Tab");
+    // Past the last control the focus leaves the page (Chromium, WebKit), or stays where it is where
+    // the engine has nowhere else to put it (Firefox without a window): no control is left.
+    const after = await tab.focused();
+    const past = `${after.role} ${after.name}`;
+    assert.ok(after.role === "none" || past === want.at(-1), `the walk ends after the last control of the page, and reached ${past}`);
+    for (let step = want.length - (after.role === "none" ? 1 : 2); step >= 0; step -= 1) {
+      await tab.press("Shift+Tab");
+      const focus = await tab.focused();
+      assert.equal(`${focus.role} ${focus.name}`, want[step], "the walk back meets each control again");
+    }
+    // The walk back ends on its first control. The filter opens and closes from the keyboard, and
+    // gives the focus back to its button.
+    if (browser.walksLinks) await tab.press("Tab");
+    const filter = await tab.focused();
+    assert.equal(`${filter.role} ${filter.name}`, "button projects: all");
+    await tab.press("Enter");
+    assert.equal(await tab.attribute(FILTER, "aria-expanded"), "true");
+    await tab.press("Tab");
+    const inside = await tab.focused();
+    assert.equal(inside.role, "checkbox", "the first control of the open filter is the box of a project, since all are shown");
+    assert.ok(inside.ringed, "the ring is drawn on the box of a project");
+    await tab.press("Escape");
+    assert.equal(await tab.attribute(FILTER, "aria-expanded"), "false");
+    const back = await tab.focused();
+    assert.equal(`${back.role} ${back.name}`, "button projects: all", "Esc gives the focus back to the button of the filter");
+    if (browser.walksLinks) {
+      // The skip link takes the focus to the tab, and the next control from there is the button of
+      // the ended run.
+      await tab.press("Shift+Tab");
+      await tab.press("Enter");
+      assert.equal((await tab.focused()).role, "main");
+    }
+    await tab.press("Tab");
+    const run = await tab.focused();
+    assert.equal(`${run.role} ${run.name}`, ended.at(-1));
+    // The ended run opens from the keyboard.
+    await tab.press("Enter");
+    await shows(tab, running, null, new Set(expected.ended.slice(-1)));
+  });
+});
+
+/** A path of a project that no golden log names and that holds no place to break a line, which the
+ * flow at 320 pixels writes into the names of the page. */
+const LONG_PATH = "clients/an-invented-client-with-a-long-name/media-pipeline-transcoding";
+
+/** The containers that nothing leaves at 320 pixels, and the figures that keep their line. */
+const CONTAINERS = ".head, .tabs, .cockpit .summary, .cockpit .panel";
+const FIGURES = [
+  ".cockpit .spend td",
+  ".cockpit .limits dd > span",
+  ".cockpit .needs li > span:not(.who):not(.name)",
+  ".cockpit .cache li > span:not(.who):not(.name)",
+  ".cockpit .cache .today > span",
+].join(", ");
+
+test("at 320 pixels nothing leaves a panel or the page, and a long name wraps while the figures keep their line", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    await release(running, checkpoints(SAMPLES[0]).at(-1)!);
+    const tab = await tabOf(running, browser, tabs);
+    await tab.size(320, 800);
+    await open(running, tab);
+    await shows(tab, running);
+    assert.deepEqual(await tab.overflow(CONTAINERS, FIGURES), [], "the page as the API gives it");
+    // Each name of a panel takes a long path, as a deep tree of projects gives: Spend, Needs you,
+    // Cache, Limits and the head.
+    await tab.run(`for (const name of document.querySelectorAll(".cockpit .spend tbody th[scope=row], .cockpit .needs .who, .cockpit .needs .name, .cockpit .cache .who, .cockpit .cache .name, .cockpit .limits h3, .cockpit .summary > span:nth-child(3)")) name.textContent = ${JSON.stringify(LONG_PATH)}; null`);
+    assert.deepEqual(await tab.overflow(CONTAINERS, FIGURES), [], "the page with long names");
+  });
+});
+
+test("every text holds its contrast in the light and the dark scheme", async () => {
+  for (const log of SAMPLES) {
+    await within(log, async (running, browser, tabs) => {
+      const tab = await tabOf(running, browser, tabs);
+      let opened = false;
+      for (const after of checkpoints(log).slice(-2)) {
+        await release(running, after);
+        if (opened) await tab.reload();
+        else await open(running, tab);
+        opened = true;
+        const expected = await shows(tab, running);
+        await openEnded(tab, running, expected);
+        // The list of the filter is open, so that its texts are held as well.
+        await tab.click(FILTER);
+        for (const scheme of ["light", "dark"] as const) {
+          await tab.scheme(scheme);
+          assert.deepEqual(await tab.contrast(), [], `every text of ${log} after ${after} holds its contrast in the ${scheme} scheme`);
+        }
+        await tab.scheme("light");
+      }
+    });
+  }
+});
+
+test("the code leaves the address before the first request, and a reload opens without it", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(SAMPLES[0]).at(-1)!);
+    const code = await running.code();
+    await tab.goto(opening("cockpit", code));
+    await shows(tab, running);
+    const asked = tab.requests().filter((sent) => sent.page !== "");
+    assert.ok(asked.length > 0, "the page asked the API");
+    assert.equal(asked[0]!.target, `${running.origin}/v1/open`, "the first request of the page hands the code in");
+    for (const sent of asked) {
+      assert.ok(!sent.page.includes("#"), `the address held no fragment when ${sent.method} ${sent.target} left the page: ${sent.page}`);
+      assert.ok(!sent.target.includes(encodeURIComponent(code)) && !sent.target.includes(code), "no address of a request holds the code");
+    }
+    assert.equal(await tab.address(), "/ui/cockpit");
+    await tab.reload();
+    await shows(tab, running);
+    assert.equal(await tab.address(), "/ui/cockpit");
+    const opens = tab.requests().filter((sent) => new URL(sent.target).pathname === "/v1/open");
+    assert.equal(opens.length, 1, "the reload opened with the credential, and handed in no code");
+  });
+});
+
+test("a code that a move within the page brings is handed in, and no address or entry of the history keeps it", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    await release(running, checkpoints(SAMPLES[0]).at(-1)!);
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await shows(tab, running);
+    const before = await tab.run<string>('localStorage.getItem("hive.credential")');
+    // The person pastes the address that `hive open --print` printed into the tab that shows the
+    // page: the fragment alone changes, within the document.
+    const code = await running.code();
+    await tab.run(`location.href = ${JSON.stringify(`/ui/cockpit#code=${code}`)}; null`);
+    await tab.waitFor((kept) => localStorage.getItem("hive.credential") !== kept, before);
+    assert.equal(await tab.address(), "/ui/cockpit");
+    const opens = tab.requests().filter((sent) => new URL(sent.target).pathname === "/v1/open");
+    assert.equal(opens.length, 2, "the code of the move was handed in");
+    assert.ok(!opens[1]!.page.includes("#"), `the address held no fragment when the code was handed in: ${opens[1]!.page}`);
+    for (const sent of tab.requests()) assert.ok(!sent.target.includes(code), "no address of a request holds the code");
+    await shows(tab, running);
+    // Back and forth: no entry of the history holds the code, and nothing is handed in again.
+    await tab.back();
+    assert.ok(!(await tab.address()).includes("code"), await tab.address());
+    await tab.forward();
+    assert.ok(!(await tab.address()).includes("code"), await tab.address());
+    await shows(tab, running);
+    // A page whose door is closed opens by a load with the credential that a code of a move gave.
+    await tab.run('localStorage.removeItem("hive.credential"); null');
+    await tab.reload();
+    await tab.wait("main.closed");
+    await tab.run(`location.href = ${JSON.stringify(`/ui/cockpit#code=${await running.code()}`)}; null`);
+    await shows(tab, running);
+    assert.equal(await tab.address(), "/ui/cockpit");
+    assert.equal(tab.requests().filter((sent) => new URL(sent.target).pathname === "/v1/open").length, 3);
+  });
+});
+
+test("a second tab opens with the credential of the first", async () => {
+  await within(SAMPLES[1], async (running, browser, tabs) => {
+    await release(running, checkpoints(SAMPLES[1]).at(-1)!);
+    const first = await tabOf(running, browser, tabs);
+    await open(running, first);
+    await shows(first, running);
+    const second = await tabOf(running, browser, tabs);
+    await second.goto("/ui/cockpit");
+    await shows(second, running);
+    assert.deepEqual(
+      second.requests().filter((sent) => new URL(sent.target).pathname === "/v1/open"),
+      [],
+      "the second tab handed in no code",
+    );
+    await shows(first, running);
+  });
+});
+
+test("a refused credential closes the door, and a new opening in another tab opens it again", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    const [first, ...rest] = checkpoints(SAMPLES[0]);
+    await release(running, first!);
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await shows(tab, running);
+    // Thirty-two pages more open, and the credential of this one, the oldest, gives way.
+    for (let page = 0; page < 32; page += 1) {
+      const answer = await fetch(`${running.origin}/v1/open`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: await running.code() }),
+      });
+      assert.equal(answer.status, 200, "another page opens");
+    }
+    await release(running, rest[0]!);
+    await tab.wait("main.closed");
+    assert.deepEqual(await tab.texts("main.closed > *"), [
+      "Hive is closed to this page",
+      "The credential of this page has ended: the daemon restarted, or newer pages took its place.",
+      "Open it again from a terminal of this machine with hive open.",
+    ]);
+    assert.equal(await tab.run<string | null>('localStorage.getItem("hive.credential")'), null, "the refused credential is forgotten");
+    const other = await tabOf(running, browser, tabs);
+    await open(running, other);
+    await shows(other, running);
+    await shows(tab, running);
+  });
+});
+
+test("an installation with no run shows one sentence in the place of the panels", async () => {
+  let sentences = 0;
+  for (const log of SAMPLES) {
+    await within(log, async (running, browser, tabs) => {
+      const tab = await tabOf(running, browser, tabs);
+      await release(running, 0);
+      await open(running, tab);
+      const expected = await shows(tab, running);
+      const accounts = ((await running.ask("/v1/accounts")) as { items: unknown[] }).items.length;
+      if (accounts === 0) {
+        // Nothing has run and no account is known: one sentence, and no panel.
+        assert.ok(expected.nothing, `nothing has run in ${log} before its first event`);
+        assert.deepEqual(await tab.texts(".cockpit > .nothing"), [NOTHING_SENTENCE]);
+        assert.deepEqual(await tab.texts(".cockpit section"), [], "no panel is drawn");
+        sentences += 1;
+      } else {
+        // An account is known before the first run: the panels stand, and each says that it is
+        // empty, but Limits.
+        assert.equal(expected.nothing, false);
+        assert.deepEqual(await tab.texts(".cockpit > .nothing"), []);
+        assert.ok((await tab.texts(".cockpit .runs .empty")).includes("No run is live, and none ended today."));
+      }
+    });
+  }
+  assert.ok(sentences > 0, "the sentence stands for one sample run at least, so the flow holds it");
+});

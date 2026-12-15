@@ -1,0 +1,4904 @@
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 1`] = `
+ep-7 after 0
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 0 nodes online projects: all Mon 7 Jan 10:00"
+  - paragraph: Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 10`] = `
+ep-7 after 6692
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 17:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 7h00m agent time 14h07m $138.64 tasks 3/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 7h00m ctx 11% running 404 req $42.84":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "7h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "404 req"
+            - cell "$42.84"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 1m ctx 11% running 3 req $0.19":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "1m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "3 req"
+            - cell "$0.19"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $138.64 $138.64":
+          - rowheader "All"
+          - cell "$138.64"
+          - cell "$138.64"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $138.64 $138.64":
+          - rowheader "media"
+          - cell "$138.64"
+          - cell "$138.64"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $138.64 $138.64":
+          - rowheader "no tier"
+          - cell "$138.64"
+          - cell "$138.64"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $138.64 $138.64":
+          - rowheader "no role"
+          - cell "$138.64"
+          - cell "$138.64"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 11`] = `
+ep-7 after 7444
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 18:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 8h00m agent time 15h46m $150.79 tasks 4/5 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 8h00m ctx 11% running 447 req $47.40":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "8h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "447 req"
+            - cell "$47.40"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 14m ctx 11% done 47 req $2.98":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "14m"
+            - cell
+            - cell "ctx 11%"
+            - cell "done"
+            - cell "47 req"
+            - cell "$2.98"
+          - row "13 thumbnail hive-fake sonnet-5.5 laptop g2 26m ctx 6% done 122 req $4.78":
+            - cell "13"
+            - rowheader "thumbnail"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g2"
+            - cell "26m"
+            - cell
+            - cell "ctx 6%"
+            - cell "done"
+            - cell "122 req"
+            - cell "$4.78"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $150.79 $150.79":
+          - rowheader "All"
+          - cell "$150.79"
+          - cell "$150.79"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $150.79 $150.79":
+          - rowheader "media"
+          - cell "$150.79"
+          - cell "$150.79"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $150.79 $150.79":
+          - rowheader "no tier"
+          - cell "$150.79"
+          - cell "$150.79"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $150.79 $150.79":
+          - rowheader "no role"
+          - cell "$150.79"
+          - cell "$150.79"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 12`] = `
+ep-7 after 8217
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 19:00"
+  - region "Needs you (1)":
+    - heading "Needs you (1)" [level=2]
+    - list:
+      - listitem: coordinator media/ep-7 idle for you 10m
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 9h00m agent time 17h30m $164.20 tasks 5/5 needs you
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 9h00m ctx 11% WAITING 10m 499 req $52.92":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "9h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "WAITING 10m"
+            - cell "499 req"
+            - cell "$52.92"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 14m ctx 11% done 47 req $2.98":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "14m"
+            - cell
+            - cell "ctx 11%"
+            - cell "done"
+            - cell "47 req"
+            - cell "$2.98"
+          - row "13 thumbnail hive-fake sonnet-5.5 laptop g2 26m ctx 6% done 122 req $4.78":
+            - cell "13"
+            - rowheader "thumbnail"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g2"
+            - cell "26m"
+            - cell
+            - cell "ctx 6%"
+            - cell "done"
+            - cell "122 req"
+            - cell "$4.78"
+          - row "14 second-pass hive-fake sonnet-5.5 laptop g3 44m ctx 8% done 170 req $7.89":
+            - cell "14"
+            - rowheader "second-pass"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "44m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "170 req"
+            - cell "$7.89"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $164.20 $164.20":
+          - rowheader "All"
+          - cell "$164.20"
+          - cell "$164.20"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $164.20 $164.20":
+          - rowheader "media"
+          - cell "$164.20"
+          - cell "$164.20"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $164.20 $164.20":
+          - rowheader "no tier"
+          - cell "$164.20"
+          - cell "$164.20"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $164.20 $164.20":
+          - rowheader "no role"
+          - cell "$164.20"
+          - cell "$164.20"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 13`] = `
+ep-7 after 8530
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 20:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 10h00m agent time 18h53m $172.89 tasks 5/6 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 10h00m ctx 11% running 531 req $56.31":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "10h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "531 req"
+            - cell "$56.31"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 14m ctx 11% done 47 req $2.98":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "14m"
+            - cell
+            - cell "ctx 11%"
+            - cell "done"
+            - cell "47 req"
+            - cell "$2.98"
+          - row "13 thumbnail hive-fake sonnet-5.5 laptop g2 26m ctx 6% done 122 req $4.78":
+            - cell "13"
+            - rowheader "thumbnail"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g2"
+            - cell "26m"
+            - cell
+            - cell "ctx 6%"
+            - cell "done"
+            - cell "122 req"
+            - cell "$4.78"
+          - row "14 second-pass hive-fake sonnet-5.5 laptop g3 44m ctx 8% done 170 req $7.89":
+            - cell "14"
+            - rowheader "second-pass"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "44m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "170 req"
+            - cell "$7.89"
+          - row "15 voice hive-fake opus-5.5 laptop g1 23m ctx 8% running 64 req $5.29":
+            - cell "15"
+            - rowheader "voice"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "23m"
+            - cell
+            - cell "ctx 8%"
+            - cell "running"
+            - cell "64 req"
+            - cell "$5.29"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $172.89 $172.89":
+          - rowheader "All"
+          - cell "$172.89"
+          - cell "$172.89"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $172.89 $172.89":
+          - rowheader "media"
+          - cell "$172.89"
+          - cell "$172.89"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $172.89 $172.89":
+          - rowheader "no tier"
+          - cell "$172.89"
+          - cell "$172.89"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $172.89 $172.89":
+          - rowheader "no role"
+          - cell "$172.89"
+          - cell "$172.89"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 14`] = `
+ep-7 after 9261
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 21:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 11h00m agent time 20h53m $191.91 tasks 5/7 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 11h00m ctx 11% running 584 req $61.93":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "11h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "584 req"
+            - cell "$61.93"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 14m ctx 11% done 47 req $2.98":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "14m"
+            - cell
+            - cell "ctx 11%"
+            - cell "done"
+            - cell "47 req"
+            - cell "$2.98"
+          - row "13 thumbnail hive-fake sonnet-5.5 laptop g2 26m ctx 6% done 122 req $4.78":
+            - cell "13"
+            - rowheader "thumbnail"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g2"
+            - cell "26m"
+            - cell
+            - cell "ctx 6%"
+            - cell "done"
+            - cell "122 req"
+            - cell "$4.78"
+          - row "14 second-pass hive-fake sonnet-5.5 laptop g3 44m ctx 8% done 170 req $7.89":
+            - cell "14"
+            - rowheader "second-pass"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "44m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "170 req"
+            - cell "$7.89"
+          - row "15 voice hive-fake opus-5.5 laptop g4 1h23m ctx 8% running 225 req $18.62":
+            - cell "15"
+            - rowheader "voice"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g4"
+            - cell "1h23m"
+            - cell
+            - cell "ctx 8%"
+            - cell "running"
+            - cell "225 req"
+            - cell "$18.62"
+          - row "16 reshoot hive-fake opus-5.5 laptop g1 <1m ctx 7% running 1 req $0.06":
+            - cell "16"
+            - rowheader "reshoot"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "<1m"
+            - cell
+            - cell "ctx 7%"
+            - cell "running"
+            - cell "1 req"
+            - cell "$0.06"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $191.91 $191.91":
+          - rowheader "All"
+          - cell "$191.91"
+          - cell "$191.91"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $191.91 $191.91":
+          - rowheader "media"
+          - cell "$191.91"
+          - cell "$191.91"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $191.91 $191.91":
+          - rowheader "no tier"
+          - cell "$191.91"
+          - cell "$191.91"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $191.91 $191.91":
+          - rowheader "no role"
+          - cell "$191.91"
+          - cell "$191.91"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 15`] = `
+ep-7 after 10709
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 22:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 12h00m agent time 23h44m $226.23 tasks 7/8 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 12h00m ctx 11% running 638 req $67.66":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "12h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "638 req"
+            - cell "$67.66"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 14m ctx 11% done 47 req $2.98":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "14m"
+            - cell
+            - cell "ctx 11%"
+            - cell "done"
+            - cell "47 req"
+            - cell "$2.98"
+          - row "13 thumbnail hive-fake sonnet-5.5 laptop g2 26m ctx 6% done 122 req $4.78":
+            - cell "13"
+            - rowheader "thumbnail"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g2"
+            - cell "26m"
+            - cell
+            - cell "ctx 6%"
+            - cell "done"
+            - cell "122 req"
+            - cell "$4.78"
+          - row "14 second-pass hive-fake sonnet-5.5 laptop g3 44m ctx 8% done 170 req $7.89":
+            - cell "14"
+            - rowheader "second-pass"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "44m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "170 req"
+            - cell "$7.89"
+          - row "15 voice hive-fake opus-5.5 laptop g6 2h22m ctx 8% done 393 req $32.53":
+            - cell "15"
+            - rowheader "voice"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g6"
+            - cell "2h22m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "393 req"
+            - cell "$32.53"
+          - row "16 reshoot hive-fake opus-5.5 laptop g3 52m ctx 7% done 220 req $14.74":
+            - cell "16"
+            - rowheader "reshoot"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "52m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "220 req"
+            - cell "$14.74"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $226.23 $226.23":
+          - rowheader "All"
+          - cell "$226.23"
+          - cell "$226.23"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $226.23 $226.23":
+          - rowheader "media"
+          - cell "$226.23"
+          - cell "$226.23"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $226.23 $226.23":
+          - rowheader "no tier"
+          - cell "$226.23"
+          - cell "$226.23"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $226.23 $226.23":
+          - rowheader "no role"
+          - cell "$226.23"
+          - cell "$226.23"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 16`] = `
+ep-7 after 10789
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 22:25"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 12h25m agent time 24h09m $228.99 tasks 7/8 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 12h25m ctx 11% running 664 req $70.42":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "12h25m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "664 req"
+            - cell "$70.42"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g10 2h41m ctx 7% done 626 req $28.13":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g10"
+            - cell "2h41m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "626 req"
+            - cell "$28.13"
+          - row "12 texts hive-fake sonnet-5.5 laptop g1 14m ctx 11% done 47 req $2.98":
+            - cell "12"
+            - rowheader "texts"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "14m"
+            - cell
+            - cell "ctx 11%"
+            - cell "done"
+            - cell "47 req"
+            - cell "$2.98"
+          - row "13 thumbnail hive-fake sonnet-5.5 laptop g2 26m ctx 6% done 122 req $4.78":
+            - cell "13"
+            - rowheader "thumbnail"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g2"
+            - cell "26m"
+            - cell
+            - cell "ctx 6%"
+            - cell "done"
+            - cell "122 req"
+            - cell "$4.78"
+          - row "14 second-pass hive-fake sonnet-5.5 laptop g3 44m ctx 8% done 170 req $7.89":
+            - cell "14"
+            - rowheader "second-pass"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "44m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "170 req"
+            - cell "$7.89"
+          - row "15 voice hive-fake opus-5.5 laptop g6 2h22m ctx 8% done 393 req $32.53":
+            - cell "15"
+            - rowheader "voice"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g6"
+            - cell "2h22m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "393 req"
+            - cell "$32.53"
+          - row "16 reshoot hive-fake opus-5.5 laptop g3 52m ctx 7% done 220 req $14.74":
+            - cell "16"
+            - rowheader "reshoot"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "52m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "220 req"
+            - cell "$14.74"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $228.99 $228.99":
+          - rowheader "All"
+          - cell "$228.99"
+          - cell "$228.99"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $228.99 $228.99":
+          - rowheader "media"
+          - cell "$228.99"
+          - cell "$228.99"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $228.99 $228.99":
+          - rowheader "no tier"
+          - cell "$228.99"
+          - cell "$228.99"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $228.99 $228.99":
+          - rowheader "no role"
+          - cell "$228.99"
+          - cell "$228.99"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 2`] = `
+ep-7 after 638
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 11:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 1h00m agent time 1h38m $15.79 tasks 0/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 1h00m ctx 11% running 64 req $6.78":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "1h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "64 req"
+            - cell "$6.78"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 38m ctx 8% running 108 req $9.01":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "38m"
+            - cell
+            - cell "ctx 8%"
+            - cell "running"
+            - cell "108 req"
+            - cell "$9.01"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $15.79 $15.79":
+          - rowheader "All"
+          - cell "$15.79"
+          - cell "$15.79"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $15.79 $15.79":
+          - rowheader "media"
+          - cell "$15.79"
+          - cell "$15.79"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $15.79 $15.79":
+          - rowheader "no tier"
+          - cell "$15.79"
+          - cell "$15.79"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $15.79 $15.79":
+          - rowheader "no role"
+          - cell "$15.79"
+          - cell "$15.79"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 3`] = `
+ep-7 after 1915
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 12:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 2h00m agent time 3h54m $44.85 tasks 0/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 2h00m ctx 11% running 128 req $13.57":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "2h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "128 req"
+            - cell "$13.57"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 16m ctx 8% running 38 req $3.17":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 8%"
+            - cell "running"
+            - cell "38 req"
+            - cell "$3.17"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $44.85 $44.85":
+          - rowheader "All"
+          - cell "$44.85"
+          - cell "$44.85"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $44.85 $44.85":
+          - rowheader "media"
+          - cell "$44.85"
+          - cell "$44.85"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $44.85 $44.85":
+          - rowheader "no tier"
+          - cell "$44.85"
+          - cell "$44.85"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $44.85 $44.85":
+          - rowheader "no role"
+          - cell "$44.85"
+          - cell "$44.85"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 4`] = `
+ep-7 after 2906
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 13:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 3h00m agent time 6h02m $68.21 tasks 0/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 3h00m ctx 11% running 191 req $20.25":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "3h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "191 req"
+            - cell "$20.25"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 35m ctx 8% running 98 req $8.17":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "35m"
+            - cell
+            - cell "ctx 8%"
+            - cell "running"
+            - cell "98 req"
+            - cell "$8.17"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 2m ctx 9% running 5 req $0.45":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "2m"
+            - cell
+            - cell "ctx 9%"
+            - cell "running"
+            - cell "5 req"
+            - cell "$0.45"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 2m ctx 9% running 5 req $0.45":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "2m"
+            - cell
+            - cell "ctx 9%"
+            - cell "running"
+            - cell "5 req"
+            - cell "$0.45"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 2m ctx 9% running 5 req $0.45":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "2m"
+            - cell
+            - cell "ctx 9%"
+            - cell "running"
+            - cell "5 req"
+            - cell "$0.45"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 2m ctx 9% running 5 req $0.45":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "2m"
+            - cell
+            - cell "ctx 9%"
+            - cell "running"
+            - cell "5 req"
+            - cell "$0.45"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $68.21 $68.21":
+          - rowheader "All"
+          - cell "$68.21"
+          - cell "$68.21"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $68.21 $68.21":
+          - rowheader "media"
+          - cell "$68.21"
+          - cell "$68.21"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $68.21 $68.21":
+          - rowheader "no tier"
+          - cell "$68.21"
+          - cell "$68.21"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $68.21 $68.21":
+          - rowheader "no role"
+          - cell "$68.21"
+          - cell "$68.21"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 5`] = `
+ep-7 after 3980
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 14:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 4h00m agent time 8h25m $91.12 tasks 2/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 4h00m ctx 11% running 223 req $23.65":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "4h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "223 req"
+            - cell "$23.65"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $91.12 $91.12":
+          - rowheader "All"
+          - cell "$91.12"
+          - cell "$91.12"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $91.12 $91.12":
+          - rowheader "media"
+          - cell "$91.12"
+          - cell "$91.12"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $91.12 $91.12":
+          - rowheader "no tier"
+          - cell "$91.12"
+          - cell "$91.12"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $91.12 $91.12":
+          - rowheader "no role"
+          - cell "$91.12"
+          - cell "$91.12"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 6`] = `
+ep-7 after 4303
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 14:34"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 4h34m agent time 9h15m $97.72 tasks 2/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 4h34m ctx 11% running 259 req $27.46":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "4h34m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "259 req"
+            - cell "$27.46"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g1 16m ctx 7% no session 62 req $2.78":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "no session"
+            - cell "62 req"
+            - cell "$2.78"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $97.72 $97.72":
+          - rowheader "All"
+          - cell "$97.72"
+          - cell "$97.72"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $97.72 $97.72":
+          - rowheader "media"
+          - cell "$97.72"
+          - cell "$97.72"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $97.72 $97.72":
+          - rowheader "no tier"
+          - cell "$97.72"
+          - cell "$97.72"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $97.72 $97.72":
+          - rowheader "no role"
+          - cell "$97.72"
+          - cell "$97.72"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 7`] = `
+ep-7 after 4734
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 15:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 5h00m agent time 10h07m $105.14 tasks 2/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 5h00m ctx 11% running 287 req $30.43":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "5h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "287 req"
+            - cell "$30.43"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g3 42m ctx 7% running 161 req $7.23":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g3"
+            - cell "42m"
+            - cell
+            - cell "ctx 7%"
+            - cell "running"
+            - cell "161 req"
+            - cell "$7.23"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $105.14 $105.14":
+          - rowheader "All"
+          - cell "$105.14"
+          - cell "$105.14"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $105.14 $105.14":
+          - rowheader "media"
+          - cell "$105.14"
+          - cell "$105.14"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $105.14 $105.14":
+          - rowheader "no tier"
+          - cell "$105.14"
+          - cell "$105.14"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $105.14 $105.14":
+          - rowheader "no role"
+          - cell "$105.14"
+          - cell "$105.14"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 8`] = `
+ep-7 after 5699
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 16:00"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 6h00m agent time 12h07m $121.15 tasks 2/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 6h00m ctx 11% running 340 req $36.05":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "6h00m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "340 req"
+            - cell "$36.05"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g7 1h42m ctx 7% running 392 req $17.61":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g7"
+            - cell "1h42m"
+            - cell
+            - cell "ctx 7%"
+            - cell "running"
+            - cell "392 req"
+            - cell "$17.61"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $121.15 $121.15":
+          - rowheader "All"
+          - cell "$121.15"
+          - cell "$121.15"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $121.15 $121.15":
+          - rowheader "media"
+          - cell "$121.15"
+          - cell "$121.15"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $121.15 $121.15":
+          - rowheader "no tier"
+          - cell "$121.15"
+          - cell "$121.15"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $121.15 $121.15":
+          - rowheader "no role"
+          - cell "$121.15"
+          - cell "$121.15"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-7 9`] = `
+ep-7 after 6386
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Mon 7 Jan 16:42"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-7" [level=3]
+      - paragraph: media 6h42m agent time 13h31m $133.38 tasks 2/4 running
+      - table "The agents of ep-7, in the order of its tree":
+        - caption: The agents of ep-7, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake opus-5.5 laptop g1 6h42m ctx 11% running 385 req $40.83":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "6h42m"
+            - cell
+            - cell "ctx 11%"
+            - cell "running"
+            - cell "385 req"
+            - cell "$40.83"
+          - row "2 render-1 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "2"
+            - rowheader "render-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "3 pilot-review hive-fake opus-5.5 laptop g1 16m ctx 7% done 119 req $8.41":
+            - cell "3"
+            - rowheader "pilot-review"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "16m"
+            - cell
+            - cell "ctx 7%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$8.41"
+          - row "4 render-2 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "4"
+            - rowheader "render-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "5 render-3 hive-fake opus-5.5 laptop g1 41m ctx 8% done 118 req $9.84":
+            - cell "5"
+            - rowheader "render-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "118 req"
+            - cell "$9.84"
+          - row "6 render-4 hive-fake opus-5.5 laptop g1 41m ctx 8% done 119 req $9.92":
+            - cell "6"
+            - rowheader "render-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "41m"
+            - cell
+            - cell "ctx 8%"
+            - cell "done"
+            - cell "119 req"
+            - cell "$9.92"
+          - row "7 reader-4 hive-fake opus-5.5 laptop g1 21m ctx 9% done 53 req $4.82":
+            - cell "7"
+            - rowheader "reader-4"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "53 req"
+            - cell "$4.82"
+          - row "8 reader-3 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "8"
+            - rowheader "reader-3"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "9 reader-1 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "9"
+            - rowheader "reader-1"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "10 reader-2 hive-fake opus-5.5 laptop g1 21m ctx 9% done 54 req $4.91":
+            - cell "10"
+            - rowheader "reader-2"
+            - cell "hive-fake"
+            - cell "opus-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "21m"
+            - cell
+            - cell "ctx 9%"
+            - cell "done"
+            - cell "54 req"
+            - cell "$4.91"
+          - row "11 finish hive-fake sonnet-5.5 laptop g9 2h24m ctx 7% no session 558 req $25.08":
+            - cell "11"
+            - rowheader "finish"
+            - cell "hive-fake"
+            - cell "sonnet-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g9"
+            - cell "2h24m"
+            - cell
+            - cell "ctx 7%"
+            - cell "no session"
+            - cell "558 req"
+            - cell "$25.08"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $133.38 $133.38":
+          - rowheader "All"
+          - cell "$133.38"
+          - cell "$133.38"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "media $133.38 $133.38":
+          - rowheader "media"
+          - cell "$133.38"
+          - cell "$133.38"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $133.38 $133.38":
+          - rowheader "no tier"
+          - cell "$133.38"
+          - cell "$133.38"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $133.38 $133.38":
+          - rowheader "no role"
+          - cell "$133.38"
+          - cell "$133.38"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 95% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-8-plan 1`] = `
+ep-8-plan after 0
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 0 nodes online projects: all Wed 9 Jan 15:00"
+  - paragraph: Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > ep-8-plan 2`] = `
+ep-8-plan after 6
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 0 nodes online projects: all Wed 9 Jan 15:09"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "ep-8" [level=3]
+      - paragraph: media 9m agent time <1m $0.00 running
+      - paragraph: No agent has started in this run yet.
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $0.00 $0.00":
+          - rowheader "All"
+          - cell "$0.00"
+          - cell "$0.00"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "Nothing spent in these seven days.":
+          - cell "Nothing spent in these seven days."
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "Nothing spent in these seven days.":
+          - cell "Nothing spent in these seven days."
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "Nothing spent in these seven days.":
+          - cell "Nothing spent in these seven days."
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 1`] = `
+export-214 after 0
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 0 nodes online projects: all Fri 4 Jan 19:02"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (0 live)":
+    - heading "Runs (0 live)" [level=2]
+    - paragraph: No run is live, and none ended today.
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $0.00 $0.00":
+          - rowheader "All"
+          - cell "$0.00"
+          - cell "$0.00"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "Nothing spent in these seven days.":
+          - cell "Nothing spent in these seven days."
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "Nothing spent in these seven days.":
+          - cell "Nothing spent in these seven days."
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "Nothing spent in these seven days.":
+          - cell "Nothing spent in these seven days."
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 2`] = `
+export-214 after 731
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 19:32"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 30m agent time 58m $2.74 tasks 1/6 running
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g1 30m ctx 2% running 34 req $0.93":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "30m"
+            - cell
+            - cell "ctx 2%"
+            - cell "running"
+            - cell "34 req"
+            - cell "$0.93"
+          - row "2 developer-1 hive-fake standard a laptop g1 22m ctx 5% running 44 req $1.46":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "22m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "44 req"
+            - cell "$1.46"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $2.39
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $2.74 $2.74":
+          - rowheader "All"
+          - cell "$2.74"
+          - cell "$2.74"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $2.74 $2.74":
+          - rowheader "shop-backend"
+          - cell "$2.74"
+          - cell "$2.74"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "standard $1.46 $1.46":
+          - rowheader "standard"
+          - cell "$1.46"
+          - cell "$1.46"
+        - row "deep $0.93 $0.93":
+          - rowheader "deep"
+          - cell "$0.93"
+          - cell "$0.93"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $2.74 $2.74":
+          - rowheader "no role"
+          - cell "$2.74"
+          - cell "$2.74"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 91% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 3`] = `
+export-214 after 1547
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 20:02"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 1h00m agent time 2h12m $6.44 tasks 3/6 running
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g1 1h00m ctx 2% running 59 req $1.61":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "1h00m"
+            - cell
+            - cell "ctx 2%"
+            - cell "running"
+            - cell "59 req"
+            - cell "$1.61"
+          - row "2 developer-1 hive-fake standard a laptop g1 47m ctx 5% done 96 req $3.19":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "47m"
+            - cell
+            - cell "ctx 5%"
+            - cell "done"
+            - cell "96 req"
+            - cell "$3.19"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+          - row "4 developer-2 hive-fake standard a laptop g1 19m ctx 5% running 38 req $1.28":
+            - cell "4"
+            - rowheader "developer-2"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "19m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "38 req"
+            - cell "$1.28"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $6.09
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $6.44 $6.44":
+          - rowheader "All"
+          - cell "$6.44"
+          - cell "$6.44"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $6.44 $6.44":
+          - rowheader "shop-backend"
+          - cell "$6.44"
+          - cell "$6.44"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "standard $4.48 $4.48":
+          - rowheader "standard"
+          - cell "$4.48"
+          - cell "$4.48"
+        - row "deep $1.61 $1.61":
+          - rowheader "deep"
+          - cell "$1.61"
+          - cell "$1.61"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $6.44 $6.44":
+          - rowheader "no role"
+          - cell "$6.44"
+          - cell "$6.44"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 93% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 4`] = `
+export-214 after 2221
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 20:32"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 1h30m agent time 3h12m $7.95 tasks 3/6 running
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g1 1h30m ctx 2% running 99 req $2.71":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "1h30m"
+            - cell
+            - cell "ctx 2%"
+            - cell "running"
+            - cell "99 req"
+            - cell "$2.71"
+          - row "2 developer-1 hive-fake standard a laptop g1 47m ctx 5% done 96 req $3.19":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "47m"
+            - cell
+            - cell "ctx 5%"
+            - cell "done"
+            - cell "96 req"
+            - cell "$3.19"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+          - row "4 developer-2 hive-fake standard a laptop g1 49m ctx 5% running 50 req $1.68":
+            - cell "4"
+            - rowheader "developer-2"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "49m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "50 req"
+            - cell "$1.68"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $7.60
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $7.95 $7.95":
+          - rowheader "All"
+          - cell "$7.95"
+          - cell "$7.95"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $7.95 $7.95":
+          - rowheader "shop-backend"
+          - cell "$7.95"
+          - cell "$7.95"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "standard $4.88 $4.88":
+          - rowheader "standard"
+          - cell "$4.88"
+          - cell "$4.88"
+        - row "deep $2.71 $2.71":
+          - rowheader "deep"
+          - cell "$2.71"
+          - cell "$2.71"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $7.95 $7.95":
+          - rowheader "no role"
+          - cell "$7.95"
+          - cell "$7.95"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 93% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 5`] = `
+export-214 after 2940
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 21:02"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 2h00m agent time 4h12m $10.14 tasks 4/6 running
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g2 2h00m ctx 2% running 130 req $3.56":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g2"
+            - cell "2h00m"
+            - cell
+            - cell "ctx 2%"
+            - cell "running"
+            - cell "130 req"
+            - cell "$3.56"
+          - row "2 developer-1 hive-fake standard a laptop g1 47m ctx 5% done 96 req $3.19":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "47m"
+            - cell
+            - cell "ctx 5%"
+            - cell "done"
+            - cell "96 req"
+            - cell "$3.19"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+          - row "4 developer-2 hive-fake standard a laptop g2 1h19m ctx 5% running 90 req $3.03":
+            - cell "4"
+            - rowheader "developer-2"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g2"
+            - cell "1h19m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "90 req"
+            - cell "$3.03"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $9.79
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $0.00
+    - paragraph: No limit read yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $10.14 $10.14":
+          - rowheader "All"
+          - cell "$10.14"
+          - cell "$10.14"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $10.14 $10.14":
+          - rowheader "shop-backend"
+          - cell "$10.14"
+          - cell "$10.14"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "standard $6.23 $6.23":
+          - rowheader "standard"
+          - cell "$6.23"
+          - cell "$6.23"
+        - row "deep $3.56 $3.56":
+          - rowheader "deep"
+          - cell "$3.56"
+          - cell "$3.56"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $10.14 $10.14":
+          - rowheader "no role"
+          - cell "$10.14"
+          - cell "$10.14"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 94% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 6`] = `
+export-214 after 3442
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 21:32"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 2h30m agent time 5h34m $13.39 tasks 4/6 running
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g2 2h30m ctx 2% running 154 req $4.22":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g2"
+            - cell "2h30m"
+            - cell
+            - cell "ctx 2%"
+            - cell "running"
+            - cell "154 req"
+            - cell "$4.22"
+          - row "2 developer-1 hive-fake standard a laptop g1 47m ctx 5% done 96 req $3.19":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "47m"
+            - cell
+            - cell "ctx 5%"
+            - cell "done"
+            - cell "96 req"
+            - cell "$3.19"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+          - row "4 developer-2 hive-fake standard b laptop g3 1h49m ctx 5% running 128 req $4.31":
+            - cell "4"
+            - rowheader "developer-2"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "b"
+            - cell "laptop"
+            - cell "g3"
+            - cell "1h49m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "128 req"
+            - cell "$4.31"
+          - row "5 reviewer hive-fake-two deep c laptop g1 22m ctx 7% running 19 req $1.31":
+            - cell "5"
+            - rowheader "reviewer"
+            - cell "hive-fake-two"
+            - cell "deep"
+            - cell "c"
+            - cell "laptop"
+            - cell "g1"
+            - cell "22m"
+            - cell
+            - cell "ctx 7%"
+            - cell "running"
+            - cell "19 req"
+            - cell "$1.31"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $10.45
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $1.28
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $1.31
+    - paragraph: No limit read yet.
+    - heading "6f415836" [level=3]
+    - paragraph: today $0.00
+    - term: 5h
+    - definition:
+      - meter "5h used": 100%
+      - text: 100% at the limit no rate resets in 1h28m at 23:00 full
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $13.39 $13.39":
+          - rowheader "All"
+          - cell "$13.39"
+          - cell "$13.39"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $13.39 $13.39":
+          - rowheader "shop-backend"
+          - cell "$13.39"
+          - cell "$13.39"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "standard $7.51 $7.51":
+          - rowheader "standard"
+          - cell "$7.51"
+          - cell "$7.51"
+        - row "deep $5.53 $5.53":
+          - rowheader "deep"
+          - cell "$5.53"
+          - cell "$5.53"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $13.39 $13.39":
+          - rowheader "no role"
+          - cell "$13.39"
+          - cell "$13.39"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 94% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 7`] = `
+export-214 after 3820
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 22:02"
+  - region "Needs you (1)":
+    - heading "Needs you (1)" [level=2]
+    - list:
+      - listitem: reviewer shop-backend/export-214 waiting <1m
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 3h00m agent time 7h04m $17.62 tasks 4/6 needs you
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g2 3h00m ctx 2% running 194 req $5.32":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g2"
+            - cell "3h00m"
+            - cell
+            - cell "ctx 2%"
+            - cell "running"
+            - cell "194 req"
+            - cell "$5.32"
+          - row "2 developer-1 hive-fake standard a laptop g1 47m ctx 5% done 96 req $3.19":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "47m"
+            - cell
+            - cell "ctx 5%"
+            - cell "done"
+            - cell "96 req"
+            - cell "$3.19"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+          - row "4 developer-2 hive-fake standard b laptop g3 2h19m ctx 5% running 141 req $4.74":
+            - cell "4"
+            - rowheader "developer-2"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "b"
+            - cell "laptop"
+            - cell "g3"
+            - cell "2h19m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "141 req"
+            - cell "$4.74"
+          - row "5 reviewer hive-fake-two deep c laptop g1 52m ctx 7% WAITING <1m 58 req $4.00":
+            - cell "5"
+            - rowheader "reviewer"
+            - cell "hive-fake-two"
+            - cell "deep"
+            - cell "c"
+            - cell "laptop"
+            - cell "g1"
+            - cell "52m"
+            - cell
+            - cell "ctx 7%"
+            - cell "WAITING <1m"
+            - cell "58 req"
+            - cell "$4.00"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $11.55
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $1.71
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $4.00
+    - paragraph: No limit read yet.
+    - heading "6f415836" [level=3]
+    - paragraph: today $0.00
+    - term: 5h
+    - definition:
+      - meter "5h used": 100%
+      - text: 100% at the limit no rate resets in 58m at 23:00 full
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $17.62 $17.62":
+          - rowheader "All"
+          - cell "$17.62"
+          - cell "$17.62"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $17.62 $17.62":
+          - rowheader "shop-backend"
+          - cell "$17.62"
+          - cell "$17.62"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "deep $9.32 $9.32":
+          - rowheader "deep"
+          - cell "$9.32"
+          - cell "$9.32"
+        - row "standard $7.94 $7.94":
+          - rowheader "standard"
+          - cell "$7.94"
+          - cell "$7.94"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $17.62 $17.62":
+          - rowheader "no role"
+          - cell "$17.62"
+          - cell "$17.62"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 94% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > export-214 8`] = `
+export-214 after 4332
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Fri 4 Jan 22:14"
+  - region "Needs you (1)":
+    - heading "Needs you (1)" [level=2]
+    - list:
+      - listitem: reviewer shop-backend/export-214 waiting 12m
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "export-214" [level=3]
+      - paragraph: shop-backend 3h12m agent time 7h40m $18.39 tasks 4/6 needs you
+      - table "The agents of export-214, in the order of its tree":
+        - caption: The agents of export-214, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 coordinator hive-fake deep a laptop g2 3h12m ctx 41% running 212 req $6.10":
+            - cell "1"
+            - rowheader "coordinator"
+            - cell "hive-fake"
+            - cell "deep"
+            - cell "a"
+            - cell "laptop"
+            - cell "g2"
+            - cell "3h12m"
+            - cell
+            - cell "ctx 41%"
+            - cell "running"
+            - cell "212 req"
+            - cell "$6.10"
+          - row "2 developer-1 hive-fake standard a laptop g1 47m ctx 5% done 96 req $3.19":
+            - cell "2"
+            - rowheader "developer-1"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "a"
+            - cell "laptop"
+            - cell "g1"
+            - cell "47m"
+            - cell
+            - cell "ctx 5%"
+            - cell "done"
+            - cell "96 req"
+            - cell "$3.19"
+          - row "3 researcher in-session haiku-5.5 laptop 6m done 11 req $0.35":
+            - cell "3"
+            - rowheader "researcher"
+            - cell "in-session"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell
+            - cell "6m"
+            - cell
+            - cell
+            - cell "done"
+            - cell "11 req"
+            - cell "$0.35"
+          - row "4 developer-2 hive-fake standard b laptop g3 2h31m ctx 5% running 141 req $4.74":
+            - cell "4"
+            - rowheader "developer-2"
+            - cell "hive-fake"
+            - cell "standard"
+            - cell "b"
+            - cell "laptop"
+            - cell "g3"
+            - cell "2h31m"
+            - cell
+            - cell "ctx 5%"
+            - cell "running"
+            - cell "141 req"
+            - cell "$4.74"
+          - row "5 reviewer hive-fake-two deep c laptop g1 1h04m ctx 7% WAITING 12m 58 req $4.00":
+            - cell "5"
+            - rowheader "reviewer"
+            - cell "hive-fake-two"
+            - cell "deep"
+            - cell "c"
+            - cell "laptop"
+            - cell "g1"
+            - cell "1h04m"
+            - cell
+            - cell "ctx 7%"
+            - cell "WAITING 12m"
+            - cell "58 req"
+            - cell "$4.00"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - heading "1. a" [level=3]
+    - paragraph: today $12.33
+    - paragraph: No limit read yet.
+    - heading "2. b" [level=3]
+    - paragraph: today $1.71
+    - paragraph: No limit read yet.
+    - heading "3. c" [level=3]
+    - paragraph: today $4.00
+    - paragraph: No limit read yet.
+    - heading "6f415836" [level=3]
+    - paragraph: today $0.00
+    - term: 5h
+    - definition:
+      - meter "5h used": 100%
+      - text: 100% at the limit no rate resets in 46m at 23:00 full
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $18.39 $18.39":
+          - rowheader "All"
+          - cell "$18.39"
+          - cell "$18.39"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "shop-backend $18.39 $18.39":
+          - rowheader "shop-backend"
+          - cell "$18.39"
+          - cell "$18.39"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "deep $10.10 $10.10":
+          - rowheader "deep"
+          - cell "$10.10"
+          - cell "$10.10"
+        - row "standard $7.94 $7.94":
+          - rowheader "standard"
+          - cell "$7.94"
+          - cell "$7.94"
+        - row "no tier $0.35 $0.35":
+          - rowheader "no tier"
+          - cell "$0.35"
+          - cell "$0.35"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $18.39 $18.39":
+          - rowheader "no role"
+          - cell "$18.39"
+          - cell "$18.39"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 94% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > nightly-import 1`] = `
+nightly-import after 0
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 0 nodes online projects: all Tue 8 Jan 02:00"
+  - paragraph: Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > nightly-import 2`] = `
+nightly-import after 69
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Tue 8 Jan 02:02"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (1 live)":
+    - heading "Runs (1 live)" [level=2]
+    - article:
+      - heading "nightly-import" [level=3]
+      - paragraph: books 2m agent time 2m $0.27 tasks 0/1 running
+      - table "The agents of nightly-import, in the order of its tree":
+        - caption: The agents of nightly-import, in the order of its tree
+        - rowgroup:
+          - row "# Agent Harness Tier Account Node Gen Time Cache Context State Requests Cost":
+            - columnheader "#"
+            - columnheader "Agent"
+            - columnheader "Harness"
+            - columnheader "Tier"
+            - columnheader "Account"
+            - columnheader "Node"
+            - columnheader "Gen"
+            - columnheader "Time"
+            - columnheader "Cache"
+            - columnheader "Context"
+            - columnheader "State"
+            - columnheader "Requests"
+            - columnheader "Cost"
+        - rowgroup:
+          - row "1 importer hive-fake haiku-5.5 laptop g1 2m ctx 22% running 14 req $0.27":
+            - cell "1"
+            - rowheader "importer"
+            - cell "hive-fake"
+            - cell "haiku-5.5"
+            - cell
+            - cell "laptop"
+            - cell "g1"
+            - cell "2m"
+            - cell
+            - cell "ctx 22%"
+            - cell "running"
+            - cell "14 req"
+            - cell "$0.27"
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $0.27 $0.27":
+          - rowheader "All"
+          - cell "$0.27"
+          - cell "$0.27"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "books $0.27 $0.27":
+          - rowheader "books"
+          - cell "$0.27"
+          - cell "$0.27"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $0.27 $0.27":
+          - rowheader "no tier"
+          - cell "$0.27"
+          - cell "$0.27"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $0.27 $0.27":
+          - rowheader "no role"
+          - cell "$0.27"
+          - cell "$0.27"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 97% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;
+
+exports[`the page at each checkpoint equals its snapshot of roles and names > nightly-import 3`] = `
+nightly-import after 127
+- main:
+  - heading "Cockpit" [level=1]
+  - paragraph: "laptop 1 node online projects: all Tue 8 Jan 02:04"
+  - region "Needs you (0)":
+    - heading "Needs you (0)" [level=2]
+    - paragraph: Nothing needs you.
+  - region "Runs (0 live)":
+    - heading "Runs (0 live)" [level=2]
+    - article:
+      - heading "nightly-import" [level=3]:
+        - button "nightly-import"
+      - paragraph: books 4m agent time 4m $0.60 tasks 1/1 met
+  - region "Limits":
+    - heading "Limits" [level=2]
+    - paragraph: No account is known yet.
+  - region "Spend":
+    - heading "Spend" [level=2]
+    - table "Spend today and in the last seven days":
+      - caption: Spend today and in the last seven days
+      - rowgroup:
+        - row "Today 7 days":
+          - cell
+          - columnheader "Today"
+          - columnheader "7 days"
+      - rowgroup:
+        - row "All $0.60 $0.60":
+          - rowheader "All"
+          - cell "$0.60"
+          - cell "$0.60"
+      - rowgroup:
+        - row "By project":
+          - rowheader "By project"
+        - row "books $0.60 $0.60":
+          - rowheader "books"
+          - cell "$0.60"
+          - cell "$0.60"
+      - rowgroup:
+        - row "By tier":
+          - rowheader "By tier"
+        - row "no tier $0.60 $0.60":
+          - rowheader "no tier"
+          - cell "$0.60"
+          - cell "$0.60"
+      - rowgroup:
+        - row "By role":
+          - rowheader "By role"
+        - row "no role $0.60 $0.60":
+          - rowheader "no role"
+          - cell "$0.60"
+          - cell "$0.60"
+  - region "Cache":
+    - heading "Cache" [level=2]
+    - paragraph: "today: cache hit 97% cold starts 0 $0.00"
+    - paragraph: No live session holds a cache.
+`;

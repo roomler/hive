@@ -1,0 +1,290 @@
+// `node tests/kit/record.ts [--check]`, from `ui/` once cargo built `hive-mock-api`: records what
+// the mock server answers the routes of the Cockpit for each sample run at its checkpoints, into
+// `tests/cockpit/fixtures/<log>/<after>/whole.json` and `narrowed.json`, the second narrowed to the
+// project of the newest run, or to the first project of the tree where no run is. The component
+// and model tests render the panels from them with no server. With `--check` it writes nothing,
+// and ends with 1 where a fixture is not what the mock answers now: the lane of the browser flows
+// runs it, since it has the mock.
+//
+// What is recorded is what the loader of the Cockpit asks ([`../../src/tabs/cockpit/load.ts`]),
+// through the client of the page, with every ended run of the day opened, and `GET
+// /v1/installation` before it, which the shell asks. So a change of the loader that asks another
+// route or another query finds no fixture, and the recording is made again.
+//
+// The checkpoints recorded are every checkpoint of `nightly-import`, `ep-8-plan` and `cache`, whose
+// sessions hold a cache that goes cold, and of `export-214` and `ep-7` the first with a run, the
+// one in the middle of those with a run, and the last. The program of the mock is `HIVE_MOCK_API`,
+// or the one that cargo built under `debug/` of the folder of its builds, which cargo names
+// itself, as the flows find it (`mockProgram`). Its home is a temporary folder of this run's own,
+// removed at the end, and the token of its `api.json` is the mock's of this run and no person's:
+// it is never written into a fixture.
+
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+
+import { Api, type Send } from "../../src/api/client.ts";
+import type { ProjectId } from "../../src/api/generated.ts";
+import { all } from "../../src/shell/live/marks.ts";
+import { load } from "../../src/tabs/cockpit/load.ts";
+
+/** The folder `ui/`. */
+const UI = fileURLToPath(new URL("../..", import.meta.url));
+
+/** The folder of the fixtures of the Cockpit. */
+export const FIXTURES = join(UI, "tests", "cockpit", "fixtures");
+
+/** The golden logs of the test kit. */
+const LOGS = join(UI, "..", "crates", "hive-testkit", "logs");
+
+/** The sample runs, and which of their checkpoints are recorded. */
+export const SAMPLES: { log: string; every: boolean }[] = [
+  { log: "nightly-import", every: true },
+  { log: "ep-8-plan", every: true },
+  { log: "cache", every: true },
+  { log: "export-214", every: false },
+  { log: "ep-7", every: false },
+];
+
+/** One answer of the mock at one checkpoint. */
+export interface Recorded {
+  log: string;
+  after: number;
+  /** The target as the page asks it, the path with its query: `/v1/runs?ended=false`. */
+  asked: string;
+  /** Whether the page was narrowed to the project of the file. */
+  narrowed: boolean;
+  answer: unknown;
+}
+
+/** A fixture file: the answers of one checkpoint in one narrowing, in the order asked. */
+interface File {
+  log: string;
+  after: number;
+  /** The chosen projects, or `null` for all. */
+  chosen: ProjectId[] | null;
+  answers: { asked: string; answer: unknown }[];
+}
+
+/** The checkpoints of a sample run that are recorded, by `after`. */
+export function checkpoints(log: string): number[] {
+  const views = JSON.parse(readFileSync(join(LOGS, log, "views.json"), "utf8")) as {
+    checkpoints: { after: number; views: { runs: unknown[] } }[];
+  };
+  const sample = SAMPLES.find((one) => one.log === log);
+  if (sample === undefined) throw new Error(`${log} is no sample run`);
+  if (sample.every) return views.checkpoints.map((checkpoint) => checkpoint.after);
+  const run = views.checkpoints.filter((checkpoint) => checkpoint.views.runs.length > 0).map((checkpoint) => checkpoint.after);
+  const middle = run[Math.floor(run.length / 2)];
+  if (run.length < 3 || middle === undefined) throw new Error(`${log} has fewer than three checkpoints with a run`);
+  return [run[0]!, middle, run.at(-1)!];
+}
+
+function path(log: string, after: number, narrowed: boolean): string {
+  return join(FIXTURES, log, String(after), narrowed ? "narrowed.json" : "whole.json");
+}
+
+/** The fixtures of one sample run at one checkpoint, whole and narrowed. */
+export function fixtures(log: string, after: number): Recorded[] {
+  return [false, true].flatMap((narrowed) => {
+    const file = JSON.parse(readFileSync(path(log, after, narrowed), "utf8")) as File;
+    return file.answers.map(({ asked, answer }) => ({ log, after, asked, narrowed, answer }));
+  });
+}
+
+/** The projects that the narrowed fixtures of a checkpoint chose. */
+export function chosen(log: string, after: number): ProjectId[] {
+  const file = JSON.parse(readFileSync(path(log, after, true), "utf8")) as File;
+  if (file.chosen === null) throw new Error(`the narrowed fixture of ${log} at ${after} chose nothing`);
+  return file.chosen;
+}
+
+/** A sender that answers from fixtures, as the mock answered, and with 404 where none was
+ * recorded: so a page that asks what the recording did not finds nothing. It records each target
+ * that it was asked into `asked`, where given. */
+export function replay(recorded: Recorded[], narrowed: boolean, asked?: string[]): Send {
+  return async (target) => {
+    asked?.push(target);
+    const found = recorded.find((one) => one.narrowed === narrowed && one.asked === target);
+    if (found === undefined) {
+      return new Response(JSON.stringify({ error: "not_found", message: `no fixture answers ${target}` }), { status: 404 });
+    }
+    return new Response(JSON.stringify(found.answer), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+}
+
+/** The mock on one golden log, holding it until a release. */
+class Mock {
+  readonly #child: ChildProcess;
+  readonly #lines: AsyncIterator<string>;
+  readonly #home: string;
+  origin = "";
+  token = "";
+
+  private constructor(child: ChildProcess, home: string) {
+    this.#child = child;
+    this.#home = home;
+    if (child.stdout === null) throw new Error("the mock has no output");
+    this.#lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  }
+
+  static async start(program: string, log: string): Promise<Mock> {
+    const home = mkdtempSync(join(tmpdir(), "hive-record-"));
+    const child = spawn(program, ["--log", join(LOGS, log), "--home", home, "--hold"], { stdio: ["pipe", "pipe", "inherit"] });
+    const mock = new Mock(child, home);
+    try {
+      const listening = await mock.#line();
+      const address = /^listening on (http:\/\/127\.0\.0\.1:\d+)$/.exec(listening);
+      if (address === null) throw new Error(`the mock said ${JSON.stringify(listening)}`);
+      mock.origin = address[1]!;
+      await mock.#line();
+      mock.token = (JSON.parse(readFileSync(join(home, "api.json"), "utf8")) as { token: string }).token;
+      return mock;
+    } catch (error) {
+      await mock.stop();
+      throw error;
+    }
+  }
+
+  async #line(): Promise<string> {
+    const next = await this.#lines.next();
+    if (next.done === true) throw new Error("the mock ended its output");
+    return next.value;
+  }
+
+  /** Releases the log up to `after` events. */
+  async release(after: number): Promise<void> {
+    this.#child.stdin?.write(`release ${after}\n`);
+    const said = await this.#line();
+    if (said !== `released ${after}`) throw new Error(`the mock said ${JSON.stringify(said)} to release ${after}`);
+  }
+
+  /** A sender to the mock with the token of its home, which keeps what it was asked and answered. */
+  sender(into: { asked: string; answer: unknown }[]): Send {
+    return async (target, init) => {
+      const headers = new Headers(init.headers);
+      if (headers.has("Authorization")) throw new Error("the page's client sent a credential of its own");
+      headers.set("Authorization", `Bearer ${this.token}`);
+      const answer = await fetch(`${this.origin}${target}`, { method: init.method, headers, body: init.body, signal: init.signal });
+      const text = await answer.text();
+      if (!answer.ok) throw new Error(`the mock answered ${answer.status} to ${target}: ${text}`);
+      into.push({ asked: target, answer: JSON.parse(text) as unknown });
+      return new Response(text, { status: answer.status, headers: answer.headers });
+    };
+  }
+
+  async stop(): Promise<void> {
+    const ended = new Promise((done) => this.#child.once("exit", done));
+    if (this.#child.exitCode === null) {
+      this.#child.stdin?.end("stop\n");
+      await ended;
+    }
+    rmSync(this.#home, { recursive: true, force: true });
+  }
+}
+
+/** The answers of one checkpoint in one narrowing, as the Cockpit asks them. */
+async function record(mock: Mock, log: string, after: number, narrowed: boolean): Promise<File> {
+  const answers: { asked: string; answer: unknown }[] = [];
+  const api = new Api(mock.sender(answers), { token: () => null });
+  const look = new Api(mock.sender([]), { token: () => null });
+  const installation = await api.get("installation.get");
+  const live = await look.get("runs.list", { query: { ended: false } });
+  const ended = await look.get("runs.list", { query: { ended: true } });
+  const projects = await look.get("projects.list");
+  const newest = [...live.items, ...ended.items].sort((a, b) => (a.run.started_at < b.run.started_at ? 1 : -1))[0];
+  const project = newest?.run.project ?? projects.items[0]?.project.id;
+  if (project === undefined) throw new Error(`${log} at ${after} has no project`);
+  const chosen = narrowed ? [project] : null;
+  const opened = new Set(ended.items.map((view) => view.run.id));
+  await load(api, { chosen, zone: installation.zone, opened }, all(), null, () => 0);
+  return { log, after, chosen, answers };
+}
+
+/** What a program that ran gave: its code of exit, or `null` where it did not run, and what it
+ * wrote. */
+export interface Ran {
+  status: number | null;
+  stdout: string;
+  stderr: string;
+}
+
+/** Runs a program by its name, in the folder of this process, with `env` as its environment. */
+export type Run = (program: string, args: string[], env: Record<string, string | undefined>) => Ran;
+
+/** Runs a program and waits for its end, as the recorder and the servers ask cargo once. */
+const run: Run = (program, args, env) => {
+  const ran = spawnSync(program, args, { encoding: "utf8", env });
+  return {
+    status: ran.error === undefined ? ran.status : null,
+    stdout: ran.stdout ?? "",
+    stderr: ran.error?.message ?? ran.stderr ?? "",
+  };
+};
+
+/** What cargo is asked for the folder of its builds, in the folder of this process, as the build of
+ * the mock was asked from `ui/`: so every setting of that folder, `CARGO_TARGET_DIR`,
+ * `CARGO_BUILD_TARGET_DIR` or `build.target-dir` of a file of its configuration, is cargo's to
+ * read, and none is read here. */
+export const METADATA = ["metadata", "--format-version", "1", "--no-deps", "--manifest-path", join(UI, "..", "Cargo.toml")];
+
+/** The program of the mock: `HIVE_MOCK_API` where it names one, or the one that cargo built under
+ * `debug/` of the folder of its builds, `target_directory` of `cargo metadata` (`METADATA`).
+ * The recorder and the servers of the flows find it by this one rule. */
+export function mockProgram(env: Record<string, string | undefined> = process.env, ran: Run = run): string {
+  const given = env.HIVE_MOCK_API;
+  if (given !== undefined && given !== "") return given;
+  const answer = ran("cargo", METADATA, env);
+  if (answer.status !== 0) {
+    throw new Error(`cargo metadata did not name the folder of the builds (${answer.status ?? "not run"}): ${answer.stderr.trim()}`);
+  }
+  let target: unknown;
+  try {
+    target = (JSON.parse(answer.stdout) as { target_directory?: unknown }).target_directory;
+  } catch {
+    throw new Error("cargo metadata wrote no JSON");
+  }
+  if (typeof target !== "string" || !isAbsolute(target)) {
+    throw new Error(`cargo metadata named ${JSON.stringify(target ?? null)} as the folder of the builds, which is no folder in full`);
+  }
+  return join(target, "debug", process.platform === "win32" ? "hive-mock-api.exe" : "hive-mock-api");
+}
+
+function text(file: File): string {
+  return `${JSON.stringify(file, null, 1)}\n`;
+}
+
+async function main(check: boolean): Promise<number> {
+  const program = mockProgram();
+  if (!existsSync(program)) throw new Error(`no mock at ${program}: build it with cargo build -p hive-testkit --bin hive-mock-api`);
+  const differ: string[] = [];
+  for (const { log } of SAMPLES) {
+    const mock = await Mock.start(program, log);
+    try {
+      for (const after of checkpoints(log)) {
+        await mock.release(after);
+        for (const narrowed of [false, true]) {
+          const made = text(await record(mock, log, after, narrowed));
+          const file = path(log, after, narrowed);
+          if (check) {
+            if (!existsSync(file) || readFileSync(file, "utf8") !== made) differ.push(file);
+          } else {
+            mkdirSync(join(file, ".."), { recursive: true });
+            writeFileSync(file, made);
+          }
+        }
+      }
+    } finally {
+      await mock.stop();
+    }
+  }
+  for (const file of differ) console.error(`${file} is not what the mock answers now`);
+  return differ.length === 0 ? 0 : 1;
+}
+
+if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  process.exitCode = await main(process.argv.includes("--check"));
+}

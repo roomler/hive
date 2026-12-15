@@ -1,0 +1,614 @@
+{
+ "log": "ep-7",
+ "after": 638,
+ "chosen": null,
+ "answers": [
+  {
+   "asked": "/v1/installation",
+   "answer": {
+    "api": {
+     "major": 1,
+     "revision": 2
+    },
+    "build": "0.0.0",
+    "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+    "person": "01b8fbd1-2d00-7698-8080-bab12a02953a",
+    "zone": "UTC",
+    "serves": [
+     "installation",
+     "actor",
+     "projects",
+     "runs",
+     "agents",
+     "sessions",
+     "events",
+     "placements",
+     "accounts",
+     "nodes",
+     "cost",
+     "codes",
+     "open",
+     "router"
+    ],
+    "reserved": [
+     "inbox",
+     "schedules",
+     "proposals",
+     "secrets",
+     "search"
+    ]
+   }
+  },
+  {
+   "asked": "/v1/nodes",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+      "name": "laptop",
+      "home": true,
+      "state": "online",
+      "seen_at": "2030-01-07T11:00:22.656Z",
+      "live_sessions": 2,
+      "narrowed_sessions": null,
+      "harnesses": [
+       {
+        "harness": "hive-fake",
+        "version": null
+       }
+      ]
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/projects",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "project": {
+       "id": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "name": "media",
+       "parent": null,
+       "sealed": false
+      },
+      "path": "media"
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/sessions?needs_you=true",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs?ended=false",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "run": {
+       "id": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "name": "ep-7",
+       "trigger": "person",
+       "parent": null,
+       "step": null,
+       "loop": null,
+       "started_by": {
+        "kind": "person",
+        "person": "01b8fbd1-2d00-7698-8080-bab12a02953a"
+       },
+       "owner": "01b8fbd1-2d00-7698-8080-bab12a02953a",
+       "shape": null,
+       "ticket": null,
+       "started_at": "2030-01-07T10:00:00.000Z",
+       "end": null
+      },
+      "project_path": "media",
+      "duration": 3600000,
+      "agent_time": 5880000,
+      "cost": {
+       "money": 15799205,
+       "unpriced": 0
+      },
+      "requests": 172,
+      "agents": 2,
+      "needs_you": 0,
+      "tasks": {
+       "done": 0,
+       "of": 4
+      }
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs?ended=true&ended_since=2030-01-07T00%3A00%3A00.000Z&limit=50",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs/01b8fbd1-2d00-77cb-84a1-33c2d0f653fc/tree",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "item": {
+     "run": {
+      "run": {
+       "id": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "name": "ep-7",
+       "trigger": "person",
+       "parent": null,
+       "step": null,
+       "loop": null,
+       "started_by": {
+        "kind": "person",
+        "person": "01b8fbd1-2d00-7698-8080-bab12a02953a"
+       },
+       "owner": "01b8fbd1-2d00-7698-8080-bab12a02953a",
+       "shape": null,
+       "ticket": null,
+       "started_at": "2030-01-07T10:00:00.000Z",
+       "end": null
+      },
+      "project_path": "media",
+      "duration": 3600000,
+      "agent_time": 5880000,
+      "cost": {
+       "money": 15799205,
+       "unpriced": 0
+      },
+      "requests": 172,
+      "agents": 2,
+      "needs_you": 0,
+      "tasks": {
+       "done": 0,
+       "of": 4
+      }
+     },
+     "agents": [
+      {
+       "agent": {
+        "id": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": null,
+        "step": null,
+        "template": null,
+        "name": "coordinator",
+        "role": null,
+        "hosting": "own_session",
+        "end": null
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T10:00:00.000Z",
+       "current": "01b8fbd1-2d00-75e1-803b-f45858072d0d",
+       "generations": 1,
+       "time": {
+        "total": 3600000,
+        "model": 1811328,
+        "tools": 1811328,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 6787520,
+        "unpriced": 0
+       },
+       "requests": 64,
+       "tokens": {
+        "input": 339264,
+        "output": 67904,
+        "cache_read": 6787200,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fbe5-5140-780e-83ed-5da9a60fd3f1",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "render-1",
+        "role": null,
+        "hosting": "own_session",
+        "end": null
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T10:22:00.000Z",
+       "current": "01b8fbe5-5140-7868-9a38-86729b56a4d2",
+       "generations": 1,
+       "time": {
+        "total": 2280000,
+        "model": 916139,
+        "tools": 1365739,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 9011685,
+        "unpriced": 0
+       },
+       "requests": 108,
+       "tokens": {
+        "input": 450825,
+        "output": 90072,
+        "cache_read": 9011520,
+        "cache_write": []
+       },
+       "tasks": null
+      }
+     ],
+     "sessions": [
+      {
+       "session": {
+        "id": "01b8fbd1-2d00-75e1-803b-f45858072d0d",
+        "agent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "d0ee10b8-724e-800b-858b-0a06c37f7d58",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T10:00:00.000Z",
+        "end": null
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "running",
+       "since": "2030-01-07T10:00:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 111351,
+        "window": 1000000,
+        "share": 111351
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 6787520,
+        "unpriced": 0
+       },
+       "requests": 64,
+       "tokens": {
+        "input": 339264,
+        "output": 67904,
+        "cache_read": 6787200,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fbe5-5140-7868-9a38-86729b56a4d2",
+        "agent": "01b8fbe5-5140-780e-83ed-5da9a60fd3f1",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "04c41882-1893-836e-ac54-be18852a82ad",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T10:22:00.000Z",
+        "end": null
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "running",
+       "since": "2030-01-07T10:22:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 87614,
+        "window": 1000000,
+        "share": 87614
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 9011685,
+        "unpriced": 0
+       },
+       "requests": 108,
+       "tokens": {
+        "input": 450825,
+        "output": 90072,
+        "cache_read": 9011520,
+        "cache_write": []
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "asked": "/v1/accounts",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/cost?by=day&from=2030-01-01&to=2030-01-07",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "zone": "UTC",
+    "by": [
+     "day"
+    ],
+    "rows": [
+     {
+      "key": [
+       {
+        "by": "day",
+        "day": "2030-01-07"
+       }
+      ],
+      "amounts": {
+       "cost": {
+        "money": 15799205,
+        "unpriced": 0
+       },
+       "requests": 172,
+       "tokens": {
+        "input": 790089,
+        "output": 157976,
+        "cache_read": 15798720,
+        "cache_write": []
+       },
+       "cold_starts": 0,
+       "cold_start_cost": {
+        "money": 0,
+        "unpriced": 0
+       }
+      }
+     }
+    ],
+    "total": {
+     "cost": {
+      "money": 15799205,
+      "unpriced": 0
+     },
+     "requests": 172,
+     "tokens": {
+      "input": 790089,
+      "output": 157976,
+      "cache_read": 15798720,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  },
+  {
+   "asked": "/v1/cost?by=project,day&from=2030-01-01&to=2030-01-07",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "zone": "UTC",
+    "by": [
+     "project",
+     "day"
+    ],
+    "rows": [
+     {
+      "key": [
+       {
+        "by": "project",
+        "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda"
+       },
+       {
+        "by": "day",
+        "day": "2030-01-07"
+       }
+      ],
+      "amounts": {
+       "cost": {
+        "money": 15799205,
+        "unpriced": 0
+       },
+       "requests": 172,
+       "tokens": {
+        "input": 790089,
+        "output": 157976,
+        "cache_read": 15798720,
+        "cache_write": []
+       },
+       "cold_starts": 0,
+       "cold_start_cost": {
+        "money": 0,
+        "unpriced": 0
+       }
+      }
+     }
+    ],
+    "total": {
+     "cost": {
+      "money": 15799205,
+      "unpriced": 0
+     },
+     "requests": 172,
+     "tokens": {
+      "input": 790089,
+      "output": 157976,
+      "cache_read": 15798720,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  },
+  {
+   "asked": "/v1/cost?by=tier,day&from=2030-01-01&to=2030-01-07",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "zone": "UTC",
+    "by": [
+     "tier",
+     "day"
+    ],
+    "rows": [
+     {
+      "key": [
+       {
+        "by": "tier",
+        "tier": null
+       },
+       {
+        "by": "day",
+        "day": "2030-01-07"
+       }
+      ],
+      "amounts": {
+       "cost": {
+        "money": 15799205,
+        "unpriced": 0
+       },
+       "requests": 172,
+       "tokens": {
+        "input": 790089,
+        "output": 157976,
+        "cache_read": 15798720,
+        "cache_write": []
+       },
+       "cold_starts": 0,
+       "cold_start_cost": {
+        "money": 0,
+        "unpriced": 0
+       }
+      }
+     }
+    ],
+    "total": {
+     "cost": {
+      "money": 15799205,
+      "unpriced": 0
+     },
+     "requests": 172,
+     "tokens": {
+      "input": 790089,
+      "output": 157976,
+      "cache_read": 15798720,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  },
+  {
+   "asked": "/v1/cost?by=role,day&from=2030-01-01&to=2030-01-07",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "zone": "UTC",
+    "by": [
+     "role",
+     "day"
+    ],
+    "rows": [
+     {
+      "key": [
+       {
+        "by": "role",
+        "role": null
+       },
+       {
+        "by": "day",
+        "day": "2030-01-07"
+       }
+      ],
+      "amounts": {
+       "cost": {
+        "money": 15799205,
+        "unpriced": 0
+       },
+       "requests": 172,
+       "tokens": {
+        "input": 790089,
+        "output": 157976,
+        "cache_read": 15798720,
+        "cache_write": []
+       },
+       "cold_starts": 0,
+       "cold_start_cost": {
+        "money": 0,
+        "unpriced": 0
+       }
+      }
+     }
+    ],
+    "total": {
+     "cost": {
+      "money": 15799205,
+      "unpriced": 0
+     },
+     "requests": 172,
+     "tokens": {
+      "input": 790089,
+      "output": 157976,
+      "cache_read": 15798720,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  }
+ ]
+}

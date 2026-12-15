@@ -1,0 +1,271 @@
+{
+ "log": "ep-8-plan",
+ "after": 0,
+ "chosen": [
+  "01b90730-8d80-7056-9dfd-638744ca5ff7"
+ ],
+ "answers": [
+  {
+   "asked": "/v1/installation",
+   "answer": {
+    "api": {
+     "major": 1,
+     "revision": 2
+    },
+    "build": "0.0.0",
+    "node": "01b90730-8d80-7e56-91b0-ef9536369ca8",
+    "person": "01b90730-8d80-7064-ba4e-15e67e01893e",
+    "zone": "UTC",
+    "serves": [
+     "installation",
+     "actor",
+     "projects",
+     "runs",
+     "agents",
+     "sessions",
+     "events",
+     "placements",
+     "accounts",
+     "nodes",
+     "cost",
+     "codes",
+     "open",
+     "router"
+    ],
+    "reserved": [
+     "inbox",
+     "schedules",
+     "proposals",
+     "secrets",
+     "search"
+    ]
+   }
+  },
+  {
+   "asked": "/v1/nodes?project=01b90730-8d80-7056-9dfd-638744ca5ff7",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "items": [
+     {
+      "node": "01b90730-8d80-7e56-91b0-ef9536369ca8",
+      "name": "laptop",
+      "home": true,
+      "state": "offline",
+      "seen_at": null,
+      "live_sessions": 0,
+      "narrowed_sessions": 0,
+      "harnesses": []
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/projects",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "project": {
+       "id": "01b90730-8d80-7056-9dfd-638744ca5ff7",
+       "name": "media",
+       "parent": null,
+       "sealed": false
+      },
+      "path": "media"
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/sessions?project=01b90730-8d80-7056-9dfd-638744ca5ff7&needs_you=true",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs?project=01b90730-8d80-7056-9dfd-638744ca5ff7&ended=false",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs?project=01b90730-8d80-7056-9dfd-638744ca5ff7&ended=true&ended_since=2030-01-09T00%3A00%3A00.000Z&limit=50",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/accounts?project=01b90730-8d80-7056-9dfd-638744ca5ff7",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/cost?project=01b90730-8d80-7056-9dfd-638744ca5ff7&by=day&from=2030-01-03&to=2030-01-09",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "zone": "UTC",
+    "by": [
+     "day"
+    ],
+    "rows": [],
+    "total": {
+     "cost": {
+      "money": 0,
+      "unpriced": 0
+     },
+     "requests": 0,
+     "tokens": {
+      "input": 0,
+      "output": 0,
+      "cache_read": 0,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  },
+  {
+   "asked": "/v1/cost?project=01b90730-8d80-7056-9dfd-638744ca5ff7&by=project,day&from=2030-01-03&to=2030-01-09",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "zone": "UTC",
+    "by": [
+     "project",
+     "day"
+    ],
+    "rows": [],
+    "total": {
+     "cost": {
+      "money": 0,
+      "unpriced": 0
+     },
+     "requests": 0,
+     "tokens": {
+      "input": 0,
+      "output": 0,
+      "cache_read": 0,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  },
+  {
+   "asked": "/v1/cost?project=01b90730-8d80-7056-9dfd-638744ca5ff7&by=tier,day&from=2030-01-03&to=2030-01-09",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "zone": "UTC",
+    "by": [
+     "tier",
+     "day"
+    ],
+    "rows": [],
+    "total": {
+     "cost": {
+      "money": 0,
+      "unpriced": 0
+     },
+     "requests": 0,
+     "tokens": {
+      "input": 0,
+      "output": 0,
+      "cache_read": 0,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  },
+  {
+   "asked": "/v1/cost?project=01b90730-8d80-7056-9dfd-638744ca5ff7&by=role,day&from=2030-01-03&to=2030-01-09",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "zone": "UTC",
+    "by": [
+     "role",
+     "day"
+    ],
+    "rows": [],
+    "total": {
+     "cost": {
+      "money": 0,
+      "unpriced": 0
+     },
+     "requests": 0,
+     "tokens": {
+      "input": 0,
+      "output": 0,
+      "cache_read": 0,
+      "cache_write": []
+     },
+     "cold_starts": 0,
+     "cold_start_cost": {
+      "money": 0,
+      "unpriced": 0
+     }
+    }
+   }
+  }
+ ]
+}

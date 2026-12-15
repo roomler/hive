@@ -1,0 +1,124 @@
+{
+  "money": [
+    { "input": { "money": 18409999, "unpriced": 0 }, "words": "$18.40", "why": "cut, never rounded up" },
+    { "input": { "money": 0, "unpriced": 0 }, "words": "$0.00" },
+    { "input": { "money": 9999, "unpriced": 0 }, "words": "$0.00", "why": "less than a cent is cut away" },
+    { "input": { "money": 510000, "unpriced": 1 }, "words": "$0.51 +1 unpriced" },
+    { "input": { "money": 0, "unpriced": 3 }, "words": "$0.00 +3 unpriced", "why": "a sum of unknown cost is never shown as nothing" },
+    { "input": { "money": 1050000, "unpriced": 12 }, "words": "$1.05 +12 unpriced" },
+    { "input": { "money": 251000000, "unpriced": 0 }, "words": "$251.00" },
+    { "input": { "money": 9007199254740991, "unpriced": 0 }, "words": "$9007199254.74", "why": "the most money that the API holds exactly" }
+  ],
+  "span": [
+    { "input": 0, "words": "<1m" },
+    { "input": 59999, "words": "<1m", "why": "under a minute" },
+    { "input": 60000, "words": "1m" },
+    { "input": 2879999, "words": "47m", "why": "cut to the minute" },
+    { "input": 3599999, "words": "59m" },
+    { "input": 3600000, "words": "1h00m" },
+    { "input": 11520000, "words": "3h12m" },
+    { "input": 108300000, "words": "30h05m", "why": "no unit above the hour" },
+    { "input": 1440000000, "words": "400h00m" }
+  ],
+  "share": [
+    { "input": 0, "words": "0%" },
+    { "input": 9999, "words": "0%", "why": "cut, never rounded up" },
+    { "input": 469999, "words": "46%" },
+    { "input": 960000, "words": "96%" },
+    { "input": 1000000, "words": "100%" }
+  ],
+  "countdown": [
+    { "input": { "now": "2030-01-04T10:00:00.000Z", "at": "2030-01-04T10:09:00.000Z" }, "words": "9m" },
+    { "input": { "now": "2030-01-04T10:00:00.000Z", "at": "2030-01-04T10:09:59.999Z" }, "words": "9m", "why": "cut to the minute" },
+    { "input": { "now": "2030-01-04T10:00:00.000Z", "at": "2030-01-04T13:12:00.000Z" }, "words": "3h12m" },
+    { "input": { "now": "2030-01-04T10:00:00.000Z", "at": "2030-01-04T10:00:00.000Z" }, "words": "<1m", "why": "the time is now" },
+    { "input": { "now": "2030-01-04T10:00:00.000Z", "at": "2030-01-04T09:59:59.999Z" }, "words": null, "why": "a time that has passed is no countdown" }
+  ],
+  "since": [
+    { "input": { "from": "2030-01-04T10:00:00.000Z", "now": "2030-01-04T10:47:30.000Z" }, "words": "47m" },
+    { "input": { "from": "2030-01-03T07:55:00.000Z", "now": "2030-01-04T14:00:00.000Z" }, "words": "30h05m" },
+    { "input": { "from": "2030-01-04T10:00:00.000Z", "now": "2030-01-04T10:00:59.999Z" }, "words": "<1m" },
+    { "input": { "from": "2030-01-04T10:00:30.000Z", "now": "2030-01-04T10:00:00.000Z" }, "words": "<1m", "why": "a time ahead of now" }
+  ],
+  "day": [
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "UTC" }, "words": "2030-01-04" },
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "Europe/Vienna" }, "words": "2030-01-05", "why": "half past midnight in Vienna" },
+    { "input": { "at": "2030-01-04T10:59:59.999Z", "zone": "Pacific/Auckland" }, "words": "2030-01-04", "why": "the last moment of the day, thirteen hours ahead" },
+    { "input": { "at": "2030-01-04T11:00:00.000Z", "zone": "Pacific/Auckland" }, "words": "2030-01-05" },
+    { "input": { "at": "2030-01-04T09:30:00.000Z", "zone": "Pacific/Honolulu" }, "words": "2030-01-03" },
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "Nowhere/Atlantis" }, "words": "2030-01-04", "why": "a zone that is not known is read as UTC" }
+  ],
+  "start": [
+    { "input": { "day": "2030-01-08", "zone": "UTC" }, "words": "2030-01-08T00:00:00.000Z", "why": "the start of the day, since which the runs that ended today are asked" },
+    { "input": { "day": "2030-01-08", "zone": "Pacific/Kiritimati" }, "words": "2030-01-07T10:00:00.000Z", "why": "fourteen hours ahead, the furthest of any zone" },
+    { "input": { "day": "2030-01-08", "zone": "Pacific/Pago_Pago" }, "words": "2030-01-08T11:00:00.000Z", "why": "eleven hours behind" },
+    { "input": { "day": "2030-01-08", "zone": "Asia/Kathmandu" }, "words": "2030-01-07T18:15:00.000Z", "why": "a zone a quarter of an hour off the hour" },
+    { "input": { "day": "2030-01-08", "zone": "Pacific/Marquesas" }, "words": "2030-01-08T09:30:00.000Z", "why": "a zone half an hour off the hour, behind" },
+    { "input": { "day": "2030-01-08", "zone": "America/New_York" }, "words": "2030-01-08T05:00:00.000Z" },
+    { "input": { "day": "2030-07-08", "zone": "America/New_York" }, "words": "2030-07-08T04:00:00.000Z", "why": "the same zone in summer time" },
+    { "input": { "day": "2030-03-10", "zone": "America/Havana" }, "words": "2030-03-10T05:00:00.000Z", "why": "the clock goes from midnight to one, so the day starts at one" },
+    { "input": { "day": "2030-04-07", "zone": "America/Santiago" }, "words": "2030-04-07T04:00:00.000Z", "why": "the clock goes back an hour at midnight, and the day starts when midnight comes again" },
+    { "input": { "day": "2030-01-08", "zone": "Nowhere/Atlantis" }, "words": "2030-01-08T00:00:00.000Z", "why": "a zone that is not known is read as UTC" }
+  ],
+  "time": [
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "UTC" }, "words": "23:30" },
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "Europe/Vienna" }, "words": "00:30" },
+    { "input": { "at": "2030-01-05T00:00:59.999Z", "zone": "UTC" }, "words": "00:00", "why": "midnight is 00 and never 24" },
+    { "input": { "at": "2030-07-04T12:15:00.000Z", "zone": "America/New_York" }, "words": "08:15", "why": "summer time" }
+  ],
+  "head": [
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "UTC" }, "words": "Fri 4 Jan  23:30" },
+    { "input": { "at": "2030-01-04T23:30:00.000Z", "zone": "Europe/Vienna" }, "words": "Sat 5 Jan  00:30" },
+    { "input": { "at": "2026-12-06T10:00:00.000Z", "zone": "UTC" }, "words": "Sun 6 Dec  10:00" },
+    { "input": { "at": "2030-09-15T08:05:00.000Z", "zone": "UTC" }, "words": "Sun 15 Sep  08:05", "why": "the names are the page's own, whatever the browser's language" },
+    { "input": { "at": "1969-12-31T23:59:00.000Z", "zone": "UTC" }, "words": "Wed 31 Dec  23:59" }
+  ],
+  "agent": [
+    { "input": { "end": "done", "session": { "state": "ended", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "done", "why": "the outcome of its end, whatever its session" },
+    { "input": { "end": "stopped", "session": null, "now": "2030-01-04T22:14:00.000Z" }, "words": "stopped" },
+    { "input": { "end": "closed", "session": { "state": "waiting", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "closed" },
+    { "input": { "end": null, "session": null, "now": "2030-01-04T22:14:00.000Z" }, "words": "running", "why": "no session of its own: a worker in the session of its parent" },
+    { "input": { "end": null, "session": { "state": "starting", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "starting" },
+    { "input": { "end": null, "session": { "state": "running", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "running" },
+    { "input": { "end": null, "session": { "state": "idle", "idle_for": "workers", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "idle", "why": "idle for its workers, not for the person" },
+    { "input": { "end": null, "session": { "state": "waiting", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "WAITING 12m", "why": "it waits in a turn, for twelve minutes" },
+    { "input": { "end": null, "session": { "state": "idle", "idle_for": "person", "since": "2030-01-04T22:13:30.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "WAITING <1m", "why": "its turn is done for the person" },
+    { "input": { "end": null, "session": { "state": "compacting", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "compacting" },
+    { "input": { "end": null, "session": { "state": "lost", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "lost" },
+    { "input": { "end": null, "session": { "state": "ended", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "no session", "why": "its session ended and it has not: it waits for its next session, or for its end" },
+    { "input": { "end": null, "session": { "state": "paused", "since": "2030-01-04T22:02:00.000Z" }, "now": "2030-01-04T22:14:00.000Z" }, "words": "other", "why": "a state of a later revision of the API" }
+  ],
+  "runs": [
+    { "input": { "shown": 0, "ended_cut": false }, "words": ["No run is live, and none ended today."], "why": "the list of the runs that ended since the start of today was read whole" },
+    { "input": { "shown": 0, "ended_cut": true }, "words": ["No run is live.", "More runs ended today than are shown here."], "why": "each run of the list ended today, and the list was cut" },
+    { "input": { "shown": 2, "ended_cut": false }, "words": [], "why": "the rows say it all" },
+    { "input": { "shown": 2, "ended_cut": true }, "words": ["More runs ended today than are shown here."] }
+  ],
+  "run": [
+    { "input": { "end": "met", "needs_you": 0 }, "words": "met" },
+    { "input": { "end": "given_up", "needs_you": 0 }, "words": "given up" },
+    { "input": { "end": "failed", "needs_you": 0 }, "words": "failed" },
+    { "input": { "end": "stopped", "needs_you": 0 }, "words": "stopped" },
+    { "input": { "end": "closed", "needs_you": 0 }, "words": "closed" },
+    { "input": { "end": "not_started", "needs_you": 0 }, "words": "not started" },
+    { "input": { "end": "failed", "needs_you": 2 }, "words": "failed", "why": "the outcome of its end, whatever still waits" },
+    { "input": { "end": "abandoned", "needs_you": 0 }, "words": "abandoned", "why": "an outcome of a later revision of the API, written as it is" },
+    { "input": { "end": null, "needs_you": 0 }, "words": "running" },
+    { "input": { "end": null, "needs_you": 1 }, "words": "needs you" },
+    { "input": { "end": null, "needs_you": 2 }, "words": "needs you (2)", "why": "two of its sessions wait for the person" }
+  ],
+  "cache": [
+    { "input": { "warm": true, "cold_at": "2030-01-04T22:23:00.000Z", "now": "2030-01-04T22:14:00.000Z", "before": "" }, "words": "9m", "why": "the time left, as Needs you and Cache write it" },
+    { "input": { "warm": true, "cold_at": "2030-01-04T22:52:00.000Z", "now": "2030-01-04T22:14:00.000Z", "before": "warm " }, "words": "warm 38m", "why": "the time left, as the card of an agent writes it" },
+    { "input": { "warm": true, "cold_at": "2030-01-04T22:14:59.999Z", "now": "2030-01-04T22:14:00.000Z", "before": "" }, "words": "<1m", "why": "it goes cold within this minute" },
+    { "input": { "warm": true, "cold_at": "2030-01-04T22:13:59.999Z", "now": "2030-01-04T22:14:00.000Z", "before": "warm " }, "words": "cold", "why": "its time has passed since the answer said it was warm" },
+    { "input": { "warm": false, "cold_at": "2030-01-04T22:30:00.000Z", "now": "2030-01-04T22:14:00.000Z", "before": "warm " }, "words": "cold", "why": "the answer says it is cold" }
+  ],
+  "account": [
+    { "input": { "accounts": [{ "reference": { "kind": "listed", "account": "acct-work" }, "name": "work" }], "reference": { "kind": "listed", "account": "acct-work" } }, "words": "work" },
+    { "input": { "accounts": [{ "reference": { "kind": "fingerprint", "fingerprint": "a1b2c3d4e5f60718" }, "name": "home" }], "reference": { "kind": "fingerprint", "fingerprint": "a1b2c3d4e5f60718" } }, "words": "home", "why": "a fingerprint that the person named in the list" },
+    { "input": { "accounts": [], "reference": { "kind": "fingerprint", "fingerprint": "a1b2c3d4e5f60718" } }, "words": "a1b2c3d4", "why": "nobody listed it: the first eight characters of its fingerprint" },
+    { "input": { "accounts": [{ "reference": { "kind": "listed", "account": "acct-spare" }, "name": null }], "reference": { "kind": "listed", "account": "acct-spare" } }, "words": "acct-spare", "why": "listed with no account in the answer: its id" },
+    { "input": { "accounts": [{ "reference": { "kind": "listed", "account": "a1b2c3d4e5f60718" }, "name": "work" }], "reference": { "kind": "fingerprint", "fingerprint": "a1b2c3d4e5f60718" } }, "words": "a1b2c3d4", "why": "an id of the list is never a fingerprint, whatever its characters" }
+  ]
+}
