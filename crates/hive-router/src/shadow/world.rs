@@ -369,12 +369,13 @@ pub(crate) fn fell_back(
     )
 }
 
-/// A request of the session `session` in a later version of its kind, which this build keeps
-/// unread, by the event `id` at `second`.
+/// A request of the session `session` in a later version of its kind, by the event `id` at
+/// `second`: version 9, which no build writes, so that this build keeps it unread for its version
+/// and not for its data.
 pub(crate) fn unread_completed(id: u8, second: u64, (run, agent, session): (u8, u8, u8)) -> String {
     let at = serde_json::to_value(time(second)).expect("a time is written");
     format!(
-        r#"{{"id":"{}","at":{at},"node":"{}","source":"hook","run":"{}","agent":"{}","session":"{}","turn":null,"actor":null,"kind":"model_request.completed","version":2,"data":{{"later":1}}}}"#,
+        r#"{{"id":"{}","at":{at},"node":"{}","source":"hook","run":"{}","agent":"{}","session":"{}","turn":null,"actor":null,"kind":"model_request.completed","version":9,"data":{{"later":1}}}}"#,
         event_id(id),
         node_id(1),
         run_id(run),
@@ -509,4 +510,29 @@ pub(crate) fn on_role(name: &str, project: u8, of: &str, tier: Tier) -> Route {
     );
     route.when.role = Some(role(of));
     route
+}
+
+/// The tests of the world itself, which is a module of the tests.
+mod tests {
+    use hive_core::event::{ReadEvent, Why};
+
+    use super::unread_completed;
+
+    /// The request of [`unread_completed`] is kept unread for its version, which is later than
+    /// every version of its kind that this build reads, and not for its data.
+    #[test]
+    fn an_unread_request_is_kept_unread_for_its_later_version() {
+        let text = unread_completed(1, 0, (1, 1, 1));
+        let read: ReadEvent = text.parse().expect("the text of an event");
+        let ReadEvent::Unread(unread) = &read else {
+            panic!(
+                "the request of unread_completed is read, so it states a version that this build reads"
+            );
+        };
+        assert_eq!(
+            unread.why(),
+            Why::Version,
+            "the request of unread_completed is kept unread for another part than its version, so it states a version that this build reads"
+        );
+    }
 }
