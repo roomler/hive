@@ -61,6 +61,10 @@ const TABLE = [
   [/^docs\//, "light"],
   [/^plan\//, "light"],
   [/^tools\/docs-check\//, "light"],
+  // The scripts of the lanes of the night, whose tests are among the light checks, and the
+  // dictionaries of their fuzzing. The nightly workflow runs them, and no check of a change.
+  [/^tools\/(nightly|ledger|budgets)\//, "light"],
+  [/^fuzz\//, "light"],
   [/^\.github\/ISSUE_TEMPLATE\//, "light"],
   [PAGE, "light"],
   [/^(LICENSE|\.gitignore)$/, "light"],
