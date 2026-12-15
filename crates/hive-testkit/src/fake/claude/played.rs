@@ -218,6 +218,15 @@ impl Recorder {
         )
     }
 
+    /// The status line in the exec form, with no shell.
+    fn status_exec(&self) -> Value {
+        json!({
+            "type": "command",
+            "command": the_program().display().to_string(),
+            "args": ["shim", "status-line", "--to", self.address.to_string()],
+        })
+    }
+
     /// The command of the status line, in the shell form.
     fn status_line(&self) -> String {
         format!(
@@ -420,7 +429,7 @@ fn serve(
 fn settings(
     hook: &Value,
     own: &dyn Fn(&str) -> Option<Vec<Value>>,
-    status: Option<&str>,
+    status: Option<Value>,
     env: &[(&str, String)],
 ) -> Value {
     let mut hooks = serde_json::Map::new();
@@ -436,7 +445,7 @@ fn settings(
     }
     let mut settings = json!({ "hooks": hooks });
     if let Some(status) = status {
-        settings["statusLine"] = json!({ "type": "command", "command": status });
+        settings["statusLine"] = status;
     }
     if !env.is_empty() {
         settings["env"] = env
@@ -511,6 +520,8 @@ struct Play {
     /// The name of the folder of the session in the folder of the test.
     work: &'static str,
     status: bool,
+    /// Whether the status line is in the exec form, with no shell.
+    status_exec: bool,
     shell: bool,
     answer: Option<&'static str>,
     says: Says,
@@ -535,6 +546,7 @@ impl Play {
             own: Box::new(|_, _| None),
             work: "work",
             status: false,
+            status_exec: false,
             shell: false,
             answer: None,
             says: |_| "",
@@ -579,6 +591,14 @@ impl Play {
 
     fn with_status(mut self) -> Self {
         self.status = true;
+        self
+    }
+
+    /// With the status line in the exec form: the run is the shim itself, which a cancel ends
+    /// with no shell between them.
+    fn with_status_in_exec_form(mut self) -> Self {
+        self.status = true;
+        self.status_exec = true;
         self
     }
 
@@ -643,18 +663,15 @@ impl Play {
         };
         let own = self.own;
         let status = self.status.then(|| {
-            if self.reporting {
-                recorder.env_line()
+            if self.status_exec {
+                recorder.status_exec()
+            } else if self.reporting {
+                json!({ "type": "command", "command": recorder.env_line() })
             } else {
-                recorder.status_line()
+                json!({ "type": "command", "command": recorder.status_line() })
             }
         });
-        let written = settings(
-            &hook,
-            &|point| own(point, &recorder),
-            status.as_deref(),
-            &self.env,
-        );
+        let written = settings(&hook, &|point| own(point, &recorder), status, &self.env);
         std::fs::write(config.join("settings.json"), written.to_string())
             .unwrap_or_else(|error| panic!("the settings of the test were not written: {error}"));
         let mut vars: Vec<(&str, OsString)> = vec![
@@ -1426,11 +1443,15 @@ fn holds_the_cancelled_run(point: &str, input: &Value) -> Hold {
     }
 }
 
+/// The status line runs in the exec form here: a run that is cancelled as soon as it started may
+/// still be a shell that starts the program of its line, which the end of its tree misses on
+/// Windows once it starts it (`hooks.rs`), and which then holds its answer and the output of the
+/// fake until the recorder ends the hold, past the wait of the test on a loaded runner.
 #[test]
 fn the_status_line_shows_its_readings_held_back_and_cancelled() {
     let played = holds(
         Play::of("status")
-            .with_status()
+            .with_status_in_exec_form()
             .hold(holds_the_cancelled_run),
         &[
             "SessionStart",
@@ -1481,7 +1502,10 @@ fn the_status_line_shows_its_readings_held_back_and_cancelled() {
         1,
         "the run in flight was not cancelled by the next update: {status:?}"
     );
-    let headless = Play::of("status").headless().with_status().played();
+    let headless = Play::of("status")
+        .headless()
+        .with_status_in_exec_form()
+        .played();
     assert!(
         headless.inputs_of(STATUS).is_empty(),
         "a headless session ran its status line"
