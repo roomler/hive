@@ -20,6 +20,7 @@ use hive_api::contract::door::{Asked, CodeView, Credential, Door, Token, admit};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::query::CostQuery;
+use hive_api::contract::resource::Resource;
 use hive_api::contract::routes::ROUTES;
 use hive_api::contract::views::{
     AccountView, ActorView, AgentView, Installation, NodeView, One, Page, PlacementView,
@@ -684,7 +685,12 @@ fn the_store_holds_every_line_of_the_log_of_the_events_of_the_property() {
 /// A page token that no page of the server made, on every list that pages, and a project that
 /// names nothing on every route that takes a project: each is `400 bad_parameter`, named. A route
 /// of a resource that this build does not serve, as the router's until the join with block B19
-/// (#248), is `501 not_built` whatever its query, as the check expects of such a server.
+/// (#248), is `501 not_built` whatever its query, as the check expects of such a server. Those
+/// resources are every one that is neither served nor reserved, as the server's list of what it
+/// serves gives them, so that a resource that a contract change adds before the server serves it
+/// is held here as the router's is. The set follows `SERVES` and holds no floor of what is
+/// served: `every_route_answers_the_golden_views_of_each_checkpoint` asks every resource of
+/// `SERVES` for an answer.
 #[test]
 fn a_token_that_no_page_made_and_an_unknown_project_are_refused_on_every_route() {
     let (_mock, mut served, _home) = servers(&hive_testkit::mock_api::seed::folder());
@@ -723,9 +729,13 @@ fn a_token_that_no_page_made_and_an_unknown_project_are_refused_on_every_route()
             );
         }
     }
+    let not_served: BTreeSet<&str> = Resource::ALL
+        .into_iter()
+        .filter(|resource| !resource.reserved() && !SERVES.contains(resource))
+        .map(Resource::name)
+        .collect();
     assert_eq!(
-        unserved,
-        BTreeSet::from(["router"]),
+        unserved, not_served,
         "the resources whose routes this build does not serve"
     );
 }

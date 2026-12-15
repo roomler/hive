@@ -11,9 +11,11 @@
 //! the seed at its last checkpoint, with the events of the seed from the daemon's own store; and on
 //! the daemon's own views, in the world of the seed (`seed_world`), whose log states the model and
 //! the account of its sessions (#269). Each run holds that the check left out exactly the resources
-//! that this build does not serve: the router's, until the join with block B19 (#248). The views of
-//! the daemon's own projections are held to the golden views at every checkpoint of every golden
-//! log and of the seed (`views_match_the_golden_views_at_every_checkpoint`).
+//! that this build does not serve and that are not reserved, as the server's list of what it serves
+//! and the crates that the daemon names give them: the router's among them until the join with
+//! block B19 (#248). The views of the daemon's own projections are held to the golden views at
+//! every checkpoint of every golden log and of the seed
+//! (`views_match_the_golden_views_at_every_checkpoint`).
 
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpStream};
@@ -27,9 +29,12 @@ use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::hub::{Given, ONLINE_AFTER_REPORT_MS};
 use hive::daemon::ids::write_ids;
 use hive::daemon::listen::{Config, Started, serve, start_given};
+use hive::daemon::parts;
+use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, Page, PlacementView, ProjectView, RunView, SessionView,
 };
+use hive_api::server::SERVES;
 use hive_api::server::read::World;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::cost::Count;
@@ -227,10 +232,32 @@ fn ids_of(log: &GoldenLog, unfiled: hive_core::id::ProjectId) -> Ids {
     }
 }
 
+/// The resources of the contract that this build does not serve and that are not reserved: those
+/// that the check leaves out of a server of this build. The router's is one until the join with
+/// block B19 (#248), and so is a resource that a contract change adds before the daemon serves
+/// it, so the set comes from what the server serves ([`SERVES`]) and from the resources of the
+/// crates that the daemon names ([`parts::serves`]), and not from a list of names. The set follows
+/// what the build serves and holds no floor of it: a build that serves one resource fewer passes
+/// here, and `every_route_answers_the_golden_views_of_each_checkpoint` in the tests of the server
+/// asks every resource of `SERVES` for an answer.
+fn not_served() -> std::collections::BTreeSet<&'static str> {
+    let wired: Vec<Resource> = parts::serves()
+        .iter()
+        .flat_map(|serve| serve.resources().iter().copied())
+        .collect();
+    Resource::ALL
+        .into_iter()
+        .filter(|resource| {
+            !resource.reserved() && !SERVES.contains(resource) && !wired.contains(resource)
+        })
+        .map(Resource::name)
+        .collect()
+}
+
 /// Runs the whole check of the examples against the daemon of a test under the bounds that end it
 /// well within the three minutes of nextest (#164), stops the daemon, and holds that the check
-/// found no failure and left out exactly the router's resource, which this build does not serve
-/// until the join with block B19 (#248).
+/// found no failure and left out exactly the resources that this build does not serve
+/// ([`not_served`]).
 fn checked(serving: Serving) {
     let (failures, asked) = run_bounded_asking(
         &format!("127.0.0.1:{}", serving.port),
@@ -252,7 +279,7 @@ fn checked(serving: Serving) {
     );
     assert_eq!(
         asked.unserved,
-        std::collections::BTreeSet::from(["router"]),
+        not_served(),
         "the resources that the check left out, as this build does not serve them"
     );
 }
