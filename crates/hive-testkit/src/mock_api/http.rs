@@ -1,6 +1,8 @@
-//! The HTTP/1.1 of the mock server, on std: one request read per connection, its head and its body
-//! bounded, and one answer written whole with `Connection: close`, or the head of a stream. The
-//! mock keeps no connection for a second request, which the contract leaves to each server.
+//! The HTTP/1.1 of the mock server, on std: the requests of a connection read one after another,
+//! the head and the body of each bounded, and each answer written whole, or the head of a stream.
+//! An answer after which the mock closes the connection says `Connection: close` ([`Then`]), and
+//! the mock keeps a connection for another request where the request lets it ([`Head::keeps`]):
+//! the contract leaves that to each server (the module doc of `serve.rs`, The connections).
 //!
 //! The contract bounds the body ([`BODY_MOST`]) and leaves the head to each server, which answers
 //! a head that does not read, or is too large, with its own `400` or `431` and no body of the
@@ -66,6 +68,19 @@ pub(crate) struct Head {
     pub headers: Vec<(String, String)>,
     /// How the body is framed, as the headers say.
     pub framing: Framing,
+    /// Whether the request lets the server keep the connection for another: a request of HTTP/1.1
+    /// with no `close` among the values of its `Connection` (RFC 9112, 9.3). A request of HTTP/1.0
+    /// is the last of its connection.
+    pub keeps: bool,
+}
+
+/// What the mock does with a connection after an answer, which the head of the answer says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Then {
+    /// It reads the next request. The answer says nothing of the connection, which HTTP/1.1 keeps.
+    Keep,
+    /// It closes the connection, and the answer says `Connection: close`.
+    Close,
 }
 
 /// How the body of a request is framed, as its head says.
@@ -213,22 +228,28 @@ pub(crate) fn read_head<R: BufRead>(reader: &mut Bounded<'_, R>) -> Result<Head,
         }
         lines.push(String::from_utf8(line).map_err(|_| Unread::Malformed)?);
     }
-    let (method, target) = request_line(&lines[0])?;
+    let (method, target, version) = request_line(&lines[0])?;
     let mut headers = Vec::new();
     for line in &lines[1..] {
         headers.push(header(line)?);
     }
     let framing = framing(&headers)?;
+    let closes = values(&headers, "connection").iter().any(|value| {
+        value
+            .split(',')
+            .any(|option| option.trim().eq_ignore_ascii_case("close"))
+    });
     Ok(Head {
         method,
         target,
         headers,
         framing,
+        keeps: version == "HTTP/1.1" && !closes,
     })
 }
 
-/// The method and the target of the request line `<method> <target> HTTP/1.1`.
-fn request_line(line: &str) -> Result<(String, String), Unread> {
+/// The method, the target and the version of the request line `<method> <target> HTTP/1.1`.
+fn request_line(line: &str) -> Result<(String, String, &str), Unread> {
     let mut parts = line.split(' ');
     let (Some(method), Some(target), Some(version), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -236,9 +257,9 @@ fn request_line(line: &str) -> Result<(String, String), Unread> {
         return Err(Unread::Malformed);
     };
     let token = !method.is_empty() && method.bytes().all(|b| b.is_ascii_alphabetic());
-    let version = version == "HTTP/1.1" || version == "HTTP/1.0";
-    if token && version && target.starts_with('/') {
-        Ok((method.to_owned(), target.to_owned()))
+    let known = version == "HTTP/1.1" || version == "HTTP/1.0";
+    if token && known && target.starts_with('/') {
+        Ok((method.to_owned(), target.to_owned(), version))
     } else {
         Err(Unread::Malformed)
     }
@@ -394,19 +415,61 @@ pub(crate) fn write_head(
     status: u16,
     headers: &[(&str, String)],
 ) -> io::Result<()> {
+    write_head_then(out, status, headers, Then::Close)
+}
+
+/// Writes the head of an answer: the status line, the headers given, and `Connection: close`
+/// where the connection ends after the answer.
+pub(crate) fn write_head_then(
+    out: &mut impl Write,
+    status: u16,
+    headers: &[(&str, String)],
+    then: Then,
+) -> io::Result<()> {
     let mut head = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
-    head.push_str("Connection: close\r\n\r\n");
+    if then == Then::Close {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
     out.write_all(head.as_bytes())
+}
+
+/// Writes a whole answer, after which the connection ends: as [`write_answer_then`] does with
+/// [`Then::Close`].
+pub(crate) fn write_answer(
+    out: &mut impl Write,
+    status: u16,
+    headers: Vec<(&str, String)>,
+    content_type: Option<String>,
+    body: &[u8],
+    head: bool,
+    chunks: Option<usize>,
+) -> io::Result<()> {
+    write_answer_then(
+        out,
+        status,
+        headers,
+        content_type,
+        body,
+        head,
+        chunks,
+        Then::Close,
+    )
 }
 
 /// Writes a whole answer: the head with the headers given, the `Content-Type` of a body where it
 /// has one, and its `Content-Length`, or `Transfer-Encoding: chunked` where `chunks` names the most
-/// bytes of a chunk, then the body, in chunks of at most that many bytes and the last. An answer to
-/// `HEAD` (`head`) has the same head and no body.
-pub(crate) fn write_answer(
+/// bytes of a chunk, and `Connection: close` where `then` closes the connection, then the body, in
+/// chunks of at most that many bytes and the last. An answer to `HEAD` (`head`) has the same head
+/// and no body.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of one answer, and what follows it on the connection, each of which a caller gives of its own"
+)]
+pub(crate) fn write_answer_then(
     out: &mut impl Write,
     status: u16,
     mut headers: Vec<(&str, String)>,
@@ -414,6 +477,7 @@ pub(crate) fn write_answer(
     body: &[u8],
     head: bool,
     chunks: Option<usize>,
+    then: Then,
 ) -> io::Result<()> {
     if let Some(content_type) = content_type {
         headers.push(("Content-Type", content_type));
@@ -423,7 +487,7 @@ pub(crate) fn write_answer(
     } else {
         headers.push(("Content-Length", body.len().to_string()));
     }
-    write_head(out, status, &headers)?;
+    write_head_then(out, status, &headers, then)?;
     if !head {
         if let Some(most) = chunks {
             write_chunks(out, body, most)?;
@@ -477,6 +541,31 @@ mod tests {
         )
         .expect("a chunked request");
         assert_eq!(chunked.body.bytes(), b"abc");
+    }
+
+    #[test]
+    fn a_request_of_http_1_1_keeps_its_connection_unless_it_says_close() {
+        for (head, keeps) in [
+            (&b"GET / HTTP/1.1\r\n\r\n"[..], true),
+            (b"GET / HTTP/1.1\r\nConnection: keep-alive\r\n\r\n", true),
+            (b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n", false),
+            (
+                b"GET / HTTP/1.1\r\nconnection: Keep-Alive, CLOSE\r\n\r\n",
+                false,
+            ),
+            (
+                b"GET / HTTP/1.1\r\nConnection: x\r\nConnection: close\r\n\r\n",
+                false,
+            ),
+            (b"GET / HTTP/1.0\r\n\r\n", false),
+        ] {
+            let read = read(head).map(|request| request.head.keeps);
+            assert!(
+                matches!(read, Ok(kept) if kept == keeps),
+                "the request {:?} is read to {read:?}, where it lets the server keep the connection: {keeps}. A request of HTTP/1.1 keeps it unless a value of its Connection is close, whatever its case (RFC 9112, 9.3): read_head in mock_api/http.rs",
+                String::from_utf8_lossy(head)
+            );
+        }
     }
 
     #[test]

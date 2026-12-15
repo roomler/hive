@@ -22,9 +22,12 @@
 //!
 //! It holds at most [`CONNECTIONS_MOST`] connections, and closes one more unanswered. A thread of
 //! its own, the reaper, wakes every quarter of [`Options::request`] on a condition with that
-//! timeout and counts a tick on every connection that is not a stream; at the fifth tick it shuts
-//! the connection down, both sides, five quarters of [`REQUEST_MOST_MS`] after the mock took the
-//! connection at the latest, 37.5 seconds. What follows was measured on Linux and on Windows, and
+//! timeout and counts a tick on every connection that is not a stream, from the moment the mock
+//! took it and anew from each answer after which it kept it; at the fifth tick it shuts the
+//! connection down, both sides, five quarters of [`REQUEST_MOST_MS`] after the mock took the
+//! connection or last answered on it at the latest, 37.5 seconds. So a connection that the mock
+//! keeps waits that long for its next request at the most, and less where the timeout of its read,
+//! [`Options::cut_off`], is shorter. What follows was measured on Linux and on Windows, and
 //! not on macOS. A client that sends nothing more reads the shutdown as a close on both. A client
 //! that sends a byte after it still reads the close on Linux. On Windows it reads the close where
 //! a read of the mock was under way on the connection, and an error, the connection aborted,
@@ -47,11 +50,25 @@
 //! least. A reset is never counted, and a close may go uncounted where the server wrote to the
 //! stream after it, since the answer to that write is a reset ([`closed_by_its_client`]).
 //!
+//! # The connections
+//!
+//! The mock keeps a connection for the next request where the request lets it, as HTTP/1.1 does
+//! (RFC 9112, 9.3): a request of HTTP/1.1 that does not say `Connection: close`
+//! ([`http::Head::keeps`]). It closes the connection after every other answer, and every such
+//! answer says `Connection: close` ([`http::Then`]): the answer to a request that says it, or of
+//! HTTP/1.0, an answer given before the end of its request, which is followed by a close in stages,
+//! the answer to a head that does not read, and a `503 busy` of the stream. A stream ends its
+//! connection. So the check of a server (`check.rs`) asks its thousands of requests over a few
+//! connections, and a client that asks once and says `Connection: close` is answered and closed as
+//! before, the place that a closed connection keeps for minutes (`TIME_WAIT`) lying on the port of
+//! the mock and not on an ephemeral port of its client.
+//!
+//! Each connection sends without delay (`TCP_NODELAY`): on a kept connection a part of an answer
+//! that follows one that the client has not yet acknowledged would wait on that acknowledgement,
+//! which a client may hold back for up to 200 ms on Windows.
+//!
 //! # It waits for nothing without a bound
 //!
-//! The mock keeps no connection for a second request: it closes each once it answered, as a server
-//! does after a request that says `Connection: close`, so that the place that a closed connection
-//! keeps for minutes lies on its own port and not on an ephemeral port of its client.
 //! Its drop wakes its accept with a connection of its own, which can fail on a machine with no
 //! ephemeral port left: it waits at most five quarters of [`Options::request`] for the accept and
 //! the connections to end, and then leaves the accept to end at its next connection.
@@ -103,7 +120,7 @@ use hive_core::placement::PlacementFields;
 use hive_core::spine::Project;
 
 use super::golden::{Checkpoint, GoldenLog, LogError};
-use super::http::{self, Body, Framing, JSON, Unread};
+use super::http::{self, Body, Framing, JSON, Then, Unread};
 
 /// The most connections that the mock holds at once, its streams among them. It closes one more
 /// unanswered, at once. A number of the mock's own: the contract binds no server to it.
@@ -868,20 +885,40 @@ impl Shared {
         }
     }
 
-    /// Reads one request from a connection and answers it: its head, the door on the head, and the
-    /// body only of a request that passed (the module doc of `http.rs`). Every answer to a head that
-    /// reads carries the proof of its nonce, where it has one. An answer given before the end of the
-    /// request is followed by a close in stages ([`Shared::close_in_stages`]).
+    /// Serves the requests of a connection one after another, as long as the mock keeps it (the
+    /// module doc, The connections). The reaper counts the time of each request anew.
     fn serve(self: &Arc<Self>, socket: &Arc<TcpStream>, number: u64) {
         let connection: &TcpStream = socket;
+        let _ = connection.set_nodelay(true);
         let _ = connection.set_write_timeout(Some(self.cut_off));
         let _ = connection.set_read_timeout(Some(self.cut_off));
         let mut buffered = BufReader::new(connection);
-        let mut reader = http::Bounded::new(&mut buffered);
+        while self.serve_one(socket, number, &mut buffered) == Then::Keep {
+            for held in &mut self.lock().connections {
+                if held.number == number {
+                    held.ticks = Some(0);
+                }
+            }
+        }
+    }
+
+    /// Reads one request from a connection and answers it: its head, the door on the head, and the
+    /// body only of a request that passed (the module doc of `http.rs`). Every answer to a head that
+    /// reads carries the proof of its nonce, where it has one. An answer given before the end of the
+    /// request is followed by a close in stages ([`Shared::close_in_stages`]). Says whether the
+    /// connection is kept for the next request, as the answer said.
+    fn serve_one(
+        self: &Arc<Self>,
+        socket: &Arc<TcpStream>,
+        number: u64,
+        buffered: &mut BufReader<&TcpStream>,
+    ) -> Then {
+        let connection: &TcpStream = socket;
+        let mut reader = http::Bounded::new(buffered);
         let mut out = connection;
         let head = match http::read_head(&mut reader) {
             Ok(head) => head,
-            Err(Unread::Gone) => return,
+            Err(Unread::Gone) => return Then::Close,
             Err(unread) => {
                 let status = if matches!(unread, Unread::HeadTooLong) {
                     431
@@ -898,9 +935,10 @@ impl Shared {
                     self.chunks,
                 );
                 Self::close_in_stages(connection, &mut reader);
-                return;
+                return Then::Close;
             }
         };
+        let then = if head.keeps { Then::Keep } else { Then::Close };
         let answers_head = head.method == "HEAD";
         let (path, query) = head
             .target
@@ -923,31 +961,42 @@ impl Shared {
         let passed = match admitted {
             Ok(passed) => passed,
             Err(code) => {
+                // A body that the door refused before it is never read, so the connection ends.
+                let early = head.framing != Framing::None;
+                let then = if early { Then::Close } else { then };
                 let refused = Reply::Problem(refusal(code), Method::ALL.to_vec());
-                let _ = self.write_reply(&mut out, refused, answers_head, proof);
-                if head.framing != Framing::None {
+                let written = self.write_reply(&mut out, refused, answers_head, proof, then);
+                if early {
                     Self::close_in_stages(connection, &mut reader);
                 }
-                return;
+                return if written.is_ok() { then } else { Then::Close };
             }
         };
         let body = match http::read_body(&mut reader, head.framing) {
             Ok(body) => body,
             Err(Unread::Framing(why)) => {
                 let problem = Problem::new(ErrorCode::BadBody, format!("{why}."));
-                let _ = self.write_reply(&mut out, Reply::from(problem), answers_head, proof);
+                let refused = Reply::from(problem);
+                let _ = self.write_reply(&mut out, refused, answers_head, proof, Then::Close);
                 Self::close_in_stages(connection, &mut reader);
-                return;
+                return Then::Close;
             }
-            Err(_) => return,
+            Err(_) => return Then::Close,
         };
         match self.answer(passed, query, &pairs, &body) {
-            Reply::Stream(live) => self.stream(socket, number, live, proof),
+            Reply::Stream(live) => {
+                self.stream(socket, number, live, proof);
+                Then::Close
+            }
             reply => {
-                let _ = self.write_reply(&mut out, reply, answers_head, proof);
-                if matches!(body, Body::TooLong) {
+                // The rest of a body past BODY_MOST is never read, so the connection ends.
+                let early = matches!(body, Body::TooLong);
+                let then = if early { Then::Close } else { then };
+                let written = self.write_reply(&mut out, reply, answers_head, proof, then);
+                if early {
                     Self::close_in_stages(connection, &mut reader);
                 }
+                if written.is_ok() { then } else { Then::Close }
             }
         }
     }
@@ -1569,7 +1618,7 @@ impl Shared {
                 ErrorCode::Busy,
                 format!("The server serves {STREAMS_MOST} streams already: connect again later."),
             );
-            let _ = self.write_reply(&mut out, Reply::from(busy), false, proof);
+            let _ = self.write_reply(&mut out, Reply::from(busy), false, proof, Then::Close);
             return;
         }
         state.streams += 1;
@@ -2090,13 +2139,15 @@ fn tree(run: hive_api::contract::views::RunView, views: &super::golden::Views) -
 impl Shared {
     /// Writes an answer that is not a stream, with the header of its proof where the request had a
     /// nonce: with its body, or with its head alone where it answers `HEAD`, which the door refuses;
-    /// in chunks where the server was started so.
+    /// in chunks where the server was started so; and with `Connection: close` where `then` ends
+    /// the connection.
     fn write_reply(
         &self,
         out: &mut impl Write,
         reply: Reply,
         head: bool,
         proof: Option<(&'static str, String)>,
+        then: Then,
     ) -> io::Result<()> {
         let (status, allow, body) = match reply {
             Reply::Json(status, body) => (status, Vec::new(), body),
@@ -2108,7 +2159,7 @@ impl Shared {
         };
         let mut set = headers(status, &allow);
         set.extend(proof);
-        http::write_answer(
+        http::write_answer_then(
             out,
             status,
             set,
@@ -2116,6 +2167,7 @@ impl Shared {
             body.as_bytes(),
             head,
             self.chunks,
+            then,
         )
     }
 
@@ -2567,8 +2619,9 @@ Authorization: Bearer {}
             connection
                 .set_read_timeout(Some(HELD))
                 .expect("a timeout of the read");
+            // The answer is read up to the close, which a request that says so is given.
             let request = format!(
-                "HEAD /v1/installation HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\r\n",
+                "HEAD /v1/installation HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
                 api.address(),
                 api.token().as_str()
             );
@@ -2588,6 +2641,100 @@ Authorization: Bearer {}
             assert_eq!(
                 body, "",
                 "the answer to HEAD has a body (chunked: {chunked}): write_reply in mock_api/serve.rs writes the head alone"
+            );
+        }
+    }
+
+    /// One answer read from a connection of the mock by its framing: its status, whether its head
+    /// says `Connection: close`, and its body.
+    fn answer_on(answers: &mut impl io::BufRead) -> (u16, bool, Vec<u8>) {
+        let (status, headers) = client::read_head(answers).expect("the head of an answer");
+        let closes = headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("connection") && value.eq_ignore_ascii_case("close")
+        });
+        let mut body = Vec::new();
+        client::body_of(answers, &headers)
+            .and_then(|mut framed| framed.read_to_end(&mut body))
+            .expect("the body of an answer");
+        (status, closes, body)
+    }
+
+    #[test]
+    fn the_mock_keeps_a_connection_for_the_next_request_until_an_answer_says_that_it_closes() {
+        let api = start(false);
+        let address = api.address();
+        let token = api.token().as_str().to_owned();
+        let asked = |target: &str, more: &str| {
+            format!(
+                "GET {target} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n{more}\r\n"
+            )
+        };
+        // The door refuses it for want of a credential, before its body.
+        let refused =
+            |more: &str| format!("POST /v1/codes HTTP/1.1\r\nHost: {address}\r\n{more}\r\n");
+        // What a client sends on one connection, one request after another, with the status of each
+        // answer and whether the mock keeps the connection after it: the last of each case ends it.
+        type Sent = Vec<(String, u16, bool)>;
+        let cases: [(&str, Sent); 4] = [
+            (
+                "requests that pass, and one that the door refuses with no body",
+                vec![
+                    (asked("/v1/installation", ""), 200, true),
+                    (asked("/v1/actor", "Connection: keep-alive\r\n"), 200, true),
+                    (refused(""), 401, true),
+                    (
+                        asked("/v1/installation", "Connection: close\r\n"),
+                        200,
+                        false,
+                    ),
+                ],
+            ),
+            (
+                "a refusal at the door before a body",
+                vec![(refused("Content-Length: 2\r\n") + "ab", 401, false)],
+            ),
+            (
+                "a request of HTTP/1.0",
+                vec![(
+                    asked("/v1/installation", "").replacen("HTTP/1.1", "HTTP/1.0", 1),
+                    200,
+                    false,
+                )],
+            ),
+            (
+                "a head that does not read",
+                vec![("GET nothing HTTP/1.1\r\n\r\n".to_owned(), 400, false)],
+            ),
+        ];
+        for (case, requests) in cases {
+            let before = api.accepted();
+            let connection = TcpStream::connect(address).expect("a connection to the mock");
+            connection
+                .set_read_timeout(Some(HELD))
+                .expect("a timeout of the read");
+            let mut answers = BufReader::new(&connection);
+            for (request, status, kept) in &requests {
+                (&connection)
+                    .write_all(request.as_bytes())
+                    .expect("the client writes");
+                let (given, closes, _) = answer_on(&mut answers);
+                assert_eq!(
+                    (given, closes),
+                    (*status, !kept),
+                    "{case}: the mock answers {:?} with {given}, its answer saying Connection: close {closes}, where it answers {status} and says Connection: close where it closes the connection after the answer, and only there: serve_one in mock_api/serve.rs (the module doc, The connections)",
+                    request.lines().next().unwrap_or_default()
+                );
+            }
+            let read = answers.read(&mut [0; 1]);
+            let shown = format!("{:?}", read.as_ref().map_err(io::Error::kind));
+            assert!(
+                closed(read),
+                "{case}: the mock does not close the connection after an answer that says Connection: close, and the read of its client gave {shown}"
+            );
+            assert_eq!(
+                api.accepted() - before,
+                1,
+                "{case}: the mock took more than one connection for the requests of one, where it keeps a connection for the next request while its answers do not say Connection: close"
             );
         }
     }
