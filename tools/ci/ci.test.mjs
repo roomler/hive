@@ -90,44 +90,69 @@ const trackedTests = (folder, pattern) =>
     .map((file) => path.posix.relative(folder, file))
     .filter((file) => !file.split("/").includes("node_modules") && path.posix.matchesGlob(file, pattern));
 
-/** The folder and the pattern of the one run of the tests of the web UI in the recipe `ui` of the
- * text of a justfile. A line of the recipe that names `--test` is a run of node itself, `node` or
- * `@node` after its indentation: a comment, a line that gives the words to another program, and a
- * line with the mark `-`, which lets a failure pass, run no test, and the recipe fails with them. */
-const uiTestRun = (justfile) => {
+/** The folder of the recipe `ui` of the text of a justfile, and the patterns of its two runs of the
+ * tests of the web UI: `code`, the tests of the code, which run before the build, and `built`, the
+ * tests of the build, which read what it wrote in ui/dist and run after it. A line of the recipe that
+ * names `--test` is a run of node itself, `node` or `@node` after its indentation: a comment, a
+ * line that gives the words to another program, and a line with the mark `-`, which lets a failure
+ * pass, run no test, and the recipe fails with them. */
+const uiTestRuns = (justfile) => {
   const recipe = justfile.match(/^((?:\[.*\]\r?\n)*)ui:.*\r?\n((?:[ \t]+\S.*(?:\r?\n|$))+)/m);
   assert.ok(recipe, "the justfile has a recipe `ui`");
   const folder = /^\[working-directory\("([^"]+)"\)\]\r?$/m.exec(recipe[1])?.[1] ?? ".";
-  const runs = recipe[2].split(/\r?\n/).map((l) => l.trim()).filter((l) => l.includes("--test"));
-  for (const run of runs) assert.match(run, /^@?node\s/, `the recipe ui names --test on a line that is no run of node itself: ${run}`);
-  assert.ok(runs.length === 1, `the recipe ui runs the tests once: ${recipe[2]}`);
-  const pattern = /\s--test\s+"([^"]+)"$/.exec(runs[0])?.[1];
-  assert.ok(pattern, `the recipe ui names the tests by one quoted pattern: ${runs[0]}`);
-  return { folder, pattern };
+  const lines = recipe[2].split(/\r?\n/).map((l) => l.trim());
+  const at = lines.flatMap((l, i) => (l.includes("--test") ? [i] : []));
+  for (const i of at) assert.match(lines[i], /^@?node\s/, `the recipe ui names --test on a line that is no run of node itself: ${lines[i]}`);
+  assert.ok(at.length === 2, `the recipe ui runs the tests twice, those of the code and those of the build: ${recipe[2]}`);
+  const [code, built] = at.map((i) => {
+    const pattern = /\s--test\s+"([^"]+)"$/.exec(lines[i])?.[1];
+    assert.ok(pattern, `the recipe ui names the tests by one quoted pattern: ${lines[i]}`);
+    return pattern;
+  });
+  const build = lines.findIndex((l) => /^@?node\s+node_modules\/vite\/bin\/vite\.js\s+build$/.test(l));
+  assert.ok(build >= 0 && at[0] < build && at[1] > build, `the recipe ui runs the tests of the code before the build, and the tests of the build after it: ${recipe[2]}`);
+  return { folder, code, built };
 };
 
 // Node ends a run of tests with success where its pattern matches no file, so the step of the tests
-// of the web UI would stay green with none run if they moved. The pattern of the recipe, read from
-// the folder that the recipe runs in, matches a test that git tracks.
-test("`just ui` runs the tests of the web UI by a pattern that matches a file that git tracks", () => {
-  const { folder, pattern } = uiTestRun(fs.readFileSync(path.join(root, "justfile"), "utf8"));
-  assert.notDeepEqual(trackedTests(folder, pattern), [], `the pattern ${pattern} of the recipe ui matches no file that git tracks under ${folder}/`);
+// of the web UI would stay green with none run if they moved. The pattern of the tests of the code,
+// read from the folder that the recipe runs in, matches a test that git tracks. The tests of the
+// build have a pattern of their own, which may match none yet: a tab adds one where it needs its
+// build. Each test runs once, in one of the two runs, and a test of the build in the run after it.
+test("`just ui` runs the tests of the web UI by a pattern that matches a file that git tracks, and the tests of the build by a pattern of their own", () => {
+  const { folder, code, built } = uiTestRuns(fs.readFileSync(path.join(root, "justfile"), "utf8"));
+  assert.notDeepEqual(trackedTests(folder, code), [], `the pattern ${code} of the recipe ui matches no file that git tracks under ${folder}/`);
   // A pattern of a folder that is not there matches nothing, which is what the test holds against.
   assert.deepEqual(trackedTests(folder, "nothere/**/*.test.ts"), []);
+  for (const file of trackedTests(folder, code)) assert.ok(!path.posix.matchesGlob(file, built), `${folder}/${file} is run by both patterns of the recipe ui, ${code} and ${built}`);
+  for (const file of trackedTests(folder, built)) assert.ok(!path.posix.matchesGlob(file, code), `${folder}/${file} is run by both patterns of the recipe ui, ${code} and ${built}`);
+  // The test of the build of the graph tab of B18, and a test of the code of the same name.
+  assert.ok(path.posix.matchesGlob("tests/graph/budget.built.ts", built), `the pattern ${built} of the tests of the build does not run tests/graph/budget.built.ts`);
+  assert.ok(!path.posix.matchesGlob("tests/graph/budget.built.ts", code), `the pattern ${code} of the tests of the code runs tests/graph/budget.built.ts before the build`);
+  assert.ok(!path.posix.matchesGlob("tests/graph/budget.test.ts", built), `the pattern ${built} of the tests of the build runs tests/graph/budget.test.ts`);
 });
 
-test("a line of the recipe ui that names the tests counts only where it runs node itself", () => {
+test("a line of the recipe ui that names the tests counts only where it runs node itself, and the tests of the build run after the build", () => {
   const run = 'node --import ./tests/kit/setup.ts --test "tests/**/*.test.ts"';
-  const recipeOf = (...lines) => ['[working-directory("ui")]', "ui:", "    node src/api/generate/main.ts", ...lines.map((line) => `    ${line}`), "    node node_modules/vite/bin/vite.js build", ""].join("\n");
-  assert.deepEqual(uiTestRun(recipeOf(run)), { folder: "ui", pattern: "tests/**/*.test.ts" });
-  assert.deepEqual(uiTestRun(recipeOf(`@${run}`)), { folder: "ui", pattern: "tests/**/*.test.ts" });
-  assert.deepEqual(uiTestRun(recipeOf(run).replace(/\n/g, "\r\n")), { folder: "ui", pattern: "tests/**/*.test.ts" });
+  const built = 'node --import ./tests/kit/setup.ts --test "tests/**/*.built.ts"';
+  const recipeOf = (before, after = [built]) => ['[working-directory("ui")]', "ui:", "    node src/api/generate/main.ts", ...before.map((line) => `    ${line}`), "    node node_modules/vite/bin/vite.js build", ...after.map((line) => `    ${line}`), ""].join("\n");
+  const want = { folder: "ui", code: "tests/**/*.test.ts", built: "tests/**/*.built.ts" };
+  assert.deepEqual(uiTestRuns(recipeOf([run])), want);
+  assert.deepEqual(uiTestRuns(recipeOf([`@${run}`], [`@${built}`])), want);
+  assert.deepEqual(uiTestRuns(recipeOf([run]).replace(/\n/g, "\r\n")), want);
   for (const line of [`# ${run}`, `echo ${run}`, `-${run}`, `-@${run}`, `@-${run}`, `just-node ${run}`]) {
-    assert.throws(() => uiTestRun(recipeOf(line)), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, line);
-    assert.throws(() => uiTestRun(recipeOf(line, run)), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, `${line} beside the run`);
+    assert.throws(() => uiTestRuns(recipeOf([line])), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, line);
+    assert.throws(() => uiTestRuns(recipeOf([line, run])), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, `${line} beside the run`);
   }
-  assert.throws(() => uiTestRun(recipeOf()), { message: `the recipe ui runs the tests once: ${recipeOf().split("ui:\n")[1]}` });
-  assert.throws(() => uiTestRun(recipeOf(run, run)), { message: `the recipe ui runs the tests once: ${recipeOf(run, run).split("ui:\n")[1]}` });
+  for (const line of [`-${built}`, `echo ${built}`]) assert.throws(() => uiTestRuns(recipeOf([run], [line])), { message: `the recipe ui names --test on a line that is no run of node itself: ${line}` }, line);
+  for (const [before, after] of [[[], [built]], [[run], []], [[run, run], [built]], [[run], [built, built]]]) {
+    assert.throws(() => uiTestRuns(recipeOf(before, after)), { message: `the recipe ui runs the tests twice, those of the code and those of the build: ${recipeOf(before, after).split("ui:\n")[1]}` }, [...before, "build", ...after].join(", "));
+  }
+  for (const [before, after] of [[[run, built], []], [[], [run, built]]]) {
+    assert.throws(() => uiTestRuns(recipeOf(before, after)), { message: `the recipe ui runs the tests of the code before the build, and the tests of the build after it: ${recipeOf(before, after).split("ui:\n")[1]}` }, [...before, "build", ...after].join(", "));
+  }
+  const unbuilt = recipeOf([run]).replace("    node node_modules/vite/bin/vite.js build\n", "");
+  assert.throws(() => uiTestRuns(unbuilt), { message: `the recipe ui runs the tests of the code before the build, and the tests of the build after it: ${unbuilt.split("ui:\n")[1]}` });
 });
 
 // ---- scope
