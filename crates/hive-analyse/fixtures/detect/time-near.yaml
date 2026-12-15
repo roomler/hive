@@ -1,0 +1,87 @@
+# The case `time-near` of the detectors of the analyser: the near miss of the detectors of time.
+# Each stops just short of what its detector looks for, so none of them fires.
+#
+# The coordinator waits for the person for 9 minutes and 30 seconds, and later for 50 seconds,
+# which is too short a stretch to count: `tree-idle` needs 10 minutes. The worker `poller` polls
+# nine times in a row, edits a file, and polls nine times more: `kept-awake` needs ten in a row.
+# Its task stands blocked from 2m to 14m, and the worker `maker` runs from 1m to 11m, so the task
+# waits on another worker for 9 minutes: `workers-wait` needs 10.
+scenario: 1
+name: the person is away for less than ten minutes, a worker polls nine times twice, and a task waits nine minutes
+clock: simulated
+seed: 23
+start: 2030-02-07T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: coupons
+    project: shop
+    goal: Add coupons to the cart.
+    trigger: prompt
+parts:
+  # One poll: a call of the tool that reads the build, and a short answer.
+  poll:
+    - tool: { name: Bash, input: "gh run view", takes: 40s }
+    - usage: { input: 3000, output: 120, takes: 2s }
+sessions:
+  - id: lead
+    run: coupons
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Add coupons to the cart."
+      - work: { requests: 2, tools: 2, usage: { input: 6000, output: 1000 }, over: 2m }
+      - wait: workers
+      - stop
+      - pause: 9m30s
+      - prompt: "Show the coupon on the receipt too."
+      - work: { requests: 1, tools: 1, usage: { input: 3000, output: 500 }, over: 1m }
+      - stop
+      - pause: 50s
+      - prompt: "Thanks, that is all."
+      - work: { requests: 1, tools: 1, usage: { input: 3000, output: 500 }, over: 1m }
+      - stop
+      - end
+  # Writes the coupons from 1m to 11m.
+  - id: maker
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Write the coupons."
+      - work: { requests: 5, tools: 5, usage: { input: 15000, output: 2500 }, over: 10m }
+      - stop
+      - end
+  # Polls nine times, edits, and polls nine times more.
+  - id: poller
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Release the coupons once the build passes."
+      - usage: { input: 5000, output: 900, takes: 5s }
+      - part: { name: poll, times: 9 }
+      - tool: { name: Edit, input: "coupons.toml", takes: 5s }
+      - usage: { input: 4000, output: 800, takes: 5s }
+      - part: { name: poll, times: 9 }
+      - tool: { name: Edit, input: "release.toml", takes: 5s }
+      - usage: { input: 4000, output: 800, takes: 5s }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: coupons
+  - { when: "+0s", kind: task.created, run: coupons, data: { id: "${made:release}", title: "${body}", description: null, owner: null, checklist: [], ticket: null } }
+  - { when: "+2m", kind: task.updated, session: poller, data: { task: "${made:release}", status: blocked, owner: "${agent}", checklist: null } }
+  - { when: "+14m", kind: task.updated, session: poller, data: { task: "${made:release}", status: done, owner: "${agent}", checklist: null } }
+  - when: lead.end
+    kind: run.ended
+    run: coupons
+    data: { outcome: met }
+expect:
+  events: time-near
+  inbox: empty

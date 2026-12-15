@@ -1,1 +1,934 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! `hive detect`: the findings of a run, in words, and the person's ratings of them.
+//!
+//! - `hive detect <run> [--all]` asks the daemon for the findings recorded in a run and the marker
+//!   of the analyser, `GET /v1/events?run=<run>&kind=analysis.finding_recorded,template.ran`, page
+//!   by page, and prints one sentence for each finding with the id of its event, numbered in the
+//!   order of the log. Without `--all` it prints those of the detectors on by default, under the
+//!   numbers that `--all` gives them. The API narrows the events of a run by their kind and not by
+//!   the template that a `template.ran` names, so the command reads every `template.ran` of the run
+//!   and keeps the marker of the analyser alone; it would ask for the analyser's alone where the API
+//!   narrowed by template. It stops with an error where the daemon gives a cursor that it gave
+//!   before, so the pages end ([`pages`]).
+//! - `hive detect rate <run> <n> right|wrong` rates the finding that `hive detect <run> --all`
+//!   lists as number `n`, and adds the rating to the file of ratings in the home.
+//! - `hive detect ratings` prints each detector with its ratings, and whether they put it on.
+//!
+//! The run is named by its id or by its name, and the command asks the daemon for the run, whose
+//! project the rows of the findings name. The words of a finding are made from its record by the
+//! detector that found it (`hive_analyse::findings::words`), in the rows of the view of the
+//! findings (`hive_analyse::findings::view`). The command reads no clock and
+//! writes nothing but the file of ratings.
+//!
+//! The daemon runs the pass on its tick once a change in the name of B14 wires it in. Until then no
+//! marker of the analyser stands in a run, and the command says that the analyser has not run.
+
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use hive_analyse::detectors::all;
+use hive_analyse::findings::analysed::marks;
+use hive_analyse::findings::rated::{self, FILE, Rating, Verdict};
+use hive_analyse::findings::view::{self, Row};
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::live::{EventItem, EventPage};
+use hive_api::contract::views::{One, Page, RunView};
+use hive_core::event::{Event, ReadEvent};
+use hive_core::id::{ProjectId, RunId};
+use hive_core::name::RunName;
+
+use super::client::{Client, NotTheDaemon};
+use crate::daemon::home::NotOwn;
+
+/// What `hive detect` prints where it does not know its words.
+pub const USAGE: &str = "usage: hive detect <run> [--all] | hive detect rate <run> <n> right|wrong | hive detect ratings\n";
+
+/// The most that the command waits for each step of a request.
+pub const WAIT: Duration = Duration::from_secs(10);
+
+/// The events that one page of the log gives the command at most.
+const PAGE: u32 = 1_000;
+
+/// What the words of the command ask for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// The findings of a run.
+    Findings {
+        /// The run, as its id or its name.
+        run: String,
+        /// Every detector, the ones that are off as well.
+        all: bool,
+    },
+    /// A rating of a finding.
+    Rate {
+        /// The run, as its id or its name.
+        run: String,
+        /// The finding, by its number in the list of `--all`, from 1.
+        number: usize,
+        /// The rating.
+        verdict: Verdict,
+    },
+    /// The ratings of each detector.
+    Ratings,
+}
+
+/// Reads the words after `detect`, `None` for words it does not know.
+pub fn asked(words: &[&str]) -> Option<Asked> {
+    match words {
+        ["ratings"] => Some(Asked::Ratings),
+        ["rate", run, number, verdict] => {
+            let number = number.parse().ok().filter(|number| *number > 0)?;
+            let verdict = match *verdict {
+                "right" => Verdict::Right,
+                "wrong" => Verdict::Wrong,
+                _ => return None,
+            };
+            Some(Asked::Rate {
+                run: (*run).to_owned(),
+                number,
+                verdict,
+            })
+        }
+        [run] => Some(Asked::Findings {
+            run: (*run).to_owned(),
+            all: false,
+        }),
+        [run, "--all"] => Some(Asked::Findings {
+            run: (*run).to_owned(),
+            all: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Runs `hive detect` with the words after `detect`. It ends with the code 1 and a sentence on
+/// standard error where the words are not known, where the run is no id and no name of a run,
+/// where there is no daemon, where `api.json` of the home is not the user's own, where the server
+/// at its port is not the daemon of the home, where the daemon refuses, and where the file of
+/// ratings cannot be read or written.
+pub fn run(
+    home: &Path,
+    words: &[&str],
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let Some(asked) = asked(words) else {
+        let _ = errors.write_all(USAGE.as_bytes());
+        return ExitCode::FAILURE;
+    };
+    let done = match asked {
+        Asked::Findings { run, all } => known(home).and_then(|known| {
+            Daemon::find(home)
+                .and_then(|daemon| daemon.listing(&run, &known))
+                .map(|listed| listed.text(&run, all))
+        }),
+        Asked::Rate {
+            run,
+            number,
+            verdict,
+        } => known(home)
+            .and_then(|known| Daemon::find(home).and_then(|daemon| daemon.listing(&run, &known)))
+            .and_then(|listed| {
+                let rating = listed.rating(number, verdict).ok_or_else(|| {
+                    format!(
+                        "The run has {} findings, and no number {number}: hive detect {run} --all lists them.",
+                        listed.rows.len()
+                    )
+                })?;
+                rate(home, &rating)
+                    .map_err(|why| format!("The rating was not written to {FILE}: {why}."))?;
+                Ok(format!(
+                    "Rated finding {number} of {} {}.\n",
+                    rating.detector.as_str(),
+                    match verdict {
+                        Verdict::Right => "right",
+                        Verdict::Wrong => "wrong",
+                    }
+                ))
+            }),
+        Asked::Ratings => ratings(home)
+            .map(|(ratings, unread)| {
+                let mut text = tally_text(&ratings);
+                match unread {
+                    0 => {}
+                    1 => text.push_str(&format!("1 line of {FILE} does not read.\n")),
+                    n => text.push_str(&format!("{n} lines of {FILE} do not read.\n")),
+                }
+                text
+            })
+            .map_err(|why| format!("{FILE} does not read: {why}.")),
+    };
+    match done {
+        Ok(text) => {
+            let _ = output.write_all(text.as_bytes());
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            let _ = writeln!(errors, "hive detect: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The daemon of the home, as the command asks it.
+struct Daemon {
+    client: Client,
+}
+
+impl Daemon {
+    /// The daemon of a home, or why there is none to ask.
+    fn find(home: &Path) -> Result<Self, String> {
+        let client = Client::find(home).map_err(|error| match NotOwn::of(&error) {
+            Some(why) => format!(
+                "The api.json of {} is not this user's own: {why}.",
+                home.display()
+            ),
+            None => "No daemon runs in this home.".to_owned(),
+        })?;
+        Ok(Self { client })
+    }
+
+    /// The body of a `GET` that the daemon answered with `200`, or why there is none.
+    fn get(&self, target: &str) -> Result<Vec<u8>, String> {
+        let answered = self
+            .client
+            .ask("GET", target, b"", WAIT)
+            .map_err(|error| match NotTheDaemon::of(&error) {
+                Some(NotTheDaemon { port }) => format!(
+                    "The server at 127.0.0.1:{port} is not the daemon of this home: its answer does not carry the proof of api.json."
+                ),
+                None => format!("The daemon did not answer: {error}."),
+            })?;
+        if answered.status == 200 {
+            return Ok(answered.body);
+        }
+        Err(match serde_json::from_slice::<Problem>(&answered.body) {
+            Ok(problem) if problem.error == ErrorCode::NotFound => "No run has this id.".to_owned(),
+            Ok(problem) => format!(
+                "The daemon refused with {}: {}",
+                problem.error, problem.message
+            ),
+            Err(_) => format!("The daemon answered {}.", answered.status),
+        })
+    }
+
+    /// The run that the words name, by its id or by its name, with its project.
+    fn run_of(&self, named: &str) -> Result<(RunId, ProjectId), String> {
+        if let Ok(run) = named.parse::<RunId>() {
+            let one: One<RunView> = serde_json::from_slice(&self.get(&format!("/v1/runs/{run}"))?)
+                .map_err(|_| "The run does not read.".to_owned())?;
+            return Ok((one.item.run.id, one.item.run.project));
+        }
+        let name: RunName = named
+            .parse()
+            .map_err(|_| format!("{named:?} is no id and no name of a run."))?;
+        let runs: Page<RunView> =
+            serde_json::from_slice(&self.get(&format!("/v1/runs?name={}", name.as_str()))?)
+                .map_err(|_| "The list of runs does not read.".to_owned())?;
+        match runs.items.as_slice() {
+            [one] => Ok((one.run.id, one.run.project)),
+            [] => Err(format!("No run is named {named}.")),
+            _ => Err(format!(
+                "{} runs are named {named}, in several projects: name the run by its id.",
+                runs.items.len()
+            )),
+        }
+    }
+
+    /// The findings of the run that the words name, and whether the analyser ran on it, read page
+    /// by page.
+    fn listing(&self, named: &str, ratings: &[Rating]) -> Result<Listing, String> {
+        let (run, project) = self.run_of(named)?;
+        let items = pages(&mut |after| {
+            let mut target = format!(
+                "/v1/events?run={run}&kind=analysis.finding_recorded,template.ran&limit={PAGE}"
+            );
+            if let Some(cursor) = after {
+                target.push_str("&after=");
+                target.push_str(cursor);
+            }
+            serde_json::from_slice(&self.get(&target)?)
+                .map_err(|_| "The page of events does not read.".to_owned())
+        })?;
+        Ok(Listing::of(run, project, &items, ratings))
+    }
+}
+
+/// The items of every page of a read, in their order: `page` gives the first page for `None` and
+/// the page after a cursor for that cursor. It reads until a page gives no next cursor, and stops
+/// with an error where a page gives a cursor that an earlier page gave, so that a daemon whose
+/// cursor does not move cannot keep the command reading.
+pub fn pages(
+    page: &mut dyn FnMut(Option<&str>) -> Result<EventPage, String>,
+) -> Result<Vec<EventItem>, String> {
+    let mut items = Vec::new();
+    let mut given: BTreeSet<String> = BTreeSet::new();
+    let mut after: Option<String> = None;
+    loop {
+        let read = page(after.as_deref())?;
+        items.extend(read.items);
+        let Some(next) = read.next else {
+            return Ok(items);
+        };
+        let next = next.as_str().to_owned();
+        if !given.insert(next.clone()) {
+            return Err(
+                "The daemon gave a cursor twice, so its pages of the run do not end.".to_owned(),
+            );
+        }
+        after = Some(next);
+    }
+}
+
+/// The ratings of the home, or why its file does not read. A line that does not read is passed
+/// over: `hive detect ratings` says how many.
+fn known(home: &Path) -> Result<Vec<Rating>, String> {
+    ratings(home)
+        .map(|(ratings, _)| ratings)
+        .map_err(|why| format!("{FILE} does not read: {why}."))
+}
+
+/// The findings of one run that the daemon gave, in the order of the log.
+#[derive(Clone, Debug, Default)]
+pub struct Listing {
+    /// The run.
+    pub run: Option<RunId>,
+    /// Each finding of a detector, as the view of the findings of a run gives it.
+    pub rows: Vec<Row>,
+    /// Whether the log holds the marker of the analyser for the run.
+    pub analysed: bool,
+    /// The findings that this build does not read.
+    pub unread: usize,
+}
+
+impl Listing {
+    /// The listing of the items of the pages of the events of a run of a project, with the ratings
+    /// of the home: the rows of the view of the findings of the run (`view::rows`), in the order
+    /// of the log.
+    pub fn of(run: RunId, project: ProjectId, items: &[EventItem], ratings: &[Rating]) -> Self {
+        let mut events: Vec<Event> = Vec::new();
+        let mut unread = 0;
+        for item in items {
+            match item {
+                EventItem::Read { event, .. } => match event.read() {
+                    Ok(ReadEvent::Read(event)) => events.push(*event),
+                    Ok(ReadEvent::Unread(_)) | Err(_) => unread += 1,
+                },
+                EventItem::Unread { .. } => unread += 1,
+                EventItem::Left { .. } | EventItem::Other { .. } => {}
+            }
+        }
+        Self {
+            run: Some(run),
+            rows: view::rows(&events, &|asked| (asked == run).then_some(project), ratings),
+            analysed: events.iter().any(|event| marks(&event.data)),
+            unread,
+        }
+    }
+
+    /// The rating of the finding of number `number` in the list of `--all`.
+    pub fn rating(&self, number: usize, verdict: Verdict) -> Option<Rating> {
+        let row = self.rows.get(number.checked_sub(1)?)?;
+        Some(Rating {
+            finding: row.event.to_string(),
+            detector: row.detector.clone(),
+            run: self.run.map(|run| run.to_string()).unwrap_or_default(),
+            verdict,
+        })
+    }
+
+    /// The list as the command prints it: each finding under its number in the list of `--all`,
+    /// its sentence on one line and the id of its event on the next, with the id of the agent that
+    /// it concerns beside it where it concerns one; without `all`, those that are shown, and how
+    /// many more `--all` lists.
+    pub fn text(&self, named: &str, all: bool) -> String {
+        if self.rows.is_empty() {
+            let mut text = if self.analysed {
+                "The analyser found nothing in this run.\n".to_owned()
+            } else {
+                "The analyser has not run on this run yet: it runs once the run has ended, in a daemon that runs the pass.\n"
+                    .to_owned()
+            };
+            self.add_unread(&mut text);
+            return text;
+        }
+        let mut text = String::new();
+        let mut hidden = 0;
+        for (at, row) in self.rows.iter().enumerate() {
+            if !all && !row.shown {
+                hidden += 1;
+                continue;
+            }
+            text.push_str(&entry(at + 1, row));
+        }
+        if hidden > 0 {
+            text.push_str(&format!(
+                "{hidden} of {} findings are of detectors that are not shown: hive detect {named} --all lists them.\n",
+                self.rows.len()
+            ));
+        }
+        self.add_unread(&mut text);
+        text
+    }
+
+    fn add_unread(&self, text: &mut String) {
+        if self.unread > 0 {
+            text.push_str(&match self.unread {
+                1 => {
+                    "1 event of the analyser in this run does not read in this build.\n".to_owned()
+                }
+                n => format!("{n} events of the analyser in this run do not read in this build.\n"),
+            });
+        }
+    }
+}
+
+/// One finding of the list under its number: its sentence on one line, and on the next the id of
+/// its event and, where it concerns an agent, the id of that agent, so that two findings of one
+/// detector about two agents read apart: `   <event> · agent <agent>`.
+pub fn entry(number: usize, row: &Row) -> String {
+    let agent = row
+        .agent
+        .map(|agent| format!(" · agent {agent}"))
+        .unwrap_or_default();
+    format!("{number}. {}\n   {}{agent}\n", row.statement, row.event)
+}
+
+/// The line of the file of ratings that holds a rating: one JSON object, `finding`, `detector`,
+/// `run` and `verdict`, in that order, and a line feed.
+pub fn line(rating: &Rating) -> String {
+    let text = |value: &str| serde_json::Value::String(value.to_owned()).to_string();
+    let verdict = match rating.verdict {
+        Verdict::Right => "right",
+        Verdict::Wrong => "wrong",
+    };
+    format!(
+        "{{\"finding\":{},\"detector\":{},\"run\":{},\"verdict\":{}}}\n",
+        text(&rating.finding),
+        text(rating.detector.as_str()),
+        text(&rating.run),
+        text(verdict)
+    )
+}
+
+/// Adds a rating to the file of ratings of a home, as one line at its end.
+pub fn rate(home: &Path, rating: &Rating) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.join(FILE))?;
+    file.write_all(line(rating).as_bytes())
+}
+
+/// A rating of one line of the file, `None` where the line does not read: where it is no JSON
+/// object of the four, where its verdict is neither `right` nor `wrong`, and where its detector
+/// is no name of a rule, as a line edited by hand can hold, so that `hive detect ratings` prints
+/// no name that a detector could not have.
+fn rating_of(line: &str) -> Option<Rating> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let text = |name: &str| value.get(name)?.as_str().map(str::to_owned);
+    let verdict = match text("verdict")?.as_str() {
+        "right" => Verdict::Right,
+        "wrong" => Verdict::Wrong,
+        _ => return None,
+    };
+    Some(Rating {
+        finding: text("finding")?,
+        detector: text("detector")?.parse().ok()?,
+        run: text("run")?,
+        verdict,
+    })
+}
+
+/// The ratings in the file of a home, in the order of its lines, and how many lines do not read.
+/// A line may end with a carriage return before its line feed, and an empty line is no line. A
+/// home with no file of ratings holds none.
+pub fn ratings(home: &Path) -> io::Result<(Vec<Rating>, u64)> {
+    let text = match fs::read_to_string(home.join(FILE)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let mut ratings = Vec::new();
+    let mut unread = 0;
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        match rating_of(line) {
+            Some(rating) => ratings.push(rating),
+            None => unread += 1,
+        }
+    }
+    Ok((ratings, unread))
+}
+
+/// The text of `hive detect ratings`: each detector of this build, then each other detector that
+/// was rated, by the name of its rule (a line of the file with no such name does not read), with its ratings right and wrong and whether they put it on.
+pub fn tally_text(ratings: &[Rating]) -> String {
+    let tally = rated::tally(ratings);
+    let mut names: Vec<String> = all()
+        .iter()
+        .map(|detector| detector.name().to_owned())
+        .collect();
+    names.extend(
+        tally
+            .keys()
+            .filter(|name| !names.contains(name))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    let width = names.iter().map(String::len).max().unwrap_or(0);
+    let mut text = String::new();
+    for name in &names {
+        let (right, wrong) = tally.get(name).copied().unwrap_or_default();
+        let on = if rated::on(right, wrong) { "on" } else { "off" };
+        text.push_str(&format!(
+            "{name:<width$}  {right} right, {wrong} wrong, {on}\n"
+        ));
+    }
+    text.push_str(&format!(
+        "A detector is on where the person rated it right {} times in five at least, over {} ratings at least.\n",
+        rated::RIGHT_OF,
+        rated::LEAST_RATED
+    ));
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use hive_analyse::findings::write;
+    use hive_core::event::EventId;
+
+    use super::*;
+
+    /// A home of its own for a test, new and empty.
+    fn home(name: &str) -> PathBuf {
+        let home = std::env::temp_dir()
+            .join(format!("hive-detect-test-{}", std::process::id()))
+            .join(name);
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).expect("the home of the test is made");
+        home
+    }
+
+    fn rating(finding: &str, detector: &str, verdict: Verdict) -> Rating {
+        Rating {
+            finding: finding.to_owned(),
+            detector: detector.parse().expect("a name of a rule"),
+            run: "019af463-8f9b-7001-8203-040506070809".to_owned(),
+            verdict,
+        }
+    }
+
+    #[test]
+    fn a_rating_is_one_line_of_the_file() {
+        let home = home("rating");
+        assert_eq!(
+            ratings(&home).expect("no file is no rating"),
+            (Vec::new(), 0)
+        );
+        let first = rating(
+            "019af463-8f9b-7002-8203-040506070809",
+            "retries",
+            Verdict::Right,
+        );
+        let second = rating(
+            "019af463-8f9b-7003-8203-040506070809",
+            "tree-idle",
+            Verdict::Wrong,
+        );
+        rate(&home, &first).expect("the rating is written");
+        rate(&home, &second).expect("the rating is written");
+        let text = fs::read_to_string(home.join(FILE)).expect("the file reads");
+        assert_eq!(
+            text,
+            "{\"finding\":\"019af463-8f9b-7002-8203-040506070809\",\"detector\":\"retries\",\"run\":\"019af463-8f9b-7001-8203-040506070809\",\"verdict\":\"right\"}\n\
+             {\"finding\":\"019af463-8f9b-7003-8203-040506070809\",\"detector\":\"tree-idle\",\"run\":\"019af463-8f9b-7001-8203-040506070809\",\"verdict\":\"wrong\"}\n",
+            "one JSON object a line, each line ended with a line feed alone"
+        );
+        assert_eq!(
+            ratings(&home).expect("the file reads"),
+            (vec![first.clone(), second.clone()], 0)
+        );
+
+        // A line that a person's editor ended with a carriage return reads, an empty line is no
+        // line, and a line that is no rating is counted.
+        let mut more = text.replace('\n', "\r\n");
+        more.push_str("\r\n{\"finding\":\"x\"}\nnot json\n");
+        fs::write(home.join(FILE), more).expect("the file is written");
+        assert_eq!(
+            ratings(&home).expect("the file reads"),
+            (vec![first, second], 2)
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A line of the file whose detector is no name of a rule, as a line edited by hand can hold,
+    /// does not read: `hive detect ratings` counts it among the lines that do not read and prints
+    /// no part of it, so no control character of the file reaches the terminal.
+    #[test]
+    fn a_line_whose_detector_is_no_name_of_a_rule_does_not_read() {
+        let home = home("names");
+        let kept = rating(
+            "019af463-8f9b-7002-8203-040506070809",
+            "retries",
+            Verdict::Right,
+        );
+        let mut text = line(&kept);
+        for detector in [r"\u001b[2Jcleared", "Retries", "", "a b"] {
+            text.push_str(&format!(
+                "{{\"finding\":\"019af463-8f9b-7003-8203-040506070809\",\"detector\":\"{detector}\",\"run\":\"\",\"verdict\":\"right\"}}\n"
+            ));
+        }
+        fs::write(home.join(FILE), text).expect("the file is written");
+        assert_eq!(
+            ratings(&home).expect("the file reads"),
+            (vec![kept], 4),
+            "each line whose detector is no name of a rule is a line that does not read"
+        );
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&home, &["ratings"], &mut output, &mut errors),
+            ExitCode::SUCCESS
+        );
+        let printed = String::from_utf8(output).expect("the output is text");
+        assert!(errors.is_empty());
+        assert!(
+            !printed.contains(|c: char| c.is_control() && c != '\n'),
+            "no control character is printed:\n{printed}"
+        );
+        assert!(!printed.contains("cleared") && !printed.contains("Retries"));
+        assert!(printed.contains("retries"));
+        assert!(
+            printed.ends_with("4 lines of ratings.jsonl do not read.\n"),
+            "{printed}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_tally_lists_every_detector_and_whether_its_ratings_put_it_on() {
+        let mut given: Vec<Rating> = (0..4)
+            .map(|n| rating(&n.to_string(), "retries", Verdict::Right))
+            .collect();
+        given.push(rating("4", "retries", Verdict::Wrong));
+        given.push(rating("5", "not-a-detector-of-this-build", Verdict::Right));
+        let text = tally_text(&given);
+        let line_of = |name: &str| {
+            text.lines()
+                .find(|line| line.split_whitespace().next() == Some(name))
+                .unwrap_or_else(|| panic!("{name} is listed in {text}"))
+                .to_owned()
+        };
+        assert!(line_of("retries").ends_with("4 right, 1 wrong, on"));
+        assert!(line_of("not-a-detector-of-this-build").ends_with("1 right, 0 wrong, off"));
+        for detector in all() {
+            line_of(detector.name());
+        }
+    }
+
+    /// The time of the events of the test.
+    fn time() -> hive_core::time::Timestamp {
+        hive_core::time::Timestamp::from_unix_millis(1_900_000_000_000).expect("a time")
+    }
+
+    /// An id of the test, of the type that `make` makes.
+    fn id<T>(n: u8, make: fn(hive_core::time::Timestamp, [u8; 10]) -> T) -> T {
+        hive_core::clock::Draw::given(time(), [n; 10]).id(make)
+    }
+
+    /// A finding of the first version of the kind, in the run, of a detector by the name of its
+    /// rule, or of the diagnosis where there is none.
+    fn finding_text(run: RunId, n: u8, rule: Option<&str>) -> (EventId, String) {
+        let event = id(n, EventId::new);
+        let finding = id(n, hive_core::finding::FindingId::new);
+        let node = id(1, hive_core::id::NodeId::new);
+        let (agent, actor) = match rule {
+            Some(rule) => (
+                "null".to_owned(),
+                format!(r#"{{"kind":"rule","rule":"{rule}","project":null}}"#),
+            ),
+            None => (
+                format!("\"{}\"", id(n, hive_core::id::AgentId::new)),
+                "null".to_owned(),
+            ),
+        };
+        let body = |digit: char| format!("sha256:{}", digit.to_string().repeat(64));
+        let text = format!(
+            r#"{{"id":"{event}","at":"{}","node":"{node}","source":"hive","run":"{run}","agent":{agent},"session":null,"turn":null,"actor":{actor},"kind":"analysis.finding_recorded","version":1,"data":{{"id":"{finding}","about":"time","class":null,"step":null,"role":null,"agent":null,"runs":[],"statement":"{}","evidence":"{}"}}}}"#,
+            time(),
+            body('a'),
+            body('b')
+        );
+        (event, text)
+    }
+
+    /// An item of a page of events, read by the server, with the text of the event.
+    fn item(n: u8, text: &str) -> EventItem {
+        serde_json::from_str(&format!(
+            r#"{{"state":"read","cursor":"c{n}","again":false,"event":{text},"stored_version":1}}"#
+        ))
+        .expect("an item of a page")
+    }
+
+    #[test]
+    fn the_list_numbers_each_finding_of_a_detector_in_the_order_of_the_log() {
+        let run = id(2, RunId::new);
+        let project = id(3, ProjectId::new);
+        let node = id(1, hive_core::id::NodeId::new);
+        let (first, a) = finding_text(run, 10, Some("made-up-detector"));
+        let (second, b) = finding_text(run, 11, Some("another-made-up"));
+        let (_, diagnosis) = finding_text(run, 12, None);
+        let later = a
+            .replace("\"version\":1", "\"version\":9")
+            .replace(&first.to_string(), &id(13, EventId::new).to_string());
+        let marker = write::marker(
+            run,
+            time(),
+            node,
+            hive_core::clock::Draw::given(time(), [14; 10]),
+            hive_core::time::Duration::ZERO,
+        )
+        .expect("the marker is an event");
+        let marker = serde_json::to_string(&marker).expect("an event is written as JSON");
+        let items = [
+            item(1, &a),
+            item(2, &diagnosis),
+            item(3, &b),
+            item(4, &later),
+            item(5, &marker),
+        ];
+        let listing = Listing::of(run, project, &items, &[]);
+        assert!(listing.analysed, "the log holds the marker");
+        assert_eq!(listing.unread, 1, "the finding of a later version");
+        let ids: Vec<EventId> = listing.rows.iter().map(|row| row.event).collect();
+        assert_eq!(ids, [first, second], "the diagnosis is no detector");
+
+        assert_eq!(
+            listing.text("run-7", true),
+            format!(
+                "1. made-up-detector\n   {first}\n2. another-made-up\n   {second}\n\
+                 1 event of the analyser in this run does not read in this build.\n"
+            )
+        );
+        if hive_analyse::findings::rated::ON_BY_DEFAULT.is_empty() {
+            assert_eq!(
+                listing.text("run-7", false),
+                "2 of 2 findings are of detectors that are not shown: hive detect run-7 --all lists them.\n\
+                 1 event of the analyser in this run does not read in this build.\n"
+            );
+        }
+        let rated = listing
+            .rating(2, Verdict::Wrong)
+            .expect("the second finding");
+        assert_eq!(
+            rated,
+            Rating {
+                finding: second.to_string(),
+                detector: "another-made-up".parse().expect("a name of a rule"),
+                run: run.to_string(),
+                verdict: Verdict::Wrong,
+            }
+        );
+        assert_eq!(listing.rating(3, Verdict::Right), None);
+        assert_eq!(listing.rating(0, Verdict::Right), None);
+
+        let nothing = Listing::of(run, project, &items[4..], &[]);
+        assert_eq!(
+            nothing.text("run-7", true),
+            "The analyser found nothing in this run.\n"
+        );
+        assert_eq!(
+            Listing::of(run, project, &[], &[]).text("run-7", false),
+            "The analyser has not run on this run yet: it runs once the run has ended, in a daemon that runs the pass.\n"
+        );
+    }
+
+    /// Two findings of one detector about two models, and two about two agents, read apart in
+    /// what `hive detect` prints, so that the person can rate each: the sentence names the model,
+    /// and the line of the id of the event names the agent.
+    #[test]
+    fn two_findings_of_one_detector_about_two_models_or_two_agents_read_apart() {
+        use hive_analyse::detectors::cost::Unpriced;
+        use hive_analyse::findings::{Found, Measure, Number};
+        use hive_core::id::{AgentId, ExternalId};
+        let run = id(2, RunId::new);
+        let project = id(3, ProjectId::new);
+        let node = id(1, hive_core::id::NodeId::new);
+        let given = |n: u8| hive_core::clock::Draw::given(time(), [n; 10]);
+        let found = |model: &str, agent: Option<AgentId>, n: u8| Found {
+            subject: Some(ExternalId::from_reported(model).expect("a spelling of a model")),
+            agent,
+            ..Found::new(
+                &Unpriced,
+                vec![
+                    Number::new("requests", Measure::Count(4)),
+                    Number::new("sessions", Measure::Count(1)),
+                ],
+                [(time(), given(n).uuid())],
+            )
+        };
+        let (one, other) = (id(50, AgentId::new), id(51, AgentId::new));
+        let made = [
+            found("mystery-model", None, 40),
+            found("model-without-a-price", None, 41),
+            found("mystery-model", Some(one), 42),
+            found("mystery-model", Some(other), 43),
+        ];
+        let texts: Vec<String> = made
+            .iter()
+            .zip(40u8..)
+            .map(|(found, n)| {
+                let event =
+                    write::finding(run, found, time(), node, (given(n + 10), given(n + 20)))
+                        .expect("a finding is written");
+                serde_json::to_string(&event).expect("an event is JSON")
+            })
+            .collect();
+        let items: Vec<EventItem> = texts
+            .iter()
+            .zip(1u8..)
+            .map(|(text, n)| item(n, text))
+            .collect();
+        let listing = Listing::of(run, project, &items, &[]);
+        let text = listing.text("run-7", true);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 8, "{text}");
+        assert_eq!(
+            lines[0],
+            "1. unpriced (mystery-model): requests 4, sessions 1"
+        );
+        assert_eq!(
+            lines[2],
+            "2. unpriced (model-without-a-price): requests 4, sessions 1"
+        );
+        assert_eq!(lines[1], format!("   {}", listing.rows[0].event));
+        assert_eq!(
+            (lines[5], lines[7]),
+            (
+                format!("   {} · agent {one}", listing.rows[2].event).as_str(),
+                format!("   {} · agent {other}", listing.rows[3].event).as_str()
+            ),
+            "each finding about an agent names it beside the id of its event"
+        );
+    }
+
+    /// A page of a read, with one item of the cursor `c<n>` for each number, and the next cursor.
+    fn page_of(numbers: &[u8], next: Option<&str>) -> EventPage {
+        let run = id(2, RunId::new);
+        let items: Vec<String> = numbers
+            .iter()
+            .map(|n| {
+                let (_, text) = finding_text(run, *n, Some("made-up-detector"));
+                format!(
+                    r#"{{"state":"read","cursor":"c{n}","again":false,"event":{text},"stored_version":1}}"#
+                )
+            })
+            .collect();
+        let next = next.map_or_else(|| "null".to_owned(), |next| format!("\"{next}\""));
+        serde_json::from_str(&format!(
+            r#"{{"cursor":"c99","at":"{}","narrowed":null,"items":[{}],"next":{next}}}"#,
+            time(),
+            items.join(",")
+        ))
+        .expect("a page of events")
+    }
+
+    /// The command reads the pages of a run until a page gives no next cursor, asking each after
+    /// the cursor of the page before, and stops with an error where the daemon gives a cursor that
+    /// it gave before, rather than read for ever.
+    #[test]
+    fn the_pages_end_and_a_cursor_given_twice_stops_the_read() {
+        let mut asked: Vec<Option<String>> = Vec::new();
+        let items = pages(&mut |after| {
+            asked.push(after.map(str::to_owned));
+            Ok(match after {
+                None => page_of(&[10, 11], Some("c11")),
+                Some("c11") => page_of(&[12], Some("c12")),
+                Some(_) => page_of(&[13], None),
+            })
+        })
+        .expect("three pages");
+        assert_eq!(items.len(), 4, "the items of every page, in their order");
+        assert_eq!(
+            asked,
+            [None, Some("c11".to_owned()), Some("c12".to_owned())]
+        );
+
+        let mut reads = 0;
+        let stuck = pages(&mut |after| {
+            reads += 1;
+            if reads > 10 {
+                return Err("The read went on after the cursor came again.".to_owned());
+            }
+            Ok(match after {
+                None => page_of(&[10], Some("c10")),
+                Some("c10") => page_of(&[11], Some("c11")),
+                Some(_) => page_of(&[11], Some("c10")),
+            })
+        });
+        assert_eq!(
+            stuck,
+            Err("The daemon gave a cursor twice, so its pages of the run do not end.".to_owned())
+        );
+        assert_eq!(reads, 3, "the read stops at the first cursor given again");
+
+        let refused = pages(&mut |_| Err("The daemon refused.".to_owned()));
+        assert_eq!(refused, Err("The daemon refused.".to_owned()));
+    }
+
+    #[test]
+    fn the_words_of_the_command_are_read() {
+        assert_eq!(asked(&["ratings"]), Some(Asked::Ratings));
+        assert_eq!(
+            asked(&["run-7", "--all"]),
+            Some(Asked::Findings {
+                run: "run-7".to_owned(),
+                all: true
+            })
+        );
+        assert_eq!(
+            asked(&["rate", "run-7", "2", "wrong"]),
+            Some(Asked::Rate {
+                run: "run-7".to_owned(),
+                number: 2,
+                verdict: Verdict::Wrong
+            })
+        );
+        for words in [
+            &["rate", "run-7", "0", "right"][..],
+            &["rate", "run-7", "2", "maybe"],
+            &["run-7", "--some"],
+            &[],
+        ] {
+            assert_eq!(asked(words), None, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn detect_without_a_daemon_says_so_and_ends_with_1() {
+        let home = std::env::temp_dir()
+            .join(format!("hive-detect-test-{}", std::process::id()))
+            .join("no-home");
+        assert!(!home.exists(), "the home of the test is new");
+        for words in [&["run-7"][..], &["rate", "run-7", "1", "right"]] {
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let code = run(&home, words, &mut output, &mut errors);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(output.is_empty(), "nothing is printed");
+            assert_eq!(
+                String::from_utf8_lossy(&errors),
+                "hive detect: No daemon runs in this home.\n"
+            );
+        }
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&home, &["rate", "run-7"], &mut output, &mut errors),
+            ExitCode::FAILURE
+        );
+        assert_eq!(String::from_utf8_lossy(&errors), USAGE);
+    }
+}

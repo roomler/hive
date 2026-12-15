@@ -518,6 +518,7 @@ dependencies = [
  "futures-core",
  "getrandom",
  "hive-adapter",
+ "hive-analyse",
  "hive-api",
  "hive-claude",
  "hive-core",
@@ -554,6 +555,14 @@ dependencies = [
 [[package]]
 name = "hive-analyse"
 version = "0.0.0"
+dependencies = [
+ "hive-core",
+ "hive-store",
+ "hive-testkit",
+ "proptest",
+ "serde_json",
+ "uuid",
+]
 
 [[package]]
 name = "hive-api"

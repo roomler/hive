@@ -1,0 +1,9 @@
+The findings on cost-unpriced, run by run.
+
+run unpriced, ended
+  unpriced · mystery-model
+    unpriced (mystery-model): requests 4, sessions 1
+    rests on 4 events, names 4
+  unpriced · model-without-a-price
+    unpriced (model-without-a-price): requests 6, sessions 2
+    rests on 6 events, names 6

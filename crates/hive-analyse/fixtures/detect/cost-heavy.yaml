@@ -1,0 +1,114 @@
+# The case `cost-heavy` of the detectors of cost: a coordinator that does the work of its run
+# itself, at the price of the top tier, with three workers whose first request carries a large
+# opening block, and a second run on a model that the price table does not list.
+#
+# What each detector of cost finds here, at the kit's prices:
+# - coordinator-share: the coordinator spends $2.54125 of the $3.17125 of the run `heavy`, 80
+#   percent, and the run has three workers;
+# - opening-block: the first request of each worker sends 63,000 tokens, and each of the four after
+#   it sends them again;
+# - cold-start: the coordinator writes its context to the cache at its first prompt, and writes it
+#   again after a pause of six minutes, when the five minutes that a write lives have passed;
+# - unpriced: the run `odd` runs on `model-without-a-price`, which no row of the price table names;
+# - shadow-tier: the router's shadow rules would have placed the coordinator on the tier `fast`, a
+#   decision that the seam to the router prices, so that a test gives the seam a double; the replay,
+#   with no seam, finds nothing;
+# - cost-above-norm: the log holds no earlier run of its project, so no norm stands.
+#
+# What the other detectors do not find: the pause of six minutes is the only stretch of the tree
+# that waits for the person, short of ten; no request polls; no task stands blocked; no request
+# fails and no tool fails; every session ends in its first generation.
+scenario: 1
+name: a coordinator does the work of its run on the top tier, and a second run runs on a model with no price
+clock: simulated
+seed: 21
+start: 2030-02-11T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: heavy
+    project: shop
+    goal: Move the checkout to the new payment client.
+    trigger: prompt
+  - id: odd
+    project: shop
+    goal: List the calls of the old payment client.
+    trigger: prompt
+sessions:
+  # 26 requests, $2.54125: $0.28 and $0.28125 for the two writes to the cache, $1.75 and $0.23 for
+  # the work that reads it back.
+  - id: lead
+    run: heavy
+    model: opus-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Move the checkout to the new payment client."
+      - usage: { input: 2000, cache_write: 40000, output: 800, takes: 20s }
+      - work: { requests: 20, tools: 20, usage: { input: 100000, cache_read: 1000000, output: 30000 }, over: 20m }
+      - stop
+      - pause: 6m
+      - prompt: "Now the refunds."
+      - usage: { input: 1500, cache_write: 41000, output: 700, takes: 20s }
+      - work: { requests: 4, tools: 4, usage: { input: 8000, cache_read: 180000, output: 4000 }, over: 4m }
+      - stop
+      - end
+  # Each worker: five requests of 63,000 tokens of prompt, $0.21.
+  - id: "worker-${n}"
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    count: 3
+    starts: 2m
+    every: 1m
+    plays:
+      - prompt: "Move your share of the calls to the new client."
+      - work: { requests: 5, tools: 5, usage: { input: 15000, cache_read: 300000, output: 5000 }, over: 4m }
+      - stop
+      - end
+  # Three requests of unknown cost.
+  - id: stray
+    run: odd
+    model: model-without-a-price
+    surfaces: [hook_http]
+    starts: 40m
+    plays:
+      - prompt: "List the calls of the old payment client."
+      - work: { requests: 3, tools: 3, usage: { input: 6000, output: 900 }, over: 2m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: heavy
+  - when: lead.prompt#1
+    kind: placement.decided
+    session: lead
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: fast
+        model: haiku-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: coordinators-fast, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: lead.end
+    kind: run.ended
+    run: heavy
+    data: { outcome: met }
+  - when: "+40m"
+    kind: run.started
+    run: odd
+  - when: stray.end
+    kind: run.ended
+    run: odd
+    data: { outcome: met }
+expect:
+  events: cost-heavy                           # the golden log, in cost-heavy/ beside this file
+  inbox: empty

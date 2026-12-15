@@ -16,6 +16,7 @@ axum.workspace = true
 futures-core.workspace = true
 getrandom.workspace = true
 hive-adapter = { path = "../hive-adapter" }
+hive-analyse = { path = "../hive-analyse" }
 hive-api = { path = "../hive-api" }
 hive-claude = { path = "../hive-claude" }
 hive-core = { path = "../hive-core" }

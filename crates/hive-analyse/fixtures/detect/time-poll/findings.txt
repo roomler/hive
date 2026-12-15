@@ -1,0 +1,9 @@
+The findings on time-poll, run by run.
+
+run checkout, ended
+  kept-awake · agent poller
+    kept-awake: polls 15, span 10m 30s, cost $0.05
+    rests on 15 events, names 15
+  workers-wait
+    workers-wait: blocked 23m 0s, tasks 2
+    rests on 4 events, names 4

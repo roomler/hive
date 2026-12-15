@@ -1,0 +1,12 @@
+The findings on time-person, run by run.
+
+run release, ended
+  kept-awake · agent watcher
+    kept-awake: polls 12, span 8m 24s, cost $0.04
+    rests on 12 events, names 12
+  tree-idle · agent lead
+    tree-idle: idle 20m 0s, stretches 2, longest 14m 0s
+    rests on 4 events, names 4
+  workers-wait · agent watcher
+    workers-wait: blocked 12m 0s, tasks 1
+    rests on 2 events, names 2

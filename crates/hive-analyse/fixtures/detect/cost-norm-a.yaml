@@ -1,0 +1,70 @@
+# The case `cost-norm-a` of the detectors of cost: six runs of one project, a coordinator and one
+# worker in each, in which the worker of the last costs far more than the workers before it.
+#
+# What each detector of cost finds here, at the kit's prices: cost-above-norm finds the worker of
+# the run `fix-6`, which spends $0.40 in its session. The workers of the five runs before spend
+# $0.10, $0.11, $0.12, $0.13 and $0.14, so the norm of a worker's session stands on five runs, with
+# a median of $0.12 and a ninth decile of $0.14: the worker is 3.3 times the median. Its coordinator
+# spends $0.05, as each coordinator before it, and is no finding. The runs before it have fewer
+# than five runs before them, and no norm.
+#
+# What the other detectors of cost do not find: each run has one worker, so no coordinator's share
+# counts; one worker session is no large opening block of a run; no request writes to the cache;
+# every model is priced; no decision of the router is in the log.
+scenario: 1
+name: the worker of the sixth run of a project costs more than three times the workers before it
+clock: simulated
+seed: 24
+start: 2030-02-14T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - { id: fix-1, project: shop, goal: Fix the first bug of the list., trigger: prompt }
+  - { id: fix-2, project: shop, goal: Fix the second bug of the list., trigger: prompt }
+  - { id: fix-3, project: shop, goal: Fix the third bug of the list., trigger: prompt }
+  - { id: fix-4, project: shop, goal: Fix the fourth bug of the list., trigger: prompt }
+  - { id: fix-5, project: shop, goal: Fix the fifth bug of the list., trigger: prompt }
+  - { id: fix-6, project: shop, goal: Fix the sixth bug of the list., trigger: prompt }
+parts:
+  # A session of one turn of work, which then ends.
+  turn:
+    - prompt: "Fix your part of the bug."
+    - work: { requests: "${requests}", tools: "${requests}", usage: { input: "${input}", output: "${output}" }, over: "${over}" }
+    - stop
+    - end
+sessions:
+  # Each coordinator: three requests, $0.05.
+  - { id: lead-1, run: fix-1, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 30000, output: 4000, over: 8m } } }] }
+  - { id: lead-2, run: fix-2, starts: 30m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 30000, output: 4000, over: 8m } } }] }
+  - { id: lead-3, run: fix-3, starts: 60m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 30000, output: 4000, over: 8m } } }] }
+  - { id: lead-4, run: fix-4, starts: 90m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 30000, output: 4000, over: 8m } } }] }
+  - { id: lead-5, run: fix-5, starts: 120m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 30000, output: 4000, over: 8m } } }] }
+  - { id: lead-6, run: fix-6, starts: 150m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 3, input: 30000, output: 4000, over: 8m } } }] }
+  # Each worker: four requests, $0.10 in the first run and a cent more in each after it, and $0.40
+  # in the last.
+  - { id: worker-1, parent: lead-1, starts: 1m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 50000, output: 10000, over: 4m } } }] }
+  - { id: worker-2, parent: lead-2, starts: 31m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 60000, output: 10000, over: 4m } } }] }
+  - { id: worker-3, parent: lead-3, starts: 61m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 70000, output: 10000, over: 4m } } }] }
+  - { id: worker-4, parent: lead-4, starts: 91m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 80000, output: 10000, over: 4m } } }] }
+  - { id: worker-5, parent: lead-5, starts: 121m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 90000, output: 10000, over: 4m } } }] }
+  - { id: worker-6, parent: lead-6, starts: 151m, surfaces: [hook_http], plays: [{ part: { name: turn, with: { requests: 4, input: 350000, output: 10000, over: 4m } } }] }
+hive:
+  - { when: "+0s", kind: run.started, run: fix-1 }
+  - { when: lead-1.end, kind: run.ended, run: fix-1, data: { outcome: met } }
+  - { when: "+30m", kind: run.started, run: fix-2 }
+  - { when: lead-2.end, kind: run.ended, run: fix-2, data: { outcome: met } }
+  - { when: "+60m", kind: run.started, run: fix-3 }
+  - { when: lead-3.end, kind: run.ended, run: fix-3, data: { outcome: met } }
+  - { when: "+90m", kind: run.started, run: fix-4 }
+  - { when: lead-4.end, kind: run.ended, run: fix-4, data: { outcome: met } }
+  - { when: "+120m", kind: run.started, run: fix-5 }
+  - { when: lead-5.end, kind: run.ended, run: fix-5, data: { outcome: met } }
+  - { when: "+150m", kind: run.started, run: fix-6 }
+  - { when: lead-6.end, kind: run.ended, run: fix-6, data: { outcome: met } }
+expect:
+  events: cost-norm-a                          # the golden log, in cost-norm-a/ beside this file
+  inbox: empty

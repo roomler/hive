@@ -1,0 +1,9 @@
+The findings on forty, run by run.
+
+run forty, not ended
+  opening-block
+    opening-block: median opening 62,501 tokens, sessions 47, requests 640, resent 43,550,301 tokens, resent share 91.5 %
+    rests on 47 events, names 32
+  rotations · agent glyphs
+    rotations: rotations 9, span 2h 30m, context 6, cache 2, account 1
+    rests on 9 events, names 9

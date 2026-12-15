@@ -1,0 +1,21 @@
+The findings on cost-norm-b, run by run.
+
+run page-1, ended
+  nothing found
+
+run page-2, ended
+  nothing found
+
+run page-3, ended
+  nothing found
+
+run page-4, ended
+  nothing found
+
+run page-5, ended
+  nothing found
+
+run page-6, not ended
+  cost-above-norm · agent lead-6
+    cost-above-norm: cost per session $0.60, norm median $0.20, norm ninth decile $0.22, norm runs 5, sessions 2, unpriced 0
+    rests on 2 events, names 2
