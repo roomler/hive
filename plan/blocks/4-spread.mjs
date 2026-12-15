@@ -250,6 +250,7 @@ export default [
     phase: 4, area: "release", klass: "C", mix: "critical", lanes: 4, person: 180, deps: ["B22"], after: ["B53"], labels: ["platform", "nodes"],
     goal: "Hive is installed like any other program on each system, runs on a node nobody is logged into, and updates itself without ending a session.",
     tasks: [
+      [1, "Signing the binary itself: a code signature on Windows, and a signature with notarisation on macOS, with the identities the person provides, in the place that the release workflow of B22 keeps for it. `hive doctor` checks the signature."],
       [2, "Windows: an installer for one user with no admin rights, which starts at logon, and one for the whole machine, which installs a service. Both signed."],
       [1.5, "macOS: a signed and notarised package, with a LaunchAgent for the person's session and a LaunchDaemon for a node nobody is logged into."],
       [1.5, "Linux: `.deb`, `.rpm` and an archive, with a systemd user unit and a system unit."],
@@ -281,7 +282,7 @@ export default [
       ["property", "For any sequence of releases offered, the installed version never decreases."],
       ["node", "Service modes and the installer without admin rights, across the test landscape."],
     ],
-    needs: ["B22. Joins with B53, whose mode it packages.", "Signing identities and an update key, from the person."],
+    needs: ["B22. Joins with B53, whose mode it packages.", "Signing identities for Windows and macOS and an update key, from the person."],
     platforms: [
       "Windows: the installer for one user must not ask for elevation. A service runs as the system account and has no profile of the person.",
       "macOS: notarisation takes minutes and can fail for reasons outside the build. A LaunchDaemon has no access to the person's keychain.",
@@ -290,6 +291,7 @@ export default [
     open: [
       ["How often does a node look for an update?", "Every four hours, and when the home tells it to."],
       ["Does a node update while a session runs?", "Yes. That is what the rule \"an update never ends a session\" is for, and its test."],
+      ["Which signing identities?", "The ones already used for Roomler's daemon, if the person agrees. A second set costs money and weeks."],
     ],
     refs: ["docs/testing.md (the three systems, real machines)", "docs/architecture.md, decisions D3 and D23"],
   },
