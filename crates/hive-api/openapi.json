@@ -3235,11 +3235,11 @@
         ]
       },
       "PlacementView": {
-        "description": "A placement that the router decided for a session, beside what the session runs with. The list\nis newest first: by `at`, then by event id, both descending.",
+        "description": "A placement that the router decided for a session, or for a worker hosted in a session, beside\nwhat the session runs with. The list is newest first: by `at`, then by event id, both\ndescending.",
         "properties": {
           "agent": {
             "$ref": "#/components/schemas/AgentId",
-            "description": "The agent of that session."
+            "description": "The agent it is for: the agent of that session, where the decision is the session's, or a\nworker hosted in that session, where it is the worker's."
           },
           "at": {
             "$ref": "#/components/schemas/Timestamp",
@@ -3907,7 +3907,7 @@
           },
           "decision": {
             "$ref": "#/components/schemas/RouterDecision",
-            "description": "What the router did for the session."
+            "description": "What the router did for the session: its own decision, a `placement.decided` whose agent is\nthe agent of the session, and never one of a worker hosted in it."
           },
           "drift": {
             "anyOf": [
@@ -3933,7 +3933,7 @@
                 "type": "null"
               }
             ],
-            "description": "What those requests would have cost at the model decided. `null` where the router decided\nnothing for the session, and where the server cannot price its requests again because it\ndoes not hold them one by one. A session without one is not compared: it adds to no\npredicted cost and to no saving."
+            "description": "What those requests would have cost at the model decided: each at the decision of its own\nagent, the session's, or that of a worker hosted in the session in `workers`, and a request\nof a worker that the router did not decide at none, counted among those that cannot be\npriced. `null` where the router decided nothing for the session, and where the server cannot\nprice its requests again because it does not hold them one by one. A session without one is\nnot compared: it adds to no predicted cost and to no saving."
           },
           "project": {
             "$ref": "#/components/schemas/ProjectId",
@@ -3965,6 +3965,14 @@
           "started_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When the session started."
+          },
+          "workers": {
+            "default": [],
+            "description": "The decisions of the workers hosted in the session, each with its agent and its decision:\nfor each agent other than the agent of the session that a `placement.decided` of the\nsession is for, a worker that a harness started inside the session, the first such decision,\nin the order of the ids of the agents. Empty where the router decided no worker of the\nsession. A server of this revision always gives it; an answer without it reads as empty.\nThe requests of a decided worker are priced at its own decision in `prediction`.",
+            "items": {
+              "$ref": "#/components/schemas/WorkerDecision"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -5409,6 +5417,29 @@
         "minimum": 1,
         "type": "integer"
       },
+      "WorkerDecision": {
+        "description": "The decision of a worker hosted in a session: the agent of the worker, which is the agent of\nthe `placement.decided` that holds it, and the decision as that event holds it. Serialised as\n`{\"agent\":\"<id>\",\"event\":\"<id>\",\"decided\":{...}}`.",
+        "properties": {
+          "agent": {
+            "$ref": "#/components/schemas/AgentId",
+            "description": "The worker: the agent that the decision is for, hosted in the session."
+          },
+          "decided": {
+            "$ref": "#/components/schemas/Decided",
+            "description": "What the router decided for the worker, as that event holds it: the placement with its\nreason, and the level."
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventId",
+            "description": "The event `placement.decided` that holds the decision, which `placements.list` shows under\nthe same id. Where the log holds more than one for the worker, it is the first: the one\nwhose `at` in `placements.list` is the earliest, and of those at the same `at` the one whose\nid is the least, as the texts of two ids compare."
+          }
+        },
+        "required": [
+          "agent",
+          "event",
+          "decided"
+        ],
+        "type": "object"
+      },
       "WorkflowName": {
         "description": "The name of a workflow: a declared graph of steps that a run can follow, such as\n`daily-import`.",
         "maxLength": 64,
@@ -5514,7 +5545,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.4.0"
+    "version": "1.5.0"
   },
   "openapi": "3.1.1",
   "paths": {

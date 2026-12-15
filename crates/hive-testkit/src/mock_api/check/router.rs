@@ -9,21 +9,27 @@
 //! its requests and its measured cost as the view of the session gives them, its role as the view
 //! of its agent gives it, and its decision:
 //!
-//! - where the log holds a `placement.decided` of the session, `decided` with the first of them,
-//!   the earliest by `at` and of those at the same `at` the one with the least event id, its id and
-//!   its record as `placements.list` shows them;
+//! - where the log holds a `placement.decided` of the session whose agent is the agent of the
+//!   session, `decided` with the first of them, the earliest by `at` and of those at the same `at`
+//!   the one with the least event id, its id and its record as `placements.list` shows them;
 //! - where it holds none, `undecided`, or `refused`: a refusal reflects the policy that the server
 //!   holds when it answers and is no fact of the log (`RouterDecision::Refused`), so the check
 //!   takes either. What a refusal says of the session is a fact of the log, though: the harness
 //!   of `no_dial` is the harness of the session, as its placement gives it. A kind, or a reason of
 //!   a refusal, of a later revision is none that a server of this one gives.
 //!
+//! and the decisions of the workers hosted in it, `workers`: for each other agent that a
+//! `placement.decided` of the session is for, the first of its decisions as above, with its agent,
+//! its id and its record, in the order of the ids of the agents. A session whose log decided no
+//! worker has none.
+//!
 //! # What every item holds
 //!
-//! Whatever the server knows of the requests of a session, every item holds four rules: no
+//! Whatever the server knows of the requests of a session, every item holds five rules: no
 //! `prediction` where the decision is not `decided`; the three counts of `drift` add up to
-//! `requests`; and `compared.requests` and `cost.unpriced` of a prediction are each at most
-//! `requests`. The mock gives no prediction and no drift, since a golden log holds no request one
+//! `requests`; `compared.requests` and `cost.unpriced` of a prediction are each at most
+//! `requests`; and the agents of `workers` are in order, each once, and none is the agent of the
+//! session. The mock gives no prediction and no drift, since a golden log holds no request one
 //! by one, so the tests of this module hold the rules on items made by hand.
 //!
 //! # The example
@@ -36,14 +42,17 @@
 //! as above. So a server whose policy refuses a session that the log decided nothing for passes
 //! both parts, as the part above says.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde_json::Value;
 
 use hive_api::contract::router::{
-    RouterDecision, RouterRefusal, RouterSessionPage, RouterSessionView,
+    RouterDecision, RouterRefusal, RouterSessionPage, RouterSessionView, WorkerDecision,
 };
+use hive_api::contract::views::PlacementView;
 use hive_core::cost::Count;
+use hive_core::id::AgentId;
 
 use super::super::golden::Views;
 use super::narrowing::last_views;
@@ -138,6 +147,13 @@ pub(super) fn rules(item: &RouterSessionView) -> Vec<String> {
             ));
         }
     }
+    let agents: Vec<_> = item.workers.iter().map(|worker| worker.agent).collect();
+    if agents.windows(2).any(|pair| pair[0] >= pair[1]) || agents.contains(&item.agent) {
+        wrong.push(format!(
+            "workers name the agents {agents:?}, where they are in the order of their ids, each once, and none is the agent of the session, {}: the decisions of the workers hosted in the session (RouterSessionView::workers)",
+            item.agent
+        ));
+    }
     wrong
 }
 
@@ -169,11 +185,34 @@ fn logged(item: &RouterSessionView, views: &Views) -> Vec<String> {
     differ(&mut wrong, "requests", &item.requests, &session.requests);
     differ(&mut wrong, "measured", &item.measured, &session.cost);
     differ(&mut wrong, "role", &item.role, &role);
-    let first = views
+    let mut firsts: BTreeMap<AgentId, &PlacementView> = BTreeMap::new();
+    for placement in views
         .placements
         .iter()
         .filter(|placement| placement.session == item.session)
-        .min_by_key(|placement| (placement.at, placement.event));
+    {
+        let held = firsts.entry(placement.agent).or_insert(placement);
+        if (placement.at, placement.event) < (held.at, held.event) {
+            *held = placement;
+        }
+    }
+    let first = firsts.remove(&session.session.agent);
+    let workers: Vec<WorkerDecision> = firsts
+        .into_values()
+        .map(|placement| {
+            WorkerDecision::new(placement.agent, placement.event, placement.decided.clone())
+        })
+        .collect();
+    if item.workers != workers {
+        let want: Vec<String> = workers
+            .iter()
+            .map(|worker| format!("{} in {}", worker.agent, worker.event))
+            .collect();
+        wrong.push(format!(
+            "workers are {:?}, where the seed log decided the workers hosted in the session {want:?}: for each agent other than the agent of the session that a placement.decided of the session is for, the first of them, the earliest by at and then the least event id, in the order of the ids of the agents (RouterSessionView::workers)",
+            item.workers
+        ));
+    }
     match (first, &item.decision) {
         (Some(first), decision) => {
             let want = RouterDecision::Decided {
@@ -182,7 +221,7 @@ fn logged(item: &RouterSessionView, views: &Views) -> Vec<String> {
             };
             if *decision != want {
                 wrong.push(format!(
-                    "the decision is {decision:?}, where the seed log decided for the session in the event {}, the first of its placement.decided, the earliest by at and then the least event id: decided, with that event and its record as placements.list shows them (RouterDecision::Decided)",
+                    "the decision is {decision:?}, where the seed log decided for the session in the event {}, the first of its placement.decided whose agent is the agent of the session, the earliest by at and then the least event id: decided, with that event and its record as placements.list shows them (RouterDecision::Decided)",
                     first.event
                 ));
             }
@@ -210,7 +249,7 @@ fn logged(item: &RouterSessionView, views: &Views) -> Vec<String> {
         )),
         (None, RouterDecision::Undecided) => {}
         (None, decision) => wrong.push(format!(
-            "the decision is {decision:?}, where the seed log holds no placement.decided of the session: undecided, or refused where the policy of the server refuses it (RouterDecision)"
+            "the decision is {decision:?}, where the seed log holds no placement.decided of the session for its agent: undecided, or refused where the policy of the server refuses it (RouterDecision)"
         )),
     }
     wrong
@@ -261,7 +300,7 @@ mod tests {
     use super::*;
     use crate::mock_api::check::{Example, examples, read_examples};
     use crate::mock_api::seed;
-    use crate::mock_api::serve::tests::decided_thrice;
+    use crate::mock_api::serve::tests::{decided_thrice, with_workers};
 
     /// A change to an item that breaks one of its facts or rules.
     type Change<'a> = Box<dyn Fn(&mut RouterSessionView) + 'a>;
@@ -285,36 +324,39 @@ mod tests {
             .sessions
             .iter()
             .map(|view| {
-                let mut item = RouterSessionView {
-                    session: view.session.id,
-                    agent: view.session.agent,
-                    run: view.run,
-                    project: view.project,
-                    role: views
+                let mut item = RouterSessionView::new(
+                    view.session.id,
+                    view.session.agent,
+                    view.run,
+                    view.project,
+                    views
                         .agents
                         .iter()
                         .find(|agent| agent.agent.id == view.session.agent)
                         .and_then(|agent| agent.agent.role.clone()),
-                    started_at: view.session.started_at,
-                    decision: RouterDecision::Undecided,
-                    requests: view.requests,
-                    measured: view.cost,
-                    prediction: None,
-                    drift: None,
-                };
+                    view.session.started_at,
+                    RouterDecision::Undecided,
+                    view.requests,
+                    view.cost,
+                    None,
+                    None,
+                );
                 item.decision = decide(&item);
                 item
             })
             .collect()
     }
 
-    /// The items of the seed log: the one decision that the log holds of a session, or none.
+    /// The items of the seed log: the one decision that the log holds of a session for its agent,
+    /// or none. The seed log decides no worker hosted in a session.
     fn seed_items(views: &Views) -> Vec<RouterSessionView> {
         made_by_hand(views, |item| {
             views
                 .placements
                 .iter()
-                .find(|placement| placement.session == item.session)
+                .find(|placement| {
+                    placement.session == item.session && placement.agent == item.agent
+                })
                 .map_or(RouterDecision::Undecided, |placement| {
                     RouterDecision::Decided {
                         event: placement.event,
@@ -391,11 +433,11 @@ mod tests {
         }
         let hollow = made_by_hand(&views, |_| RouterDecision::Undecided)
             .into_iter()
-            .map(|item| RouterSessionView {
-                role: None,
-                requests: Count::ZERO,
-                measured: CostSum::default(),
-                ..item
+            .map(|mut item| {
+                item.role = None;
+                item.requests = Count::ZERO;
+                item.measured = CostSum::default();
+                item
             })
             .collect::<Vec<_>>();
         let wrong = held(&hollow, &views);
@@ -502,6 +544,92 @@ mod tests {
                 "an item that names the decision of {which} fails: held() in check/router.rs takes the earliest by at and then the least event id"
             );
         }
+    }
+
+    #[test]
+    fn an_item_is_held_to_the_decisions_of_the_workers_hosted_in_its_session() {
+        let (views, session, first, workers) = with_workers();
+        let items = |decision: &RouterDecision, given: &[WorkerDecision]| {
+            made_by_hand(&views, |item| {
+                if item.session == session {
+                    decision.clone()
+                } else {
+                    RouterDecision::Undecided
+                }
+            })
+            .into_iter()
+            .map(|item| {
+                if item.session == session {
+                    item.with_workers(given.to_vec())
+                } else {
+                    item
+                }
+            })
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            held(&items(&first, &workers), &views),
+            Vec::<String>::new(),
+            "an item with the session's own first decision and the first of each worker passes"
+        );
+        let Some(earliest) = views
+            .placements
+            .iter()
+            .filter(|placement| placement.session == session)
+            .min_by_key(|placement| (placement.at, placement.event))
+        else {
+            panic!("the session with workers has decisions");
+        };
+        let as_its_own = RouterDecision::Decided {
+            event: earliest.event,
+            decided: Box::new(earliest.decided.clone()),
+        };
+        assert!(
+            names(
+                &held(&items(&as_its_own, &workers), &views),
+                "the decision is"
+            ),
+            "an item that gives the first decision of a worker as the session's fails"
+        );
+        let mut later = workers.clone();
+        if let Some(worker) = later.first_mut() {
+            let other = views
+                .placements
+                .iter()
+                .filter(|placement| placement.agent == worker.agent)
+                .find(|placement| placement.event != worker.event)
+                .expect("the first worker is decided twice");
+            worker.event = other.event;
+        }
+        let broken: Vec<(&str, Vec<WorkerDecision>)> = vec![
+            ("workers are", Vec::new()),
+            ("workers are", workers[..1].to_vec()),
+            ("workers are", later),
+        ];
+        for (what, given) in broken {
+            let wrong = held(&items(&first, &given), &views);
+            assert!(
+                names(&wrong, what),
+                "an item whose workers are not the first decision of each worker of the log fails with {what:?}, where held() gives {wrong:?} for {given:?}"
+            );
+        }
+        let Some(mut item) = items(&first, &workers)
+            .into_iter()
+            .find(|item| item.session == session)
+        else {
+            panic!("the session with workers has an item");
+        };
+        item.workers.reverse();
+        assert!(
+            names(&rules(&item), "workers name the agents"),
+            "workers out of the order of their agents break a rule of every item"
+        );
+        item.workers.reverse();
+        item.workers[0].agent = item.agent;
+        assert!(
+            names(&rules(&item), "workers name the agents"),
+            "a worker that is the agent of the session breaks a rule of every item"
+        );
     }
 
     #[test]
