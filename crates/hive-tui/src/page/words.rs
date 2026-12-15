@@ -1,4 +1,5 @@
-//! The figures of the first screen as words: money, spans of time, shares and countdowns.
+//! The figures of the first screen as words: money, spans of time, shares, countdowns, the windows
+//! of a limit and burn rates, and the words of the states of a run and of a card.
 //!
 //! The rules are those of the first screen that the test kit makes from the views of the mock
 //! server (`hive_testkit::mock_api`, `screen.rs`), and the web UI (B17) writes a figure by the same
@@ -9,17 +10,42 @@
 //! - a span of time: `<1m` under a minute, `47m` under an hour, and `3h12m` from an hour on, with
 //!   no larger unit, so `30h05m`;
 //! - a share: a whole percent, cut, `46%`;
-//! - a countdown: the span from now to a time, or nothing where the time has passed.
+//! - a countdown: the span from now to a time, or nothing where the time has passed;
+//! - a window of a limit: `5h`, `wk`, or the name that the harness reported;
+//! - the end of a window: `out in 2h10m` where a rate uses it up before its reset, [`FULL`] where
+//!   it is used up, and never a time to run out that has passed; `reset at 12:00` where its reset
+//!   time has passed;
+//! - a burn rate: a share of its window an hour, cut, `12%/h`, and `<1%/h` above nothing and
+//!   under one percent, as a span writes `<1m`, so that `0%/h` says only a share that did not
+//!   grow; `-` where the readings give none.
 //!
-//! The words of a state stand here too where a state has no word of the API, so that each has one
-//! home that the command line (B15) and the web UI (B17) take it from: [`NO_SESSION`].
+//! The words of the states of a run and of a card ([`run_state`], [`card_state`]) stand here too,
+//! with a word of their own where a state has no word of the API ([`NO_SESSION`]), and so does the
+//! mark of a limit by its share ([`limit_mark`]), past [`WARN_ABOVE`] or [`ALARM_ABOVE`], so
+//! that each has one home that the command line (B15) and the web UI (B17) take it from. The
+//! states are made from the views of the API by [`RunState::of`] and [`CardState::of`]. The
+//! cockpit gives each its ink where it draws it.
 //!
 //! A span is cut to the minute, so a figure of time changes once a minute at most, and the
 //! cockpit wakes once a minute when nothing else happens ([`crate::cockpit`]).
 
 use hive_api::contract::views::CostSum;
-use hive_core::account::Share;
+use hive_core::account::{LimitWindow, Share};
+use hive_core::spine::{AgentOutcome, RunOutcome};
 use hive_core::time::{Duration, Timestamp};
+
+use super::zone::Zone;
+use super::{CardState, RunState};
+
+/// A share above which a limit is marked as needing a look soon, in parts of a million.
+pub const WARN_ABOVE: u32 = 750_000;
+
+/// A share above which a limit is marked as needing the person now, in parts of a million.
+pub const ALARM_ABOVE: u32 = 950_000;
+
+/// What a window of a limit reads as where it is used up: its share is whole, or the time at
+/// which a rate uses it up has come.
+pub const FULL: &str = "full";
 
 /// The state of an agent that has not ended and whose current session has ended: it waits for its
 /// next session, or for its end. The API names no such state of an agent (`AgentView::current`
@@ -82,6 +108,105 @@ pub fn since(since: Timestamp, now: Timestamp) -> String {
     now.since(since).map_or_else(|| "<1m".to_owned(), span)
 }
 
+/// A window of a limit: `5h`, `wk`, or the name that the harness reported.
+pub fn window(window: &LimitWindow) -> String {
+    match window {
+        LimitWindow::FiveHour {} => "5h".to_owned(),
+        LimitWindow::Weekly {} => "wk".to_owned(),
+        LimitWindow::Reported { name } => name.as_str().to_owned(),
+    }
+}
+
+/// When a window runs out, beside its share: `out in 2h10m` where a rate uses it up at a time to
+/// come, [`FULL`] where that time has come, or where no rate gives one and the share is whole, and
+/// `None` where neither says so. A time to run out that has passed reads [`FULL`], and never as a
+/// time gone by.
+pub fn runs_out(used_now: Share, used_up_at: Option<Timestamp>, now: Timestamp) -> Option<String> {
+    match used_up_at {
+        Some(at) => Some(
+            countdown(now, at)
+                .filter(|_| at > now)
+                .map_or_else(|| FULL.to_owned(), |left| format!("out in {left}")),
+        ),
+        None if used_now == Share::WHOLE => Some(FULL.to_owned()),
+        None => None,
+    }
+}
+
+/// The reset of a window whose reset time has passed: `reset at 12:00`, the time of day of `at`
+/// in the zone of the installation.
+pub fn reset_at(zone: &Zone, at: Timestamp) -> String {
+    format!("reset at {}", zone.clock(at))
+}
+
+/// A burn rate, a share of its window an hour, cut: `12%/h`, `<1%/h` above nothing and under one
+/// percent, `0%/h` where the share did not grow, or `-` where the readings give none.
+pub fn burn(rate: Option<Share>) -> String {
+    match rate {
+        None => "-".to_owned(),
+        Some(share) if share > Share::ZERO && share.parts() < 10_000 => "<1%/h".to_owned(),
+        Some(share) => format!("{}/h", percent(share)),
+    }
+}
+
+/// How a limit is marked by its share used ([`limit_mark`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LimitMark {
+    /// Past [`WARN_ABOVE`]: it needs a look soon.
+    Warn,
+    /// Past [`ALARM_ABOVE`]: it needs the person now.
+    Alarm,
+}
+
+/// The mark of a limit that is used this much: [`LimitMark::Alarm`] above [`ALARM_ABOVE`],
+/// [`LimitMark::Warn`] above [`WARN_ABOVE`], and none at or under it. A share at a threshold is
+/// not above it.
+pub fn limit_mark(used: Share) -> Option<LimitMark> {
+    if used.parts() > ALARM_ABOVE {
+        Some(LimitMark::Alarm)
+    } else if used.parts() > WARN_ABOVE {
+        Some(LimitMark::Warn)
+    } else {
+        None
+    }
+}
+
+/// What a run's state reads as: `running`, `needs you`, `needs you (3)`, or how it ended.
+pub fn run_state(state: RunState) -> String {
+    match state {
+        RunState::Running => "running".to_owned(),
+        RunState::NeedsYou(1) => "needs you".to_owned(),
+        RunState::NeedsYou(n) => format!("needs you ({n})"),
+        RunState::Ended(outcome) => match outcome {
+            RunOutcome::Met => "met",
+            RunOutcome::GivenUp => "given up",
+            RunOutcome::Failed => "failed",
+            RunOutcome::Stopped => "stopped",
+            RunOutcome::Closed => "closed",
+            RunOutcome::NotStarted => "not started",
+        }
+        .to_owned(),
+    }
+}
+
+/// What a card's state reads as: the state of its current session, `WAITING 12m` where it waits
+/// for the person, [`NO_SESSION`], or how it ended.
+pub fn card_state(state: &CardState) -> String {
+    match state {
+        CardState::Starting => "starting".to_owned(),
+        CardState::Running => "running".to_owned(),
+        CardState::Idle => "idle".to_owned(),
+        CardState::Waiting(since) => format!("WAITING {since}"),
+        CardState::Compacting => "compacting".to_owned(),
+        CardState::Lost => "lost".to_owned(),
+        CardState::NoSession => NO_SESSION.to_owned(),
+        CardState::Ended(AgentOutcome::Done) => "done".to_owned(),
+        CardState::Ended(AgentOutcome::Stopped) => "stopped".to_owned(),
+        CardState::Ended(AgentOutcome::Closed) => "closed".to_owned(),
+        CardState::Other => "other".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +240,132 @@ mod tests {
             "a sum of unknown cost is never shown as nothing"
         );
         assert_eq!(money(&sum(251_000_000, 0)), "$251.00");
+    }
+
+    fn share(parts: u32) -> Share {
+        Share::per_million(parts).expect("a share within the whole")
+    }
+
+    #[test]
+    fn a_window_is_named_by_its_kind_or_by_the_name_that_the_harness_reported() {
+        assert_eq!(window(&LimitWindow::FiveHour {}), "5h");
+        assert_eq!(window(&LimitWindow::Weekly {}), "wk");
+        let name = hive_core::id::ExternalId::from_reported("seven_day").expect("a name");
+        assert_eq!(window(&LimitWindow::Reported { name }), "seven_day");
+    }
+
+    #[test]
+    fn a_burn_rate_is_a_whole_percent_an_hour_and_a_dash_where_there_is_none() {
+        assert_eq!(burn(Some(share(129_999))), "12%/h", "cut, never rounded up");
+        assert_eq!(burn(Some(Share::ZERO)), "0%/h", "a share that did not grow");
+        for parts in [1, 5_952, 9_999] {
+            assert_eq!(
+                burn(Some(share(parts))),
+                "<1%/h",
+                "a rate above nothing is never shown as nothing: {parts} parts"
+            );
+        }
+        assert_eq!(burn(Some(share(10_000))), "1%/h");
+        assert_eq!(burn(Some(Share::WHOLE)), "100%/h");
+        assert_eq!(
+            burn(None),
+            "-",
+            "a rate that the readings do not give is never shown as nothing"
+        );
+    }
+
+    #[test]
+    fn every_state_of_a_run_and_of_a_card_has_its_word() {
+        for (state, word) in [
+            (RunState::Running, "running"),
+            (RunState::NeedsYou(1), "needs you"),
+            (RunState::NeedsYou(3), "needs you (3)"),
+            (RunState::Ended(RunOutcome::Met), "met"),
+            (RunState::Ended(RunOutcome::GivenUp), "given up"),
+            (RunState::Ended(RunOutcome::Failed), "failed"),
+            (RunState::Ended(RunOutcome::Stopped), "stopped"),
+            (RunState::Ended(RunOutcome::Closed), "closed"),
+            (RunState::Ended(RunOutcome::NotStarted), "not started"),
+        ] {
+            assert_eq!(run_state(state), word, "{state:?}");
+        }
+        for (state, word) in [
+            (CardState::Starting, "starting"),
+            (CardState::Running, "running"),
+            (CardState::Idle, "idle"),
+            (CardState::Waiting("12m".to_owned()), "WAITING 12m"),
+            (CardState::Compacting, "compacting"),
+            (CardState::Lost, "lost"),
+            (CardState::NoSession, NO_SESSION),
+            (CardState::Ended(AgentOutcome::Done), "done"),
+            (CardState::Ended(AgentOutcome::Stopped), "stopped"),
+            (CardState::Ended(AgentOutcome::Closed), "closed"),
+            (CardState::Other, "other"),
+        ] {
+            assert_eq!(card_state(&state), word, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_is_marked_for_a_look_before_it_is_marked_for_the_person() {
+        assert!(share(WARN_ABOVE) < share(ALARM_ABOVE));
+        assert!(
+            share(ALARM_ABOVE) < Share::WHOLE,
+            "a used-up window is past both"
+        );
+        for (parts, mark) in [
+            (0, None),
+            (WARN_ABOVE, None),
+            (WARN_ABOVE + 1, Some(LimitMark::Warn)),
+            (ALARM_ABOVE, Some(LimitMark::Warn)),
+            (ALARM_ABOVE + 1, Some(LimitMark::Alarm)),
+            (Share::WHOLE.parts(), Some(LimitMark::Alarm)),
+        ] {
+            assert_eq!(
+                limit_mark(share(parts)),
+                mark,
+                "{parts} parts: a share at a threshold is not above it"
+            );
+        }
+    }
+
+    fn at(text: &str) -> Timestamp {
+        text.parse().expect("a time of the test")
+    }
+
+    #[test]
+    fn a_window_runs_out_at_a_time_to_come_and_reads_full_once_it_has_come() {
+        let now = at("2030-01-04T10:00:00.000Z");
+        let half = share(500_000);
+        assert_eq!(
+            runs_out(half, Some(at("2030-01-04T12:10:30.000Z")), now).as_deref(),
+            Some("out in 2h10m")
+        );
+        assert_eq!(
+            runs_out(half, Some(at("2030-01-04T10:00:30.000Z")), now).as_deref(),
+            Some("out in <1m")
+        );
+        for gone in ["2030-01-04T10:00:00.000Z", "2030-01-04T09:00:00.000Z"] {
+            assert_eq!(
+                runs_out(half, Some(at(gone)), now).as_deref(),
+                Some(FULL),
+                "a time to run out that has come reads full, never a time gone by: {gone}"
+            );
+        }
+        assert_eq!(
+            runs_out(Share::WHOLE, None, now).as_deref(),
+            Some(FULL),
+            "a whole share with no rate"
+        );
+        assert_eq!(runs_out(half, None, now), None, "no rate, and room left");
+    }
+
+    #[test]
+    fn a_reset_reads_at_the_time_of_day_in_the_zone_of_the_installation() {
+        let reset = at("2030-01-04T11:00:00.000Z");
+        assert_eq!(reset_at(&Zone::utc(), reset), "reset at 11:00");
+        let vienna = Zone::named("Europe/Vienna").expect("a zone of the database");
+        assert_eq!(reset_at(&vienna, reset), "reset at 12:00");
     }
 
     proptest! {

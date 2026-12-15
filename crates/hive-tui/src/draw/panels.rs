@@ -7,7 +7,7 @@ use hive_core::account::Share;
 use hive_core::spine::{AgentOutcome, RunOutcome};
 use ratatui::buffer::Buffer;
 
-use crate::page::words;
+use crate::page::words::{self, LimitMark};
 use crate::page::{
     CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunState, TodayRow, WindowCell,
 };
@@ -21,12 +21,6 @@ use super::{LOWEST, NARROWEST, Shown};
 
 /// The cells of a bar of a limit.
 pub const BAR: u16 = 8;
-
-/// A share above which a limit is marked as needing a look soon, in parts of a million.
-pub const WARN_ABOVE: u32 = 750_000;
-
-/// A share above which a limit is marked as needing the person now, in parts of a million.
-pub const ALARM_ABOVE: u32 = 950_000;
 
 /// A count as the 16 bits of a size, held at the largest.
 fn rows(count: usize) -> u16 {
@@ -449,46 +443,32 @@ pub fn run_rows(page: &Page, view: &View) -> Vec<Selected> {
     lines(page, view).into_iter().map(|(row, _)| row).collect()
 }
 
-/// What a run's state reads as.
+/// What a run's state reads as ([`words::run_state`]), in its ink.
 fn run_state(state: RunState) -> (String, Ink) {
-    match state {
-        RunState::Running => ("running".to_owned(), Ink::Text),
-        RunState::NeedsYou(1) => ("needs you".to_owned(), Ink::Alarm),
-        RunState::NeedsYou(n) => (format!("needs you ({n})"), Ink::Alarm),
-        RunState::Ended(outcome) => {
-            let word = match outcome {
-                RunOutcome::Met => "met",
-                RunOutcome::GivenUp => "given up",
-                RunOutcome::Failed => "failed",
-                RunOutcome::Stopped => "stopped",
-                RunOutcome::Closed => "closed",
-                RunOutcome::NotStarted => "not started",
-            };
-            let ink = match outcome {
-                RunOutcome::Met => Ink::Good,
-                RunOutcome::Failed => Ink::Warn,
-                _ => Ink::Dim,
-            };
-            (word.to_owned(), ink)
-        }
-    }
+    let ink = match state {
+        RunState::Running => Ink::Text,
+        RunState::NeedsYou(_) => Ink::Alarm,
+        RunState::Ended(RunOutcome::Met) => Ink::Good,
+        RunState::Ended(RunOutcome::Failed) => Ink::Warn,
+        RunState::Ended(_) => Ink::Dim,
+    };
+    (words::run_state(state), ink)
 }
 
-/// What a card's state reads as.
+/// What a card's state reads as ([`words::card_state`]), in its ink.
 fn card_state(state: &CardState) -> (String, Ink) {
-    match state {
-        CardState::Starting => ("starting".to_owned(), Ink::Text),
-        CardState::Running => ("running".to_owned(), Ink::Text),
-        CardState::Idle => ("idle".to_owned(), Ink::Text),
-        CardState::Waiting(since) => (format!("WAITING {since}"), Ink::Alarm),
-        CardState::Compacting => ("compacting".to_owned(), Ink::Text),
-        CardState::Lost => ("lost".to_owned(), Ink::Warn),
-        CardState::NoSession => (words::NO_SESSION.to_owned(), Ink::Dim),
-        CardState::Ended(AgentOutcome::Done) => ("done".to_owned(), Ink::Good),
-        CardState::Ended(AgentOutcome::Stopped) => ("stopped".to_owned(), Ink::Dim),
-        CardState::Ended(AgentOutcome::Closed) => ("closed".to_owned(), Ink::Dim),
-        CardState::Other => ("other".to_owned(), Ink::Dim),
-    }
+    let ink = match state {
+        CardState::Starting | CardState::Running | CardState::Idle | CardState::Compacting => {
+            Ink::Text
+        }
+        CardState::Waiting(_) => Ink::Alarm,
+        CardState::Lost => Ink::Warn,
+        CardState::Ended(AgentOutcome::Done) => Ink::Good,
+        CardState::NoSession
+        | CardState::Ended(AgentOutcome::Stopped | AgentOutcome::Closed)
+        | CardState::Other => Ink::Dim,
+    };
+    (words::card_state(state), ink)
 }
 
 /// The cell of a card in a column.
@@ -823,12 +803,10 @@ fn runs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
 
 /// The ink of a share of a limit.
 fn limit_ink(used: Share) -> Ink {
-    if used.parts() > ALARM_ABOVE {
-        Ink::Alarm
-    } else if used.parts() > WARN_ABOVE {
-        Ink::Warn
-    } else {
-        Ink::Text
+    match words::limit_mark(used) {
+        Some(LimitMark::Alarm) => Ink::Alarm,
+        Some(LimitMark::Warn) => Ink::Warn,
+        None => Ink::Text,
     }
 }
 
