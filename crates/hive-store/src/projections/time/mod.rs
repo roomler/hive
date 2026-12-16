@@ -9,11 +9,12 @@
 //!   read is no event of the session for this rule, and an event stamped at the time of the
 //!   request is none before it;
 //! - **tool time**: a call that ended takes the duration that a source reported of its end, else
-//!   the time from the call to its end. The calls and the ends of a session are paired in the
-//!   order of their time, the calls of one time before its ends: an end takes the first open call
-//!   before it, in the order of their points, with the same harness id, else one of the same tool
-//!   where either has no harness id. A call that has not ended runs until the end of its session
-//!   or the time of the reading, whichever is earlier, and is added at the reading;
+//!   the time from the call to its end, and a call that was refused takes none, since it never
+//!   ran. The calls and the ends of a session are paired in the order of their time, the calls of
+//!   one time before its ends: an end takes the first open call before it, in the order of their
+//!   points, with the same harness id, else one of the same tool where either has no harness id.
+//!   A call that has not ended runs until the end of its session or the time of the reading,
+//!   whichever is earlier, and is added at the reading;
 //! - **what an agent used**: the calls of each tool, by its class, the failures among them and
 //!   their time, for `agents.uses` (K10 of the API).
 //!
@@ -249,20 +250,31 @@ impl Track {
         }
     }
 
-    /// The time of a call that an end took: the duration reported for the end, else the time from
-    /// the call to the end.
-    fn call_time(end: Point, call: Point, durations: &Durations) -> u128 {
+    /// The time of a call that an end took: nothing where the end says the call was refused, else
+    /// the duration reported for the end, else the time from the call to the end.
+    ///
+    /// A refused call never ran, and its end may be written well after it, as a harness writes the
+    /// end of a call that it refused at the end of the turn. So the time from the call to that end
+    /// is the time the call waited for a verdict, which is waiting and none of the call's own
+    /// (`docs/concepts/run.md`, durations).
+    fn call_time(
+        end: Point,
+        call: Point,
+        outcome: Option<ToolOutcome>,
+        durations: &Durations,
+    ) -> u128 {
+        if outcome == Some(ToolOutcome::Refused) {
+            return 0;
+        }
         millis(reported(durations, end.1).unwrap_or_else(|| between(call.0, end.0)))
     }
 
     /// Adds what a pair gives, or takes it away: the time of the call to its agent and to its tool,
     /// and a failure where the end says the call failed.
     fn count_pair(&mut self, end: Point, call: Point, durations: &Durations, add: bool) {
-        let time = Self::call_time(end, call, durations);
-        let failed = self
-            .ends
-            .get(&end)
-            .is_some_and(|end| end.outcome == ToolOutcome::Failed);
+        let outcome = self.ends.get(&end).map(|end| end.outcome);
+        let time = Self::call_time(end, call, outcome, durations);
+        let failed = outcome == Some(ToolOutcome::Failed);
         let Some(call) = self.calls.get(&call) else {
             return;
         };
@@ -538,7 +550,7 @@ impl Projection for Time {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
