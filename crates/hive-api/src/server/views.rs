@@ -33,7 +33,7 @@ use hive_store::projections::cache::view::CacheState;
 use hive_store::projections::cost::amounts::{Amounts, Tokens};
 use hive_store::projections::cost::lines::{Line, listed};
 use hive_store::projections::cost::spine::Spine;
-use hive_store::projections::limits::LimitState;
+use hive_store::projections::limits::{Known, LimitState};
 use hive_store::projections::time::split::Split;
 use hive_store::projections::time::uses::ToolUsed;
 use hive_store::projections::tree::AgentNode;
@@ -233,6 +233,10 @@ pub fn placements(state: &Projected<'_>) -> Vec<PlacementView> {
 pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
     let reading = Reading::of(state);
     let accounts = &state.world.accounts;
+    let mapped = Known {
+        accounts,
+        profiles: &state.world.profiles,
+    };
     let records = records(state);
     let today = state.cost.zone().day(state.at);
     let mut known: BTreeSet<String> = BTreeSet::new();
@@ -291,7 +295,7 @@ pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
             AccountView {
                 limits: state
                     .limits
-                    .of(&reference, accounts, state.at)
+                    .of_known(&reference, mapped, state.at)
                     .into_iter()
                     .map(limit_view)
                     .collect(),

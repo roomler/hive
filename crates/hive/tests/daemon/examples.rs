@@ -359,6 +359,7 @@ fn seed_world_of() -> (World, hive_core::cost::PriceTable) {
     let world = World {
         projects: vec![(None, stated.projects.clone())],
         accounts: stated.accounts.clone(),
+        profiles: Vec::new(),
         nodes: stated
             .nodes
             .iter()
@@ -391,6 +392,7 @@ fn bench_world(log: &GoldenLog, checkpoint: &Checkpoint) -> World {
             .iter()
             .filter_map(|view| view.account.clone())
             .collect(),
+        profiles: Vec::new(),
         nodes: first
             .views
             .nodes
