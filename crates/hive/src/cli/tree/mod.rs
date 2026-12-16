@@ -483,6 +483,8 @@ mod tests {
             agents,
             needs_you: 0,
             tasks: None,
+            quiet_since: None,
+            closes_at: None,
         }
     }
 

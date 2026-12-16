@@ -457,6 +457,8 @@ fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView 
         agents: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
         needs_you: u32::try_from(needs_you).unwrap_or(u32::MAX),
         tasks: None,
+        quiet_since: None,
+        closes_at: None,
     }
 }
 

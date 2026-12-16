@@ -242,6 +242,8 @@ pub fn run_view(
         agents,
         needs_you,
         tasks: None,
+        quiet_since: None,
+        closes_at: None,
     };
     serde_json::to_value(view).expect("a run reads as JSON")
 }
