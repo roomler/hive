@@ -292,10 +292,20 @@ test("a surface that the night recorded and no base holds is a change, so a nigh
   const old = compareNight(shapes, [fixtures("0.1.0")], path.join(shapes, "night"), folders);
   assert.deepEqual(old.bases, { hooks: null, "status-line": null, transcript: "0.1.0", telemetry: null });
   assert.deepEqual(old.changes.filter((change) => change.change === "no base"), ["hooks", "status-line", "telemetry"].map((surface) => ({ change: "no base", surface, kind: null, place: null, was: null, now: null })));
-  // Against the adapter's fixtures of this checkout, which lie in no layout of release-<v>/<run>/,
-  // a night seeded with a new key and a changed type has no base for any surface, and says so.
-  const folder = written(path.join(scratch(t, "no-base"), "night"), night());
-  const none = compareNight(checkout, testedOf("2.1.332 fixtures\n2.1.346 fixtures\n2.1.347 fixtures\n"), folder);
+  // A checkout of the test's own, whose adapter holds runs of every surface in each of its folders,
+  // none in the layout release-<v>/<run>/: a run straight under the folder, a run under a folder
+  // named for a tested release without `release-`, and the files of a run straight in the folder of
+  // a tested release, with no run below it. Against it a night has no base for any surface, and
+  // says so. The test reads no fixture that a block keeps in this checkout, so a block that adds
+  // its recordings there changes nothing of it.
+  const root = scratch(t, "no-base");
+  for (const at of FOLDERS.map((folder) => path.join(root, ...folder.split("/")))) {
+    written(path.join(at, "first-session"), night());
+    written(path.join(at, "2.1.347", "a-run"), night());
+    written(path.join(at, "release-2.1.347"), night());
+  }
+  const folder = written(path.join(root, "night"), night());
+  const none = compareNight(root, testedOf("2.1.332 fixtures\n2.1.346 fixtures\n2.1.347 fixtures\n"), folder);
   assert.deepEqual(none.bases, { hooks: null, "status-line": null, transcript: null, telemetry: null });
   assert.deepEqual(none.changes.map((change) => [change.change, change.surface]), ["hooks", "status-line", "transcript", "telemetry"].map((surface) => ["no base", surface]));
 });
