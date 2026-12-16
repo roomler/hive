@@ -1,0 +1,272 @@
+//! `hive runs`: the runs, newest first, one line each.
+//!
+//! ```text
+//!  #  run        project       took  agents  cost               state
+//!  1  ep-7       media        1h00m       2  $0.51              needs you (2)
+//!  2  trailer-2  media/clips    13m       1  $0.00 +1 unpriced  met
+//!  more: --next p.1893484800000.019af463-8f9b-7001-8203-040506070809
+//! ```
+//!
+//! A run's time is its duration as the answer gives it, to its outcome or to the `at` of the
+//! answer, and its state is in the words of the cockpit's runs. `--live` keeps the runs that have
+//! not ended, `--ended` those that have. `--limit` and `--next` page as the API does, and where a
+//! page follows, the last line gives its `--next`, to be added to the same words. The token
+//! stands whole on that line, since a cut token names no page: the daemon's take some 52 columns,
+//! and the API allows 128. With `--json` it prints the page of `GET /v1/runs` as the daemon gave
+//! it.
+
+use hive_api::contract::views::RunPage;
+use hive_tui::page::RunState;
+
+use super::code::Code;
+use super::look::cockpit::run_word;
+use super::out::Style;
+use super::out::figure;
+use super::out::text::{Align, Column, Table, WIDTH, printable};
+use super::words::{Call, Command, Kind, Run, Value, Word};
+
+/// The words of a page, which every list of the command line takes.
+pub const PAGE: [Word; 2] = [
+    Word {
+        name: "--limit",
+        value: Value::Count {
+            least: 1,
+            most: 1000,
+        },
+        many: false,
+        required: false,
+        about: "Shows at most this many, 100 where it is not given.",
+    },
+    Word {
+        name: "--next",
+        value: Value::Next,
+        many: false,
+        required: false,
+        about: "Shows the page that the page before named.",
+    },
+];
+
+/// The command.
+pub const COMMAND: Command = Command {
+    name: "runs",
+    phase: 1,
+    block: "B15",
+    kind: Kind::Look,
+    about: "The runs, newest first, with their time, cost and state.",
+    words: &[
+        Word {
+            name: "--live",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Shows the runs that have not ended.",
+        },
+        Word {
+            name: "--ended",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Shows the runs that have ended.",
+        },
+        PAGE[0],
+        PAGE[1],
+    ],
+    clashes: &[("--live", "--ended")],
+    subcommands: &[],
+    run: Run::Parsed(run),
+};
+
+/// The route that it asks.
+pub const ASKS: &[&str] = &["runs.list"];
+
+/// The columns of the list.
+const COLUMNS: [Column; 7] = [
+    Column {
+        head: "#",
+        align: Align::Right,
+        shrinks: false,
+    },
+    Column {
+        head: "run",
+        align: Align::Left,
+        shrinks: true,
+    },
+    Column {
+        head: "project",
+        align: Align::Left,
+        shrinks: true,
+    },
+    Column {
+        head: "took",
+        align: Align::Right,
+        shrinks: false,
+    },
+    Column {
+        head: "agents",
+        align: Align::Right,
+        shrinks: false,
+    },
+    Column {
+        head: "cost",
+        align: Align::Left,
+        shrinks: false,
+    },
+    Column {
+        head: "state",
+        align: Align::Left,
+        shrinks: false,
+    },
+];
+
+/// The column of the state, which is marked where a run needs the person.
+const STATE: usize = 6;
+
+/// The words of a page with no run.
+pub const NO_RUN: &str = "No run.";
+
+/// The text of a page of runs, within 80 columns.
+pub fn render(page: &RunPage) -> String {
+    render_in(page, Style::PLAIN)
+}
+
+/// [`render`], with the marks coloured where `style` colours.
+pub fn render_in(page: &RunPage, style: Style) -> String {
+    if page.items.is_empty() {
+        return format!(" {NO_RUN}\n");
+    }
+    let mut table = Table::new(&COLUMNS);
+    for (at, view) in page.items.iter().enumerate() {
+        let (state, mark) = run_word(RunState::of(view));
+        table.row(vec![
+            (at + 1).to_string(),
+            printable(view.run.name.as_str()).into_owned(),
+            printable(&view.project_path).into_owned(),
+            figure::span(view.duration),
+            view.agents.to_string(),
+            figure::money(&view.cost),
+            state,
+        ]);
+        if let Some(mark) = mark {
+            table.mark(STATE, mark);
+        }
+    }
+    let mut text = table.render_in(WIDTH, style);
+    if let Some(next) = &page.next {
+        text.push_str(&format!(" more: --next {}\n", next.as_str()));
+    }
+    text
+}
+
+fn run(call: &mut Call<'_, '_>) -> Code {
+    let Some(look) = call.look else {
+        return Code::Failed;
+    };
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if call.parsed.flag("--live") {
+        params.push(("ended", "false".to_owned()));
+    }
+    if call.parsed.flag("--ended") {
+        params.push(("ended", "true".to_owned()));
+    }
+    for name in ["--limit", "--next"] {
+        if let Some(value) = call.parsed.one(name) {
+            params.push((&name[2..], value.to_owned()));
+        }
+    }
+    match look.get::<RunPage>("runs.list", "/v1/runs", &params) {
+        Ok(got) => call.show(&got.raw, |style| render_in(&got.typed, style)),
+        Err(fault) => call.fault(&fault),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::spine::RunOutcome;
+    use serde_json::json;
+
+    use crate::cli::code::Code;
+    use crate::cli::look::fake::{self, Fake, ran, run_view};
+
+    /// Three runs, newest first: one live that needs the person, one that met its goal with a
+    /// request of unknown cost, one that was stopped.
+    fn runs() -> serde_json::Value {
+        json!([
+            run_view(3, "ep-7", "media", 60, (510_000, 0), 2, 2, None),
+            run_view(
+                2,
+                "trailer-2",
+                "media/clips",
+                13,
+                (0, 1),
+                1,
+                0,
+                Some(RunOutcome::Met)
+            ),
+            run_view(
+                1,
+                "teaser-1",
+                "media/clips",
+                18,
+                (0, 0),
+                1,
+                0,
+                Some(RunOutcome::Stopped)
+            ),
+        ])
+    }
+
+    #[test]
+    fn runs_are_numbered_newest_first_with_their_time_cost_and_state() {
+        let daemon = Fake::new().with("/v1/runs", fake::page(runs()));
+        let (code, output, errors) = ran(&daemon, &["runs"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert_eq!(
+            output,
+            " #  run        project       took  agents  cost               state\n\
+             \x201  ep-7       media        1h00m       2  $0.51              needs you (2)\n\
+             \x202  trailer-2  media/clips    13m       1  $0.00 +1 unpriced  met\n\
+             \x203  teaser-1   media/clips    18m       1  $0.00              stopped\n"
+        );
+        assert_eq!(daemon.asked(), ["/v1/installation", "/v1/runs"]);
+    }
+
+    #[test]
+    fn runs_take_the_words_of_the_list_and_say_the_next_page() {
+        let mut page = fake::page(runs());
+        let token = "p.1893484800000.019af463-8f9b-7001-8203-040506070809";
+        page["next"] = json!(token);
+        let daemon = Fake::new().with("/v1/runs", page);
+        let (code, output, _) = ran(&daemon, &["runs", "--live", "--limit", "3"]);
+        assert_eq!(code, Code::Done);
+        assert_eq!(
+            output.lines().last(),
+            Some(format!(" more: --next {token}").as_str()),
+            "the last line names the page after it"
+        );
+        let (code, _, _) = ran(&daemon, &["runs", "--ended", "--next", token]);
+        assert_eq!(code, Code::Done);
+        assert_eq!(
+            daemon.asked(),
+            [
+                "/v1/installation",
+                "/v1/runs?ended=false&limit=3",
+                "/v1/installation",
+                &format!("/v1/runs?ended=true&next={token}"),
+            ]
+        );
+        let empty = Fake::new();
+        let (_, output, _) = ran(&empty, &["runs"]);
+        assert_eq!(output, " No run.\n");
+    }
+
+    #[test]
+    fn runs_json_is_the_page_as_the_daemon_gave_it() {
+        let page = fake::page(runs());
+        let daemon = Fake::new().with("/v1/runs", page.clone());
+        let (code, output, _) = ran(&daemon, &["runs", "--json"]);
+        assert_eq!(code, Code::Done);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
+        assert_eq!(value, page);
+        assert!(output.is_ascii() && output.ends_with('\n') && output.lines().count() == 1);
+    }
+}

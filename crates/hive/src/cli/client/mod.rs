@@ -3,41 +3,109 @@
 //! A command reads `api.json` of the home for the port, the token and the proof key, where the file
 //! is the user's own (the module doc of `daemon/home.rs`, The readers): a file that another may
 //! change names no daemon of the user's own. It asks one request on one connection: it says
-//! `Connection: close`, and the answer is whole when the daemon closes. Every wait is a timeout of the socket, so a command reads no clock. The connect has a
-//! bound of its own ([`CONNECT_MOST`]), and each write and each read waits at most what the caller
-//! allows. The client starts no runtime: the hook shim is a client, and it has to be done in
-//! milliseconds.
+//! `Connection: close`, and the answer is whole once its head and the bytes of its one
+//! `Content-Length` are in, or once the daemon closes. The client starts no runtime: the hook shim
+//! is a client, and it has to be done in milliseconds.
+//!
+//! # The wait
+//!
+//! One deadline bounds the whole of a request: the wait that the caller allows, from the start of
+//! the request, read through the clock of the system ([`SystemClock`]), the one reading of a clock
+//! in the client. The client writes and reads in loops of its own, and before each `write` and
+//! each `read` the timeout of the socket is the time left, and a request whose time is gone ends
+//! with the error [`Silent`]: a server that sends its answer a byte at a time, or takes the
+//! request a few bytes at a time, holds a command no longer than its wait. A loop of the standard
+//! library would not do: on Linux a `send` that runs out of its timeout after it moved some bytes
+//! says how many, and `write_all` sends the rest with a fresh timeout. `hive open` and the hook
+//! shim ask through the same function, and get the same bound.
+//!
+//! The connect has a bound of its own, [`CONNECT_MOST`], while the home says that no daemon runs,
+//! so that a daemon that ended and left its `api.json` behind costs a command no more than that:
+//! Windows refuses a connect to a port of the loopback address where nothing listens only after
+//! about two seconds of tries. Where the connect does not come within it and the lock of the home
+//! is held (`daemon/lock.rs`), a daemon runs, and load made it slow, or it is starting: the client
+//! connects again until the deadline, so that load never makes a running daemon look absent. It
+//! reads `api.json` again before each of those connects and asks the port, the token and the proof
+//! key that it names then: a daemon that starts after a crash holds the lock from its first act and
+//! writes its new `api.json` only once its store is open, while the file of the daemon that ended
+//! still names a port where nothing listens. A daemon that the lock says runs and whose port takes
+//! no connect within the wait is the error [`NoPort`]. Where less of the wait is left than
+//! [`CONNECT_MOST`], the first connect has what is left, so that a request that is asked once more
+//! (The proof) ends within its one deadline too, and a request whose time is gone before it
+//! connects is [`Silent`].
+//!
+//! # The proof
 //!
 //! Each request carries a fresh nonce, and the client takes an answer only where it carries the
-//! proof of that nonce under the proof key of `api.json` (`hive_api::contract::proof`). Any other
-//! answer comes from a server that is not the daemon of the home ([`NotTheDaemon`]), such as a
-//! program that took the port after the daemon ended and left its `api.json` behind: nothing of it
-//! is taken.
+//! proof of that nonce under the proof key of the `api.json` whose port and token the request used
+//! (`hive_api::contract::proof`). An answer without it may come from the daemon of the home that
+//! started again since the file was read: each start draws a new token and a new proof key, binds
+//! the port of the start before, and only then writes its `api.json`, so a request that asks with
+//! the file of the daemon that ended reaches the new one at the port that it keeps, and the new one
+//! refuses the old token under its new key. So the client reads `api.json` again, as
+//! [`Client::find`] reads it, and where the file names another token or proof key at the same port
+//! now, it asks once more with what the file names, within the same deadline: a token goes to no
+//! port but the one that its own file names. A look asks once more also where the file names
+//! another port, and where the daemon refuses its token ([`Api::get`]). [`Client::ask`] asks no
+//! other port after such an answer: its caller may build an address from the port that it read, as
+//! `hive open` does, and an answer of a daemon at another port would then go to the server that
+//! failed the proof.
+//! Where the file is the same, does not read, or names another port to [`Client::ask`], or where
+//! the answer of the second ask carries no proof either, the answer comes from a server that is not
+//! the daemon of the home ([`NotTheDaemon`]), such as a program that took the port after the
+//! daemon ended and left its `api.json` behind: nothing of it is taken.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hive_api::contract::door::ApiFile;
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF};
+use hive_core::clock::Clock;
+use hive_core::time::Timestamp;
 
 use crate::daemon::home::read_api_file;
-use crate::daemon::sources::nonce_bytes;
+use crate::daemon::lock::HomeLock;
+use crate::daemon::sources::{SystemClock, nonce_bytes, pause};
 
 /// The most bytes of an answer that a command reads.
 pub const ANSWER_MOST: u64 = 16 * 1024 * 1024;
 
-/// The bound of the connect to the port of `api.json`, apart from the wait of the answer. A
-/// daemon that listens on the loopback address takes a connect at once, while Windows refuses a
-/// connect to a port where nothing listens only after about two seconds of tries: a daemon that
-/// ended and left its `api.json` behind costs a command no more than this.
+/// The bound of the connect to the port of `api.json` while the home says that no daemon runs
+/// (the module doc, The wait).
 pub const CONNECT_MOST: Duration = Duration::from_millis(100);
+
+/// The pause between two connects to the port of a daemon that the lock of its home says runs,
+/// where the system refused the last at once, as Linux and macOS refuse a connect to a port where
+/// nothing listens yet.
+pub const CONNECT_AGAIN: Duration = Duration::from_millis(50);
+
+/// The end of the head of an answer.
+const HEAD_END: &[u8] = b"\r\n\r\n";
+
+/// The most bytes of one read of an answer.
+const READ_MOST: usize = 8 * 1024;
 
 /// A daemon that a command found.
 #[derive(Clone, Debug)]
 pub struct Client {
     file: ApiFile,
+    /// The home whose `api.json` named it, which the client reads again (the module doc, The wait
+    /// and The proof).
+    home: Option<PathBuf>,
+}
+
+/// Where a request is asked once more, with `api.json` read again (the module doc, The proof).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Again {
+    /// Where its answer does not carry the proof under the key of the file that it used, and the
+    /// file read again names the same port, as [`Client::ask`] asks.
+    Unproven,
+    /// Where its answer does not carry that proof, or the daemon refused its token, whatever port
+    /// the file read again names, as a look asks ([`Api::get`]).
+    OrRefused,
 }
 
 /// One answer of the daemon.
@@ -76,16 +144,192 @@ impl NotTheDaemon {
     }
 }
 
+/// The error of a connect to the port of `api.json` that nothing took: no daemon listens there,
+/// as where a daemon ended and left its `api.json` behind.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NothingListens {
+    /// The port of `api.json`.
+    pub port: u16,
+}
+
+impl core::fmt::Display for NothingListens {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "nothing listens at 127.0.0.1:{}", self.port)
+    }
+}
+
+impl std::error::Error for NothingListens {}
+
+impl NothingListens {
+    /// The one that `error` carries, where it is one.
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+/// The error of a request whose wait ran out before its answer was whole: the server at the port
+/// took the connection, and nothing whole came within the wait. Its kind is `TimedOut` on every
+/// system.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Silent {
+    /// The port of `api.json`.
+    pub port: u16,
+    /// The wait of the request.
+    pub wait: Duration,
+}
+
+impl core::fmt::Display for Silent {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the daemon at 127.0.0.1:{} did not answer within {}",
+            self.port,
+            within(self.wait)
+        )
+    }
+}
+
+impl std::error::Error for Silent {}
+
+impl Silent {
+    /// The one that `error` carries, where it is one.
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+/// The error of a request whose wait ran out while the lock of the home said that a daemon runs
+/// and no port of its `api.json` took a connect: the daemon of the home runs, and opened no port
+/// within the wait, as one that is still starting. Its kind is `TimedOut` on every system.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NoPort {
+    /// The wait of the request.
+    pub wait: Duration,
+}
+
+impl core::fmt::Display for NoPort {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "the daemon of this home runs, and opened no port within {}",
+            within(self.wait)
+        )
+    }
+}
+
+impl std::error::Error for NoPort {}
+
+impl NoPort {
+    /// The one that `error` carries, where it is one.
+    pub fn of(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+/// A wait of the binary as a sentence says it: `10 s` in whole seconds, else `1500 ms`. It is a
+/// bound that the binary sets, and no figure of an answer, so it has no word in the one home of
+/// the figures (`out/figure.rs`).
+pub fn within(wait: Duration) -> String {
+    if wait.subsec_millis() == 0 {
+        format!("{} s", wait.as_secs())
+    } else {
+        format!("{} ms", whole_millis(wait))
+    }
+}
+
+/// The whole milliseconds of a wait, for the deadline that the clock of milliseconds reads.
+fn whole_millis(wait: Duration) -> u64 {
+    wait.as_secs()
+        .saturating_mul(1000)
+        .saturating_add(u64::from(wait.subsec_millis()))
+}
+
+/// The one deadline of a request: its wait from its start, by a clock.
+struct Deadline<'c> {
+    clock: &'c dyn Clock,
+    end: Timestamp,
+}
+
+impl<'c> Deadline<'c> {
+    /// The deadline `wait` after the time of `clock` now.
+    fn after(clock: &'c dyn Clock, wait: Duration) -> Self {
+        let end = hive_core::time::Duration::from_millis(whole_millis(wait))
+            .ok()
+            .and_then(|wait| clock.now().checked_add(wait))
+            .unwrap_or(Timestamp::MAX);
+        Self { clock, end }
+    }
+
+    /// The time left, or `None` where none is.
+    fn left(&self) -> Option<Duration> {
+        self.end
+            .since(self.clock.now())
+            .map(|left| Duration::from_millis(u64::from(left)))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// The time left, and no more than `most`, or `None` where none is.
+    fn left_at_most(&self, most: Duration) -> Option<Duration> {
+        self.left().map(|left| left.min(most))
+    }
+}
+
+/// Whether `error` is a timeout of a socket: `WouldBlock` on Linux and macOS, `TimedOut` on
+/// Windows.
+fn timed_out(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
+/// What a command asks the daemon through: the client of `api.json`, or a stand-in in a test.
+pub trait Api {
+    /// Asks `GET <target>` and gives the answer, whatever its status.
+    fn get(&self, target: &str) -> io::Result<Answered>;
+}
+
+impl Api for Client {
+    /// Asks as [`Client::ask`] does, within [`WAIT`], and reads `api.json` again where the daemon
+    /// refuses the token too, as where the answer carries no proof: a daemon that started again
+    /// since the file was read has a new token (the module doc, The proof).
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        self.ask_by(&SystemClock, Again::OrRefused, "GET", target, b"", WAIT)
+    }
+}
+
+/// Whether the body of an answer is the problem of a token that the daemon does not know.
+fn refused_token(body: &[u8]) -> bool {
+    serde_json::from_slice::<Problem>(body)
+        .is_ok_and(|problem| problem.error == ErrorCode::TokenRefused)
+}
+
+/// The most that a command waits for a whole request (B07's `tree::WAIT`): one deadline from its
+/// start (the module doc, The wait).
+pub const WAIT: Duration = Duration::from_secs(10);
+
 impl Client {
     /// The daemon of a home, or the error of reading its `api.json`: no file is no daemon, and nor
     /// is a file that is not the user's own (`NotOwn` of `daemon/home.rs`).
     pub fn find(home: &Path) -> io::Result<Self> {
-        read_api_file(home).map(|file| Self { file })
+        read_api_file(home).map(|file| Self {
+            file,
+            home: Some(home.to_owned()),
+        })
     }
 
-    /// Asks one request with a fresh nonce, and waits at most [`CONNECT_MOST`] for the connect and
-    /// `wait` for each later step of it. An answer without the proof of the nonce is the error
-    /// [`NotTheDaemon`] (the module doc).
+    /// The port of `api.json`, for an address of the web UI (B17's `hive open`).
+    pub fn port(&self) -> u16 {
+        self.file.port
+    }
+
+    /// Asks one request with a fresh nonce, the whole of it within `wait` from now by the clock of
+    /// the system (the module doc, The wait): a request whose time is gone is the error
+    /// [`Silent`], or [`NoPort`] where no connect was taken. An answer without the proof of the
+    /// nonce reads `api.json` again and asks once more where the file names another token or key
+    /// at the same port now, and is the error [`NotTheDaemon`] where it does not: no daemon at
+    /// another port is asked after it, since the caller may have built an address from the port
+    /// that it read (the module doc, The proof).
     pub fn ask(
         &self,
         method: &str,
@@ -93,24 +337,84 @@ impl Client {
         body: &[u8],
         wait: Duration,
     ) -> io::Result<Answered> {
+        self.ask_by(&SystemClock, Again::Unproven, method, target, body, wait)
+    }
+
+    /// [`Client::ask`], its deadline read through `clock`, and asked once more where `again`
+    /// says.
+    fn ask_by(
+        &self,
+        clock: &dyn Clock,
+        again: Again,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        wait: Duration,
+    ) -> io::Result<Answered> {
+        let deadline = Deadline::after(clock, wait);
+        let (answered, used) = self.ask_once(&deadline, wait, method, target, body)?;
+        let asks_again = answered.as_ref().is_none_or(|answered| {
+            again == Again::OrRefused && answered.status == 401 && refused_token(&answered.body)
+        });
+        // The file as it reads now, with the check of `find`, where it names another daemon than
+        // the one that was asked: a token goes only to the port of its own file, and only a look
+        // asks another port than the one that was asked (the module doc, The proof).
+        let moved = if asks_again {
+            self.home
+                .as_deref()
+                .and_then(|home| read_api_file(home).ok())
+                .filter(|now| *now != used && (again == Again::OrRefused || now.port == used.port))
+        } else {
+            None
+        };
+        let (answered, used) = match moved {
+            Some(file) => Self {
+                file,
+                home: self.home.clone(),
+            }
+            .ask_once(&deadline, wait, method, target, body)?,
+            None => (answered, used),
+        };
+        answered.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, NotTheDaemon { port: used.port })
+        })
+    }
+
+    /// One ask, within `deadline`: the answer, or `None` where it does not carry the proof of its
+    /// nonce under the key of the file whose port and token it used, and that file, the client's
+    /// own or one that the connect read anew.
+    fn ask_once(
+        &self,
+        deadline: &Deadline<'_>,
+        wait: Duration,
+        method: &str,
+        target: &str,
+        body: &[u8],
+    ) -> io::Result<(Option<Answered>, ApiFile)> {
         let nonce = Nonce::from_bytes(nonce_bytes().map_err(io::Error::other)?);
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.file.port));
-        let mut stream = TcpStream::connect_timeout(&address, CONNECT_MOST)?;
-        stream.set_read_timeout(Some(wait))?;
-        stream.set_write_timeout(Some(wait))?;
+        let (mut stream, file) = self.connect(deadline, wait)?;
+        let port = file.port;
+        let silent = || io::Error::new(io::ErrorKind::TimedOut, Silent { port, wait });
         let head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
              {NONCE}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n",
-            self.file.port,
-            self.file.token.as_str(),
+            file.token.as_str(),
             nonce.text(),
             body.len()
         );
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(body)?;
-        let mut answer = Vec::new();
-        stream.take(ANSWER_MOST).read_to_end(&mut answer)?;
+        for bytes in [head.as_bytes(), body] {
+            write_within(&mut stream, bytes, deadline, &silent)?;
+        }
+        let answer = read_within(&mut stream, deadline, &silent)?;
+        if answer.is_empty() {
+            // The request was not served: a daemon that stops closes the connections that it
+            // will not answer, and a reader may ask again.
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the connection closed before its answer",
+            ));
+        }
         let proofs: Vec<&str> = Head::of(&answer)
             .map(|head| head.fields)
             .unwrap_or_default()
@@ -118,17 +422,139 @@ impl Client {
             .filter(|(name, _)| name.eq_ignore_ascii_case(PROOF))
             .map(|(_, value)| value)
             .collect();
-        let proven = matches!(proofs[..], [proof] if self.file.proof.proves(&nonce, proof));
+        let proven = matches!(proofs[..], [proof] if file.proof.proves(&nonce, proof));
         if !proven {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                NotTheDaemon {
-                    port: self.file.port,
-                },
-            ));
+            return Ok((None, file));
         }
         read_answer(&answer)
+            .map(|answered| (Some(answered), file))
             .ok_or_else(|| io::Error::other("the answer of the daemon does not read"))
+    }
+
+    /// The connection to the port of `api.json`, and the file whose port took it: within
+    /// [`CONNECT_MOST`], or what is left of `deadline` where that is less, and where that fails
+    /// while the lock of the home says that a daemon runs, again until `deadline` to the port of
+    /// the file as each round reads it anew, a running daemon that is slow under load or still
+    /// starting being no absent one (the module doc, The wait). A request whose time is gone before
+    /// it connects is [`Silent`], a connect that nothing took is [`NothingListens`], and one that
+    /// runs out of the deadline while the lock is held is [`NoPort`].
+    fn connect(&self, deadline: &Deadline<'_>, wait: Duration) -> io::Result<(TcpStream, ApiFile)> {
+        let address = |file: &ApiFile| SocketAddr::from((Ipv4Addr::LOCALHOST, file.port));
+        let mut file = self.file.clone();
+        let port = file.port;
+        let first = deadline
+            .left_at_most(CONNECT_MOST)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, Silent { port, wait }))?;
+        let mut refused = match TcpStream::connect_timeout(&address(&file), first) {
+            Ok(stream) => return Ok((stream, file)),
+            Err(error) => error,
+        };
+        while self.runs() {
+            // A file that does not read now, as one that is being written, leaves the last.
+            if let Some(now) = self
+                .home
+                .as_deref()
+                .and_then(|home| read_api_file(home).ok())
+            {
+                file = now;
+            }
+            let left = deadline
+                .left()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, NoPort { wait }))?;
+            match TcpStream::connect_timeout(&address(&file), left) {
+                Ok(stream) => return Ok((stream, file)),
+                Err(error) => refused = error,
+            }
+            if let Some(left) = deadline.left() {
+                pause(left.min(CONNECT_AGAIN));
+            }
+        }
+        Err(io::Error::new(
+            refused.kind(),
+            NothingListens { port: file.port },
+        ))
+    }
+
+    /// Whether the lock of the home is held: a daemon of the home runs. A client of no home, as a
+    /// test makes it, knows of none.
+    fn runs(&self) -> bool {
+        self.home
+            .as_deref()
+            .is_some_and(|home| HomeLock::probe(home).unwrap_or(false))
+    }
+}
+
+/// Writes `bytes` to `stream` in a loop of its own, each `write` within the time left of
+/// `deadline`: a write that runs out of it is `silent` (the module doc, The wait).
+fn write_within(
+    stream: &mut TcpStream,
+    bytes: &[u8],
+    deadline: &Deadline<'_>,
+    silent: &dyn Fn() -> io::Error,
+) -> io::Result<()> {
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        stream.set_write_timeout(Some(deadline.left().ok_or_else(silent)?))?;
+        match stream.write(rest) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => rest = rest.get(written..).unwrap_or_default(),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if timed_out(&error) => return Err(silent()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Reads an answer from `stream` until it is whole, the connection closes or [`ANSWER_MOST`]
+/// bytes came, each read within the time left of `deadline`: a read that runs out of it is
+/// `silent`.
+///
+/// The answer is whole once its head is in and the bytes of its one `Content-Length` after it.
+/// A head that frames no body by one length is whole as it stands, since no later byte would make
+/// it read ([`read_answer`]).
+fn read_within(
+    stream: &mut TcpStream,
+    deadline: &Deadline<'_>,
+    silent: &dyn Fn() -> io::Error,
+) -> io::Result<Vec<u8>> {
+    let mut answer = Vec::new();
+    let mut chunk = [0; READ_MOST];
+    // How far the end of the head was looked for, and the length of the whole answer once its
+    // head is in.
+    let (mut looked, mut whole) = (0, None);
+    loop {
+        if whole.is_none() {
+            match answer[looked..]
+                .windows(HEAD_END.len())
+                .position(|four| four == HEAD_END)
+            {
+                Some(at) => {
+                    let end = looked + at + HEAD_END.len();
+                    whole = Some(
+                        Head::of(&answer)
+                            .and_then(|head| head.length())
+                            .map_or(0, |length| end.saturating_add(length)),
+                    );
+                }
+                None => looked = answer.len().saturating_sub(HEAD_END.len() - 1),
+            }
+        }
+        let read_so_far = u64::try_from(answer.len()).unwrap_or(u64::MAX);
+        if whole.is_some_and(|whole| answer.len() >= whole) || read_so_far >= ANSWER_MOST {
+            return Ok(answer);
+        }
+        let room = usize::try_from(ANSWER_MOST - read_so_far)
+            .unwrap_or(READ_MOST)
+            .min(READ_MOST);
+        stream.set_read_timeout(Some(deadline.left().ok_or_else(silent)?))?;
+        match stream.read(&mut chunk[..room]) {
+            Ok(0) => return Ok(answer),
+            Ok(read) => answer.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if timed_out(&error) => return Err(silent()),
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -162,6 +588,32 @@ impl<'a> Head<'a> {
             rest: &answer[end + 4..],
         })
     }
+
+    /// The length of the body, where the head frames it by one `Content-Length` alone: no
+    /// `Transfer-Encoding` of any coding, one length and no more, and that one all digits
+    /// ([`read_answer`]).
+    fn length(&self) -> Option<usize> {
+        if self
+            .fields
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            return None;
+        }
+        let lengths: Vec<&str> = self
+            .fields
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| *value)
+            .collect();
+        let [length] = lengths[..] else {
+            return None;
+        };
+        if length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        length.parse().ok()
+    }
 }
 
 /// Reads the status and the body of an answer that ended with its connection.
@@ -171,31 +623,10 @@ impl<'a> Head<'a> {
 /// have, or with a `Transfer-Encoding` of any coding (`chunked` among them) does not read: its
 /// body could be anything up to the close, framing and all, and it comes from no daemon.
 pub fn read_answer(answer: &[u8]) -> Option<Answered> {
-    let Head {
-        status,
-        fields,
-        rest: body,
-    } = Head::of(answer)?;
-    if fields
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("transfer-encoding"))
-    {
-        return None;
-    }
-    let lengths: Vec<&str> = fields
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
-        .map(|(_, value)| *value)
-        .collect();
-    let [length] = lengths[..] else {
-        return None;
-    };
-    if length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    (length.parse::<usize>().ok()? == body.len()).then(|| Answered {
-        status,
-        body: body.to_vec(),
+    let head = Head::of(answer)?;
+    (head.length()? == head.rest.len()).then(|| Answered {
+        status: head.status,
+        body: head.rest.to_vec(),
     })
 }
 
@@ -208,6 +639,8 @@ mod tests {
     use hive_api::contract::MAJOR;
     use hive_api::contract::door::Token;
     use hive_api::contract::proof::ProofKey;
+    use hive_core::clock::SimulatedClock;
+    use hive_testkit::runner::home::Home;
 
     use super::*;
 
@@ -227,7 +660,739 @@ mod tests {
                 token: Token::from_bytes([7; 32]),
                 proof: ProofKey::from_bytes([8; 32]),
             },
+            home: None,
         }
+    }
+
+    /// Writes the `api.json` of `port`, with the token of `token` and the proof key of `proof`,
+    /// into `home`.
+    fn api_file(home: &Path, port: u16, token: u8, proof: u8) {
+        crate::daemon::home::write_api_file(
+            home,
+            &ApiFile {
+                api: MAJOR,
+                port,
+                token: Token::from_bytes([token; 32]),
+                proof: ProofKey::from_bytes([proof; 32]),
+            },
+        )
+        .expect("api.json is written");
+    }
+
+    /// The body of a refused token, as the daemon answers it.
+    const REFUSED: &str =
+        r#"{"error":"token_refused","message":"No such token.","parameter":null,"cursor":null}"#;
+
+    /// The bearer of the token of `token`, as a request carries it.
+    fn bearer(token: u8) -> String {
+        format!("Bearer {}", Token::from_bytes([token; 32]).as_str())
+    }
+
+    /// A daemon of a test: it answers one connection for each of `answers`, a status and a body,
+    /// with the proof of its nonce under the proof key of `key`, and sends the token of each
+    /// request that it read. It ends after its last answer, or when its listener fails.
+    fn serve(
+        listener: TcpListener,
+        key: u8,
+        answers: Vec<(u16, String)>,
+    ) -> mpsc::Receiver<String> {
+        serve_after(listener, key, answers, || {})
+    }
+
+    /// [`serve`], doing `first` once it read the first request and before it answers it: a daemon
+    /// that started again at the port that it keeps writes its `api.json` after it bound the port
+    /// and before it serves, so a client may have connected with the file of the one that ended.
+    fn serve_after(
+        listener: TcpListener,
+        key: u8,
+        answers: Vec<(u16, String)>,
+        first: impl FnOnce() + Send + 'static,
+    ) -> mpsc::Receiver<String> {
+        let (tokens, heard) = mpsc::channel();
+        thread::spawn(move || {
+            let mut first = Some(first);
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let field = |name: &str| {
+                    head.split("\r\n")
+                        .filter_map(|line| line.split_once(": "))
+                        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.to_owned())
+                };
+                let _ = tokens.send(field("Authorization").unwrap_or_default());
+                if let Some(first) = first.take() {
+                    first();
+                }
+                let proof = field(NONCE)
+                    .and_then(|nonce| Nonce::read(&nonce))
+                    .map(|nonce| ProofKey::from_bytes([key; 32]).prove(&nonce))
+                    .unwrap_or_default();
+                // One write, which the client takes in one read: a test whose clock moves at each
+                // reading counts one reading for the answer.
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        heard
+    }
+
+    #[test]
+    fn client_port_is_that_of_api_json() {
+        let home = Home::new("client").expect("a home of the test");
+        api_file(home.folder(), 4711, 7, 8);
+        assert_eq!(
+            Client::find(home.folder())
+                .expect("the client of api.json")
+                .port(),
+            4711
+        );
+    }
+
+    #[test]
+    fn a_refused_token_reads_api_json_again_once() {
+        let home = Home::new("client").expect("a home of the test");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        api_file(home.folder(), port, 7, 8);
+        let client = Client::find(home.folder()).expect("the client of api.json");
+        // The daemon started again at the port that it keeps, with a new token and a new proof
+        // key, since the client read the file, and proves its answers under its new key.
+        api_file(home.folder(), port, 9, 6);
+        let serving = serve(
+            listener,
+            6,
+            vec![
+                (401, REFUSED.to_owned()),
+                (200, "{}".to_owned()),
+                (401, REFUSED.to_owned()),
+            ],
+        );
+        let answered = client
+            .get("/v1/installation")
+            .unwrap_or_else(|why| panic!("the daemon that started again answers: {why}"));
+        assert_eq!(answered.status, 200, "the second ask carries the new token");
+        let again = Client::find(home.folder()).expect("the client of the new api.json");
+        assert_eq!(
+            again.get("/v1/installation").expect("an answer").status,
+            401,
+            "a token that the file still names is refused, and asked once"
+        );
+        let tokens: Vec<String> = serving.try_iter().collect();
+        assert_eq!(
+            tokens,
+            [bearer(7), bearer(9), bearer(9)],
+            "the old token, which the new daemon refuses under its new key, then the new one once"
+        );
+    }
+
+    #[test]
+    fn a_daemon_that_starts_again_at_the_port_that_it_keeps_is_reached() {
+        let home = Home::new("client").expect("a home of the test");
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = gone.local_addr().expect("a bound port").port();
+        drop(gone);
+        // The daemon that ended left its api.json. The one that starts holds the lock from its
+        // first act, binds the port of the start before, and writes its api.json, with a new token
+        // and a new proof key, before it serves.
+        api_file(home.folder(), port, 7, 8);
+        let lock = HomeLock::take(home.folder()).expect("the test holds the lock of the home");
+        let found = Client::find(home.folder()).expect("the client of api.json");
+        let (clock, waits) = told();
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = asked.send(found.ask_by(
+                &clock,
+                Again::Unproven,
+                "GET",
+                "/v1/installation",
+                b"",
+                WAIT,
+            ));
+        });
+        waits.recv_timeout(GIVES_UP_WITHIN).unwrap_or_else(|_| {
+            panic!("the client waits for a daemon that the lock of its home says runs, after its first connect failed")
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("the kept port");
+        let folder = home.folder().to_owned();
+        // The client connected with the old file: the new one is written once its request came.
+        let heard = serve_after(
+            listener,
+            6,
+            vec![(401, REFUSED.to_owned()), (200, "{}".to_owned())],
+            move || api_file(&folder, port, 9, 6),
+        );
+        let answered = came
+            .recv_timeout(WAIT)
+            .expect("the request ends within its wait")
+            .unwrap_or_else(|why| {
+                panic!("the daemon that started again at the port that it keeps answers: {why}")
+            });
+        assert_eq!(answered.status, 200);
+        assert_eq!(
+            heard.try_iter().collect::<Vec<_>>(),
+            [bearer(7), bearer(9)],
+            "the old token, which the new daemon refuses under its new key, then the token of its api.json"
+        );
+        drop(lock);
+    }
+
+    #[test]
+    fn a_server_that_proves_under_a_key_that_no_file_names_is_not_the_daemon() {
+        let home = Home::new("client").expect("a home of the test");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        api_file(home.folder(), port, 7, 8);
+        let client = Client::find(home.folder()).expect("the client of api.json");
+        // A server on the port of api.json proves under a key of its own, and the file stays.
+        let heard = serve(listener, 5, vec![(200, "{}".to_owned())]);
+        let fault = crate::cli::look::Look::open(&client, None)
+            .err()
+            .expect("the server is not the daemon of the home");
+        assert_eq!(fault.code(), crate::cli::code::Code::NoDaemon);
+        assert_eq!(
+            fault.sentence(),
+            format!(
+                "The server at 127.0.0.1:{port} is not the daemon of this home: its answer does not carry the proof of api.json."
+            )
+        );
+        assert_eq!(
+            heard.try_iter().collect::<Vec<_>>(),
+            [bearer(7)],
+            "a file that names the same daemon is not asked again"
+        );
+        // The file names another daemon once the request came, and the server proves under
+        // neither key: the client asks once more, and no more.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        api_file(home.folder(), port, 7, 8);
+        let client = Client::find(home.folder()).expect("the client of api.json");
+        let folder = home.folder().to_owned();
+        let heard = serve_after(
+            listener,
+            5,
+            vec![(200, "{}".to_owned()), (200, "{}".to_owned())],
+            move || api_file(&folder, port, 9, 6),
+        );
+        let error = client
+            .get("/v1/installation")
+            .expect_err("no answer carries the proof of its file");
+        assert_eq!(
+            NotTheDaemon::of(&error),
+            Some(NotTheDaemon { port }),
+            "{error:?}"
+        );
+        assert_eq!(
+            heard.try_iter().collect::<Vec<_>>(),
+            [bearer(7), bearer(9)],
+            "the token of each file, each once"
+        );
+    }
+
+    /// A port that the test holds, and its number.
+    fn bound() -> (TcpListener, u16) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        (listener, port)
+    }
+
+    /// The client of the `api.json` of `p` in `home`, with the token of 7 and the proof key of 8,
+    /// once the file names `q` instead, with the token of 9 and the proof key of 6: the daemon of
+    /// the home started at `q` since the client read the file, and a program took `p`.
+    fn moved_to(home: &Path, p: u16, q: u16) -> Client {
+        api_file(home, p, 7, 8);
+        let client = Client::find(home).expect("the client of api.json");
+        api_file(home, q, 9, 6);
+        client
+    }
+
+    /// The time `millis` after the start of the clock of a test.
+    fn at(millis: u64) -> Timestamp {
+        Timestamp::from_unix_millis(i64::try_from(millis).expect("a time of a test"))
+            .expect("a time")
+    }
+
+    #[test]
+    fn after_an_unproven_answer_a_look_alone_asks_a_daemon_at_another_port() {
+        let home = Home::new("client").expect("a home of the test");
+        let ((squat, p), (daemon, q)) = (bound(), bound());
+        let client = moved_to(home.folder(), p, q);
+        // The program at p proves under a key that no file names.
+        let at_p = serve(squat, 5, vec![(200, "{}".to_owned()); 2]);
+        let at_q = serve(daemon, 6, vec![(200, "{}".to_owned())]);
+        // The caller of an ask may build an address from p, as `hive open` does: no daemon at
+        // another port answers it, so nothing that the daemon makes goes to the program at p.
+        let error = client
+            .ask("GET", "/v1/installation", b"", WAIT)
+            .expect_err("the answer at p does not carry the proof of its file");
+        assert_eq!(
+            NotTheDaemon::of(&error),
+            Some(NotTheDaemon { port: p }),
+            "{error:?}"
+        );
+        assert_eq!(at_p.try_iter().collect::<Vec<_>>(), [bearer(7)]);
+        assert_eq!(
+            at_q.try_iter().collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "the daemon at {q} hears nothing of an ask after the answer at {p} failed the proof"
+        );
+        // A look reaches the daemon at q, with the token of its file, and p hears its own alone.
+        let answered = client
+            .get("/v1/installation")
+            .unwrap_or_else(|why| panic!("the daemon at {q} answers a look: {why}"));
+        assert_eq!(answered.status, 200);
+        assert_eq!(
+            at_p.try_iter().collect::<Vec<_>>(),
+            [bearer(7)],
+            "the token of the file of {q} goes to no other port"
+        );
+        assert_eq!(at_q.try_iter().collect::<Vec<_>>(), [bearer(9)]);
+    }
+
+    #[test]
+    fn a_request_asked_once_more_ends_within_its_one_deadline() {
+        let home = Home::new("client").expect("a home of the test");
+        let ((squat, p), (daemon, q)) = (bound(), bound());
+        let client = moved_to(home.folder(), p, q);
+        let _at_p = serve(squat, 5, vec![(200, "{}".to_owned())]);
+        let at_q = serve(daemon, 6, vec![(200, "{}".to_owned())]);
+        // The clock moves a second at each reading, and the wait is six seconds. The deadline, the
+        // bound of the first connect, the write of the request and the read of its answer at p
+        // read it at 0 to 3 s; the second ask connects at 4 s and writes at 5 s, and at 6 s, before
+        // it reads the answer at q, which carries the proof of its file, none of the wait is left.
+        let clock = Steps(std::sync::atomic::AtomicI64::new(0));
+        let wait = Duration::from_secs(6);
+        let error = client
+            .ask_by(
+                &clock,
+                Again::OrRefused,
+                "GET",
+                "/v1/installation",
+                b"",
+                wait,
+            )
+            .expect_err("the answer at q comes after the deadline, and the second ask has no wait of its own");
+        assert_eq!(
+            Silent::of(&error),
+            Some(Silent { port: q, wait }),
+            "{error:?}"
+        );
+        assert_eq!(
+            at_q.recv_timeout(WAIT).expect("the second ask reaches q"),
+            bearer(9)
+        );
+    }
+
+    #[test]
+    fn the_first_connect_of_an_ask_is_bounded_by_the_time_left() {
+        let clock = SimulatedClock::new(at(0));
+        let deadline = Deadline::after(&clock, Duration::from_secs(1));
+        assert_eq!(deadline.left_at_most(CONNECT_MOST), Some(CONNECT_MOST));
+        clock.set(at(960));
+        assert_eq!(
+            deadline.left_at_most(CONNECT_MOST),
+            Some(Duration::from_millis(40)),
+            "less is left than the bound of the connect"
+        );
+        clock.set(at(1000));
+        assert_eq!(deadline.left_at_most(CONNECT_MOST), None);
+        // The clock moves a second at each reading, and the wait is four seconds: the deadline, the
+        // bound of the first connect, the write of the request and the read of its answer at p
+        // read it at 0 to 3 s, and the second ask finds none of the wait left before it connects.
+        let home = Home::new("client").expect("a home of the test");
+        let ((squat, p), (daemon, q)) = (bound(), bound());
+        let client = moved_to(home.folder(), p, q);
+        let _at_p = serve(squat, 5, vec![(200, "{}".to_owned())]);
+        let clock = Steps(std::sync::atomic::AtomicI64::new(0));
+        let wait = Duration::from_secs(4);
+        let error = client
+            .ask_by(
+                &clock,
+                Again::OrRefused,
+                "GET",
+                "/v1/installation",
+                b"",
+                wait,
+            )
+            .expect_err("no time is left for the daemon at q");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        assert_eq!(
+            Silent::of(&error),
+            Some(Silent { port: q, wait }),
+            "{error:?}"
+        );
+        daemon
+            .set_nonblocking(true)
+            .expect("the port of the test does not block");
+        let taken = daemon.accept();
+        assert!(
+            taken
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock),
+            "the port {q} took a connect once the time of the request was gone: {taken:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_read_again_that_another_may_write_names_no_daemon() {
+        use hive_api::contract::door::API_FILE;
+
+        use crate::daemon::home::testing::let_others_write;
+
+        let home = Home::new("client").expect("a home of the test");
+        let ((squat, p), (daemon, q)) = (bound(), bound());
+        let client = moved_to(home.folder(), p, q);
+        // Another may change the file that names q: on Linux and macOS by its mode, on Windows by
+        // its DACL. The check of `find` does not read it, and the look ends at p.
+        let_others_write(&home.folder().join(API_FILE));
+        let at_p = serve(squat, 5, vec![(200, "{}".to_owned())]);
+        let at_q = serve(daemon, 6, vec![(200, "{}".to_owned())]);
+        let error = client
+            .get("/v1/installation")
+            .expect_err("no file of the user's own names another daemon");
+        assert_eq!(
+            NotTheDaemon::of(&error),
+            Some(NotTheDaemon { port: p }),
+            "{error:?}"
+        );
+        assert_eq!(at_p.try_iter().collect::<Vec<_>>(), [bearer(7)]);
+        assert_eq!(
+            at_q.try_iter().collect::<Vec<_>>(),
+            Vec::<String>::new(),
+            "a file that another may write sends no token to the port that it names"
+        );
+    }
+
+    #[test]
+    fn a_connection_closed_before_its_answer_is_said_so() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        let closing = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut line = String::new();
+                let _ =
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(&stream), &mut line);
+            }
+        });
+        let error = client(port)
+            .ask("GET", "/v1/installation", b"", WAIT)
+            .expect_err("no answer");
+        let _ = closing.join();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A clock that moves a second at each reading, so that a deadline passes in readings and
+    /// in no real time.
+    struct Steps(std::sync::atomic::AtomicI64);
+
+    impl Clock for Steps {
+        fn now(&self) -> Timestamp {
+            let seconds = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Timestamp::from_unix_millis(seconds * 1000).expect("a time")
+        }
+    }
+
+    #[test]
+    fn a_request_ends_at_its_one_deadline_however_its_answer_dribbles() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        // The server takes the request and sends a byte of an answer for each byte that the
+        // client could read, never its whole head: each read alone comes within any wait.
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut head = [0; 1024];
+                let _ = stream.read(&mut head);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+                while stream.write_all(b"x").is_ok() {}
+            }
+        });
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let clock = Steps(std::sync::atomic::AtomicI64::new(0));
+            let wait = Duration::from_secs(10);
+            let _ = asked.send(client(port).ask_by(
+                &clock,
+                Again::Unproven,
+                "GET",
+                "/v1/installation",
+                b"",
+                wait,
+            ));
+        });
+        let error = came
+            .recv_timeout(WAIT)
+            .expect("the request ends once its clock is past its wait")
+            .expect_err("no answer came whole");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        assert_eq!(
+            Silent::of(&error),
+            Some(Silent {
+                port,
+                wait: Duration::from_secs(10)
+            })
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("the daemon at 127.0.0.1:{port} did not answer within 10 s")
+        );
+    }
+
+    #[test]
+    fn an_answer_is_taken_once_its_length_is_in_without_the_close() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        let (_keep, held) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let proof = head
+                    .split("\r\n")
+                    .filter_map(|line| line.split_once(": "))
+                    .find(|(field, _)| field.eq_ignore_ascii_case(NONCE))
+                    .and_then(|(_, nonce)| Nonce::read(nonce))
+                    .map(|nonce| ProofKey::from_bytes([8; 32]).prove(&nonce))
+                    .unwrap_or_default();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\n{PROOF}: {proof}\r\nContent-Length: 2\r\n\r\n{{}}"
+                );
+                // The connection stays open until the test ends.
+                let _ = held.recv_timeout(WAIT);
+            }
+        });
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = asked.send(client(port).ask("GET", "/v1/installation", b"", WAIT));
+        });
+        let answered = came
+            .recv_timeout(GIVES_UP_WITHIN)
+            .unwrap_or_else(|_| {
+                panic!("the answer is whole within {GIVES_UP_WITHIN:?}, while its connection stays open")
+            })
+            .expect("an answer");
+        assert_eq!(
+            answered,
+            Answered {
+                status: 200,
+                body: b"{}".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn a_connect_waits_for_a_daemon_that_the_lock_of_its_home_says_runs() {
+        let home = Home::new("client").expect("a home of the test");
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = gone.local_addr().expect("a bound port").port();
+        drop(gone);
+        api_file(home.folder(), port, 7, 8);
+        // No daemon runs: the connect keeps its own bound.
+        let found = Client::find(home.folder()).expect("the client of api.json");
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = asked.send(found.ask("GET", "/v1/installation", b"", WAIT));
+        });
+        let error = came
+            .recv_timeout(GIVES_UP_WITHIN)
+            .unwrap_or_else(|_| {
+                panic!("the client gives up within {GIVES_UP_WITHIN:?} where the lock of the home is free")
+            })
+            .expect_err("nothing listens");
+        assert!(NothingListens::of(&error).is_some(), "{error:?}");
+        // A daemon runs, and takes its connect late, as load makes it: the client waits for it.
+        let lock = HomeLock::take(home.folder()).expect("the test holds the lock of the home");
+        let found = Client::find(home.folder()).expect("the client of api.json");
+        let (clock, waits) = told();
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = asked.send(found.ask_by(
+                &clock,
+                Again::Unproven,
+                "GET",
+                "/v1/installation",
+                b"",
+                WAIT,
+            ));
+        });
+        // The listener comes once the connect within the bound of a home where no daemon runs
+        // failed, and the client waits for the daemon that the lock says runs.
+        waits.recv_timeout(GIVES_UP_WITHIN).unwrap_or_else(|_| {
+            panic!("the client waits for a daemon that the lock of its home says runs, after its first connect failed")
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("the port again");
+        let _serving = serve(listener, 8, vec![(200, "{}".to_owned())]);
+        let answered = came
+            .recv_timeout(WAIT)
+            .expect("the request ends within its wait")
+            .unwrap_or_else(|why| panic!("a daemon that the lock says runs is waited for: {why}"));
+        assert_eq!(answered.status, 200);
+        drop(lock);
+    }
+
+    /// A clock that stands still, and tells the test once it is read after the start of a
+    /// request and the bound of its first connect: the connect within that bound failed, and the
+    /// client waits for a daemon that the lock of its home says runs. It moves no time, so the
+    /// request waits for what the test does and for no real time.
+    struct Told(std::sync::Mutex<(usize, Option<mpsc::Sender<()>>)>);
+
+    impl Clock for Told {
+        fn now(&self) -> Timestamp {
+            if let Ok(mut told) = self.0.lock() {
+                told.0 += 1;
+                if told.0 > 2
+                    && let Some(tell) = told.1.take()
+                {
+                    let _ = tell.send(());
+                }
+            }
+            Timestamp::from_unix_millis(0).expect("a time")
+        }
+    }
+
+    /// A clock that tells, and where it tells.
+    fn told() -> (Told, mpsc::Receiver<()>) {
+        let (tell, waits) = mpsc::channel();
+        (Told(std::sync::Mutex::new((0, Some(tell)))), waits)
+    }
+
+    #[test]
+    fn a_connect_reads_api_json_again_and_reaches_a_daemon_that_started_at_a_new_port() {
+        let home = Home::new("client").expect("a home of the test");
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let old = gone.local_addr().expect("a bound port").port();
+        drop(gone);
+        // The daemon that ended left its api.json, and the one that starts holds the lock from its
+        // first act and writes its own api.json, with a new token and a new proof key, only once
+        // its store is open.
+        api_file(home.folder(), old, 7, 8);
+        let lock = HomeLock::take(home.folder()).expect("the test holds the lock of the home");
+        let found = Client::find(home.folder()).expect("the client of api.json");
+        let (clock, waits) = told();
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = asked.send(found.ask_by(
+                &clock,
+                Again::Unproven,
+                "GET",
+                "/v1/installation",
+                b"",
+                WAIT,
+            ));
+        });
+        waits.recv_timeout(GIVES_UP_WITHIN).unwrap_or_else(|_| {
+            panic!("the client waits for a daemon that the lock of its home says runs, after its first connect failed")
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let new = listener.local_addr().expect("a bound port").port();
+        let heard = serve(listener, 6, vec![(200, "{}".to_owned())]);
+        api_file(home.folder(), new, 9, 6);
+        let answered = came
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|_| {
+                panic!("the client still asks the port {old} of the old api.json {WAIT:?} after the daemon wrote its port {new}")
+            })
+            .unwrap_or_else(|why| panic!("the daemon at the port of the new api.json answers: {why}"));
+        assert_eq!(answered.status, 200);
+        assert_eq!(
+            heard.try_iter().collect::<Vec<_>>(),
+            [bearer(9)],
+            "the request carries the token of the new api.json, and its answer the proof of its key"
+        );
+        drop(lock);
+    }
+
+    #[test]
+    fn a_daemon_that_runs_and_opens_no_port_within_the_wait_is_said_so() {
+        let home = Home::new("client").expect("a home of the test");
+        let gone = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = gone.local_addr().expect("a bound port").port();
+        drop(gone);
+        api_file(home.folder(), port, 7, 8);
+        let lock = HomeLock::take(home.folder()).expect("the test holds the lock of the home");
+        let found = Client::find(home.folder()).expect("the client of api.json");
+        // The clock is past the wait at its third reading, the first after the connect within
+        // the bound failed: the second gave that connect its bound.
+        let clock = Steps(std::sync::atomic::AtomicI64::new(0));
+        let wait = Duration::from_secs(2);
+        let error = found
+            .ask_by(
+                &clock,
+                Again::Unproven,
+                "GET",
+                "/v1/installation",
+                b"",
+                wait,
+            )
+            .expect_err("no port took a connect");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        assert_eq!(NoPort::of(&error), Some(NoPort { wait }), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "the daemon of this home runs, and opened no port within 2 s"
+        );
+        drop(lock);
+    }
+
+    #[test]
+    fn a_request_ends_at_its_deadline_however_slowly_its_body_is_taken() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        let port = listener.local_addr().expect("a bound port").port();
+        // The server reads 4 KiB at each tick of 100 ms, until the test ends: each write of the
+        // client moves some bytes within any wait, and the body never goes whole within its wait.
+        let (_keep, ticks) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut chunk = [0; 4096];
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    ticks.recv_timeout(Duration::from_millis(100))
+                {
+                    if !stream.read(&mut chunk).is_ok_and(|read| read > 0) {
+                        break;
+                    }
+                }
+            }
+        });
+        let wait = Duration::from_secs(2);
+        let (asked, came) = mpsc::channel();
+        thread::spawn(move || {
+            let body = vec![b'x'; 64 * 1024 * 1024];
+            let _ = asked.send(client(port).ask("POST", "/v1/hooks", &body, wait));
+        });
+        let error = came
+            .recv_timeout(WAIT)
+            .unwrap_or_else(|_| {
+                panic!("the client still writes {WAIT:?} after it began, with a wait of {wait:?}")
+            })
+            .expect_err("the body was not taken within the wait");
+        assert_eq!(Silent::of(&error), Some(Silent { port, wait }), "{error:?}");
     }
 
     #[test]

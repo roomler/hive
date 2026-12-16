@@ -1,4 +1,5 @@
-session-coordina · unfiled · 3 agents · needs you: 0
-  coordinator  claude-code  g1  starting
-  |- explore   in-session       done
-  `- reviewer  in-session       running
+session-coordina · unfiled · running · <1m · $0.00 · agents <1m
+ #  agent        state     took  cost   req  gen
+ 1  coordinator  starting   <1m  $0.00    0  g1
+ 2  |- explore   done       <1m  $0.00    0
+ 3  `- reviewer  running    <1m  $0.00    0

@@ -1,0 +1,153 @@
+//! The JSON of every command reads as the type of the route that it printed, and the type writes
+//! it back unchanged: `--json` prints the answers of the API as the daemon gave them, and adds
+//! nothing that the contract does not hold.
+//!
+//! The JSON is read from the stored output of the snapshots (`snapshot.rs`), so the check covers
+//! every golden log with no server of its own. `hive status --json` holds one member for each
+//! route that its loader asked ([`hive::cli::status::MEMBERS`]), and `trees` as a list of trees.
+
+use std::path::PathBuf;
+
+use hive::cli::status::MEMBERS;
+use hive_api::contract::cost::CostTable;
+use hive_api::contract::live::EventPage;
+use hive_api::contract::views::{
+    AccountPage, Installation, NodePage, One, ProjectPage, RunPage, RunTree, SessionPage,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+/// Reads `value` as `T` and writes it back: the same value, or what differs.
+fn through<T: DeserializeOwned + Serialize>(value: &Value) -> Result<(), String> {
+    let read: T = serde_json::from_value(value.clone()).map_err(|why| why.to_string())?;
+    let again = serde_json::to_value(&read).map_err(|why| why.to_string())?;
+    if &again == value {
+        Ok(())
+    } else {
+        Err(format!("written back as {again}"))
+    }
+}
+
+/// Holds an answer to the type of its route.
+fn held_to(route: &str, value: &Value) -> Result<(), String> {
+    match route {
+        "installation.get" => through::<Installation>(value),
+        "nodes.list" => through::<NodePage>(value),
+        "projects.list" => through::<ProjectPage>(value),
+        "runs.list" => through::<RunPage>(value),
+        "runs.tree" => through::<One<RunTree>>(value),
+        "sessions.list" => through::<SessionPage>(value),
+        "accounts.list" => through::<AccountPage>(value),
+        "cost.get" => through::<CostTable>(value),
+        "events.list" => through::<EventPage>(value),
+        other => Err(format!("no type is named here for the route {other}")),
+    }
+}
+
+/// The route whose answer a command prints with `--json`, by its first word.
+fn route_of(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "runs" => "runs.list",
+        "tree" => "runs.tree",
+        "cost" => "cost.get",
+        "accounts" => "accounts.list",
+        "cache" | "sessions" | "inbox" => "sessions.list",
+        "events" => "events.list",
+        _ => return None,
+    })
+}
+
+/// What `hive status --json` holds that does not read as its routes.
+fn status_faults(value: &Value) -> Vec<String> {
+    let Some(members) = value.as_object() else {
+        return vec!["it is no object".to_owned()];
+    };
+    let mut faults = Vec::new();
+    for name in members.keys() {
+        if !MEMBERS.iter().any(|(member, _)| member == name) {
+            faults.push(format!("{name} is no member of MEMBERS"));
+        }
+    }
+    for (member, route) in MEMBERS {
+        let Some(answer) = members.get(*member) else {
+            faults.push(format!("{member} is missing"));
+            continue;
+        };
+        let held = if *member == "trees" {
+            answer.as_array().map_or_else(
+                || Err("it is no list".to_owned()),
+                |trees| trees.iter().try_for_each(|tree| held_to(route, tree)),
+            )
+        } else {
+            held_to(route, answer)
+        };
+        if let Err(why) = held {
+            faults.push(format!("{member}: {why}"));
+        }
+    }
+    faults
+}
+
+/// What the JSON that `hive <command> --json` printed holds that does not read as its routes.
+pub fn faults_of(command: &str, value: &Value) -> Vec<String> {
+    if command == "status" {
+        return status_faults(value);
+    }
+    match route_of(command).map(|route| held_to(route, value)) {
+        Some(Ok(())) => Vec::new(),
+        Some(Err(why)) => vec![why],
+        None => vec!["no route is named here for the command".to_owned()],
+    }
+}
+
+#[test]
+fn the_json_of_every_command_reads_as_its_routes() {
+    let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("cli");
+    let mut faults = Vec::new();
+    let mut held = 0;
+    let logs = crate::snapshot::logs();
+    for (log, _) in &logs {
+        let file = folder.join(format!("{log}.json"));
+        let text = std::fs::read_to_string(&file)
+            .unwrap_or_else(|why| panic!("the stored JSON {} reads: {why}", file.display()));
+        let mut command = None;
+        for line in text.lines() {
+            if let Some(head) = line.strip_prefix("-- hive ") {
+                command = head
+                    .split_whitespace()
+                    .next()
+                    .filter(|_| head.ends_with("(0)"))
+                    .map(str::to_owned);
+                continue;
+            }
+            let Some(command) = &command else {
+                continue;
+            };
+            if line.starts_with("== ") || line.starts_with("! ") {
+                continue;
+            }
+            let value: Value = match serde_json::from_str(line) {
+                Ok(value) => value,
+                Err(why) => {
+                    faults.push(format!("{log}: hive {command}: {why}"));
+                    continue;
+                }
+            };
+            faults.extend(
+                faults_of(command, &value)
+                    .into_iter()
+                    .map(|why| format!("{log}: hive {command} --json: {why}")),
+            );
+            held += 1;
+        }
+    }
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert!(
+        held >= logs.len() * 9,
+        "the JSON of nine commands at least in each of the {} golden logs, the seed log among them, and {held} were read",
+        logs.len()
+    );
+}

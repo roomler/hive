@@ -1,0 +1,2108 @@
+== after 0 ==
+-- hive status (0)
+ HIVE  laptop, 0 nodes online, projects: all                    Wed 9 Jan  09:00
+ needs you  nothing
+ runs       0 live, 0 ended today
+ limits     no account
+ today      $0.00
+            cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ No run.
+-- hive runs --live (0)
+ No run.
+-- hive tree (4)
+! hive tree: The log holds no run yet.
+-- hive tree --mermaid (4)
+! hive tree: The log holds no run yet.
+-- hive sessions (0)
+No session.
+-- hive events (0)
+--after m1-6d158c27a3a417fc.0 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  cost   requests  cold starts
+ total    $0.00         0            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ No session runs.
+== after 503 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  1h00m  $11.52
+ limits     no account
+ today      $11.52   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  1h00m      18  $11.52  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  1h00m      18  $11.52  running
+-- hive tree (0)
+forty · city-map · running · 1h00m · $11.52 · agents 5h08m
+  #  agent           state     took  cost   req  tier        node    gen
+  1  coordinator     running  1h00m  $5.36   51  opus-5.5    laptop  g1
+  2  |- survey       done       25m  $0.22   20  haiku-5.5   laptop  g1
+  3  |- lead-legend  idle       30m  $1.42   15  opus-5.5    laptop  g1
+  4  |  |- legend-1  running    20m  $0.36    8  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  running    15m  $0.27    6  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  running    10m  $0.18    4  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  running     5m  $0.09    2  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  running    <1m  $0.04    1  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running    30m  $0.87    9  opus-5.5    laptop  g1
+ 10  |  |- tile-1    running    20m  $0.22    5  sonnet-5.5  laptop  g1
+ 11  |  `- tile-2    running     8m  $0.09    2  sonnet-5.5  laptop  g1
+ 12  |- lead-fonts   running    25m  $0.78    8  opus-5.5    laptop  g1
+ 13  |  |- glyphs    running    10m  $0.38    7  sonnet-5.5  laptop  g1
+ 14  |  `- font-1    running    10m  $0.04    1  sonnet-5.5  laptop  g1
+ 15  |- lead-roads   running    20m  $0.58    6  opus-5.5    laptop  g1
+ 16  |  `- road-1    running     5m  $0.04    1  sonnet-5.5  laptop  g1
+ 17  `- lead-labels  running    15m  $0.48    5  opus-5.5    laptop  g1
+ 18     `- label-1   running    <1m  $0.04    1  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>1h00m · $5.36"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>30m · $1.42"]
+    a4["legend-1<br/>20m · $0.36"]
+    a5["legend-2<br/>15m · $0.27"]
+    a6["legend-3<br/>10m · $0.18"]
+    a7["legend-4<br/>5m · $0.09"]
+    a8["legend-5<br/>#lt;1m · $0.04"]
+    a9["lead-tiles<br/>30m · $0.87"]
+    a10["tile-1<br/>20m · $0.22"]
+    a11["tile-2<br/>8m · $0.09"]
+    a12["lead-fonts<br/>25m · $0.78"]
+    a13["glyphs<br/>10m · $0.38"]
+    a14["font-1<br/>10m · $0.04"]
+    a15["lead-roads<br/>20m · $0.58"]
+    a16["road-1<br/>5m · $0.04"]
+    a17["lead-labels<br/>15m · $0.48"]
+    a18["label-1<br/>#lt;1m · $0.04"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a1 --> a12
+    a12 --> a13
+    a12 --> a14
+    a1 --> a15
+    a15 --> a16
+    a1 --> a17
+    a17 --> a18
+-- hive sessions (0)
+  #  agent        run    harness    gen  node     cost  state
+  1  label-1      forty  hive-fake  g1   laptop  $0.04  running <1m
+  2  legend-5     forty  hive-fake  g1   laptop  $0.04  running <1m
+  3  road-1       forty  hive-fake  g1   laptop  $0.04  running 5m
+  4  legend-4     forty  hive-fake  g1   laptop  $0.09  running 5m
+  5  tile-2       forty  hive-fake  g1   laptop  $0.09  running 8m
+  6  legend-3     forty  hive-fake  g1   laptop  $0.18  running 10m
+  7  glyphs       forty  hive-fake  g1   laptop  $0.38  running 10m
+  8  font-1       forty  hive-fake  g1   laptop  $0.04  running 10m
+  9  lead-labels  forty  hive-fake  g1   laptop  $0.48  running 15m
+ 10  legend-2     forty  hive-fake  g1   laptop  $0.27  running 15m
+ 11  lead-roads   forty  hive-fake  g1   laptop  $0.58  running 20m
+ 12  tile-1       forty  hive-fake  g1   laptop  $0.22  running 20m
+ 13  legend-1     forty  hive-fake  g1   laptop  $0.36  running 20m
+ 14  lead-fonts   forty  hive-fake  g1   laptop  $0.78  running 25m
+ 15  lead-tiles   forty  hive-fake  g1   laptop  $0.87  running 30m
+ 16  lead-legend  forty  hive-fake  g1   laptop  $1.42  idle 10m
+ 17  survey       forty  hive-fake  g1   laptop  $0.22  ended 30m
+ 18  coordinator  forty  hive-fake  g1   laptop  $5.36  running 20m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $11.52       152            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $11.52       152            0  $0.00
+ total  $11.52       152            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $11.52       152            0  $0.00
+ total                       $11.52       152            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  label-1      forty  running  no cache  -         -            6%
+  2  legend-5     forty  running  no cache  -         -            6%
+  3  road-1       forty  running  no cache  -         -            6%
+  4  legend-4     forty  running  no cache  -         -            6%
+  5  tile-2       forty  running  no cache  -         -            6%
+  6  legend-3     forty  running  no cache  -         -            6%
+  7  glyphs       forty  running  no cache  -         -            6%
+  8  font-1       forty  running  no cache  -         -            6%
+  9  lead-labels  forty  running  no cache  -         -            8%
+ 10  legend-2     forty  running  no cache  -         -            6%
+ 11  lead-roads   forty  running  no cache  -         -            8%
+ 12  tile-1       forty  running  no cache  -         -            6%
+ 13  legend-1     forty  running  no cache  -         -            6%
+ 14  lead-fonts   forty  running  no cache  -         -            8%
+ 15  lead-tiles   forty  running  no cache  -         -            8%
+ 16  lead-legend  forty  idle     no cache  -         -            7%
+ 17  coordinator  forty  running  no cache  -         -            8%
+== after 568 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:04
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  1h04m  $12.78
+ limits     no account
+ today      $12.78   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  1h04m      19  $12.78  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  1h04m      19  $12.78  running
+-- hive tree (0)
+forty · city-map · running · 1h04m · $12.78 · agents 6h16m
+  #  agent           state        took  cost   req  tier        node    gen
+  1  coordinator     running     1h04m  $5.57   53  opus-5.5    laptop  g1
+  2  |- survey       done          25m  $0.22   20  haiku-5.5   laptop  g1
+  3  |- lead-legend  idle          34m  $1.42   15  opus-5.5    laptop  g1
+  4  |  |- legend-1  running       24m  $0.40    9  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  running       19m  $0.31    7  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  running       14m  $0.27    6  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  running        9m  $0.18    4  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  running        4m  $0.09    2  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running       34m  $0.97   10  opus-5.5    laptop  g1
+ 10  |  |- tile-1    running       24m  $0.27    6  sonnet-5.5  laptop  g1
+ 11  |  |- tile-2    running       12m  $0.13    3  sonnet-5.5  laptop  g1
+ 12  |  `- tile-3    running       <1m  $0.04    1  sonnet-5.5  laptop  g1
+ 13  |- lead-fonts   running       29m  $0.87    9  opus-5.5    laptop  g1
+ 14  |  |- glyphs    no session    14m  $0.54   10  sonnet-5.5  laptop  g1
+ 15  |  `- font-1    running       14m  $0.09    2  sonnet-5.5  laptop  g1
+ 16  |- lead-roads   running       24m  $0.68    7  opus-5.5    laptop  g1
+ 17  |  `- road-1    running        9m  $0.04    1  sonnet-5.5  laptop  g1
+ 18  `- lead-labels  running       19m  $0.58    6  opus-5.5    laptop  g1
+ 19     `- label-1   running        4m  $0.04    1  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>1h04m · $5.57"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>34m · $1.42"]
+    a4["legend-1<br/>24m · $0.40"]
+    a5["legend-2<br/>19m · $0.31"]
+    a6["legend-3<br/>14m · $0.27"]
+    a7["legend-4<br/>9m · $0.18"]
+    a8["legend-5<br/>4m · $0.09"]
+    a9["lead-tiles<br/>34m · $0.97"]
+    a10["tile-1<br/>24m · $0.27"]
+    a11["tile-2<br/>12m · $0.13"]
+    a12["tile-3<br/>#lt;1m · $0.04"]
+    a13["lead-fonts<br/>29m · $0.87"]
+    a14["glyphs<br/>14m · $0.54"]
+    a15["font-1<br/>14m · $0.09"]
+    a16["lead-roads<br/>24m · $0.68"]
+    a17["road-1<br/>9m · $0.04"]
+    a18["lead-labels<br/>19m · $0.58"]
+    a19["label-1<br/>4m · $0.04"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a9 --> a12
+    a1 --> a13
+    a13 --> a14
+    a13 --> a15
+    a1 --> a16
+    a16 --> a17
+    a1 --> a18
+    a18 --> a19
+-- hive sessions (0)
+  #  agent        run    harness    gen  node     cost  state
+  1  tile-3       forty  hive-fake  g1   laptop  $0.04  running <1m
+  2  label-1      forty  hive-fake  g1   laptop  $0.04  running 4m
+  3  legend-5     forty  hive-fake  g1   laptop  $0.09  running 4m
+  4  road-1       forty  hive-fake  g1   laptop  $0.04  running 9m
+  5  legend-4     forty  hive-fake  g1   laptop  $0.18  running 9m
+  6  tile-2       forty  hive-fake  g1   laptop  $0.13  running 12m
+  7  legend-3     forty  hive-fake  g1   laptop  $0.27  running 14m
+  8  glyphs       forty  hive-fake  g1   laptop  $0.54  ended <1m
+  9  font-1       forty  hive-fake  g1   laptop  $0.09  running 14m
+ 10  lead-labels  forty  hive-fake  g1   laptop  $0.58  running 19m
+ 11  legend-2     forty  hive-fake  g1   laptop  $0.31  running 19m
+ 12  lead-roads   forty  hive-fake  g1   laptop  $0.68  running 24m
+ 13  tile-1       forty  hive-fake  g1   laptop  $0.27  running 24m
+ 14  legend-1     forty  hive-fake  g1   laptop  $0.40  running 24m
+ 15  lead-fonts   forty  hive-fake  g1   laptop  $0.87  running 29m
+ 16  lead-tiles   forty  hive-fake  g1   laptop  $0.97  running 34m
+ 17  lead-legend  forty  hive-fake  g1   laptop  $1.42  idle 14m
+ 18  survey       forty  hive-fake  g1   laptop  $0.22  ended 34m
+ 19  coordinator  forty  hive-fake  g1   laptop  $5.57  running 24m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $12.78       172            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $12.78       172            0  $0.00
+ total  $12.78       172            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $12.78       172            0  $0.00
+ total                       $12.78       172            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  tile-3       forty  running  no cache  -         -            6%
+  2  label-1      forty  running  no cache  -         -            6%
+  3  legend-5     forty  running  no cache  -         -            6%
+  4  road-1       forty  running  no cache  -         -            6%
+  5  legend-4     forty  running  no cache  -         -            6%
+  6  tile-2       forty  running  no cache  -         -            6%
+  7  legend-3     forty  running  no cache  -         -            6%
+  8  font-1       forty  running  no cache  -         -            6%
+  9  lead-labels  forty  running  no cache  -         -            8%
+ 10  legend-2     forty  running  no cache  -         -            6%
+ 11  lead-roads   forty  running  no cache  -         -            8%
+ 12  tile-1       forty  running  no cache  -         -            6%
+ 13  legend-1     forty  running  no cache  -         -            6%
+ 14  lead-fonts   forty  running  no cache  -         -            8%
+ 15  lead-tiles   forty  running  no cache  -         -            8%
+ 16  lead-legend  forty  idle     no cache  -         -            7%
+ 17  coordinator  forty  running  no cache  -         -            8%
+== after 1154 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:40
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  1h40m  $25.79
+ limits     no account
+ today      $25.79   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  1h40m      31  $25.79  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  1h40m      31  $25.79  running
+-- hive tree (0)
+forty · city-map · running · 1h40m · $25.79 · agents 19h10m
+  #  agent           state     took  cost   req  tier        node    gen
+  1  coordinator     running  1h40m  $7.48   71  opus-5.5    laptop  g1
+  2  |- survey       done       25m  $0.22   20  haiku-5.5   laptop  g1
+  3  |- lead-legend  done     1h10m  $2.32   25  opus-5.5    laptop  g1
+  4  |  |- legend-1  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running  1h10m  $2.14   22  opus-5.5    laptop  g1
+ 10  |  |- tile-1    done       50m  $0.54   12  sonnet-5.5  laptop  g1
+ 11  |  |- tile-2    running    48m  $0.54   12  sonnet-5.5  laptop  g1
+ 12  |  |- tile-3    running    36m  $0.36    8  sonnet-5.5  laptop  g1
+ 13  |  |- tile-4    running    24m  $0.27    6  sonnet-5.5  laptop  g1
+ 14  |  `- tile-5    running    12m  $0.13    3  sonnet-5.5  laptop  g1
+ 15  |- lead-fonts   running  1h05m  $2.04   21  opus-5.5    laptop  g1
+ 16  |  |- glyphs    running    50m  $1.64   30  sonnet-5.5  laptop  g3
+ 17  |  |- font-1    running    50m  $0.18    4  sonnet-5.5  laptop  g1
+ 18  |  |- font-2    running    35m  $0.13    3  sonnet-5.5  laptop  g1
+ 19  |  |- font-3    running    20m  $0.09    2  sonnet-5.5  laptop  g1
+ 20  |  `- font-4    running     5m  $0.04    1  sonnet-5.5  laptop  g1
+ 21  |- lead-roads   running  1h00m  $2.04   21  opus-5.5    laptop  g1
+ 22  |  |- road-1    running    45m  $0.22    5  sonnet-5.5  laptop  g1
+ 23  |  |- road-2    running    35m  $0.18    4  sonnet-5.5  laptop  g1
+ 24  |  |- road-3    running    25m  $0.13    3  sonnet-5.5  laptop  g1
+ 25  |  |- road-4    running    15m  $0.09    2  sonnet-5.5  laptop  g1
+ 26  |  `- road-5    running     5m  $0.04    1  sonnet-5.5  laptop  g1
+ 27  `- lead-labels  running    55m  $1.75   18  opus-5.5    laptop  g1
+ 28     |- label-1   running    40m  $0.18    4  sonnet-5.5  laptop  g1
+ 29     |- label-2   running    30m  $0.13    3  sonnet-5.5  laptop  g1
+ 30     |- label-3   running    20m  $0.09    2  sonnet-5.5  laptop  g1
+ 31     `- label-4   running    10m  $0.04    1  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>1h40m · $7.48"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>1h10m · $2.32"]
+    a4["legend-1<br/>30m · $0.54"]
+    a5["legend-2<br/>30m · $0.54"]
+    a6["legend-3<br/>30m · $0.54"]
+    a7["legend-4<br/>30m · $0.54"]
+    a8["legend-5<br/>30m · $0.54"]
+    a9["lead-tiles<br/>1h10m · $2.14"]
+    a10["tile-1<br/>50m · $0.54"]
+    a11["tile-2<br/>48m · $0.54"]
+    a12["tile-3<br/>36m · $0.36"]
+    a13["tile-4<br/>24m · $0.27"]
+    a14["tile-5<br/>12m · $0.13"]
+    a15["lead-fonts<br/>1h05m · $2.04"]
+    a16["glyphs<br/>50m · $1.64"]
+    a17["font-1<br/>50m · $0.18"]
+    a18["font-2<br/>35m · $0.13"]
+    a19["font-3<br/>20m · $0.09"]
+    a20["font-4<br/>5m · $0.04"]
+    a21["lead-roads<br/>1h00m · $2.04"]
+    a22["road-1<br/>45m · $0.22"]
+    a23["road-2<br/>35m · $0.18"]
+    a24["road-3<br/>25m · $0.13"]
+    a25["road-4<br/>15m · $0.09"]
+    a26["road-5<br/>5m · $0.04"]
+    a27["lead-labels<br/>55m · $1.75"]
+    a28["label-1<br/>40m · $0.18"]
+    a29["label-2<br/>30m · $0.13"]
+    a30["label-3<br/>20m · $0.09"]
+    a31["label-4<br/>10m · $0.04"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a9 --> a12
+    a9 --> a13
+    a9 --> a14
+    a1 --> a15
+    a15 --> a16
+    a15 --> a17
+    a15 --> a18
+    a15 --> a19
+    a15 --> a20
+    a1 --> a21
+    a21 --> a22
+    a21 --> a23
+    a21 --> a24
+    a21 --> a25
+    a21 --> a26
+    a1 --> a27
+    a27 --> a28
+    a27 --> a29
+    a27 --> a30
+    a27 --> a31
+-- hive sessions (0)
+  #  agent        run    harness    gen  node     cost  state
+  1  font-4       forty  hive-fake  g1   laptop  $0.04  running 5m
+  2  road-5       forty  hive-fake  g1   laptop  $0.04  running 5m
+  3  label-4      forty  hive-fake  g1   laptop  $0.04  running 10m
+  4  tile-5       forty  hive-fake  g1   laptop  $0.13  running 12m
+  5  road-4       forty  hive-fake  g1   laptop  $0.09  running 15m
+  6  label-3      forty  hive-fake  g1   laptop  $0.09  running 20m
+  7  font-3       forty  hive-fake  g1   laptop  $0.09  running 20m
+  8  glyphs       forty  hive-fake  g3   laptop  $0.54  running 22m
+  9  tile-4       forty  hive-fake  g1   laptop  $0.27  running 24m
+ 10  road-3       forty  hive-fake  g1   laptop  $0.13  running 25m
+ 11  label-2      forty  hive-fake  g1   laptop  $0.13  running 30m
+ 12  road-2       forty  hive-fake  g1   laptop  $0.18  running 35m
+ 13  font-2       forty  hive-fake  g1   laptop  $0.13  running 35m
+ 14  glyphs       forty  hive-fake  g2   laptop  $0.54  ended 22m
+ 15  tile-3       forty  hive-fake  g1   laptop  $0.36  running 36m
+ 16  label-1      forty  hive-fake  g1   laptop  $0.18  running 40m
+ 17  legend-5     forty  hive-fake  g1   laptop  $0.54  ended 10m
+ 18  road-1       forty  hive-fake  g1   laptop  $0.22  running 45m
+ 19  legend-4     forty  hive-fake  g1   laptop  $0.54  ended 15m
+ 20  tile-2       forty  hive-fake  g1   laptop  $0.54  running 48m
+ 21  legend-3     forty  hive-fake  g1   laptop  $0.54  ended 20m
+ 22  glyphs       forty  hive-fake  g1   laptop  $0.54  ended 36m
+ 23  font-1       forty  hive-fake  g1   laptop  $0.18  running 50m
+ 24  lead-labels  forty  hive-fake  g1   laptop  $1.75  running 55m
+ 25  legend-2     forty  hive-fake  g1   laptop  $0.54  ended 25m
+ 26  lead-roads   forty  hive-fake  g1   laptop  $2.04  running <1m
+ 27  tile-1       forty  hive-fake  g1   laptop  $0.54  ended 10m
+ 28  legend-1     forty  hive-fake  g1   laptop  $0.54  ended 30m
+ 29  lead-fonts   forty  hive-fake  g1   laptop  $2.04  running 5m
+ 30  lead-tiles   forty  hive-fake  g1   laptop  $2.14  running 10m
+ 31  lead-legend  forty  hive-fake  g1   laptop  $2.32  ended <1m
+ 32  survey       forty  hive-fake  g1   laptop  $0.22  ended 1h10m
+ 33  coordinator  forty  hive-fake  g1   laptop  $7.48  running 1h00m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $25.79       364            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $25.79       364            0  $0.00
+ total  $25.79       364            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $25.79       364            0  $0.00
+ total                       $25.79       364            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  font-4       forty  running  no cache  -         -            6%
+  2  road-5       forty  running  no cache  -         -            6%
+  3  label-4      forty  running  no cache  -         -            6%
+  4  tile-5       forty  running  no cache  -         -            6%
+  5  road-4       forty  running  no cache  -         -            6%
+  6  label-3      forty  running  no cache  -         -            6%
+  7  font-3       forty  running  no cache  -         -            6%
+  8  glyphs       forty  running  no cache  -         -            6%
+  9  tile-4       forty  running  no cache  -         -            6%
+ 10  road-3       forty  running  no cache  -         -            6%
+ 11  label-2      forty  running  no cache  -         -            6%
+ 12  road-2       forty  running  no cache  -         -            6%
+ 13  font-2       forty  running  no cache  -         -            6%
+ 14  tile-3       forty  running  no cache  -         -            6%
+ 15  label-1      forty  running  no cache  -         -            6%
+ 16  road-1       forty  running  no cache  -         -            6%
+ 17  tile-2       forty  running  no cache  -         -            6%
+ 18  font-1       forty  running  no cache  -         -            6%
+ 19  lead-labels  forty  running  no cache  -         -            8%
+ 20  lead-roads   forty  running  no cache  -         -            8%
+ 21  lead-fonts   forty  running  no cache  -         -            8%
+ 22  lead-tiles   forty  running  no cache  -         -            8%
+ 23  coordinator  forty  running  no cache  -         -            8%
+== after 1438 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  11:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  2h00m  $31.07
+ limits     no account
+ today      $31.07   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  2h00m      38  $31.07  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  2h00m      38  $31.07  running
+-- hive tree (0)
+forty · city-map · running · 2h00m · $31.07 · agents 27h54m
+  #  agent           state     took  cost   req  tier        node    gen
+  1  coordinator     running  2h00m  $8.54   81  opus-5.5    laptop  g1
+  2  |- survey       done       25m  $0.22   20  haiku-5.5   laptop  g1
+  3  |- lead-legend  done     1h10m  $2.32   25  opus-5.5    laptop  g1
+  4  |  |- legend-1  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  done       30m  $0.54   12  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running  1h30m  $2.43   25  opus-5.5    laptop  g1
+ 10  |  |- tile-1    done       50m  $0.54   12  sonnet-5.5  laptop  g1
+ 11  |  |- tile-2    done       50m  $0.54   12  sonnet-5.5  laptop  g1
+ 12  |  |- tile-3    done       50m  $0.54   12  sonnet-5.5  laptop  g1
+ 13  |  |- tile-4    running    44m  $0.45   10  sonnet-5.5  laptop  g1
+ 14  |  |- tile-5    running    32m  $0.36    8  sonnet-5.5  laptop  g1
+ 15  |  |- tile-6    running    20m  $0.22    5  sonnet-5.5  laptop  g1
+ 16  |  `- tile-7    running     8m  $0.09    2  sonnet-5.5  laptop  g1
+ 17  |- lead-fonts   running  1h25m  $2.34   24  opus-5.5    laptop  g1
+ 18  |  |- glyphs    running  1h10m  $2.30   42  sonnet-5.5  laptop  g5
+ 19  |  |- font-1    running  1h10m  $0.27    6  sonnet-5.5  laptop  g1
+ 20  |  |- font-2    running    55m  $0.22    5  sonnet-5.5  laptop  g1
+ 21  |  |- font-3    running    40m  $0.18    4  sonnet-5.5  laptop  g1
+ 22  |  |- font-4    running    25m  $0.09    2  sonnet-5.5  laptop  g1
+ 23  |  `- font-5    running    10m  $0.04    1  sonnet-5.5  laptop  g1
+ 24  |- lead-roads   running  1h20m  $2.24   23  opus-5.5    laptop  g1
+ 25  |  |- road-1    running  1h05m  $0.27    6  sonnet-5.5  laptop  g1
+ 26  |  |- road-2    running    55m  $0.27    6  sonnet-5.5  laptop  g1
+ 27  |  |- road-3    running    45m  $0.22    5  sonnet-5.5  laptop  g1
+ 28  |  |- road-4    running    35m  $0.18    4  sonnet-5.5  laptop  g1
+ 29  |  |- road-5    running    25m  $0.13    3  sonnet-5.5  laptop  g1
+ 30  |  |- road-6    running    15m  $0.09    2  sonnet-5.5  laptop  g1
+ 31  |  `- road-7    running     5m  $0.04    1  sonnet-5.5  laptop  g1
+ 32  `- lead-labels  running  1h15m  $2.24   23  opus-5.5    laptop  g1
+ 33     |- label-1   running  1h00m  $0.27    6  sonnet-5.5  laptop  g1
+ 34     |- label-2   running    50m  $0.22    5  sonnet-5.5  laptop  g1
+ 35     |- label-3   running    40m  $0.18    4  sonnet-5.5  laptop  g1
+ 36     |- label-4   running    30m  $0.13    3  sonnet-5.5  laptop  g1
+ 37     |- label-5   running    20m  $0.09    2  sonnet-5.5  laptop  g1
+ 38     `- label-6   running    10m  $0.04    1  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>2h00m · $8.54"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>1h10m · $2.32"]
+    a4["legend-1<br/>30m · $0.54"]
+    a5["legend-2<br/>30m · $0.54"]
+    a6["legend-3<br/>30m · $0.54"]
+    a7["legend-4<br/>30m · $0.54"]
+    a8["legend-5<br/>30m · $0.54"]
+    a9["lead-tiles<br/>1h30m · $2.43"]
+    a10["tile-1<br/>50m · $0.54"]
+    a11["tile-2<br/>50m · $0.54"]
+    a12["tile-3<br/>50m · $0.54"]
+    a13["tile-4<br/>44m · $0.45"]
+    a14["tile-5<br/>32m · $0.36"]
+    a15["tile-6<br/>20m · $0.22"]
+    a16["tile-7<br/>8m · $0.09"]
+    a17["lead-fonts<br/>1h25m · $2.34"]
+    a18["glyphs<br/>1h10m · $2.30"]
+    a19["font-1<br/>1h10m · $0.27"]
+    a20["font-2<br/>55m · $0.22"]
+    a21["font-3<br/>40m · $0.18"]
+    a22["font-4<br/>25m · $0.09"]
+    a23["font-5<br/>10m · $0.04"]
+    a24["lead-roads<br/>1h20m · $2.24"]
+    a25["road-1<br/>1h05m · $0.27"]
+    a26["road-2<br/>55m · $0.27"]
+    a27["road-3<br/>45m · $0.22"]
+    a28["road-4<br/>35m · $0.18"]
+    a29["road-5<br/>25m · $0.13"]
+    a30["road-6<br/>15m · $0.09"]
+    a31["road-7<br/>5m · $0.04"]
+    a32["lead-labels<br/>1h15m · $2.24"]
+    a33["label-1<br/>1h00m · $0.27"]
+    a34["label-2<br/>50m · $0.22"]
+    a35["label-3<br/>40m · $0.18"]
+    a36["label-4<br/>30m · $0.13"]
+    a37["label-5<br/>20m · $0.09"]
+    a38["label-6<br/>10m · $0.04"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a9 --> a12
+    a9 --> a13
+    a9 --> a14
+    a9 --> a15
+    a9 --> a16
+    a1 --> a17
+    a17 --> a18
+    a17 --> a19
+    a17 --> a20
+    a17 --> a21
+    a17 --> a22
+    a17 --> a23
+    a1 --> a24
+    a24 --> a25
+    a24 --> a26
+    a24 --> a27
+    a24 --> a28
+    a24 --> a29
+    a24 --> a30
+    a24 --> a31
+    a1 --> a32
+    a32 --> a33
+    a32 --> a34
+    a32 --> a35
+    a32 --> a36
+    a32 --> a37
+    a32 --> a38
+-- hive sessions (0)
+  #  agent        run    harness    gen  node     cost  state
+  1  glyphs       forty  hive-fake  g5   laptop  $0.10  running 2m
+  2  road-7       forty  hive-fake  g1   laptop  $0.04  running 5m
+  3  tile-7       forty  hive-fake  g1   laptop  $0.09  running 8m
+  4  label-6      forty  hive-fake  g1   laptop  $0.04  running 10m
+  5  font-5       forty  hive-fake  g1   laptop  $0.04  running 10m
+  6  road-6       forty  hive-fake  g1   laptop  $0.09  running 15m
+  7  glyphs       forty  hive-fake  g4   laptop  $0.54  ended 2m
+  8  label-5      forty  hive-fake  g1   laptop  $0.09  running 20m
+  9  tile-6       forty  hive-fake  g1   laptop  $0.22  running 20m
+ 10  font-4       forty  hive-fake  g1   laptop  $0.09  running 25m
+ 11  road-5       forty  hive-fake  g1   laptop  $0.13  running 25m
+ 12  label-4      forty  hive-fake  g1   laptop  $0.13  running 30m
+ 13  tile-5       forty  hive-fake  g1   laptop  $0.36  running 32m
+ 14  road-4       forty  hive-fake  g1   laptop  $0.18  running 35m
+ 15  label-3      forty  hive-fake  g1   laptop  $0.18  running 40m
+ 16  font-3       forty  hive-fake  g1   laptop  $0.18  running 40m
+ 17  glyphs       forty  hive-fake  g3   laptop  $0.54  ended 16m
+ 18  tile-4       forty  hive-fake  g1   laptop  $0.45  running 44m
+ 19  road-3       forty  hive-fake  g1   laptop  $0.22  running 45m
+ 20  label-2      forty  hive-fake  g1   laptop  $0.22  running 50m
+ 21  road-2       forty  hive-fake  g1   laptop  $0.27  running 55m
+ 22  font-2       forty  hive-fake  g1   laptop  $0.22  running 55m
+ 23  glyphs       forty  hive-fake  g2   laptop  $0.54  ended 42m
+ 24  tile-3       forty  hive-fake  g1   laptop  $0.54  ended 6m
+ 25  label-1      forty  hive-fake  g1   laptop  $0.27  running 1h00m
+ 26  legend-5     forty  hive-fake  g1   laptop  $0.54  ended 30m
+ 27  road-1       forty  hive-fake  g1   laptop  $0.27  running 1h05m
+ 28  legend-4     forty  hive-fake  g1   laptop  $0.54  ended 35m
+ 29  tile-2       forty  hive-fake  g1   laptop  $0.54  ended 18m
+ 30  legend-3     forty  hive-fake  g1   laptop  $0.54  ended 40m
+ 31  glyphs       forty  hive-fake  g1   laptop  $0.54  ended 56m
+ 32  font-1       forty  hive-fake  g1   laptop  $0.27  running 1h10m
+ 33  lead-labels  forty  hive-fake  g1   laptop  $2.24  running 15m
+ 34  legend-2     forty  hive-fake  g1   laptop  $0.54  ended 45m
+ 35  lead-roads   forty  hive-fake  g1   laptop  $2.24  running 20m
+ 36  tile-1       forty  hive-fake  g1   laptop  $0.54  ended 30m
+ 37  legend-1     forty  hive-fake  g1   laptop  $0.54  ended 50m
+ 38  lead-fonts   forty  hive-fake  g1   laptop  $2.34  running 25m
+ 39  lead-tiles   forty  hive-fake  g1   laptop  $2.43  running 30m
+ 40  lead-legend  forty  hive-fake  g1   laptop  $2.32  ended 20m
+ 41  survey       forty  hive-fake  g1   laptop  $0.22  ended 1h30m
+ 42  coordinator  forty  hive-fake  g1   laptop  $8.54  running 1h20m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $31.07       450            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $31.07       450            0  $0.00
+ total  $31.07       450            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $31.07       450            0  $0.00
+ total                       $31.07       450            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  glyphs       forty  running  no cache  -         -            6%
+  2  road-7       forty  running  no cache  -         -            6%
+  3  tile-7       forty  running  no cache  -         -            6%
+  4  label-6      forty  running  no cache  -         -            6%
+  5  font-5       forty  running  no cache  -         -            6%
+  6  road-6       forty  running  no cache  -         -            6%
+  7  label-5      forty  running  no cache  -         -            6%
+  8  tile-6       forty  running  no cache  -         -            6%
+  9  font-4       forty  running  no cache  -         -            6%
+ 10  road-5       forty  running  no cache  -         -            6%
+ 11  label-4      forty  running  no cache  -         -            6%
+ 12  tile-5       forty  running  no cache  -         -            6%
+ 13  road-4       forty  running  no cache  -         -            6%
+ 14  label-3      forty  running  no cache  -         -            6%
+ 15  font-3       forty  running  no cache  -         -            6%
+ 16  tile-4       forty  running  no cache  -         -            6%
+ 17  road-3       forty  running  no cache  -         -            6%
+ 18  label-2      forty  running  no cache  -         -            6%
+ 19  road-2       forty  running  no cache  -         -            6%
+ 20  font-2       forty  running  no cache  -         -            6%
+ 21  label-1      forty  running  no cache  -         -            6%
+ 22  road-1       forty  running  no cache  -         -            6%
+ 23  font-1       forty  running  no cache  -         -            6%
+ 24  lead-labels  forty  running  no cache  -         -            8%
+ 25  lead-roads   forty  running  no cache  -         -            8%
+ 26  lead-fonts   forty  running  no cache  -         -            8%
+ 27  lead-tiles   forty  running  no cache  -         -            8%
+ 28  coordinator  forty  running  no cache  -         -            8%
+== after 2089 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  12:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  3h00m  $44.48
+ limits     no account
+ today      $44.48   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  3h00m      40  $44.48  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  3h00m      40  $44.48  running
+-- hive tree (0)
+forty · city-map · running · 3h00m · $44.48 · agents 54h20m
+  #  agent           state     took  cost    req  tier        node    gen
+  1  coordinator     running  3h00m  $10.78  102  opus-5.5    laptop  g1
+  2  |- survey       done       25m  $0.22    20  haiku-5.5   laptop  g1
+  3  |- lead-legend  done     1h10m  $2.32    25  opus-5.5    laptop  g1
+  4  |  |- legend-1  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running  2h30m  $3.31    34  opus-5.5    laptop  g1
+ 10  |  |- tile-1    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 11  |  |- tile-2    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 12  |  |- tile-3    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 13  |  |- tile-4    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 14  |  |- tile-5    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 15  |  |- tile-6    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 16  |  |- tile-7    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 17  |  `- tile-8    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 18  |- lead-fonts   running  2h25m  $3.12    32  opus-5.5    laptop  g1
+ 19  |  |- glyphs    running  2h10m  $4.17    76  sonnet-5.5  laptop  g8
+ 20  |  |- font-1    running  2h10m  $0.49    11  sonnet-5.5  laptop  g1
+ 21  |  |- font-2    running  1h55m  $0.45    10  sonnet-5.5  laptop  g1
+ 22  |  |- font-3    running  1h40m  $0.36     8  sonnet-5.5  laptop  g1
+ 23  |  |- font-4    running  1h25m  $0.31     7  sonnet-5.5  laptop  g1
+ 24  |  `- font-5    running  1h10m  $0.27     6  sonnet-5.5  laptop  g1
+ 25  |- lead-roads   running  2h20m  $3.12    32  opus-5.5    laptop  g1
+ 26  |  |- road-1    running  2h05m  $0.54    12  sonnet-5.5  laptop  g1
+ 27  |  |- road-2    running  1h55m  $0.54    12  sonnet-5.5  laptop  g1
+ 28  |  |- road-3    running  1h45m  $0.45    10  sonnet-5.5  laptop  g1
+ 29  |  |- road-4    running  1h35m  $0.40     9  sonnet-5.5  laptop  g1
+ 30  |  |- road-5    running  1h25m  $0.36     8  sonnet-5.5  laptop  g1
+ 31  |  |- road-6    running  1h15m  $0.31     7  sonnet-5.5  laptop  g1
+ 32  |  `- road-7    running  1h05m  $0.27     6  sonnet-5.5  laptop  g1
+ 33  |- lead-labels  running  2h15m  $3.02    31  opus-5.5    laptop  g1
+ 34  |  |- label-1   running  2h00m  $0.54    12  sonnet-5.5  laptop  g1
+ 35  |  |- label-2   running  1h50m  $0.49    11  sonnet-5.5  laptop  g1
+ 36  |  |- label-3   running  1h40m  $0.45    10  sonnet-5.5  laptop  g1
+ 37  |  |- label-4   running  1h30m  $0.40     9  sonnet-5.5  laptop  g1
+ 38  |  |- label-5   running  1h20m  $0.36     8  sonnet-5.5  laptop  g1
+ 39  |  `- label-6   running  1h10m  $0.31     7  sonnet-5.5  laptop  g1
+ 40  `- review       running    <1m  $0.04     1  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>3h00m · $10.78"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>1h10m · $2.32"]
+    a4["legend-1<br/>30m · $0.54"]
+    a5["legend-2<br/>30m · $0.54"]
+    a6["legend-3<br/>30m · $0.54"]
+    a7["legend-4<br/>30m · $0.54"]
+    a8["legend-5<br/>30m · $0.54"]
+    a9["lead-tiles<br/>2h30m · $3.31"]
+    a10["tile-1<br/>50m · $0.54"]
+    a11["tile-2<br/>50m · $0.54"]
+    a12["tile-3<br/>50m · $0.54"]
+    a13["tile-4<br/>50m · $0.54"]
+    a14["tile-5<br/>50m · $0.54"]
+    a15["tile-6<br/>50m · $0.54"]
+    a16["tile-7<br/>50m · $0.54"]
+    a17["tile-8<br/>50m · $0.54"]
+    a18["lead-fonts<br/>2h25m · $3.12"]
+    a19["glyphs<br/>2h10m · $4.17"]
+    a20["font-1<br/>2h10m · $0.49"]
+    a21["font-2<br/>1h55m · $0.45"]
+    a22["font-3<br/>1h40m · $0.36"]
+    a23["font-4<br/>1h25m · $0.31"]
+    a24["font-5<br/>1h10m · $0.27"]
+    a25["lead-roads<br/>2h20m · $3.12"]
+    a26["road-1<br/>2h05m · $0.54"]
+    a27["road-2<br/>1h55m · $0.54"]
+    a28["road-3<br/>1h45m · $0.45"]
+    a29["road-4<br/>1h35m · $0.40"]
+    a30["road-5<br/>1h25m · $0.36"]
+    a31["road-6<br/>1h15m · $0.31"]
+    a32["road-7<br/>1h05m · $0.27"]
+    a33["lead-labels<br/>2h15m · $3.02"]
+    a34["label-1<br/>2h00m · $0.54"]
+    a35["label-2<br/>1h50m · $0.49"]
+    a36["label-3<br/>1h40m · $0.45"]
+    a37["label-4<br/>1h30m · $0.40"]
+    a38["label-5<br/>1h20m · $0.36"]
+    a39["label-6<br/>1h10m · $0.31"]
+    a40["review<br/>#lt;1m · $0.04"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a9 --> a12
+    a9 --> a13
+    a9 --> a14
+    a9 --> a15
+    a9 --> a16
+    a9 --> a17
+    a1 --> a18
+    a18 --> a19
+    a18 --> a20
+    a18 --> a21
+    a18 --> a22
+    a18 --> a23
+    a18 --> a24
+    a1 --> a25
+    a25 --> a26
+    a25 --> a27
+    a25 --> a28
+    a25 --> a29
+    a25 --> a30
+    a25 --> a31
+    a25 --> a32
+    a1 --> a33
+    a33 --> a34
+    a33 --> a35
+    a33 --> a36
+    a33 --> a37
+    a33 --> a38
+    a33 --> a39
+    a1 --> a40
+-- hive sessions (0)
+  #  agent        run    harness    gen  node      cost  state
+  1  review       forty  hive-fake  g1   laptop   $0.04  running <1m
+  2  glyphs       forty  hive-fake  g8   laptop   $0.32  running 8m
+  3  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 8m
+  4  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 34m
+  5  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 6m
+  6  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 48m
+  7  road-7       forty  hive-fake  g1   laptop   $0.27  running 1h05m
+  8  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 18m
+  9  label-6      forty  hive-fake  g1   laptop   $0.31  running 1h10m
+ 10  font-5       forty  hive-fake  g1   laptop   $0.27  running 1h10m
+ 11  road-6       forty  hive-fake  g1   laptop   $0.31  running 1h15m
+ 12  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 1h02m
+ 13  label-5      forty  hive-fake  g1   laptop   $0.36  running 1h20m
+ 14  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 30m
+ 15  font-4       forty  hive-fake  g1   laptop   $0.31  running 1h25m
+ 16  road-5       forty  hive-fake  g1   laptop   $0.36  running 1h25m
+ 17  label-4      forty  hive-fake  g1   laptop   $0.40  running 1h30m
+ 18  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 42m
+ 19  road-4       forty  hive-fake  g1   laptop   $0.40  running 1h35m
+ 20  label-3      forty  hive-fake  g1   laptop   $0.45  running 1h40m
+ 21  font-3       forty  hive-fake  g1   laptop   $0.36  running 1h40m
+ 22  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 1h16m
+ 23  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 54m
+ 24  road-3       forty  hive-fake  g1   laptop   $0.45  running 1h45m
+ 25  label-2      forty  hive-fake  g1   laptop   $0.49  running 1h50m
+ 26  road-2       forty  hive-fake  g1   laptop   $0.54  running 1h55m
+ 27  font-2       forty  hive-fake  g1   laptop   $0.45  running 1h55m
+ 28  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 1h42m
+ 29  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 1h06m
+ 30  label-1      forty  hive-fake  g1   laptop   $0.54  running 2h00m
+ 31  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 1h30m
+ 32  road-1       forty  hive-fake  g1   laptop   $0.54  running 2h05m
+ 33  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 1h35m
+ 34  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 1h18m
+ 35  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 1h40m
+ 36  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 1h56m
+ 37  font-1       forty  hive-fake  g1   laptop   $0.49  running 2h10m
+ 38  lead-labels  forty  hive-fake  g1   laptop   $3.02  running 1h15m
+ 39  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 1h45m
+ 40  lead-roads   forty  hive-fake  g1   laptop   $3.12  running 1h20m
+ 41  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 1h30m
+ 42  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 1h50m
+ 43  lead-fonts   forty  hive-fake  g1   laptop   $3.12  running 1h25m
+ 44  lead-tiles   forty  hive-fake  g1   laptop   $3.31  running 1h30m
+ 45  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 1h20m
+ 46  survey       forty  hive-fake  g1   laptop   $0.22  ended 2h30m
+ 47  coordinator  forty  hive-fake  g1   laptop  $10.78  running 30m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $44.48       672            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $44.48       672            0  $0.00
+ total  $44.48       672            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $44.48       672            0  $0.00
+ total                       $44.48       672            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  review       forty  running  no cache  -         -            6%
+  2  glyphs       forty  running  no cache  -         -            6%
+  3  road-7       forty  running  no cache  -         -            6%
+  4  label-6      forty  running  no cache  -         -            6%
+  5  font-5       forty  running  no cache  -         -            6%
+  6  road-6       forty  running  no cache  -         -            6%
+  7  label-5      forty  running  no cache  -         -            6%
+  8  font-4       forty  running  no cache  -         -            6%
+  9  road-5       forty  running  no cache  -         -            6%
+ 10  label-4      forty  running  no cache  -         -            6%
+ 11  road-4       forty  running  no cache  -         -            6%
+ 12  label-3      forty  running  no cache  -         -            6%
+ 13  font-3       forty  running  no cache  -         -            6%
+ 14  road-3       forty  running  no cache  -         -            6%
+ 15  label-2      forty  running  no cache  -         -            6%
+ 16  road-2       forty  running  no cache  -         -            6%
+ 17  font-2       forty  running  no cache  -         -            6%
+ 18  label-1      forty  running  no cache  -         -            6%
+ 19  road-1       forty  running  no cache  -         -            6%
+ 20  font-1       forty  running  no cache  -         -            6%
+ 21  lead-labels  forty  running  no cache  -         -            8%
+ 22  lead-roads   forty  running  no cache  -         -            8%
+ 23  lead-fonts   forty  running  no cache  -         -            8%
+ 24  lead-tiles   forty  running  no cache  -         -            8%
+ 25  coordinator  forty  running  no cache  -         -            8%
+== after 2296 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  12:20
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  3h20m  $49.18
+ limits     no account
+ today      $49.18   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  3h20m      40  $49.18  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  3h20m      40  $49.18  running
+-- hive tree (0)
+forty · city-map · running · 3h20m · $49.18 · agents 62h40m
+  #  agent           state        took  cost    req  tier        node    gen
+  1  coordinator     running     3h20m  $11.52  109  opus-5.5    laptop  g1
+  2  |- survey       done          25m  $0.22    20  haiku-5.5   laptop  g1
+  3  |- lead-legend  done        1h10m  $2.32    25  opus-5.5    laptop  g1
+  4  |  |- legend-1  done          30m  $0.54    12  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  done          30m  $0.54    12  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  done          30m  $0.54    12  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  done          30m  $0.54    12  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  done          30m  $0.54    12  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running     2h50m  $3.70    38  opus-5.5    laptop  g1
+ 10  |  |- tile-1    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 11  |  |- tile-2    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 12  |  |- tile-3    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 13  |  |- tile-4    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 14  |  |- tile-5    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 15  |  |- tile-6    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 16  |  |- tile-7    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 17  |  `- tile-8    done          50m  $0.54    12  sonnet-5.5  laptop  g1
+ 18  |- lead-fonts   running     2h45m  $3.41    35  opus-5.5    laptop  g1
+ 19  |  |- glyphs    no session  2h30m  $4.94    90  sonnet-5.5  laptop  g9
+ 20  |  |- font-1    running     2h30m  $0.54    12  sonnet-5.5  laptop  g1
+ 21  |  |- font-2    running     2h15m  $0.54    12  sonnet-5.5  laptop  g1
+ 22  |  |- font-3    running     2h00m  $0.45    10  sonnet-5.5  laptop  g1
+ 23  |  |- font-4    running     1h45m  $0.40     9  sonnet-5.5  laptop  g1
+ 24  |  `- font-5    running     1h30m  $0.36     8  sonnet-5.5  laptop  g1
+ 25  |- lead-roads   running     2h40m  $3.41    35  opus-5.5    laptop  g1
+ 26  |  |- road-1    running     2h25m  $0.54    12  sonnet-5.5  laptop  g1
+ 27  |  |- road-2    running     2h15m  $0.54    12  sonnet-5.5  laptop  g1
+ 28  |  |- road-3    running     2h05m  $0.54    12  sonnet-5.5  laptop  g1
+ 29  |  |- road-4    running     1h55m  $0.54    12  sonnet-5.5  laptop  g1
+ 30  |  |- road-5    running     1h45m  $0.45    10  sonnet-5.5  laptop  g1
+ 31  |  |- road-6    running     1h35m  $0.40     9  sonnet-5.5  laptop  g1
+ 32  |  `- road-7    running     1h25m  $0.36     8  sonnet-5.5  laptop  g1
+ 33  |- lead-labels  running     2h35m  $3.31    34  opus-5.5    laptop  g1
+ 34  |  |- label-1   running     2h20m  $0.54    12  sonnet-5.5  laptop  g1
+ 35  |  |- label-2   running     2h10m  $0.54    12  sonnet-5.5  laptop  g1
+ 36  |  |- label-3   running     2h00m  $0.54    12  sonnet-5.5  laptop  g1
+ 37  |  |- label-4   running     1h50m  $0.49    11  sonnet-5.5  laptop  g1
+ 38  |  |- label-5   running     1h40m  $0.45    10  sonnet-5.5  laptop  g1
+ 39  |  `- label-6   running     1h30m  $0.40     9  sonnet-5.5  laptop  g1
+ 40  `- review       running       20m  $0.66    14  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>3h20m · $11.52"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>1h10m · $2.32"]
+    a4["legend-1<br/>30m · $0.54"]
+    a5["legend-2<br/>30m · $0.54"]
+    a6["legend-3<br/>30m · $0.54"]
+    a7["legend-4<br/>30m · $0.54"]
+    a8["legend-5<br/>30m · $0.54"]
+    a9["lead-tiles<br/>2h50m · $3.70"]
+    a10["tile-1<br/>50m · $0.54"]
+    a11["tile-2<br/>50m · $0.54"]
+    a12["tile-3<br/>50m · $0.54"]
+    a13["tile-4<br/>50m · $0.54"]
+    a14["tile-5<br/>50m · $0.54"]
+    a15["tile-6<br/>50m · $0.54"]
+    a16["tile-7<br/>50m · $0.54"]
+    a17["tile-8<br/>50m · $0.54"]
+    a18["lead-fonts<br/>2h45m · $3.41"]
+    a19["glyphs<br/>2h30m · $4.94"]
+    a20["font-1<br/>2h30m · $0.54"]
+    a21["font-2<br/>2h15m · $0.54"]
+    a22["font-3<br/>2h00m · $0.45"]
+    a23["font-4<br/>1h45m · $0.40"]
+    a24["font-5<br/>1h30m · $0.36"]
+    a25["lead-roads<br/>2h40m · $3.41"]
+    a26["road-1<br/>2h25m · $0.54"]
+    a27["road-2<br/>2h15m · $0.54"]
+    a28["road-3<br/>2h05m · $0.54"]
+    a29["road-4<br/>1h55m · $0.54"]
+    a30["road-5<br/>1h45m · $0.45"]
+    a31["road-6<br/>1h35m · $0.40"]
+    a32["road-7<br/>1h25m · $0.36"]
+    a33["lead-labels<br/>2h35m · $3.31"]
+    a34["label-1<br/>2h20m · $0.54"]
+    a35["label-2<br/>2h10m · $0.54"]
+    a36["label-3<br/>2h00m · $0.54"]
+    a37["label-4<br/>1h50m · $0.49"]
+    a38["label-5<br/>1h40m · $0.45"]
+    a39["label-6<br/>1h30m · $0.40"]
+    a40["review<br/>20m · $0.66"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a9 --> a12
+    a9 --> a13
+    a9 --> a14
+    a9 --> a15
+    a9 --> a16
+    a9 --> a17
+    a1 --> a18
+    a18 --> a19
+    a18 --> a20
+    a18 --> a21
+    a18 --> a22
+    a18 --> a23
+    a18 --> a24
+    a1 --> a25
+    a25 --> a26
+    a25 --> a27
+    a25 --> a28
+    a25 --> a29
+    a25 --> a30
+    a25 --> a31
+    a25 --> a32
+    a1 --> a33
+    a33 --> a34
+    a33 --> a35
+    a33 --> a36
+    a33 --> a37
+    a33 --> a38
+    a33 --> a39
+    a1 --> a40
+-- hive sessions (0)
+  #  agent        run    harness    gen  node      cost  state
+  1  glyphs       forty  hive-fake  g9   laptop   $0.54  ended <1m
+  2  review       forty  hive-fake  g1   laptop   $0.66  running 20m
+  3  glyphs       forty  hive-fake  g8   laptop   $0.54  ended 14m
+  4  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 28m
+  5  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 54m
+  6  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 26m
+  7  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 1h08m
+  8  road-7       forty  hive-fake  g1   laptop   $0.36  running 1h25m
+  9  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 38m
+ 10  label-6      forty  hive-fake  g1   laptop   $0.40  running 1h30m
+ 11  font-5       forty  hive-fake  g1   laptop   $0.36  running 1h30m
+ 12  road-6       forty  hive-fake  g1   laptop   $0.40  running 1h35m
+ 13  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 1h22m
+ 14  label-5      forty  hive-fake  g1   laptop   $0.45  running 1h40m
+ 15  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 50m
+ 16  font-4       forty  hive-fake  g1   laptop   $0.40  running 1h45m
+ 17  road-5       forty  hive-fake  g1   laptop   $0.45  running 1h45m
+ 18  label-4      forty  hive-fake  g1   laptop   $0.49  running 1h50m
+ 19  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 1h02m
+ 20  road-4       forty  hive-fake  g1   laptop   $0.54  running 1h55m
+ 21  label-3      forty  hive-fake  g1   laptop   $0.54  running 2h00m
+ 22  font-3       forty  hive-fake  g1   laptop   $0.45  running 2h00m
+ 23  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 1h36m
+ 24  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 1h14m
+ 25  road-3       forty  hive-fake  g1   laptop   $0.54  running 2h05m
+ 26  label-2      forty  hive-fake  g1   laptop   $0.54  running 2h10m
+ 27  road-2       forty  hive-fake  g1   laptop   $0.54  running 2h15m
+ 28  font-2       forty  hive-fake  g1   laptop   $0.54  running 2h15m
+ 29  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 2h02m
+ 30  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 1h26m
+ 31  label-1      forty  hive-fake  g1   laptop   $0.54  running 2h20m
+ 32  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 1h50m
+ 33  road-1       forty  hive-fake  g1   laptop   $0.54  running 2h25m
+ 34  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 1h55m
+ 35  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 1h38m
+ 36  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 2h00m
+ 37  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 2h16m
+ 38  font-1       forty  hive-fake  g1   laptop   $0.54  running 2h30m
+ 39  lead-labels  forty  hive-fake  g1   laptop   $3.31  running 1h35m
+ 40  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 2h05m
+ 41  lead-roads   forty  hive-fake  g1   laptop   $3.41  running 1h40m
+ 42  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 1h50m
+ 43  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 2h10m
+ 44  lead-fonts   forty  hive-fake  g1   laptop   $3.41  running 1h45m
+ 45  lead-tiles   forty  hive-fake  g1   laptop   $3.70  running 1h50m
+ 46  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 1h40m
+ 47  survey       forty  hive-fake  g1   laptop   $0.22  ended 2h50m
+ 48  coordinator  forty  hive-fake  g1   laptop  $11.52  running 50m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $49.18       748            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $49.18       748            0  $0.00
+ total  $49.18       748            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $49.18       748            0  $0.00
+ total                       $49.18       748            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  review       forty  running  no cache  -         -            6%
+  2  road-7       forty  running  no cache  -         -            6%
+  3  label-6      forty  running  no cache  -         -            6%
+  4  font-5       forty  running  no cache  -         -            6%
+  5  road-6       forty  running  no cache  -         -            6%
+  6  label-5      forty  running  no cache  -         -            6%
+  7  font-4       forty  running  no cache  -         -            6%
+  8  road-5       forty  running  no cache  -         -            6%
+  9  label-4      forty  running  no cache  -         -            6%
+ 10  road-4       forty  running  no cache  -         -            6%
+ 11  label-3      forty  running  no cache  -         -            6%
+ 12  font-3       forty  running  no cache  -         -            6%
+ 13  road-3       forty  running  no cache  -         -            6%
+ 14  label-2      forty  running  no cache  -         -            6%
+ 15  road-2       forty  running  no cache  -         -            6%
+ 16  font-2       forty  running  no cache  -         -            6%
+ 17  label-1      forty  running  no cache  -         -            6%
+ 18  road-1       forty  running  no cache  -         -            6%
+ 19  font-1       forty  running  no cache  -         -            6%
+ 20  lead-labels  forty  running  no cache  -         -            8%
+ 21  lead-roads   forty  running  no cache  -         -            8%
+ 22  lead-fonts   forty  running  no cache  -         -            8%
+ 23  lead-tiles   forty  running  no cache  -         -            8%
+ 24  coordinator  forty  running  no cache  -         -            8%
+== after 2481 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  13:03
+ needs you  nothing
+ runs       1 live, 0 ended today
+            forty  city-map  running  4h03m  $54.49
+ limits     no account
+ today      $54.49   no tier 100%
+            cache hit 93%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  4h03m      40  $54.49  running
+-- hive runs --live (0)
+ #  run    project    took  agents  cost    state
+ 1  forty  city-map  4h03m      40  $54.49  running
+-- hive tree (0)
+forty · city-map · running · 4h03m · $54.49 · agents 80h50m
+  #  agent           state     took  cost    req  tier        node    gen
+  1  coordinator     running  4h03m  $12.70  120  opus-5.5    laptop  g1
+  2  |- survey       done       25m  $0.22    20  haiku-5.5   laptop  g1
+  3  |- lead-legend  done     1h10m  $2.32    25  opus-5.5    laptop  g1
+  4  |  |- legend-1  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  5  |  |- legend-2  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  6  |  |- legend-3  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  7  |  |- legend-4  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  8  |  `- legend-5  done       30m  $0.54    12  sonnet-5.5  laptop  g1
+  9  |- lead-tiles   running  3h33m  $3.90    40  opus-5.5    laptop  g1
+ 10  |  |- tile-1    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 11  |  |- tile-2    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 12  |  |- tile-3    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 13  |  |- tile-4    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 14  |  |- tile-5    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 15  |  |- tile-6    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 16  |  |- tile-7    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 17  |  `- tile-8    done       50m  $0.54    12  sonnet-5.5  laptop  g1
+ 18  |- lead-fonts   running  3h28m  $3.90    40  opus-5.5    laptop  g1
+ 19  |  |- glyphs    running  3h13m  $5.49   100  sonnet-5.5  laptop  g10
+ 20  |  |- font-1    running  3h13m  $0.54    12  sonnet-5.5  laptop  g1
+ 21  |  |- font-2    running  2h58m  $0.54    12  sonnet-5.5  laptop  g1
+ 22  |  |- font-3    running  2h43m  $0.54    12  sonnet-5.5  laptop  g1
+ 23  |  |- font-4    running  2h28m  $0.54    12  sonnet-5.5  laptop  g1
+ 24  |  `- font-5    running  2h13m  $0.54    12  sonnet-5.5  laptop  g1
+ 25  |- lead-roads   running  3h23m  $3.90    40  opus-5.5    laptop  g1
+ 26  |  |- road-1    running  3h08m  $0.54    12  sonnet-5.5  laptop  g1
+ 27  |  |- road-2    running  2h58m  $0.54    12  sonnet-5.5  laptop  g1
+ 28  |  |- road-3    running  2h48m  $0.54    12  sonnet-5.5  laptop  g1
+ 29  |  |- road-4    running  2h38m  $0.54    12  sonnet-5.5  laptop  g1
+ 30  |  |- road-5    running  2h28m  $0.54    12  sonnet-5.5  laptop  g1
+ 31  |  |- road-6    running  2h18m  $0.54    12  sonnet-5.5  laptop  g1
+ 32  |  `- road-7    running  2h08m  $0.54    12  sonnet-5.5  laptop  g1
+ 33  |- lead-labels  running  3h18m  $3.90    40  opus-5.5    laptop  g1
+ 34  |  |- label-1   running  3h03m  $0.54    12  sonnet-5.5  laptop  g1
+ 35  |  |- label-2   running  2h53m  $0.54    12  sonnet-5.5  laptop  g1
+ 36  |  |- label-3   running  2h43m  $0.54    12  sonnet-5.5  laptop  g1
+ 37  |  |- label-4   running  2h33m  $0.54    12  sonnet-5.5  laptop  g1
+ 38  |  |- label-5   running  2h23m  $0.54    12  sonnet-5.5  laptop  g1
+ 39  |  `- label-6   running  2h13m  $0.54    12  sonnet-5.5  laptop  g1
+ 40  `- review       running  1h03m  $1.41    30  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>4h03m · $12.70"]
+    a2["survey<br/>25m · $0.22"]
+    a3["lead-legend<br/>1h10m · $2.32"]
+    a4["legend-1<br/>30m · $0.54"]
+    a5["legend-2<br/>30m · $0.54"]
+    a6["legend-3<br/>30m · $0.54"]
+    a7["legend-4<br/>30m · $0.54"]
+    a8["legend-5<br/>30m · $0.54"]
+    a9["lead-tiles<br/>3h33m · $3.90"]
+    a10["tile-1<br/>50m · $0.54"]
+    a11["tile-2<br/>50m · $0.54"]
+    a12["tile-3<br/>50m · $0.54"]
+    a13["tile-4<br/>50m · $0.54"]
+    a14["tile-5<br/>50m · $0.54"]
+    a15["tile-6<br/>50m · $0.54"]
+    a16["tile-7<br/>50m · $0.54"]
+    a17["tile-8<br/>50m · $0.54"]
+    a18["lead-fonts<br/>3h28m · $3.90"]
+    a19["glyphs<br/>3h13m · $5.49"]
+    a20["font-1<br/>3h13m · $0.54"]
+    a21["font-2<br/>2h58m · $0.54"]
+    a22["font-3<br/>2h43m · $0.54"]
+    a23["font-4<br/>2h28m · $0.54"]
+    a24["font-5<br/>2h13m · $0.54"]
+    a25["lead-roads<br/>3h23m · $3.90"]
+    a26["road-1<br/>3h08m · $0.54"]
+    a27["road-2<br/>2h58m · $0.54"]
+    a28["road-3<br/>2h48m · $0.54"]
+    a29["road-4<br/>2h38m · $0.54"]
+    a30["road-5<br/>2h28m · $0.54"]
+    a31["road-6<br/>2h18m · $0.54"]
+    a32["road-7<br/>2h08m · $0.54"]
+    a33["lead-labels<br/>3h18m · $3.90"]
+    a34["label-1<br/>3h03m · $0.54"]
+    a35["label-2<br/>2h53m · $0.54"]
+    a36["label-3<br/>2h43m · $0.54"]
+    a37["label-4<br/>2h33m · $0.54"]
+    a38["label-5<br/>2h23m · $0.54"]
+    a39["label-6<br/>2h13m · $0.54"]
+    a40["review<br/>1h03m · $1.41"]
+    a1 --> a2
+    a1 --> a3
+    a3 --> a4
+    a3 --> a5
+    a3 --> a6
+    a3 --> a7
+    a3 --> a8
+    a1 --> a9
+    a9 --> a10
+    a9 --> a11
+    a9 --> a12
+    a9 --> a13
+    a9 --> a14
+    a9 --> a15
+    a9 --> a16
+    a9 --> a17
+    a1 --> a18
+    a18 --> a19
+    a18 --> a20
+    a18 --> a21
+    a18 --> a22
+    a18 --> a23
+    a18 --> a24
+    a1 --> a25
+    a25 --> a26
+    a25 --> a27
+    a25 --> a28
+    a25 --> a29
+    a25 --> a30
+    a25 --> a31
+    a25 --> a32
+    a1 --> a33
+    a33 --> a34
+    a33 --> a35
+    a33 --> a36
+    a33 --> a37
+    a33 --> a38
+    a33 --> a39
+    a1 --> a40
+-- hive sessions (0)
+  #  agent        run    harness    gen  node      cost  state
+  1  glyphs       forty  hive-fake  g10  laptop   $0.54  running 43m
+  2  glyphs       forty  hive-fake  g9   laptop   $0.54  ended 43m
+  3  review       forty  hive-fake  g1   laptop   $1.41  running 33m
+  4  glyphs       forty  hive-fake  g8   laptop   $0.54  ended 57m
+  5  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 1h11m
+  6  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 1h37m
+  7  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 1h09m
+  8  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 1h51m
+  9  road-7       forty  hive-fake  g1   laptop   $0.54  running 2h08m
+ 10  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 1h21m
+ 11  label-6      forty  hive-fake  g1   laptop   $0.54  running 2h13m
+ 12  font-5       forty  hive-fake  g1   laptop   $0.54  running 2h13m
+ 13  road-6       forty  hive-fake  g1   laptop   $0.54  running 2h18m
+ 14  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 2h05m
+ 15  label-5      forty  hive-fake  g1   laptop   $0.54  running 2h23m
+ 16  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 1h33m
+ 17  font-4       forty  hive-fake  g1   laptop   $0.54  running 2h28m
+ 18  road-5       forty  hive-fake  g1   laptop   $0.54  running 2h28m
+ 19  label-4      forty  hive-fake  g1   laptop   $0.54  running 2h33m
+ 20  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 1h45m
+ 21  road-4       forty  hive-fake  g1   laptop   $0.54  running 2h38m
+ 22  label-3      forty  hive-fake  g1   laptop   $0.54  running 2h43m
+ 23  font-3       forty  hive-fake  g1   laptop   $0.54  running 2h43m
+ 24  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 2h19m
+ 25  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 1h57m
+ 26  road-3       forty  hive-fake  g1   laptop   $0.54  running 2h48m
+ 27  label-2      forty  hive-fake  g1   laptop   $0.54  running 2h53m
+ 28  road-2       forty  hive-fake  g1   laptop   $0.54  running 2h58m
+ 29  font-2       forty  hive-fake  g1   laptop   $0.54  running 2h58m
+ 30  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 2h45m
+ 31  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 2h09m
+ 32  label-1      forty  hive-fake  g1   laptop   $0.54  running 3h03m
+ 33  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 2h33m
+ 34  road-1       forty  hive-fake  g1   laptop   $0.54  running 3h08m
+ 35  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 2h38m
+ 36  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 2h21m
+ 37  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 2h43m
+ 38  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 2h59m
+ 39  font-1       forty  hive-fake  g1   laptop   $0.54  running 3h13m
+ 40  lead-labels  forty  hive-fake  g1   laptop   $3.90  running 2h18m
+ 41  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 2h48m
+ 42  lead-roads   forty  hive-fake  g1   laptop   $3.90  running 2h23m
+ 43  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 2h33m
+ 44  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 2h53m
+ 45  lead-fonts   forty  hive-fake  g1   laptop   $3.90  running 2h28m
+ 46  lead-tiles   forty  hive-fake  g1   laptop   $3.90  running 2h33m
+ 47  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 2h23m
+ 48  survey       forty  hive-fake  g1   laptop   $0.22  ended 3h33m
+ 49  coordinator  forty  hive-fake  g1   laptop  $12.70  running 1h33m
+-- hive events (0)
+2030-01-09T09:00:00Z  run.started                run 01b905e6
+2030-01-09T09:00:00Z  (unread: kind)
+2030-01-09T09:00:00Z  agent.started              run 01b905e6  agent 01b905e6
+2030-01-09T09:00:00Z  session.launched           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.started            run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  session.reported           run 01b905e6  session 01b905e6
+2030-01-09T09:00:00Z  turn.started               run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:00:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:01:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:01:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:02:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:02:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:03:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:04:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:04:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:05:00Z  agent.started              run 01b905e6  agent 01b905eb
+2030-01-09T09:05:00Z  session.launched           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.started            run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  session.reported           run 01b905e6  session 01b905eb
+2030-01-09T09:05:00Z  turn.started               run 01b905e6  session 01b905eb
+2030-01-09T09:05:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:05:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:05:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:05:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:06:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:06:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:06:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:07:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:06:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:07:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:07:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:08:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:08:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:08:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:08:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:09:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:09:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:10:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:09:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:10:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:10:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:11:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:10:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:11:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:11:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:12:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:12:00Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:12:34Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:13:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:13:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:13:08Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:13:42Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:17Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:14:17Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:14:51Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:14:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:15:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:15:25Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:16:00Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:15:37Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:16:15Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:16:34Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:17:08Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:16:52Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:17:30Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:17:42Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:18:17Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:18:07Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:18:45Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  model_request.completed    run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  model_request.completed    run 01b905e6  session 01b905eb
+2030-01-09T09:18:51Z  tool.called                run 01b905e6  session 01b905e6
+2030-01-09T09:19:25Z  tool.finished              run 01b905e6  session 01b905e6
+2030-01-09T09:19:22Z  tool.called                run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  tool.finished              run 01b905e6  session 01b905eb
+2030-01-09T09:20:00Z  model_request.completed    run 01b905e6  session 01b905e6
+--after m1-6d158c27a3a417fc.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $54.49       827            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $54.49       827            0  $0.00
+ total  $54.49       827            0  $0.00
+-- hive cost --by project,role,day (0)
+ project   role  day         cost    requests  cold starts
+ city-map  -     2030-01-09  $54.49       827            0  $0.00
+ total                       $54.49       827            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+  #  agent        run    state    cache     lifetime  cold start  ctx
+  1  glyphs       forty  running  no cache  -         -            6%
+  2  review       forty  running  no cache  -         -            6%
+  3  road-7       forty  running  no cache  -         -            6%
+  4  label-6      forty  running  no cache  -         -            6%
+  5  font-5       forty  running  no cache  -         -            6%
+  6  road-6       forty  running  no cache  -         -            6%
+  7  label-5      forty  running  no cache  -         -            6%
+  8  font-4       forty  running  no cache  -         -            6%
+  9  road-5       forty  running  no cache  -         -            6%
+ 10  label-4      forty  running  no cache  -         -            6%
+ 11  road-4       forty  running  no cache  -         -            6%
+ 12  label-3      forty  running  no cache  -         -            6%
+ 13  font-3       forty  running  no cache  -         -            6%
+ 14  road-3       forty  running  no cache  -         -            6%
+ 15  label-2      forty  running  no cache  -         -            6%
+ 16  road-2       forty  running  no cache  -         -            6%
+ 17  font-2       forty  running  no cache  -         -            6%
+ 18  label-1      forty  running  no cache  -         -            6%
+ 19  road-1       forty  running  no cache  -         -            6%
+ 20  font-1       forty  running  no cache  -         -            6%
+ 21  lead-labels  forty  running  no cache  -         -            8%
+ 22  lead-roads   forty  running  no cache  -         -            8%
+ 23  lead-fonts   forty  running  no cache  -         -            8%
+ 24  lead-tiles   forty  running  no cache  -         -            8%
+ 25  coordinator  forty  running  no cache  -         -            8%

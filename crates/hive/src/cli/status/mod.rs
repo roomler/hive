@@ -1,0 +1,482 @@
+//! `hive status`: the first screen of the cockpit as a few lines, for a quick look and for a
+//! script.
+//!
+//! ```text
+//!  HIVE  laptop, 1 node online, projects: all                    Fri 4 Jan  22:14
+//!  needs you  1  reviewer  shop-backend/export-214  waiting 12m  cold in 9m
+//!  runs       1 live, 2 ended today
+//!              export-214  shop-backend  needs you  3h12m  $18.39
+//!  limits      a  5h 46%  wk 70%
+//!              b  no limit read yet
+//!  today      $18.39   deep 55%   standard 43%
+//!             cache hit 94%  cold starts 0  $0.00
+//! ```
+//!
+//! The command loads what the terminal cockpit loads, through the cockpit's own loader
+//! (`hive_tui::load::load`), and makes the cockpit's page of it ([`cockpit`]): the head, the items
+//! that need the person, the live runs, the limits and today, in the cockpit's words and figures.
+//! The page is that of the time of the newest answer: a span that runs to now runs to it, as the
+//! command line reads no clock for a figure. Today is the day of the answer of the lists in the
+//! zone of the installation, as in the cockpit.
+//!
+//! With `--json` it prints one object, each member the answer of one route as the daemon gave it
+//! ([`MEMBERS`]), and `trees` a list of the answers of `runs.tree`, one for each live run: a script
+//! reads each member by the schema of its route in the document of the API.
+
+use std::collections::BTreeMap;
+
+use hive_tui::load::{self, Loaded, Stale};
+use hive_tui::page::Page;
+use serde_json::Value;
+
+use super::code::Code;
+use super::look::cockpit::{self, Recorder, run_word};
+use super::out::text::{Align, Column, Table, WIDTH, cut, printable, width_of};
+use super::out::{Mark, Style, figure};
+use super::words::{Call, Command, Kind, Run};
+
+/// The command.
+pub const COMMAND: Command = Command {
+    name: "status",
+    phase: 1,
+    block: "B15",
+    kind: Kind::Look,
+    about: "What needs you, what runs, the limits and today's spend.",
+    words: &[],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(run),
+};
+
+/// The members of the JSON of `hive status`, each with the route whose answer it is, in the order
+/// in which they are asked: those of the cockpit's loader. `trees` is a list, with one answer for
+/// each live run.
+pub const MEMBERS: &[(&str, &str)] = &[
+    ("installation", "installation.get"),
+    ("nodes", "nodes.list"),
+    ("projects", "projects.list"),
+    ("needs_you", "sessions.list"),
+    ("runs", "runs.list"),
+    ("ended_today", "runs.list"),
+    ("trees", "runs.tree"),
+    ("accounts", "accounts.list"),
+    ("today", "cost.get"),
+];
+
+/// What `hive status` read: what the cockpit's loader keeps of the answers.
+pub type Status = Loaded;
+
+/// The columns of the label of a part, its blank before it included.
+const LABEL: usize = 11;
+
+/// The text of `hive status`, within 80 columns.
+pub fn render(status: &Status) -> String {
+    render_in(status, Style::PLAIN)
+}
+
+/// [`render`], with the marks coloured where `style` colours.
+pub fn render_in(status: &Status, style: Style) -> String {
+    let page = cockpit::page(status);
+    let mut text = head(&page);
+    text.push_str(&labelled("needs you", &needs_you(&page), style));
+    text.push_str(&labelled("runs", &runs(status, &page), style));
+    text.push_str(&labelled("limits", &limits(&page), style));
+    text.push_str(&labelled("today", &today(&page), style));
+    text
+}
+
+/// The head: the node, the nodes online, a zone that the build does not know, the projects, and
+/// the time of the page at the right.
+fn head(page: &Page) -> String {
+    let head = &page.head;
+    let more = if page.more.nodes { "+" } else { "" };
+    let nodes = if head.online == 1 && more.is_empty() {
+        "node"
+    } else {
+        "nodes"
+    };
+    let zone = head.zone.as_ref().map_or_else(String::new, |zone| {
+        format!(", no zone {}: times in UTC", printable(zone))
+    });
+    let left = format!(
+        " HIVE  {}, {}{more} {nodes} online{zone}, projects: {}",
+        printable(&head.node),
+        head.online,
+        printable(&head.projects)
+    );
+    let time = &head.time;
+    let room = WIDTH.saturating_sub(width_of(time) + 2);
+    let left = cut(&left, room);
+    let gap = WIDTH.saturating_sub(width_of(&left) + width_of(time));
+    format!("{left}{}{time}\n", " ".repeat(gap))
+}
+
+/// A part of the text: what a table of it gives, its first line after its label and the others
+/// under the first.
+fn labelled(label: &str, part: &Part, style: Style) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(first) = &part.line {
+        lines.push(format!(" {}", cut(first, WIDTH - LABEL - 1)));
+    }
+    if let Some(table) = &part.table {
+        lines.extend(
+            table
+                .render_in(WIDTH - LABEL, style)
+                .split_terminator('\n')
+                .map(str::to_owned),
+        );
+    }
+    let mut text = String::new();
+    for (at, line) in lines.iter().enumerate() {
+        let lead = if at == 0 {
+            format!(" {label:<width$}", width = LABEL - 1)
+        } else {
+            " ".repeat(LABEL)
+        };
+        text.push_str(format!("{lead}{line}").trim_end());
+        text.push('\n');
+    }
+    text
+}
+
+/// A part: a line of words, then a table, either of which may be missing.
+struct Part {
+    line: Option<String>,
+    table: Option<Table>,
+}
+
+/// A column of a name, which shrinks.
+const NAME: Column = Column {
+    head: "",
+    align: Align::Left,
+    shrinks: true,
+};
+
+/// A column of a figure, which does not.
+const FIGURE: Column = Column {
+    head: "",
+    align: Align::Left,
+    shrinks: false,
+};
+
+/// A column of a number, at the right.
+const NUMBER: Column = Column {
+    head: "",
+    align: Align::Right,
+    shrinks: false,
+};
+
+/// The items that need the person, numbered as in the cockpit.
+fn needs_you(page: &Page) -> Part {
+    if page.needs_you.is_empty() {
+        return Part {
+            line: Some("nothing".to_owned()),
+            table: None,
+        };
+    }
+    let mut table = Table::new(&[NUMBER, NAME, NAME, FIGURE, FIGURE]);
+    for row in &page.needs_you {
+        table.row(vec![
+            row.number.to_string(),
+            printable(&row.who).into_owned(),
+            printable(&row.run_path).into_owned(),
+            format!("{} {}", row.what, row.since),
+            row.cold_in
+                .as_ref()
+                .map(|left| format!("cold in {left}"))
+                .unwrap_or_default(),
+        ]);
+        table.mark(3, Mark::NeedsYou);
+    }
+    Part {
+        line: None,
+        table: Some(table),
+    }
+}
+
+/// How many runs are live and ended today, then the live runs.
+fn runs(status: &Status, page: &Page) -> Part {
+    let more = |more: bool| if more { "+" } else { "" };
+    let line = format!(
+        "{}{} live, {}{} ended today",
+        status.live.len(),
+        more(page.more.live),
+        status.ended_today.len(),
+        more(page.more.ended)
+    );
+    let mut table = Table::new(&[NAME, NAME, FIGURE, NUMBER, FIGURE]);
+    for block in page.runs.iter().take(status.live.len()) {
+        let row = &block.row;
+        let (state, mark) = run_word(row.state);
+        table.row(vec![
+            printable(&row.name).into_owned(),
+            printable(&row.project).into_owned(),
+            state,
+            row.duration.clone(),
+            row.cost.clone(),
+        ]);
+        if let Some(mark) = mark {
+            table.mark(2, mark);
+        }
+    }
+    Part {
+        line: Some(line),
+        table: (!table.is_empty()).then_some(table),
+    }
+}
+
+/// Each account with its windows, marked past 75 % and 95 %.
+fn limits(page: &Page) -> Part {
+    if page.limits.is_empty() {
+        return Part {
+            line: Some("no account".to_owned()),
+            table: None,
+        };
+    }
+    let widest = page
+        .limits
+        .iter()
+        .map(|row| row.windows.len().max(1))
+        .max()
+        .unwrap_or(1);
+    let mut columns = vec![NAME];
+    columns.extend(std::iter::repeat_n(FIGURE, widest + 1));
+    let mut table = Table::new(&columns);
+    for row in &page.limits {
+        let mut cells = vec![printable(&row.account).into_owned()];
+        let mut marks = Vec::new();
+        for window in &row.windows {
+            let mut cell = format!("{} {}", window.label, figure::percent(window.used));
+            if let Some(out) = &window.runs_out {
+                cell.push(' ');
+                cell.push_str(out);
+            }
+            if let Some(reset) = &window.reset {
+                cell.push(' ');
+                cell.push_str(reset);
+            }
+            if let Some(mark) = Mark::of_used(window.used) {
+                marks.push((cells.len(), mark));
+            }
+            cells.push(cell);
+        }
+        if row.windows.is_empty() {
+            cells.push("no limit read yet".to_owned());
+        }
+        if let Some(money) = &row.narrowed_today {
+            cells.push(format!("chosen {money}"));
+        }
+        table.row(cells);
+        for (column, mark) in marks {
+            table.mark(column, mark);
+        }
+    }
+    Part {
+        line: None,
+        table: Some(table),
+    }
+}
+
+/// Today's cost, its tiers, and the cache.
+fn today(page: &Page) -> Part {
+    let today = &page.today;
+    let mut first = vec![today.money.clone()];
+    first.extend(
+        today
+            .tiers
+            .iter()
+            .map(|(tier, share)| format!("{} {share}%", printable(tier))),
+    );
+    let mut second = Vec::new();
+    if let Some(hit) = &today.cache_hit {
+        second.push(format!("cache hit {hit}"));
+    }
+    second.push(format!(
+        "cold starts {}  {}",
+        today.cold_starts, today.cold_start_cost
+    ));
+    let mut table = Table::new(&[FIGURE]);
+    table.row(vec![second.join("  ")]);
+    Part {
+        line: Some(first.join("   ")),
+        table: Some(table),
+    }
+}
+
+fn run(call: &mut Call<'_, '_>) -> Code {
+    let Some(look) = call.look else {
+        return Code::Failed;
+    };
+    let narrowing = look.projects.clone().unwrap_or_default();
+    let mut recorder = Recorder::new(look);
+    let loaded = match load::load(&mut recorder, &narrowing, &Stale::all(), None) {
+        Ok(loaded) => loaded,
+        Err(_) => {
+            let fault = recorder.fault();
+            return call.fault(&fault);
+        }
+    };
+    let json = json_of(&recorder.answers);
+    call.show(&json, |style| render_in(&loaded, style))
+}
+
+/// The JSON of `hive status`: each answer under its member of [`MEMBERS`], by the order of the
+/// loader, which asks the live runs before those that ended today.
+fn json_of(answers: &[cockpit::Recorded]) -> Value {
+    let mut members: BTreeMap<&str, Value> = BTreeMap::new();
+    let mut trees = Vec::new();
+    for answer in answers {
+        let member = match answer.route {
+            "runs.list" if members.contains_key("runs") => "ended_today",
+            "runs.tree" => {
+                trees.push(answer.raw.clone());
+                continue;
+            }
+            route => MEMBERS
+                .iter()
+                .find(|(_, of)| *of == route)
+                .map_or(route, |(member, _)| member),
+        };
+        members.insert(member, answer.raw.clone());
+    }
+    members.insert("trees", Value::Array(trees));
+    Value::Object(
+        members
+            .into_iter()
+            .map(|(member, value)| (member.to_owned(), value))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::MEMBERS;
+    use crate::cli::code::Code;
+    use crate::cli::look::fake::{self, Fake, ran};
+
+    /// The time of the lists of the tests: 20:00 in UTC, 05:00 of the next day in Tokyo.
+    const EVENING: &str = "2030-01-07T20:00:00.000Z";
+
+    /// A daemon in `zone` whose lists answer at [`EVENING`].
+    fn daemon(zone: &str) -> Fake {
+        Fake::new()
+            .with("/v1/installation", fake::installation(zone))
+            .with("/v1/nodes", fake::page_at(json!([]), EVENING))
+    }
+
+    #[test]
+    fn status_today_is_the_day_of_the_answer_in_the_zone() {
+        for (zone, since, day, time) in [
+            (
+                "Asia/Tokyo",
+                "2030-01-07T15:00:00.000Z",
+                "2030-01-08",
+                "Tue 8 Jan  05:00",
+            ),
+            (
+                "UTC",
+                "2030-01-07T00:00:00.000Z",
+                "2030-01-07",
+                "Mon 7 Jan  20:00",
+            ),
+        ] {
+            let daemon = daemon(zone);
+            let (code, output, errors) = ran(&daemon, &["status"]);
+            assert_eq!((code, errors.as_str()), (Code::Done, ""));
+            let asked = daemon.asked();
+            assert!(
+                asked.contains(&format!("/v1/runs?ended=true&ended_since={since}&limit=50")),
+                "the runs that ended today, from the start of the day in {zone}: {asked:?}"
+            );
+            assert!(
+                asked.contains(&format!("/v1/cost?from={day}&to={day}&by=tier")),
+                "today is the day of the answer in {zone}: {asked:?}"
+            );
+            let head = output.lines().next().unwrap_or_default();
+            assert!(head.ends_with(time), "{head:?} shows {time}");
+            assert_eq!(crate::cli::out::text::width_of(head), 80, "{head:?}");
+        }
+    }
+
+    #[test]
+    fn status_says_each_part_in_a_few_lines() {
+        let (code, output, _) = ran(&daemon("UTC"), &["status"]);
+        assert_eq!(code, Code::Done);
+        // The node has no name, and its id does not leave room for the time: the head is cut.
+        let head = format!(" HIVE  {}, 0 nodes online, projects: all", fake::NODE);
+        let head = crate::cli::out::text::cut(&head, 80 - 2 - "Mon 7 Jan  20:00".len());
+        assert_eq!(
+            output,
+            format!(
+                "{head}  Mon 7 Jan  20:00\n\
+                 \x20needs you  nothing\n\
+                 \x20runs       0 live, 0 ended today\n\
+                 \x20limits     no account\n\
+                 \x20today      $0.00\n\
+                 \x20           cache hit 75%  cold starts 1  $0.00\n"
+            )
+        );
+    }
+
+    #[test]
+    fn status_json_holds_each_member_as_its_route_answered() {
+        let daemon = daemon("UTC");
+        let (code, output, _) = ran(&daemon, &["status", "--json"]);
+        assert_eq!(code, Code::Done);
+        assert_eq!(output.lines().count(), 1, "one line");
+        let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
+        let mut members: Vec<&str> = value
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        members.sort_unstable();
+        let mut named: Vec<&str> = MEMBERS.iter().map(|(member, _)| *member).collect();
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(members, named);
+        assert_eq!(value["trees"], json!([]), "no live run, no tree");
+        assert_eq!(
+            value["nodes"]["at"], EVENING,
+            "each answer as the daemon gave it"
+        );
+        assert_eq!(
+            value["installation"],
+            fake::installation("UTC"),
+            "the installation that the look read"
+        );
+        assert_eq!(
+            daemon
+                .asked()
+                .iter()
+                .filter(|target| target.as_str() == "/v1/installation")
+                .count(),
+            1,
+            "the installation is asked once"
+        );
+    }
+
+    #[test]
+    fn status_ends_with_the_code_of_the_ask_that_failed() {
+        let refusing = daemon("UTC").refusing("/v1/accounts", 404, "not_built");
+        let (code, output, errors) = ran(&refusing, &["status"]);
+        assert_eq!(code, Code::Version, "{errors}");
+        assert!(output.is_empty());
+        assert!(
+            errors.starts_with("hive status: The daemon refused with 404 not_built"),
+            "{errors}"
+        );
+        let unread = daemon("UTC").with("/v1/sessions", json!({"items": "none"}));
+        let (code, _, errors) = ran(&unread, &["status"]);
+        assert_eq!(
+            (code, errors.as_str()),
+            (
+                Code::Failed,
+                "hive status: The answer of sessions.list does not read.\n"
+            )
+        );
+    }
+}

@@ -1,0 +1,204 @@
+//! The cockpit's page, made of the answers of a look.
+//!
+//! What `hive status` and `hive tree` show, the cockpit shows on its first screen: the head, the
+//! items that need the person, the runs and their cards, the limits and today. The terminal
+//! cockpit (B16) makes those figures from what its loader kept of the answers
+//! (`hive_tui::load::Loaded`) into one page (`hive_tui::page::Page`), and the command line makes
+//! the same page of its own answers, so that a figure, a name and a state read alike on both:
+//!
+//! - [`Recorder`] lets the cockpit's loader ask through the look, and keeps each answer as the
+//!   daemon gave it, for `--json`;
+//! - [`answered`] is a loaded page with no answer in it but the installation, which a command
+//!   fills with the answers that it asked;
+//! - [`page`] is the page of the answers at their own time: the command line reads no clock for
+//!   a figure.
+
+use std::collections::BTreeMap;
+
+use hive_api::contract::cost::{CostAmounts, CostTable};
+use hive_api::contract::cursor::Cursor;
+use hive_api::contract::routes::{Method, ROUTES};
+use hive_api::contract::views::Installation;
+use hive_core::time::Timestamp;
+use hive_tui::load::{self, Asked, Loaded, More, Stamp};
+use hive_tui::page::zone::Zone;
+use hive_tui::page::{CardState, Page, RunState};
+use serde_json::Value;
+
+use super::{Fault, Look};
+use crate::cli::out::{Mark, figure};
+
+/// The id of the route of `GET <target>`, as `runs.tree` for `/v1/runs/<id>/tree?a=b`, or
+/// `the API` where no route of the contract has its path.
+pub fn route_of(target: &str) -> &'static str {
+    let path = target.split('?').next().unwrap_or(target);
+    let given: Vec<&str> = path.split('/').collect();
+    ROUTES
+        .iter()
+        .filter(|route| route.method == Method::Get)
+        .find(|route| {
+            let parts: Vec<&str> = route.path.split('/').collect();
+            parts.len() == given.len()
+                && parts
+                    .iter()
+                    .zip(&given)
+                    .all(|(part, word)| part.starts_with('{') || part == word)
+        })
+        .map_or("the API", |route| route.id)
+}
+
+/// One answer that the loader asked for: its route, its target, and its body as the daemon gave
+/// it.
+#[derive(Clone, Debug)]
+pub struct Recorded {
+    /// The route, as `runs.list`.
+    pub route: &'static str,
+    /// The target, `/v1/runs?ended=false`.
+    pub target: String,
+    /// The body.
+    pub raw: Value,
+}
+
+/// The cockpit's loader's way to ask, through a look. The installation is the one that the look
+/// read first, and is not asked again. Every other answer is asked as the look asks, kept in the
+/// order asked, and given to the loader. The first fault is kept, so that the command ends with
+/// its code and its sentence.
+pub struct Recorder<'l, 'a> {
+    look: &'l Look<'a>,
+    /// The answers, in the order asked.
+    pub answers: Vec<Recorded>,
+    /// The first fault, where an ask failed.
+    pub fault: Option<Fault>,
+}
+
+impl<'l, 'a> Recorder<'l, 'a> {
+    /// A recorder that asks through `look`.
+    pub fn new(look: &'l Look<'a>) -> Self {
+        Self {
+            look,
+            answers: Vec::new(),
+            fault: None,
+        }
+    }
+
+    /// The fault of a load that failed: the fault of the ask that failed, or else an answer that
+    /// did not read as the loader reads it, which is the last one asked.
+    pub fn fault(&mut self) -> Fault {
+        if let Some(fault) = self.fault.take() {
+            return fault;
+        }
+        let route = self.answers.last().map_or("the API", |answer| answer.route);
+        Fault::Unread {
+            route,
+            newer: self.look.is_newer(),
+        }
+    }
+}
+
+impl load::Api for Recorder<'_, '_> {
+    fn get(&mut self, target: &str) -> Result<Vec<u8>, Asked> {
+        let route = route_of(target);
+        let raw = if route == "installation.get" {
+            Ok(self.look.installation.raw.clone())
+        } else {
+            self.look.ask(route, target)
+        };
+        match raw {
+            Ok(raw) => {
+                let body = raw.to_string().into_bytes();
+                self.answers.push(Recorded {
+                    route,
+                    target: target.to_owned(),
+                    raw,
+                });
+                Ok(body)
+            }
+            Err(fault) => {
+                let said = Asked::Broken(fault.sentence());
+                self.fault.get_or_insert(fault);
+                Err(said)
+            }
+        }
+    }
+}
+
+/// A loaded page that holds the installation and no other answer, as of `cursor` and `at`: the
+/// day is that of `at` in the zone of the installation, and every list is empty.
+pub fn answered(installation: &Installation, cursor: &Cursor, at: Timestamp) -> Loaded {
+    let zone = Zone::or_utc(&installation.zone);
+    Loaded {
+        cursor: cursor.clone(),
+        at,
+        lists: Stamp {
+            cursor: cursor.clone(),
+            at,
+        },
+        installation: installation.clone(),
+        day: zone.day(at),
+        nodes: Vec::new(),
+        projects: Vec::new(),
+        narrowed: None,
+        needs_you: Vec::new(),
+        live: Vec::new(),
+        ended_today: Vec::new(),
+        trees: BTreeMap::new(),
+        accounts: Vec::new(),
+        today: CostTable {
+            cursor: cursor.clone(),
+            at,
+            narrowed: None,
+            zone: installation.zone.clone(),
+            by: Vec::new(),
+            rows: Vec::new(),
+            total: CostAmounts::default(),
+        },
+        uses: None,
+        more: More::default(),
+    }
+}
+
+/// The cockpit's page of `loaded` at the time of its newest answer, in the zone of its
+/// installation.
+pub fn page(loaded: &Loaded) -> Page {
+    Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone))
+}
+
+/// What a run's state reads as, in the words of the cockpit ([`figure::run_state`]), and its
+/// mark: a run that needs the person is marked so.
+pub fn run_word(state: RunState) -> (String, Option<Mark>) {
+    let mark = matches!(state, RunState::NeedsYou(_)).then_some(Mark::NeedsYou);
+    (figure::run_state(state), mark)
+}
+
+/// What a card's state reads as, in the words of the cockpit ([`figure::card_state`]), and its
+/// mark: a card that waits for the person, and one whose session was lost, are marked so.
+pub fn card_word(state: &CardState) -> (String, Option<Mark>) {
+    let mark = match state {
+        CardState::Waiting(_) => Some(Mark::Waiting),
+        CardState::Lost => Some(Mark::Warn),
+        _ => None,
+    };
+    (figure::card_state(state), mark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_names_its_route() {
+        for (target, route) in [
+            ("/v1/installation", "installation.get"),
+            ("/v1/runs?ended=false&project=a", "runs.list"),
+            (
+                "/v1/runs/019af463-8f9b-7001-8203-040506070809/tree",
+                "runs.tree",
+            ),
+            ("/v1/runs/019af463-8f9b-7001-8203-040506070809", "runs.get"),
+            ("/v1/cost?from=2030-01-07&to=2030-01-07&by=tier", "cost.get"),
+            ("/v1/nowhere", "the API"),
+        ] {
+            assert_eq!(route_of(target), route, "{target}");
+        }
+    }
+}

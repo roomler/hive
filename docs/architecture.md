@@ -235,6 +235,61 @@ All surfaces read and write the same API.
 
 Every surface can be narrowed to one or more projects: `--project a,b` on the command line, a filter that holds across the tabs of the web UI. See [Cockpit](concepts/cockpit.md#narrowing-to-projects).
 
+### The command line
+
+The commands of the binary are one table in its code (`crates/hive/src/cli/mod.rs`), and its parser, its help and its completions are made from that table. The table below is the same list. A row says whether the command is in the binary now. A command of a later block stands here with its phase and its block, and is not in the binary until its block brings it. A test holds the two lists equal: every command of the binary is a row that says it is, every row that says so is a command of the binary with that phase and that block and that line, and a command of phase 1 whose module its block has built is in the binary. A hidden command runs and is listed nowhere: it has no row here, and the help and the completions do not name it.
+
+A look asks the daemon through the API and never opens the database. It takes `--project a,b` and `--json`, which prints the answers of the API as the daemon gave them, on one line of ASCII.
+
+| Command | Phase | Block | In the binary | Shows |
+|---|---|---|---|---|
+| `hive status` | 1 | B15 | yes | What needs you, what runs, the limits and today's spend. |
+| `hive inbox` | 1 | B15 | yes | What needs you, as a numbered list. |
+| `hive runs` | 1 | B15 | yes | The runs, newest first, with their time, cost and state. |
+| `hive tree` | 1 | B15 | yes | One run as a tree of cards, with their durations and cost. |
+| `hive sessions` | 1 | B15 | yes | The sessions, newest first, with their state and placement. |
+| `hive events` | 1 | B15 | yes | The log of events, and with --follow each one as it comes. |
+| `hive cost` | 1 | B15 | yes | What the requests cost, by tier, role, project, account or day. |
+| `hive accounts` | 1 | B15 | yes | The accounts in their order, with the observed limits. |
+| `hive cache` | 1 | B15 | yes | Sessions about to go cold, and what a cold start would cost. |
+| `hive daemon` | 1 | B14 | yes | Runs the daemon of the home, or starts, stops or asks it. |
+| `hive completions` | 1 | B15 | yes | Completions of the commands, for bash, zsh, fish or PowerShell. |
+| `hive hook` | 1 | B12 | yes | The hook that a harness runs: posts its input to the daemon. |
+| `hive statusline` | 1 | B12 | no | The status line that a harness runs. |
+| `hive setup` | 1 | B12 | no | Sets a harness up to report to Hive. |
+| `hive import` | 1 | B13 | no | Reads the transcripts of past sessions into the log. |
+| `hive check` | 1 | B11 | yes | Checks the definitions of the home and of a repository. |
+| `hive db` | 1 | B08 | yes | The event store: its backup and its checks. |
+| `hive tui` | 1 | B16 | yes | The terminal cockpit. |
+| `hive open` | 1 | B17 | yes | Opens the web UI in the browser. |
+| `hive router` | 1 | B19 | yes | The router in shadow mode, and its report. |
+| `hive detect` | 1 | B20 | yes | The findings of the analyser. |
+| `hive doctor` | 1 | B22 | no | Checks an installation and says what to fix. |
+| `hive answer` | 2 | B33 | no | Answers an item of the inbox. |
+| `hive proposals` | 2 | B37 | no | The proposals of the optimizer, by the saving they expect. |
+| `hive rotate` | 2 | B35 | no | Continues an agent in a new session. |
+| `hive sanitize` | 2 | B30 | no | The sanitizer, on a text. |
+| `hive secrets` | 2 | B29 | no | The secret handles, and where each is used. |
+| `hive plan` | 3 | B45 | no | A plan for a goal, before it runs. |
+| `hive preflight` | 3 | B45 | no | The checks of a plan before it runs. |
+| `hive run` | 3 | B43 | no | Starts a run for a goal. |
+| `hive templates` | 3 | B46 | no | The templates of agents and swarms. |
+| `hive node` | 4 | B53 | no | The node agent, a mode of the binary. |
+| `hive nodes` | 4 | B54 | no | The nodes and their state. |
+| `hive search` | 5 | B63 | no | Searches the knowledge base. |
+| `hive related` | 5 | B64 | no | What the knowledge graph relates to a thing. |
+
+Every command ends with one of these codes, the same in every command, so that a script branches on one meaning. The shims that a harness runs, `hive hook` and `hive statusline`, end with 0 whatever happens, since a harness reads their code as an answer about its own work.
+
+| Code | Name | A command ends with it where |
+|---|---|---|
+| 0 | done | it did what it was asked, and a check that it runs holds |
+| 1 | failed | it could not, for a reason that no other code names: the daemon refused, the daemon took the request and did not answer within its wait, an answer did not read, a file did not write, the `api.json` of the home is not the user's own, or a check that it runs does not hold |
+| 2 | words | its words are wrong: no command, an unknown command or word, a value that does not read, two words that clash, or a word that names nothing on this machine, as a folder or a project |
+| 3 | no daemon | no daemon of the home answers: no `api.json`, nothing at its port, a server there that is not the daemon of the home, or a daemon that the lock of the home says runs and that opened no port within the wait |
+| 4 | not there | the daemon does not have what an id names: a run, a session, an event, a cursor of another store |
+| 5 | version | the daemon speaks another major version of the API, does not serve the resource yet, or gave an answer of a later revision that this build does not read |
+
 ## 8. Code layout
 
 One Rust workspace and one binary with modes (`hive daemon`, `hive node`, `hive tui`, and the CLI commands).
