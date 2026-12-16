@@ -1,7 +1,7 @@
 //! Every look of the command line against the daemon of this build (block B14).
 //!
 //! A daemon serves a golden log from the store of its home: the lines of the log are appended to
-//! the store, each alone in the order of the log, while no daemon runs, and the daemon builds its
+//! the store in one batch, in the order of the log, while no daemon runs, and the daemon builds its
 //! projections from the store at its start, as `tests/daemon/examples.rs` of block B14 makes it.
 //!
 //! - [`every_look_runs_against_the_program_of_the_daemon`] starts the program `hive daemon` on a
@@ -58,9 +58,13 @@ use crate::snapshot::{LINES, NOT_JSON};
 /// takes, which only a failure reaches.
 pub const WAIT: Wait = Wait::from_secs(60);
 
-/// Appends to the store of `home` the lines `from..to` of `log`, each alone in the order of the
-/// log, the store made with the ids drawn at the least time where it is new. The store closes
-/// before a daemon opens it.
+/// Appends to the store of `home` the lines `lines` of `log` in one batch, in the order of the
+/// log, the store made with the ids drawn at the least time where it is new. The store takes a
+/// batch as it takes its lines one by one, each line that is new or replaces another a change at a
+/// position of its own, and commits it once, with one sync of the disk. A line appended alone was a
+/// commit and a sync of its own: some eighteen thousand for the golden logs, which held the test of
+/// the looks against the program of the daemon for most of two and a half minutes on a runner of
+/// Windows. The store closes before a daemon opens it.
 pub fn append(home: &Path, log: &GoldenLog, lines: core::ops::Range<usize>) {
     let clock = SimulatedClock::new(Timestamp::MIN);
     let made = draw(&clock, &SeededEntropy::new(11)).expect("seeded entropy draws");
@@ -72,10 +76,16 @@ pub fn append(home: &Path, log: &GoldenLog, lines: core::ops::Range<usize>) {
     )
     .unwrap_or_else(|why| panic!("the store of the home opens: {why}"))
     .store;
-    for text in &log.texts[lines] {
-        store
-            .append(vec![text.clone()])
-            .unwrap_or_else(|why| panic!("the store takes the line {text}: {why}"));
+    let texts = log.texts[lines.clone()].to_vec();
+    if !texts.is_empty() {
+        let appended = store
+            .append(texts)
+            .unwrap_or_else(|why| panic!("the store takes the lines {lines:?} of the log: {why}"));
+        assert_eq!(
+            appended.len(),
+            lines.len(),
+            "the store says what became of each line of the batch"
+        );
     }
     store
         .close()
