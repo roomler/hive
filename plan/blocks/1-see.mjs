@@ -167,7 +167,7 @@ export default [
   {
     id: "B12",
     title: "Claude Code adapter: hooks and status line",
-    phase: 1, area: "adapter", klass: "C", mix: "platform", lanes: 4, person: 60, deps: ["B06"], after: ["B09", "B14"], labels: ["platform", "nodes"],
+    phase: 1, area: "adapter", klass: "C", mix: "platform", lanes: 4, person: 60, deps: ["B06"], after: ["B09", "B14", "B15"], labels: ["platform", "nodes"],
     goal: "A session the person starts by hand shows up in Hive with no change of habit: one hook handler and the status line, installed and removed by one command.",
     tasks: [
       [1.5, "The hook handler: the `hive` binary itself as a command hook, and the harness's HTTP handler type. One handler for every hook event. It holds no state and decides nothing."],
