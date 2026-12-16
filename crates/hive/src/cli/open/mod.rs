@@ -52,6 +52,7 @@ use std::time::Duration;
 
 use hive_api::contract::door::CodeView;
 use hive_api::contract::error::Problem;
+use hive_api::contract::routes::route;
 use hive_core::id::ProjectId;
 
 use super::client::{Client, NotTheDaemon};
@@ -65,6 +66,15 @@ pub const FIRST_TAB: &str = "cockpit";
 
 /// The path of the route that makes a code.
 pub const CODES_PATH: &str = "/v1/codes";
+
+/// The id of the route that makes a code in the contract, `POST` [`CODES_PATH`].
+pub const CODES_ROUTE: &str = "codes.make";
+
+/// The status with which the daemon answers a code that it made: the one that the contract names
+/// for [`CODES_ROUTE`], `201`, and none where the contract holds no such route.
+pub fn made_status() -> Option<u16> {
+    route(CODES_ROUTE).map(|made| made.answer.status())
+}
 
 /// What the command opens: a tab, and the chosen projects, or every project. The parser of the
 /// command line (B15) gives `--project`, resolved to ids as `hive tui` resolves it.
@@ -296,7 +306,7 @@ pub fn open(
     let answered = client
         .ask("POST", CODES_PATH, b"", super::tree::WAIT)
         .map_err(NotOpened::NoDaemon)?;
-    if answered.status != 200 {
+    if made_status() != Some(answered.status) {
         return Err(NotOpened::Refused(answered.status, answered.body));
     }
     let made: CodeView = serde_json::from_slice(&answered.body)
@@ -658,6 +668,11 @@ mod tests {
         (port, heard)
     }
 
+    /// The status of a code that the daemon made, as the contract names it and the daemon answers.
+    fn created() -> u16 {
+        made_status().expect("the contract holds the route that makes a code")
+    }
+
     /// The answer of `POST /v1/codes` with `code`.
     fn made(code: &str) -> String {
         serde_json::to_string(&CodeView {
@@ -919,7 +934,7 @@ mod tests {
         for (code, fragment) in CODES {
             let test = Home::new("open").expect("a home of the test");
             let home = test.folder();
-            let (port, heard) = daemon(home, 200, made(code));
+            let (port, heard) = daemon(home, created(), made(code));
             let (mut output, mut errors) = (Vec::new(), Vec::new());
             let mut opener = FakeOpener {
                 heard,
@@ -974,9 +989,82 @@ mod tests {
     }
 
     #[test]
+    fn the_route_that_open_asks_is_the_one_of_the_contract_that_makes_a_code() {
+        let made = route(CODES_ROUTE).expect("the contract holds the route that makes a code");
+        assert_eq!(
+            (made.method.name(), made.path),
+            ("POST", CODES_PATH),
+            "hive open asks the route of the contract that makes a code"
+        );
+        assert_eq!(made_status(), Some(made.answer.status()));
+    }
+
+    #[test]
+    fn open_with_print_takes_a_code_of_the_server_of_the_api() {
+        use std::sync::Arc;
+
+        use hive_core::clock::{SeededEntropy, SimulatedClock};
+        use tokio::sync::oneshot;
+
+        use crate::daemon::diagnostics::Diagnostics;
+        use crate::daemon::hub::Given;
+        use crate::daemon::listen::{Config, serve, start_given};
+
+        let test = Home::new("open-served").expect("a home of the test");
+        let home = test.folder();
+        // The daemon of this build in the process of the test, on the simulated clock and with
+        // the seeded entropy of the kit, as `tests/cli/daemon.rs` of block B15 starts it: no fake
+        // answers for it.
+        let started = start_given(
+            &Config {
+                home: home.to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::new(SimulatedClock::new(Timestamp::MIN)),
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+            Given::default(),
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
+        let port = started.port;
+        let (stop, stops) = oneshot::channel::<()>();
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let served = serve(started, async move {
+                let _ = stops.await;
+            });
+            let _ = ended.send(served);
+        });
+        let ran = ran(home, &["--print"], &mut Never);
+        let _ = stop.send(());
+        end.recv_timeout(HEARD_WITHIN)
+            .expect("the serving ends once it is stopped")
+            .expect("the serving ends well");
+        let (code, output, errors) = ran;
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "hive open --print takes the answer of the server of the API as the contract gives it: {errors}"
+        );
+        let prefix = format!("http://127.0.0.1:{port}/ui/cockpit#code=");
+        let fragment = output
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .unwrap_or_else(|| panic!("the address of the page with a code: {output}"));
+        assert!(
+            !fragment.is_empty(),
+            "the address carries the code: {output}"
+        );
+        assert!(errors.is_empty(), "{errors}");
+        assert!(!home.join(PAGE_FILE).exists(), "no file is written");
+    }
+
+    #[test]
     fn open_asks_for_a_code_with_the_token_of_api_json() {
         let test = Home::new("open").expect("a home of the test");
-        let (_, heard) = daemon(test.folder(), 200, made("c"));
+        let (_, heard) = daemon(test.folder(), created(), made("c"));
         let thread_home = test.folder().to_owned();
         let asked = std::thread::spawn(move || {
             let mut output = Vec::new();
@@ -1007,7 +1095,7 @@ mod tests {
     fn open_with_print_prints_the_address_and_writes_no_file() {
         let test = Home::new("open").expect("a home of the test");
         let home = test.folder();
-        let (port, heard) = daemon(home, 200, made("a+b"));
+        let (port, heard) = daemon(home, created(), made("a+b"));
         let mut opener = FakeOpener {
             heard,
             opened: Vec::new(),
@@ -1056,7 +1144,7 @@ mod tests {
     fn open_says_when_the_browser_does_not_start_and_names_print() {
         let test = Home::new("open").expect("a home of the test");
         let home = test.folder();
-        let (_, heard) = daemon(home, 200, made("c"));
+        let (_, heard) = daemon(home, created(), made("c"));
         let mut opener = FakeOpener {
             heard,
             opened: Vec::new(),
@@ -1124,7 +1212,7 @@ mod tests {
     fn open_says_when_the_program_that_starts_the_browser_fails_and_names_print() {
         let test = Home::new("open").expect("a home of the test");
         let home = test.folder();
-        let (_, heard) = daemon(home, 200, made("c"));
+        let (_, heard) = daemon(home, created(), made("c"));
         let error = failed_with_3();
         let failed = Failed::of(&error).expect("the error carries the status");
         let mut opener = FakeOpener {
