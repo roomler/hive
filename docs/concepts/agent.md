@@ -32,7 +32,7 @@ Both appear as agents in the same tree. The hosting is a property on the card.
 
 ## Plan, goal, observe, act
 
-The inner loop belongs to the harness. Hive does not run it. Hive sees its parts as [events](event.md): the goal (the brief), the plan (a plan-mode result or a task list), the acts (tool calls) and the observations (tool results). The plan is not a kind yet: what the harness reports as its plan, the importer records as tasks or as an event of a kind that the block of the importer adds.
+The inner loop belongs to the harness. Hive does not run it. Hive sees its parts as [events](event.md): the goal (the brief), the plan (a plan-mode result or a task list), the acts (tool calls) and the observations (tool results). Of what the harness reports as its plan, a task list that it keeps is recorded as tasks, which the adapter of the harness mirrors from its hooks ([Task](task-and-checklist.md)), and a plan-mode result is not a kind yet: it is an event of a kind that the block of the importer adds.
 
 Hive owns the outer loop:
 

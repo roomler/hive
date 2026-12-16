@@ -13,7 +13,7 @@ use hive_core::clock::{Entropy, NoEntropy, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
     Data, Event, EventId, EventKey, Keying, KindName, ReportKey, Source, agent, model_request,
-    permission, session, skill, tool, turn,
+    permission, session, skill, task, tool, turn,
 };
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, RANDOM_BYTES, ReportedName, RunId, SessionId, TurnId,
@@ -27,7 +27,12 @@ use hive_core::time::{Duration, Timestamp};
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
-use super::{NO_CALL, NO_FOLDER, NO_PROMPT, NO_SKILL, NO_TOOL, NOT_A_HOOK, OWN_AGENT, not_read};
+use hive_core::task::{TaskId, TaskStatus};
+
+use super::{
+    NO_CALL, NO_FOLDER, NO_PROMPT, NO_SKILL, NO_TASK, NO_TOOL, NOT_A_HOOK, OWN_AGENT,
+    UNKNOWN_STATUS, not_read, status_of,
+};
 use crate::adapter::{ClaudeCode, declaration, harness};
 
 /// The time of the clock of the tests: 2030-01-01T00:00:00Z.
@@ -289,6 +294,71 @@ fn skill_done(success: Value) -> Value {
                 "tool_response",
                 json!({"success": success, "commandName": "shop-tools:review"}),
             ),
+        ],
+    )
+}
+
+/// The input of `PostToolUse` of a call of `TaskCreate` that made the task of this id in the
+/// harness's own list, in the form of release 2.1.347.
+fn task_made(id: Value) -> Value {
+    with(
+        post_tool_use("TaskCreate"),
+        &[
+            (
+                "tool_input",
+                json!({"subject": "Mend the gate", "description": "The hinge is loose"}),
+            ),
+            (
+                "tool_response",
+                json!({"task": {"id": id, "subject": "Mend the gate", "description": "The hinge is loose"}}),
+            ),
+        ],
+    )
+}
+
+/// The input of `PostToolUse` of a call of `TaskUpdate` that asked for a status of the task `2`,
+/// with the harness's answer, in the form of release 2.1.347.
+fn task_moved(asked: &str, response: Value) -> Value {
+    with(
+        post_tool_use("TaskUpdate"),
+        &[
+            ("tool_input", json!({"taskId": "2", "status": asked})),
+            ("tool_response", response),
+        ],
+    )
+}
+
+/// The harness's answer to a change of the status of the task `2` that took.
+fn moved(from: &str, to: &str) -> Value {
+    json!({
+        "success": true,
+        "taskId": "2",
+        "updatedFields": ["status"],
+        "statusChange": {"from": from, "to": to},
+    })
+}
+
+/// The task of the harness's id given, in the list of the session of the tests.
+fn mirrored(harness_id: &str) -> TaskId {
+    TaskId::derived(by_hand().session, &external(harness_id))
+}
+
+/// The events of an input that are of tasks.
+fn of_tasks(observed: &Observed) -> Vec<&Event> {
+    observed
+        .events
+        .iter()
+        .filter(|event| event.data.name().starts_with("task."))
+        .collect()
+}
+
+/// An input inside the worker of the tests.
+fn inside_the_worker(input: Value) -> Value {
+    with(
+        input,
+        &[
+            ("agent_id", json!(WORKER)),
+            ("agent_type", json!("Explore")),
         ],
     )
 }
@@ -2011,6 +2081,250 @@ fn a_refused_skill_is_not_loaded() {
     assert_eq!(loads(&skill_done(json!(true))), 1);
 }
 
+/// A call of `TaskCreate` mirrors the task that it made: in the second version of the kind, under
+/// the id derived from the session and the harness's id, owned by the agent of the call, at the
+/// turn of the call, with a made id, and with nothing of the subject or the description.
+#[test]
+fn a_task_made_in_the_harness_list_is_mirrored_without_its_text() {
+    let tree = by_hand();
+    let observed = observed(&task_made(json!("2")), &Nothing);
+    assert!(observed.skipped.is_empty(), "{:?}", observed.skipped);
+    assert_eq!(
+        kinds(&observed),
+        [
+            "tool.finished",
+            "tool.reported",
+            "permission.decided",
+            "task.created"
+        ],
+        "the call is read as every call is, and its task beside it"
+    );
+    let made = &observed.events[3];
+    assert_eq!(
+        made.data,
+        Data::TaskCreated(task::Created {
+            id: mirrored("2"),
+            title: None,
+            description: None,
+            owner: Some(tree.agent),
+            checklist: Vec::new(),
+            ticket: None,
+            harness_id: Some(external("2")),
+        })
+    );
+    assert_eq!(made.data.version().get(), 2);
+    assert!(!made.id.is_derived(), "made, the first draw of its input");
+    assert_eq!(
+        (
+            made.run,
+            made.agent,
+            made.session,
+            made.turn,
+            made.actor.as_ref()
+        ),
+        (
+            Some(tree.run),
+            Some(tree.agent),
+            Some(tree.session),
+            Some(the_turn()),
+            None
+        )
+    );
+    let text = format!("{observed:?}");
+    assert!(!text.contains("gate") && !text.contains("hinge"), "{text}");
+
+    // A worker makes its task in the list of its session, and owns it.
+    let by_worker = observed_of(&inside_the_worker(task_made(json!("4"))));
+    let made = of_tasks(&by_worker);
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].agent, Some(the_worker_agent()));
+    let Data::TaskCreated(created) = &made[0].data else {
+        panic!("{:?}", made[0].data)
+    };
+    assert_eq!(
+        (created.id, created.owner),
+        (mirrored("4"), Some(the_worker_agent()))
+    );
+}
+
+/// What the adapter makes of an input, with nothing held.
+fn observed_of(input: &Value) -> Observed {
+    observed(input, &Nothing)
+}
+
+/// Each status of the harness's list moves the task to the status of Hive that the table of the
+/// module doc gives it: the status that the task took, or else the one asked for. The agent that
+/// moved it owns it.
+#[test]
+fn each_status_of_the_harness_moves_the_task_to_its_status_of_hive() {
+    let tree = by_hand();
+    let status_now = |input: &Value| -> (TaskStatus, Option<AgentId>) {
+        let observed = observed_of(input);
+        assert!(
+            observed.skipped.is_empty(),
+            "{input}: {:?}",
+            observed.skipped
+        );
+        match of_tasks(&observed).as_slice() {
+            [moved] => {
+                assert!(!moved.id.is_derived(), "{input}");
+                assert_eq!(moved.turn, Some(the_turn()), "{input}");
+                match &moved.data {
+                    Data::TaskUpdated(updated) => {
+                        assert_eq!(
+                            (updated.task, updated.checklist.as_ref()),
+                            (mirrored("2"), None),
+                            "{input}"
+                        );
+                        assert_eq!(updated.owner, moved.agent, "{input}");
+                        (updated.status, updated.owner)
+                    }
+                    other => panic!("{input}: {other:?}"),
+                }
+            }
+            other => panic!("{input}: {other:?}"),
+        }
+    };
+    for (word, status) in [
+        ("pending", TaskStatus::Todo),
+        ("in_progress", TaskStatus::Doing),
+        ("completed", TaskStatus::Done),
+        ("deleted", TaskStatus::Dropped),
+    ] {
+        assert_eq!(status_of(word), Some(status), "{word}");
+        assert_eq!(
+            status_now(&task_moved(word, moved("pending", word))),
+            (status, Some(tree.agent)),
+            "{word}"
+        );
+    }
+    let took = task_moved("in_progress", moved("pending", "completed"));
+    assert_eq!(status_now(&took).0, TaskStatus::Done, "the status it took");
+    let asked = task_moved(
+        "in_progress",
+        json!({"success": true, "taskId": "2", "updatedFields": ["status"]}),
+    );
+    assert_eq!(
+        status_now(&asked).0,
+        TaskStatus::Doing,
+        "the status asked for"
+    );
+    let by_worker = inside_the_worker(task_moved("completed", moved("pending", "completed")));
+    assert_eq!(
+        status_now(&by_worker),
+        (TaskStatus::Done, Some(the_worker_agent())),
+        "the worker that moved it"
+    );
+}
+
+/// A status that the table does not hold gives no change of the task, and the skip says so; the
+/// call is read still.
+#[test]
+fn a_status_that_the_table_does_not_hold_gives_nothing_and_says_so() {
+    for word in ["blocked", "Completed", "in progress", "done", ""] {
+        assert_eq!(status_of(word), None, "{word}");
+        let observed = observed_of(&task_moved(word, moved("pending", word)));
+        assert!(of_tasks(&observed).is_empty(), "{word}");
+        assert_eq!(observed.skipped, [UNKNOWN_STATUS], "{word}");
+        assert_eq!(
+            kinds(&observed),
+            ["tool.finished", "tool.reported", "permission.decided"],
+            "{word}"
+        );
+    }
+}
+
+/// A change that the harness does not say took, or that names no status, gives nothing of the task
+/// and skips nothing; a call that names no id of its task, or no external id, is skipped; and no
+/// other tool and no other point of a call gives a task.
+#[test]
+fn a_change_that_did_not_take_or_names_no_status_gives_nothing() {
+    let nothing = |input: &Value| {
+        let observed = observed_of(input);
+        assert!(of_tasks(&observed).is_empty(), "{input}");
+        observed.skipped
+    };
+    for response in [
+        json!({"success": false, "taskId": "2", "error": "Task not found"}),
+        without(moved("pending", "completed"), &["success"]),
+        with(moved("pending", "completed"), &[("success", json!("true"))]),
+        Value::Null,
+        json!([{"type": "text", "text": "completed"}]),
+    ] {
+        assert!(
+            nothing(&task_moved("completed", response.clone())).is_empty(),
+            "{response}"
+        );
+    }
+    let renamed = with(
+        post_tool_use("TaskUpdate"),
+        &[
+            (
+                "tool_input",
+                json!({"taskId": "2", "subject": "Mend the fence"}),
+            ),
+            (
+                "tool_response",
+                json!({"success": true, "taskId": "2", "updatedFields": ["subject"]}),
+            ),
+        ],
+    );
+    assert!(
+        nothing(&renamed).is_empty(),
+        "a change of the subject alone"
+    );
+    let unnamed = with(
+        task_moved("completed", moved("pending", "completed")),
+        &[("tool_input", json!({"status": "completed"}))],
+    );
+    assert_eq!(nothing(&unnamed), [NO_TASK]);
+    for id in [Value::Null, json!(2), json!(["2"])] {
+        assert_eq!(nothing(&task_made(id.clone())), [NO_TASK], "{id}");
+    }
+    assert_eq!(
+        nothing(&task_made(json!(""))),
+        [Skipped::BadId {
+            what: "the harness's id of a task"
+        }]
+    );
+    for tool in ["TaskGet", "TaskList", "TaskOutput", "TodoWrite", "Bash"] {
+        let made = with(task_made(json!("2")), &[("tool_name", json!(tool))]);
+        assert!(nothing(&made).is_empty(), "{tool}");
+        let changed = with(
+            task_moved("completed", moved("pending", "completed")),
+            &[("tool_name", json!(tool))],
+        );
+        assert!(nothing(&changed).is_empty(), "{tool}");
+    }
+    for point in [
+        pre_tool_use("TaskCreate"),
+        permission_request("TaskUpdate"),
+        post_tool_use_failure("TaskUpdate", false),
+        permission_denied("TaskCreate"),
+    ] {
+        assert!(nothing(&point).is_empty(), "{point}");
+    }
+}
+
+/// An input of a task that comes again with the stamp of its first time, which the daemon draws
+/// the made id from, gives the events of its first time; another stamp gives another id.
+#[test]
+fn a_task_sent_again_gives_its_first_events_again() {
+    for input in [
+        task_made(json!("2")),
+        task_moved("completed", moved("in_progress", "completed")),
+    ] {
+        let input = bytes(&input);
+        let first = observed_at(&input, &Nothing, start(), &SeededEntropy::new(11));
+        let again = observed_at(&input, &Nothing, start(), &SeededEntropy::new(11));
+        assert_eq!(of_tasks(&first).len(), 1);
+        assert_eq!(first.events, again.events);
+        let other = observed_at(&input, &Nothing, start(), &SeededEntropy::new(12));
+        assert_ne!(of_tasks(&first)[0].id, of_tasks(&other)[0].id);
+        assert_eq!(of_tasks(&first)[0].data, of_tasks(&other)[0].data);
+    }
+}
+
 #[test]
 fn session_end_ends_the_session_at_its_prompt() {
     let observed = observed(&session_end(), &Nothing);
@@ -2448,6 +2762,8 @@ fn each_event_with_a_made_id_is_of_a_kind_whose_declared_writer_is_the_hook() {
         session_resume(),
         skill_done(json!(true)),
         without(session_end(), &["prompt_id"]),
+        task_made(json!("2")),
+        task_moved("completed", moved("in_progress", "completed")),
     ]);
     let mut made = BTreeSet::new();
     for input in inputs {

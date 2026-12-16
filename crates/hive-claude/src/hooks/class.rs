@@ -18,8 +18,13 @@
 //!
 //! `Task` is the name that releases before `Agent` gave the tool that starts a sub-agent. The tools
 //! that only talk to the person or keep the harness's own lists, such as `AskUserQuestion`,
-//! `TodoWrite` and `TaskCreate`, have no class: none of the classes says what they do. Nor have
-//! `Skill`, which loads instructions, and `ToolSearch`, which loads the schemas of tools.
+//! `TodoWrite`, `TaskCreate` and `TaskUpdate`, have no class, on purpose: they reach nothing
+//! outside the session that a policy guards. A class such as `write` would let a role that lacks
+//! it, a reviewer's, take away its agent's own task list once roles are compiled into the
+//! harness's deny rules, and a class of their own would be a new value of the class that
+//! `tool.called` carries, for no policy that needs it. Their effect shows as the tasks that they
+//! keep ([The task list](super#the-task-list)). Nor have `Skill`, which loads instructions, and
+//! `ToolSearch`, which loads the schemas of tools.
 
 use hive_core::event::tool::ToolClass;
 use hive_core::plan::ConnectorName;
