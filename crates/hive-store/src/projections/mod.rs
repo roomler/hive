@@ -4,5 +4,6 @@
 pub mod cache;
 pub mod cost;
 pub mod limits;
+pub mod tasks;
 pub mod time;
 pub mod tree;

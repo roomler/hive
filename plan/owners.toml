@@ -256,6 +256,7 @@ B10 = [
   "crates/hive-store/src/projections/cache/**",
   "crates/hive-store/src/projections/limits/**",
   "crates/hive-store/src/projections/time/**",
+  "crates/hive-store/src/projections/tasks/**",
   "crates/hive-store/tests/numbers.rs",
   "crates/hive-store/tests/numbers/**",
   "crates/hive-store/fixtures/pricing/**",
@@ -303,15 +304,15 @@ B14 = [
 # a folder there, named after the command, and it belongs to that block. Where one block writes a
 # command and a second completes it, and the plan puts one of the two first, the folder is theirs in
 # turn: the block that builds what the command does writes it, and the cockpit block completes it.
-# Those are run (B43, then B50), plan (B45, then B50), nodes (B54, then B59), search (B63, then B67)
-# and secrets (B29, then B67). B15 owns the rest of the folder: the client, the output and the
-# commands of phase 1, each where B15 puts it. B38 adds the commands of the cockpit for steering in
-# steer/. A block whose command is a mode of the binary has its folder beside cli/: daemon, node,
-# setup, doctor, import.
+# Those are run (B43, then B50), plan (B45, then B50), nodes (B54, then B59), search (B63, then B67),
+# secrets (B29, then B67) and tasks (B15, then B42). B15 owns the rest of the folder: the client, the
+# output and the commands of phase 1, each where B15 puts it. B38 adds the commands of the cockpit for
+# steering in steer/. A block whose command is a mode of the binary has its folder beside cli/:
+# daemon, node, setup, doctor, import.
 #
 # What a later block changes in a command of B15 is not settled here, because the plan does not put
 # B15 before those blocks. The open points of B31, B33 and B38 say how it is asked for.
-B15 = ["crates/hive/fixtures/skeleton/tree.txt", "crates/hive/src/cli/**", "crates/hive/tests/cli/**", "crates/hive/fixtures/cli/**"]
+B15 = ["crates/hive/fixtures/skeleton/tree.txt", "crates/hive/src/cli/**", "crates/hive/tests/cli/**", "crates/hive/fixtures/cli/**", "crates/hive/src/cli/tasks/**"]
 
 B16 = ["crates/hive-tui/**", "crates/hive/src/cli/tui/**", "crates/hive/tests/tui/**", "crates/hive/fixtures/tui/**"]
 
@@ -428,7 +429,7 @@ B40 = []
 
 B41 = ["crates/hive-mcp/**", "crates/hive/src/setup/toolbelt/**"]
 
-B42 = ["crates/hive-orch/src/tasks/**", "crates/hive-orch/src/messages/**", "crates/hive/src/cli/tasks/**"]
+B42 = ["crates/hive-orch/src/tasks/**", "crates/hive-orch/src/messages/**", "crates/hive/src/cli/tasks/**", "crates/hive-store/src/projections/tasks/**"]
 
 B43 = [
   "crates/hive-orch/src/runs/**",
