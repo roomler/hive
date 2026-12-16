@@ -246,11 +246,29 @@ fn shim(home: &Path, input: &[u8]) -> (Delivered, Vec<u8>) {
     shim_of(home, input, &around(1))
 }
 
-/// The file of the spool of the input of the stamp `n` of the harness of the tests.
+/// The hook of the stamp `n` of the harness of the tests that the spool of `home` holds, found
+/// through the API of the spool and never through its files, so that the tests hold whatever form
+/// the spool keeps its hooks in.
+fn spooled_hook(home: &Path, n: u8) -> Option<spool::Spooled> {
+    spool::waiting(home)
+        .expect("the spool reads")
+        .into_iter()
+        .find(|hook| hook.harness == "claude-code" && hook.stamp == stamp(n))
+}
+
+/// The name under which the spool of `home` keeps the input of the stamp `n`, as the spool gives
+/// it.
 fn spooled(home: &Path, n: u8) -> PathBuf {
-    home.join(SPOOL)
-        .join("claude-code")
-        .join(format!("{}.hook", stamp(n).text()))
+    spooled_hook(home, n)
+        .map(|hook| hook.file)
+        .unwrap_or_else(|| panic!("the spool holds the input of the stamp {n}"))
+}
+
+/// The input of the stamp `n` as the spool of `home` keeps it, read through the API of the spool.
+fn spooled_input(home: &Path, n: u8) -> Vec<u8> {
+    let hook = spooled_hook(home, n)
+        .unwrap_or_else(|| panic!("the spool holds the input of the stamp {n}"));
+    spool::read(&hook).expect("the spool keeps the input")
 }
 
 /// The counts of the inputs that the shim of the tests dropped, by reason.
@@ -304,7 +322,7 @@ fn the_shim_answers_with_the_daemons_body() {
         "the request carries one nonce: {heard}"
     );
     assert!(
-        !spooled(daemon.home.folder(), 1).exists(),
+        spooled_hook(daemon.home.folder(), 1).is_none(),
         "an input that the daemon took is not spooled"
     );
 }
@@ -369,7 +387,7 @@ fn a_daemon_that_is_down_costs_one_bounded_connect_and_spools() {
     );
     for n in [1, 2] {
         assert_eq!(
-            std::fs::read(spooled(nobody.folder(), n)).expect("the spool keeps the input"),
+            spooled_input(nobody.folder(), n),
             INPUT,
             "the spool keeps the input as the harness gave it, under its stamp"
         );
@@ -417,7 +435,7 @@ fn at_a_point_that_the_harness_waits_for_the_shim_waits_longer_than_at_an_async_
         "the answer of the daemon goes to the harness"
     );
     assert!(
-        !spooled(daemon.home.folder(), 1).exists(),
+        spooled_hook(daemon.home.folder(), 1).is_none(),
         "an input that the daemon answered is not spooled"
     );
 }
@@ -555,12 +573,13 @@ fn an_answer_but_200_spools_and_a_refusal_drops_and_counts() {
     ] {
         let daemon = Daemon::start(Some(answer(status, GO_ON)));
         let home = daemon.home.folder();
+        let delivered = shim(home, INPUT);
         let expected = if spools {
             Delivered::Spooled(spooled(home, 1))
         } else {
             Delivered::Dropped(Dropped::Refused)
         };
-        assert_eq!(shim(home, INPUT), (expected, Vec::new()), "{status}");
+        assert_eq!(delivered, (expected, Vec::new()), "{status}");
         let refused: Vec<(&str, u64)> = if spools {
             Vec::new()
         } else {
@@ -855,10 +874,16 @@ fn a_spooled_input_sent_again_gives_the_same_ids() {
 #[test]
 fn a_full_spool_drops_and_counts() {
     let nobody = Home::new("shim").expect("a home of the test");
+    // Room for one input and never for two: two take twice the bytes of one, and one fits while what
+    // the spool keeps beside an input stays under the length of `INPUT`.
+    #[allow(
+        clippy::needless_update,
+        reason = "the bound holds its bytes alone once the spool counts no files, and the update stays right then"
+    )]
     let one = Around {
         bound: Bound {
-            files: 1,
-            bytes: BOUND.bytes,
+            bytes: 2 * INPUT.len() as u64 - 1,
+            ..BOUND
         },
         ..around(1)
     };
@@ -874,14 +899,18 @@ fn a_full_spool_drops_and_counts() {
         assert_eq!(
             shim_of(nobody.folder(), INPUT, &full),
             (Delivered::Dropped(Dropped::SpoolFull), Vec::new()),
-            "a spool that holds its most files"
+            "a spool that holds the bytes of one input, and has no room for another"
         );
     }
+    #[allow(
+        clippy::needless_update,
+        reason = "the bound holds its bytes alone once the spool counts no files, and the update stays right then"
+    )]
     let few_bytes = Around {
         stamp: Some(stamp(4)),
         bound: Bound {
-            files: BOUND.files,
             bytes: INPUT.len() as u64,
+            ..BOUND
         },
         ..around(4)
     };
@@ -892,8 +921,8 @@ fn a_full_spool_drops_and_counts() {
     );
     assert_eq!(counts(nobody.folder()), [("spool_full", 3)]);
     assert!(
-        !spooled(nobody.folder(), 2).exists() && !spooled(nobody.folder(), 4).exists(),
-        "a dropped input leaves no file"
+        spooled_hook(nobody.folder(), 2).is_none() && spooled_hook(nobody.folder(), 4).is_none(),
+        "a dropped input leaves nothing in the spool"
     );
     let drained = spool::drain(nobody.folder(), |_, _| Ok(())).expect("the spool drains");
     assert_eq!(
@@ -957,11 +986,7 @@ fn a_home_named_in_the_words_of_a_hook_stands_before_that_of_the_environment() {
         },
     );
     assert_eq!(code, ExitCode::SUCCESS);
-    let spooled = |home: &Path| {
-        std::fs::read_dir(home.join(SPOOL).join("claude-code"))
-            .map(|files| files.count())
-            .unwrap_or_default()
-    };
+    let spooled = |home: &Path| spool::waiting(home).expect("the spool reads").len();
     assert_eq!(
         (spooled(named.folder()), spooled(environment.folder())),
         (1, 0),
@@ -1209,8 +1234,13 @@ mod taken_and_spooled {
                                 assert_eq!(status, 200, "the daemon takes {}", fired.input);
                                 break;
                             }
-                            Heard::Ended(Delivered::Spooled(file), _) if tries < TRIES => {
-                                std::fs::remove_file(file).expect("the test takes back the input");
+                            Heard::Ended(Delivered::Spooled(_), _) if tries < TRIES => {
+                                let taken = spool::drain(home, |_, _| Ok(()))
+                                    .expect("the test takes back the input");
+                                assert_eq!(
+                                    taken.taken, 1,
+                                    "the spool holds the one input of the shim"
+                                );
                                 tries += 1;
                             }
                             Heard::Ended(delivered, _) => panic!(
