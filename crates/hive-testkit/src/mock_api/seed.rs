@@ -1187,6 +1187,8 @@ fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
         agents: 2,
         needs_you,
         tasks: None,
+        quiet_since: None,
+        closes_at: None,
     };
     match stage {
         Stage::Empty => Vec::new(),
@@ -1202,6 +1204,8 @@ fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
                 agents: 1,
                 needs_you: 0,
                 tasks: None,
+                quiet_since: None,
+                closes_at: None,
             },
             RunView {
                 run: trailer2(ids),
@@ -1213,6 +1217,8 @@ fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
                 agents: 1,
                 needs_you: 0,
                 tasks: None,
+                quiet_since: None,
+                closes_at: None,
             },
             RunView {
                 run: teaser1(ids),
@@ -1224,6 +1230,8 @@ fn runs(ids: &Ids, stage: Stage) -> Vec<RunView> {
                 agents: 0,
                 needs_you: 0,
                 tasks: None,
+                quiet_since: None,
+                closes_at: None,
             },
             ep7(60, 58 + 48, 2),
         ],

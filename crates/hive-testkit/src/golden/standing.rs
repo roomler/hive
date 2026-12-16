@@ -44,6 +44,7 @@
 //! | a failure of a tool | a call that ended `failed` |
 //! | an agent's time | from its start, as the contract counts it: the start of its first session, or for an agent hosted in its parent's session that has no session of its own the time of the first `agent.started` of it in the log; none for an agent of its own session before its first session; to its end, as the contract counts it, or to the time of the answer; waiting is what is left of the total, and none where the parts pass it |
 //! | an agent's end | its last `agent.finished`, or for an agent hosted in its parent's session the end of the session that hosts it where that comes first, as the contract counts it: the parent's session that the agent started in is the last of the parent's sessions to start no later than the first `agent.started` of the agent in the log |
+//! | a quiet run | a run whose id is derived from a session (`RunId::derived`) that is the first session of a root agent of the run, where every session of every agent of the run that no template started has an end, as a session's end above, which a resume takes back: the last of those ends, and the close the hour of the tree after it (`CLOSE_AFTER_MS` of `hive-store`), the one thing that the reading takes from the daemon's code. The duration of such a run reads to that end, whether a close came or not |
 //! | tasks | all the tasks but the dropped ones, done of them those whose status is `done`; an agent's are those that it owns |
 //! | a cost line | the requests of one session, one agent, one day, one model and one placement, in the order of their first request: the contract's "for each day, model and tier", with every key that a table groups by a fact of the line. A request's placement is the one that its session ran with when the request was taken, so that a later decision or resume leaves it where it ran; its account, as the accounts list it, is the account that an account's spending today counts it under |
 //! | the uses of an agent | its tools by class, a tool of no known class last, and then by name. An agent that called no tool has no entry |
@@ -246,6 +247,13 @@ fn less(one: Duration, other: Duration) -> Duration {
 fn later(at: Timestamp, by: Duration) -> Timestamp {
     at.checked_add(by)
         .expect("a time of a golden log stays within the bounds of a time")
+}
+
+/// How long a run that Hive opened around a session started by hand stays quiet before it closes:
+/// the hour of the tree, the one value of the daemon's code that the reading takes.
+fn close_after() -> Duration {
+    Duration::from_millis(hive_store::projections::tree::CLOSE_AFTER_MS)
+        .expect("the hour of the tree is a duration")
 }
 
 fn count(n: u64) -> Count {
@@ -1347,12 +1355,42 @@ impl<'a> Reading<'a> {
         views
     }
 
+    /// Where a run that Hive opened around a session started by hand has gone quiet, as the
+    /// contract counts `RunView::quiet_since`: the last end over the sessions of every agent of the
+    /// run that no template started, where each of them has ended. The run is one whose id is
+    /// derived from a session that is the first session of a root agent of the run. `None` for
+    /// every other run, and while a session of the run has no end.
+    fn quiet_since(&self, run: RunId) -> Option<Timestamp> {
+        let agent_of = |session: &Session| {
+            self.standing
+                .agents
+                .get(&session.agent)
+                .filter(|agent| agent.run == run)
+        };
+        let opened = self.sessions.values().any(|session| {
+            RunId::derived(session.id) == run
+                && session.generation == Generation::FIRST
+                && agent_of(session).is_some_and(|agent| agent.parent.is_none())
+        });
+        if !opened {
+            return None;
+        }
+        let ends: Option<Vec<Timestamp>> = self
+            .sessions
+            .values()
+            .filter(|session| agent_of(session).is_some_and(|agent| agent.template.is_none()))
+            .map(|session| session.end.as_ref().map(|end| end.at))
+            .collect();
+        ends?.into_iter().max()
+    }
+
     fn run_views(&self, agents: &[AgentView], sessions: &[SessionView]) -> Vec<RunView> {
         let standing = self.standing;
         let mut views = Vec::new();
         for (id, fields) in &standing.runs {
             let end = standing.run_ends.get(id).cloned();
-            let until = end.as_ref().map_or(self.at, |end| end.at);
+            let quiet_since = self.quiet_since(*id);
+            let until = quiet_since.unwrap_or_else(|| end.as_ref().map_or(self.at, |end| end.at));
             let mine: Vec<&AgentView> =
                 agents.iter().filter(|view| view.agent.run == *id).collect();
             let amounts = self.amounts(self.counted.iter().filter(|counted| counted.run == *id));
@@ -1378,6 +1416,8 @@ impl<'a> Reading<'a> {
                 )
                 .expect("fewer than 2^32 sessions"),
                 tasks: Self::progress(standing.tasks.values().filter(|task| task.run == Some(*id))),
+                quiet_since,
+                closes_at: quiet_since.map(|since| later(since, close_after())),
                 run,
             });
         }
@@ -3117,6 +3157,306 @@ mod tests {
                 ),
             ],
             "a worker in its parent's session ends no later than that session"
+        );
+    }
+
+    /// A run that Hive opened around a session started by hand is quiet from the last end of its
+    /// sessions, an hour before it closes, and its duration reads to that end, before the close
+    /// and after it. A resume takes both times back, and a run that Hive launched is never quiet.
+    #[test]
+    fn a_run_opened_by_hand_is_quiet_from_the_last_end_of_its_sessions() {
+        use hive_core::spine::RunOutcome;
+
+        let log = seed_log();
+        let world = seed_world();
+        // The first three texts of the seed: a run, its root agent and the agent's first session,
+        // here in the run that Hive opens around that session.
+        let start = event_with(&log, r#""kind":"session.started""#);
+        let opened = RunId::derived(start.session.expect("a start names its session"));
+        let moved: Vec<Event> = log.texts[..3]
+            .iter()
+            .map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a text of the seed log");
+                let Ok(ReadEvent::Read(event)) = ReadEvent::from_text(raw) else {
+                    panic!("a text of the seed log reads");
+                };
+                Event::new(EventFields {
+                    run: Some(opened),
+                    ..event.into_fields()
+                })
+                .unwrap_or_else(|why| panic!("the moved event keeps every rule: {why}"))
+            })
+            .collect();
+        let (run_started, session_started) = (&moved[0], &moved[2]);
+        let at = |minutes: i64| {
+            Timestamp::from_unix_millis(session_started.at.unix_millis() + minutes * 60_000)
+                .expect("a time of the test")
+        };
+        let ended = |like_event: &Event, minute: i64, n: u8| {
+            like(
+                like_event,
+                at(minute),
+                n,
+                false,
+                None,
+                session::Ended {
+                    cause: EndCause::Closed {},
+                    harness_id: None,
+                },
+            )
+        };
+        let view = |texts: &[String], minute: i64| {
+            let views = standing_of(&world, texts).views(at(minute));
+            let view = views
+                .runs
+                .iter()
+                .find(|view| view.run.id == opened)
+                .expect("the run opened around the session")
+                .clone();
+            (view.quiet_since, view.closes_at, view.duration)
+        };
+        let since_start = |minute: i64| between(run_started.at, at(minute));
+        let hour = 60;
+        let mut texts: Vec<String> = moved
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("an event writes"))
+            .collect();
+        assert_eq!(
+            view(&texts, 10),
+            (None, None, since_start(10)),
+            "not quiet while its session runs"
+        );
+
+        texts.push(ended(session_started, 3, 1));
+        let quiet = (Some(at(3)), Some(at(3 + hour)), since_start(3));
+        assert_eq!(
+            view(&texts, 10),
+            quiet,
+            "quiet from the end of its session, closing an hour later, its duration to that end"
+        );
+        texts.push(like(
+            run_started,
+            at(3 + hour),
+            2,
+            false,
+            None,
+            hive_core::event::run::Ended {
+                outcome: RunOutcome::Closed,
+            },
+        ));
+        assert_eq!(view(&texts, 300), quiet, "both times hold after the close");
+
+        texts.push(like(
+            session_started,
+            at(100),
+            3,
+            false,
+            None,
+            session::Resumed {
+                rotation: None,
+                placement: None,
+            },
+        ));
+        let (quiet_since, closes_at, _) = view(&texts, 300);
+        assert_eq!(
+            (quiet_since, closes_at),
+            (None, None),
+            "a resume takes both back"
+        );
+        texts.push(ended(session_started, 120, 4));
+        assert_eq!(
+            view(&texts, 300),
+            (Some(at(120)), Some(at(120 + hour)), since_start(120)),
+            "the next end gives both again"
+        );
+
+        let mut launched: Vec<String> = log.texts[..3].to_vec();
+        launched.push(ended(&start, 3, 5));
+        let views = standing_of(&world, &launched).views(at(10));
+        let view = views
+            .runs
+            .iter()
+            .find(|view| Some(view.run.id) == start.run)
+            .expect("the run of the seed");
+        assert_eq!(
+            (view.quiet_since, view.closes_at),
+            (None, None),
+            "a run that Hive launched is never quiet"
+        );
+    }
+
+    /// A run is quiet only where its id is derived from the first session of a root agent of the
+    /// run: not where it is derived from the session of a worker, nor from a later session of the
+    /// root agent, however long ago every session of the run ended. The sessions of an agent that a
+    /// template started do not count.
+    #[test]
+    fn a_run_is_quiet_only_where_its_id_comes_from_the_first_session_of_a_root_agent() {
+        let log = seed_log();
+        let world = seed_world();
+        let start = event_with(&log, r#""kind":"session.started""#);
+        let root = start.agent.expect("a start names its agent");
+        let at = |minutes: i64| {
+            Timestamp::from_unix_millis(start.at.unix_millis() + minutes * 60_000)
+                .expect("a time of the test")
+        };
+        let new_id = |n: u8| {
+            let mut random = [0; hive_core::id::RANDOM_BYTES];
+            random[1] = 0x1e;
+            random[2] = n;
+            random
+        };
+        let event = |minute: i64,
+                     n: u8,
+                     agent: AgentId,
+                     session: Option<SessionId>,
+                     actor: Option<hive_core::actor::Actor>,
+                     data: Data| {
+            Event::new(EventFields {
+                id: EventId::new(at(minute), new_id(n)),
+                at: at(minute),
+                node: start.node,
+                source: start.source.clone(),
+                run: start.run,
+                agent: Some(agent),
+                session,
+                turn: None,
+                actor,
+                data,
+            })
+            .unwrap_or_else(|why| panic!("the event of the test keeps every rule: {why}"))
+        };
+        let (worker, templated) = (
+            AgentId::new(at(1), new_id(1)),
+            AgentId::new(at(1), new_id(7)),
+        );
+        let (of_worker, later, of_templated) = (
+            SessionId::new(at(1), new_id(2)),
+            SessionId::new(at(2), new_id(3)),
+            SessionId::new(at(1), new_id(8)),
+        );
+        let started = |minute: i64, n: u8, agent: AgentId, session: SessionId| {
+            event(
+                minute,
+                n,
+                agent,
+                Some(session),
+                None,
+                session::Started {
+                    harness: "claude-code".parse().expect("a harness"),
+                    workspace: match &start.data {
+                        Data::SessionStarted(data) => data.workspace,
+                        _ => panic!("the start of a session"),
+                    },
+                    harness_id: None,
+                }
+                .into(),
+            )
+        };
+        let agent_started = |n: u8, agent: AgentId, name: &str, template: Option<&str>| {
+            event(
+                1,
+                n,
+                agent,
+                None,
+                Some(match template {
+                    None => hive_core::actor::Actor::Agent { agent: root },
+                    Some(_) => hive_core::actor::Actor::Person {
+                        person: log.views.installation.person,
+                    },
+                }),
+                hive_core::event::agent::Started {
+                    parent: template.is_none().then_some(root),
+                    step: None,
+                    template: template.map(|template| template.parse().expect("a template")),
+                    name: name.parse().expect("a name of the test"),
+                    role: None,
+                    hosting: Hosting::OwnSession,
+                    brief: None,
+                    worker: None,
+                }
+                .into(),
+            )
+        };
+        let mut events: Vec<Event> = log.texts[..3]
+            .iter()
+            .map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a text of the seed log");
+                let Ok(ReadEvent::Read(event)) = ReadEvent::from_text(raw) else {
+                    panic!("a text of the seed log reads");
+                };
+                *event
+            })
+            .collect();
+        events.push(agent_started(1, worker, "developer", None));
+        events.push(started(1, 2, worker, of_worker));
+        events.push(started(2, 3, root, later));
+        // An agent that a template started, whose session never ends: no session of it counts.
+        events.push(agent_started(7, templated, "reviewer", Some("review")));
+        events.push(started(1, 8, templated, of_templated));
+        let ended: Vec<Event> = [(&start, 5, 4), (&events[4], 6, 5), (&events[5], 7, 6)]
+            .into_iter()
+            .map(|(like_event, minute, n)| {
+                let text = like(
+                    like_event,
+                    at(minute),
+                    n,
+                    false,
+                    None,
+                    session::Ended {
+                        cause: EndCause::Closed {},
+                        harness_id: None,
+                    },
+                );
+                let raw = RawValue::from_string(text).expect("a text of the test");
+                let Ok(ReadEvent::Read(event)) = ReadEvent::from_text(raw) else {
+                    panic!("a text of the test reads");
+                };
+                *event
+            })
+            .collect();
+        let quiet_with = |derived_from: SessionId, ends: usize| {
+            let run = RunId::derived(derived_from);
+            let texts: Vec<String> = events
+                .iter()
+                .chain(&ended[..ends])
+                .map(|event| {
+                    let moved = Event::new(EventFields {
+                        run: Some(run),
+                        ..event.clone().into_fields()
+                    })
+                    .unwrap_or_else(|why| panic!("the moved event keeps every rule: {why}"));
+                    serde_json::to_string(&moved).expect("an event writes")
+                })
+                .collect();
+            let views = standing_of(&world, &texts).views(at(600));
+            let view = views
+                .runs
+                .iter()
+                .find(|view| view.run.id == run)
+                .expect("the run of the test");
+            (view.quiet_since, view.closes_at)
+        };
+        let quiet = |derived_from: SessionId| quiet_with(derived_from, ended.len());
+        let first = start.session.expect("a start names its session");
+        assert_eq!(
+            quiet(first),
+            (Some(at(7)), Some(at(67))),
+            "quiet from the last end, where its id comes from the first session of its root"
+        );
+        assert_eq!(
+            quiet_with(first, 2),
+            (None, None),
+            "not while a session of it has no end"
+        );
+        assert_eq!(
+            quiet(of_worker),
+            (None, None),
+            "not where its id comes from the session of a worker"
+        );
+        assert_eq!(
+            quiet(later),
+            (None, None),
+            "not where its id comes from a later session of its root"
         );
     }
 }

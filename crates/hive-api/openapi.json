@@ -4291,13 +4291,24 @@
             "minimum": 0,
             "type": "integer"
           },
+          "closes_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For the same run, the time at which it closes, or closed, by the rule of the run tree: an\nhour after [`RunView::quiet_since`] (`CLOSE_AFTER_MS` and `Tree::quiet` of the projection\nof the tree). `null` where `quiet_since` is. An answer leaves out a member that is\n`null`."
+          },
           "cost": {
             "$ref": "#/components/schemas/CostSum",
             "description": "The cost of all its requests."
           },
           "duration": {
             "$ref": "#/components/schemas/Duration",
-            "description": "From the trigger to the outcome, or to the `at` of the answer."
+            "description": "From the trigger to the outcome, or to the `at` of the answer. The outcome of a run that Hive\nopened around a session started by hand is the last end of its sessions, so where\n[`RunView::quiet_since`] is set the duration reads to it, whether the run has closed or not."
           },
           "needs_you": {
             "description": "Its sessions that need the person ([`SessionView::needs_you`]).",
@@ -4308,6 +4319,17 @@
           "project_path": {
             "description": "The path of its project, as [`ProjectView::path`].",
             "type": "string"
+          },
+          "quiet_since": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For a run that Hive opened around a session started by hand where every session of it has\nan end that stands, the last of those ends: the run is quiet since then. `null` for a run\nthat Hive launched and while a session of the run has not ended. A session that goes on\ntakes it back. An answer leaves out a member that is `null`."
           },
           "requests": {
             "$ref": "#/components/schemas/Count",
@@ -5545,7 +5567,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.5.0"
+    "version": "1.6.0"
   },
   "openapi": "3.1.1",
   "paths": {

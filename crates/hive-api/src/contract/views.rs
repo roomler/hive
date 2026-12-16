@@ -52,6 +52,7 @@
 //! | runs | `$18.40` | [`RunView::cost`] |
 //! | runs | `[#####---] 4/6` | [`RunView::tasks`] |
 //! | runs | `needs you`, `running`, `done` | [`RunView::needs_you`], the end of [`RunView::run`] |
+//! | runs | `quiet since 14:02, closes 15:02` | [`RunView::quiet_since`] and [`RunView::closes_at`] |
 //! | runs | the plan row, `plan code <1s matched` | the card of the plan (B45, B50, phase 3) |
 //! | agent row | `coordinator`, `developer-1` | [`AgentView::agent`]: its name and its role, and its parent for the tree |
 //! | agent row | `deep`, `standard` | the tier of the placement of its session, [`SessionView::session`] |
@@ -234,7 +235,9 @@ pub struct RunView {
     pub run: Run,
     /// The path of its project, as [`ProjectView::path`].
     pub project_path: String,
-    /// From the trigger to the outcome, or to the `at` of the answer.
+    /// From the trigger to the outcome, or to the `at` of the answer. The outcome of a run that Hive
+    /// opened around a session started by hand is the last end of its sessions, so where
+    /// [`RunView::quiet_since`] is set the duration reads to it, whether the run has closed or not.
     pub duration: Duration,
     /// The sum of the durations of its agents.
     pub agent_time: Duration,
@@ -248,6 +251,18 @@ pub struct RunView {
     pub needs_you: u32,
     /// Its tasks, or `null` while it records none.
     pub tasks: Option<Progress>,
+    /// For a run that Hive opened around a session started by hand where every session of it has
+    /// an end that stands, the last of those ends: the run is quiet since then. `null` for a run
+    /// that Hive launched and while a session of the run has not ended. A session that goes on
+    /// takes it back. An answer leaves out a member that is `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_since: Option<Timestamp>,
+    /// For the same run, the time at which it closes, or closed, by the rule of the run tree: an
+    /// hour after [`RunView::quiet_since`] (`CLOSE_AFTER_MS` and `Tree::quiet` of the projection
+    /// of the tree). `null` where `quiet_since` is. An answer leaves out a member that is
+    /// `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closes_at: Option<Timestamp>,
 }
 
 /// An agent, with its totals. The list is by `started_at`, an agent without a start last, then by
