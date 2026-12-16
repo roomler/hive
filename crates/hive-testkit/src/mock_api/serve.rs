@@ -104,21 +104,23 @@ use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
     self, AgentsQuery, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery, MarkedQuery,
     NoQuery, Paging, PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery, RunsQuery,
-    SessionsQuery,
+    SessionsQuery, TasksQuery,
 };
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
 use hive_api::contract::routes::{Method, Route, path_value};
+use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     ActorView, AgentView, ApiVersion, Installation, One, Page, PlacementView, RunTree, SessionView,
     Uses,
 };
 use hive_api::contract::{MAJOR, REVISION};
 use hive_core::actor::Actor;
-use hive_core::event::{Data, ReadEvent, Stated};
+use hive_core::event::{Data, ReadEvent, Stated, task};
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::placement::PlacementFields;
 use hive_core::spine::Project;
+use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId, TaskStatus};
 
 use super::golden::{Checkpoint, GoldenLog, LogError};
 use super::http::{self, Body, Framing, JSON, Then, Unread};
@@ -1354,6 +1356,30 @@ impl Shared {
                 })?;
                 json(200, &page)
             }
+            "tasks.list" => {
+                let query: TasksQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<TaskView> =
+                    tasks(&self.log.texts, &self.taken, checkpoint.after, views)
+                        .into_iter()
+                        .filter(|(project, view)| {
+                            within(set.as_ref(), *project)
+                                && query.run.is_none_or(|run| run == view.task.run)
+                                && query
+                                    .agent
+                                    .is_none_or(|agent| Some(agent) == view.task.owner)
+                                && query
+                                    .session
+                                    .is_none_or(|session| Some(session) == view.session)
+                        })
+                        .map(|(_, view)| view)
+                        .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::oldest_first(Some(view.created_at), view.task.id)
+                })?;
+                json(200, &page)
+            }
             "events.list" => {
                 let query: EventsQuery = ask.query()?;
                 ask.no_body()?;
@@ -2018,29 +2044,8 @@ pub(crate) fn findings(
     after: u32,
     views: &super::golden::Views,
 ) -> Vec<FindingView> {
-    let after = usize::try_from(after).unwrap_or(usize::MAX);
-    let mut standing = BTreeMap::new();
-    for (text, _) in texts
-        .iter()
-        .zip(taken)
-        .take(after)
-        .filter(|(_, taken)| **taken)
-    {
-        let Some(stated) = RawValue::from_string(text.clone())
-            .ok()
-            .and_then(|raw| Stated::of(&raw).ok())
-        else {
-            continue;
-        };
-        let read = match text.parse::<ReadEvent>() {
-            Ok(ReadEvent::Read(event)) => Some(event),
-            Ok(ReadEvent::Unread(_)) | Err(_) => None,
-        };
-        standing.insert(stated.id, read);
-    }
-    let mut items: Vec<FindingView> = standing
-        .into_values()
-        .flatten()
+    let mut items: Vec<FindingView> = standing(texts, taken, after)
+        .into_iter()
         .filter_map(|event| {
             let Data::AnalysisFindingRecorded(finding) = &event.data else {
                 return None;
@@ -2073,6 +2078,151 @@ pub(crate) fn findings(
         })
         .collect();
     items.sort_by_key(|item| std::cmp::Reverse((item.at, item.event.to_string())));
+    items
+}
+
+/// The events that the first `after` texts of a log hold and that this build reads, in the order
+/// of their ids: of the texts of an id, the one that a store holds stands
+/// ([`taken`](super::golden::taken)), and an id whose standing text this build does not read is
+/// left out.
+fn standing(texts: &[String], taken: &[bool], after: u32) -> Vec<hive_core::event::Event> {
+    let after = usize::try_from(after).unwrap_or(usize::MAX);
+    let mut standing = BTreeMap::new();
+    for (text, _) in texts
+        .iter()
+        .zip(taken)
+        .take(after)
+        .filter(|(_, taken)| **taken)
+    {
+        let Some(stated) = RawValue::from_string(text.clone())
+            .ok()
+            .and_then(|raw| Stated::of(&raw).ok())
+        else {
+            continue;
+        };
+        let read = match text.parse::<ReadEvent>() {
+            Ok(ReadEvent::Read(event)) => Some(event),
+            Ok(ReadEvent::Unread(_)) | Err(_) => None,
+        };
+        standing.insert(stated.id, read);
+    }
+    standing
+        .into_values()
+        .flatten()
+        .map(|event| *event)
+        .collect()
+}
+
+/// What the mock keeps of one task while it reads a log: its earliest creation, its latest change
+/// and its latest change that names a checklist, each with the time and the id of its event.
+#[derive(Default)]
+struct Kept {
+    made: Option<(TaskOrder, Option<RunId>, Option<SessionId>, task::Created)>,
+    moved: Option<(TaskOrder, TaskStatus, Option<AgentId>)>,
+    checklist: Option<(TaskOrder, Vec<ChecklistItemSpec>)>,
+}
+
+/// An event of a task, by its time and then its id, which order the events of a task.
+type TaskOrder = (hive_core::time::Timestamp, hive_core::event::EventId);
+
+/// The tasks that the first `after` texts of a log hold, as the route of the tasks gives them,
+/// each with the project of its run: in the order of their creation, by `created_at` and then by
+/// the id of the task, both ascending. Of the texts of an id, the one that a store holds stands
+/// ([`taken`](super::golden::taken)), as for the findings. It is the kit's own reading of the
+/// route: the golden views hold no list of tasks, so a test of a server holds what the route gives
+/// over a golden log to it.
+///
+/// A task is made by its earliest `task.created`, by the time and then the id of the event, and
+/// stands as its latest `task.updated` left it, whatever the order of the two: its status and its
+/// owner are those of that change, or `todo` and the owner of the creation where none came. Its
+/// checklist is that of its latest change that names one, or else that of the creation, each item
+/// with no check, since the ticks of an item are of the tasks that Hive keeps, which a later block
+/// reads. Its session is that of its creation, for a task mirrored from a harness's own list, and
+/// `null` for a task that Hive keeps. Its times are those of its creation and of its last event. A
+/// task with no creation, or whose creation is in no run of `views`, gives no item, and nor does
+/// one whose events make no task that the record holds.
+pub fn tasks(
+    texts: &[String],
+    taken: &[bool],
+    after: u32,
+    views: &super::golden::Views,
+) -> Vec<(ProjectId, TaskView)> {
+    let mut kept: BTreeMap<TaskId, Kept> = BTreeMap::new();
+    for event in standing(texts, taken, after) {
+        let order = (event.at, event.id);
+        match &event.data {
+            Data::TaskCreated(created) => {
+                let task = kept.entry(created.id).or_default();
+                if task.made.as_ref().is_none_or(|(at, ..)| order < *at) {
+                    task.made = Some((order, event.run, event.session, created.clone()));
+                }
+            }
+            Data::TaskUpdated(updated) => {
+                let task = kept.entry(updated.task).or_default();
+                if task.moved.as_ref().is_none_or(|(at, ..)| order > *at) {
+                    task.moved = Some((order, updated.status, updated.owner));
+                }
+                if let Some(checklist) = &updated.checklist
+                    && task.checklist.as_ref().is_none_or(|(at, _)| order > *at)
+                {
+                    task.checklist = Some((order, checklist.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut items: Vec<(ProjectId, TaskView)> = kept
+        .into_iter()
+        .filter_map(|(id, task)| {
+            let (made_at, run, session, created) = task.made?;
+            let run = run?;
+            let project = views
+                .runs
+                .iter()
+                .find(|view| view.run.id == run)?
+                .run
+                .project;
+            let (status, owner) = task
+                .moved
+                .as_ref()
+                .map_or((TaskStatus::Todo, created.owner), |(_, status, owner)| {
+                    (*status, *owner)
+                });
+            let changed_at = task
+                .moved
+                .as_ref()
+                .map_or(made_at.0, |(at, ..)| at.0.max(made_at.0));
+            let checklist = task
+                .checklist
+                .map_or(created.checklist, |(_, checklist)| checklist);
+            let session = session.filter(|_| created.harness_id.is_some());
+            let record = Task::new(TaskFields {
+                id,
+                run,
+                title: created.title,
+                description: created.description,
+                owner,
+                status,
+                checklist: checklist
+                    .into_iter()
+                    .map(|spec| ChecklistItem::new(spec, None))
+                    .collect(),
+                ticket: created.ticket,
+                harness_id: created.harness_id,
+            })
+            .ok()?;
+            Some((
+                project,
+                TaskView {
+                    task: record,
+                    session,
+                    created_at: made_at.0,
+                    changed_at,
+                },
+            ))
+        })
+        .collect();
+    items.sort_by_key(|(_, view)| (view.created_at, view.task.id.to_string()));
     items
 }
 
@@ -3767,6 +3917,296 @@ Authorization: Bearer {}
             (finding_id(4), 0, 0),
             "a finding of the first version of the kind holds no number, and its record counted no event"
         );
+    }
+
+    /// What [`with_tasks`] wrote: the session of the mirrored list, its run and its agent, the
+    /// worker that dropped a task, the run of the task of Hive, and the ids of the tasks in the
+    /// order of their creation, the task of Hive first.
+    struct WithTasks {
+        session: SessionId,
+        run: RunId,
+        agent: AgentId,
+        worker: AgentId,
+        other: RunId,
+        ids: [TaskId; 4],
+    }
+
+    /// Writes into `folder` the seed log with tasks after it: in a session of the seed, a list of
+    /// the harness of three tasks, `1`, `2` and `3`, the first made a second time later; the
+    /// first moved to done, the second moved to done by a change that comes first in the log
+    /// and to doing by an earlier one after it, and the third dropped by a worker of the run; a
+    /// task of Hive in a run of another project, made in a session of that run before them all and
+    /// never moved; and a change of a task that was never made. A checkpoint at the end, a copy of
+    /// the last one of the seed, reflects the whole log.
+    fn with_tasks(folder: &std::path::Path) -> WithTasks {
+        let mut views = seed::views();
+        let mut last = views.checkpoints.last().expect("a last checkpoint").clone();
+        let second = |session: &SessionView| {
+            last.views
+                .agents
+                .iter()
+                .find(|view| {
+                    view.agent.run == session.run && view.agent.id != session.session.agent
+                })
+                .map(|view| view.agent.id)
+        };
+        let (session, worker) = last
+            .views
+            .sessions
+            .iter()
+            .find_map(|session| Some((session.clone(), second(session)?)))
+            .expect("a session of the seed whose run has a second agent");
+        let (run, agent) = (session.run, session.session.agent);
+        let in_other = last
+            .views
+            .sessions
+            .iter()
+            .find(|view| view.project != session.project)
+            .expect("a session of a run of another project in the seed");
+        let (other, by_other, hive_session) =
+            (in_other.run, in_other.session.agent, in_other.session.id);
+        let session = session.session.id;
+        let mirrored = |harness: &str| {
+            TaskId::derived(
+                session,
+                &hive_core::id::ExternalId::from_reported(harness)
+                    .expect("a harness's id of the test"),
+            )
+        };
+        let hive: TaskId = "01a24d00-0000-7019-8f00-000000000001"
+            .parse()
+            .expect("an id of the test reads as a task id");
+        let never: TaskId = "01a24d00-0000-7019-8f00-000000000002"
+            .parse()
+            .expect("an id of the test reads as a task id");
+        let node = views.installation.node;
+        let event = |id: u8,
+                     at: &str,
+                     run: RunId,
+                     by: AgentId,
+                     session: Option<SessionId>,
+                     kind: &str,
+                     version: u8,
+                     data: String| {
+            let session = session.map_or("null".to_owned(), |session| format!("\"{session}\""));
+            format!(
+                r#"{{"id":"01a24e00-0000-700e-8f00-0000000000{id:02x}","at":"2026-12-06T{at}.000Z","node":"{node}","source":"hook","run":"{run}","agent":"{by}","session":{session},"turn":null,"actor":{{"kind":"agent","agent":"{by}"}},"kind":"{kind}","version":{version},"data":{data}}}"#
+            )
+        };
+        let made = |id: u8, at: &str, harness: &str| {
+            event(
+                id,
+                at,
+                run,
+                agent,
+                Some(session),
+                "task.created",
+                2,
+                format!(
+                    r#"{{"id":"{}","title":null,"description":null,"owner":"{agent}","checklist":[],"ticket":null,"harness_id":"{harness}"}}"#,
+                    mirrored(harness)
+                ),
+            )
+        };
+        let moved = |id: u8, at: &str, task: TaskId, status: &str, by: AgentId| {
+            event(
+                id,
+                at,
+                run,
+                by,
+                Some(session),
+                "task.updated",
+                1,
+                format!(
+                    r#"{{"task":"{task}","status":"{status}","owner":"{by}","checklist":null}}"#
+                ),
+            )
+        };
+        let lines = [
+            made(1, "09:59:10", "1"),
+            made(2, "09:59:20", "2"),
+            made(3, "09:59:30", "3"),
+            moved(4, "09:59:40", mirrored("1"), "done", agent),
+            moved(5, "09:59:45", mirrored("2"), "done", agent),
+            moved(6, "09:59:35", mirrored("2"), "doing", agent),
+            moved(7, "09:59:50", mirrored("3"), "dropped", worker),
+            made(8, "09:59:55", "1"),
+            event(
+                9,
+                "09:59:00",
+                other,
+                by_other,
+                Some(hive_session),
+                "task.created",
+                1,
+                format!(
+                    r#"{{"id":"{hive}","title":"sha256:{}","description":null,"owner":null,"checklist":[],"ticket":null}}"#,
+                    "c".repeat(64)
+                ),
+            ),
+            moved(10, "09:59:58", never, "done", agent),
+        ];
+        let mut text = seed::events_text();
+        for line in &lines {
+            assert!(
+                matches!(line.parse::<ReadEvent>(), Ok(ReadEvent::Read(_))),
+                "a task of the test is an event of this build: {line}"
+            );
+            text.push_str(line);
+            text.push('\n');
+        }
+        last.after += u32::try_from(lines.len()).expect("a few lines");
+        views.checkpoints.push(last);
+        let views = serde_json::to_string(&views).expect("the views write as JSON");
+        std::fs::create_dir_all(folder).expect("the folder of the log with tasks");
+        std::fs::write(folder.join(super::super::golden::EVENTS), text)
+            .expect("the events of the log with tasks");
+        std::fs::write(folder.join(super::super::golden::VIEWS), views)
+            .expect("the views of the log with tasks");
+        WithTasks {
+            session,
+            run,
+            agent,
+            worker,
+            other,
+            ids: [hive, mirrored("1"), mirrored("2"), mirrored("3")],
+        }
+    }
+
+    #[test]
+    fn the_tasks_are_those_of_the_log_in_the_order_of_their_creation_narrowed_and_paged() {
+        let mut made = None;
+        let api = start_with(|options| {
+            options.log = options.home.join("tasks");
+            made = Some(with_tasks(&options.log));
+        });
+        let made = made.expect("the log with tasks is written");
+        let [hive, first, second, third] = made.ids;
+        let page = |target: &str| -> Vec<TaskView> {
+            let page: Page<TaskView> = body(&get(&api, target));
+            page.items
+        };
+        let ids = |target: &str| -> Vec<TaskId> {
+            page(target).iter().map(|view| view.task.id).collect()
+        };
+        assert_eq!(
+            ids("/v1/tasks"),
+            made.ids,
+            "every task that the log made, in the order of its creation, and none that it only changed (tasks() in mock_api/serve.rs)"
+        );
+        assert_eq!(
+            ids(&format!("/v1/tasks?run={}", made.run)),
+            [first, second, third],
+            "the tasks narrowed to one run"
+        );
+        assert_eq!(
+            ids(&format!("/v1/tasks?session={}", made.session)),
+            [first, second, third],
+            "the tasks of the list of one session"
+        );
+        assert_eq!(
+            ids(&format!("/v1/tasks?agent={}", made.agent)),
+            [first, second],
+            "the tasks that one agent owns, which the worker's change took from it"
+        );
+        assert_eq!(
+            ids(&format!("/v1/tasks?agent={}", made.worker)),
+            [third],
+            "the task that the worker owns"
+        );
+        let project = |run: RunId| {
+            let page: Page<hive_api::contract::views::RunView> = body(&get(&api, "/v1/runs"));
+            page.items
+                .iter()
+                .find(|view| view.run.id == run)
+                .expect("a run of the seed")
+                .run
+                .project
+        };
+        assert_eq!(
+            ids(&format!("/v1/tasks?project={}", project(made.other))),
+            [hive],
+            "the tasks narrowed to the project of the other run"
+        );
+        let mut walked = Vec::new();
+        let mut target = "/v1/tasks?limit=1".to_owned();
+        for _ in 0..6 {
+            let page: Page<TaskView> = body(&get(&api, &target));
+            assert!(page.items.len() <= 1, "a page of one item at the most");
+            walked.extend(page.items.iter().map(|view| view.task.id));
+            match page.next {
+                Some(next) => target = format!("/v1/tasks?limit=1&next={}", next.as_str()),
+                None => break,
+            }
+        }
+        assert_eq!(walked, made.ids, "a walk of one item a page");
+        let listed = page("/v1/tasks");
+        let at = |text: &str| -> Timestamp {
+            format!("2026-12-06T{text}.000Z")
+                .parse()
+                .expect("a time of the test")
+        };
+        let held: Vec<_> = listed
+            .iter()
+            .map(|view| {
+                (
+                    view.task.status,
+                    view.task.owner,
+                    view.task
+                        .harness_id
+                        .as_ref()
+                        .map(|id| id.as_str().to_owned()),
+                    view.task.title.is_some(),
+                    view.session,
+                    view.created_at,
+                    view.changed_at,
+                )
+            })
+            .collect();
+        let mirror = |status, owner, harness: &str, made: &str, changed: &str| {
+            (
+                status,
+                Some(owner),
+                Some(harness.to_owned()),
+                false,
+                Some(made_session(&listed)),
+                at(made),
+                at(changed),
+            )
+        };
+        assert_eq!(
+            held,
+            [
+                (
+                    TaskStatus::Todo,
+                    None,
+                    None,
+                    true,
+                    None,
+                    at("09:59:00"),
+                    at("09:59:00")
+                ),
+                mirror(TaskStatus::Done, made.agent, "1", "09:59:10", "09:59:40"),
+                mirror(TaskStatus::Done, made.agent, "2", "09:59:20", "09:59:45"),
+                mirror(
+                    TaskStatus::Dropped,
+                    made.worker,
+                    "3",
+                    "09:59:30",
+                    "09:59:50"
+                ),
+            ],
+            "each task with the status and the owner of its latest change, or todo and the owner of its creation, the harness's id and the session of a mirror, a title only for the task of Hive, and the times of its earliest creation and its last event"
+        );
+        assert_eq!(made_session(&listed), made.session);
+    }
+
+    /// The session of the mirrored tasks of a list, which every one of them names.
+    fn made_session(listed: &[TaskView]) -> SessionId {
+        listed
+            .iter()
+            .find_map(|view| view.session)
+            .expect("a mirrored task names its session")
     }
 
     #[test]

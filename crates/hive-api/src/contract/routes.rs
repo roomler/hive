@@ -46,10 +46,11 @@ use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery,
     MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery, RouterSessionsQuery,
-    RunsQuery, SessionsQuery,
+    RunsQuery, SessionsQuery, TasksQuery,
 };
 use super::resource::Resource;
 use super::router::RouterSessionPage;
+use super::tasks::TaskPage;
 use super::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -522,6 +523,19 @@ pub const ROUTES: &[Route] = &[
         summary: "The findings that the detectors recorded about runs, each in the words of its detector and with whether its detector is shown, newest first.",
     },
     Route {
+        id: "tasks.list",
+        method: Method::Get,
+        path: "/v1/tasks",
+        resource: Resource::Tasks,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<TasksQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<TaskPage>),
+        errors: LIST,
+        summary: "The tasks of the runs, those that Hive keeps and those mirrored from a harness's own list, each with the session whose list holds it, in the order in which they were made. The counts of tasks on a card also take, and this list does not list, a task whose changes the log holds and not its creation, a task whose creation names no run or a run that the views do not hold, and a task whose record the core refuses, such as one whose checklist names an item twice.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -711,6 +725,7 @@ mod tests {
         ("cost.get", "GET", "/v1/cost"),
         ("router.sessions", "GET", "/v1/router/sessions"),
         ("findings.list", "GET", "/v1/findings"),
+        ("tasks.list", "GET", "/v1/tasks"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];

@@ -419,6 +419,20 @@ const SESSION: Param = Param {
     default: Default::None,
     about: "Only what belongs to this session, by id.",
 };
+const TASK_AGENT: Param = Param {
+    name: "agent",
+    value: schema::<AgentId>,
+    list: false,
+    default: Default::None,
+    about: "Only the tasks that this agent owns now, by id: a task that it made, or owned once and another owns now, is not among them.",
+};
+const TASK_SESSION: Param = Param {
+    name: "session",
+    value: schema::<SessionId>,
+    list: false,
+    default: Default::None,
+    about: "Only the tasks mirrored from the harness's own list of this session, by id. A task that Hive keeps is in the list of no session, so it is not among them, even where it was made in this session.",
+};
 const NODE: Param = Param {
     name: "node",
     value: schema::<NodeId>,
@@ -617,6 +631,21 @@ pub struct FindingsQuery {
     pub project: Option<ProjectSet>,
     /// The findings about one run.
     pub run: Option<RunId>,
+    /// The page.
+    pub paging: Paging,
+}
+
+/// `GET /v1/tasks`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TasksQuery {
+    /// The projects.
+    pub project: Option<ProjectSet>,
+    /// The tasks of one run.
+    pub run: Option<RunId>,
+    /// The tasks that one agent owns now.
+    pub agent: Option<AgentId>,
+    /// The tasks of the harness's own list of one session: never a task that Hive keeps.
+    pub session: Option<SessionId>,
     /// The page.
     pub paging: Paging,
 }
@@ -1049,6 +1078,22 @@ impl FromPairs for FindingsQuery {
     }
 }
 
+impl FromPairs for TasksQuery {
+    const PARAMS: &'static [Param] = &[PROJECT, RUN, TASK_AGENT, TASK_SESSION, LIMIT, NEXT];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = Read(pairs);
+        Ok(Self {
+            project: read.projects(&PROJECT)?,
+            run: read.one(&RUN, "id of a run")?,
+            agent: read.one(&AGENT, "id of an agent")?,
+            session: read.one(&SESSION, "id of a session")?,
+            paging: read.paging()?,
+        })
+    }
+}
+
 impl FromPairs for MarkedQuery {
     const PARAMS: &'static [Param] = &[MARKED];
 
@@ -1147,6 +1192,8 @@ mod tests {
     const P3: &str = "019af463-8f9b-7002-8203-040506070803";
     const P4: &str = "019af463-8f9b-7002-8203-040506070804";
     const RUN: &str = "019af463-8f9b-7001-8203-040506070809";
+    const AGENT_ID: &str = "019af463-8f9b-7007-8203-04050607080a";
+    const SESSION_ID: &str = "019af463-8f9b-7008-8203-04050607080b";
 
     fn id(text: &str) -> ProjectId {
         text.parse().expect("a text of the test reads as its type")
@@ -1625,6 +1672,37 @@ mod tests {
                     .parameter,
                 name,
                 "the findings take projects, a run and a page, and refuse any other name"
+            );
+        }
+        let query: TasksQuery = read(&format!(
+            "project={P1}&run={RUN}&agent={AGENT_ID}&session={SESSION_ID}&limit=4"
+        ))
+        .expect("the query of the test reads");
+        assert!(query.project.is_some(), "the tasks take a project");
+        assert_eq!(
+            (query.run, query.agent, query.session),
+            (
+                Some(RUN.parse().expect("a text of the test reads as its type")),
+                Some(
+                    AGENT_ID
+                        .parse()
+                        .expect("a text of the test reads as its type")
+                ),
+                Some(
+                    SESSION_ID
+                        .parse()
+                        .expect("a text of the test reads as its type")
+                )
+            )
+        );
+        assert_eq!(query.paging.limit, 4);
+        for name in ["status", "node", "harness_id"] {
+            assert_eq!(
+                read::<TasksQuery>(&format!("{name}=x"))
+                    .expect_err("the query of the test is refused")
+                    .parameter,
+                name,
+                "the tasks take projects, a run, an agent, a session and a page, and refuse any other name"
             );
         }
         let query: MarkedQuery =

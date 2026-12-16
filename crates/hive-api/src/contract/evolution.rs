@@ -18,6 +18,7 @@ use hive_core::account::{Account, Limit};
 use hive_core::event::Event;
 use hive_core::event::placement::Decided;
 use hive_core::spine::{Agent, Project, Run, Session};
+use hive_core::task::Task;
 
 use super::error::Problem;
 use super::routes::{ROUTES, SchemaFn};
@@ -28,14 +29,16 @@ fn schema<T: JsonSchema>(generator: &mut SchemaGenerator) -> schemars::Schema {
 }
 
 /// The roots of `hive-core`: the event, whose schema reaches most leaf types that an event
-/// carries, the records of the spine and of an account, which no event carries whole, and the data
-/// of a kind that a view embeds whole, which the schema of the event writes under the name of the
-/// kind.
+/// carries, the records of the spine, of an account and of a task, which no event carries whole,
+/// and the data of a kind that a view embeds whole, which the schema of the event writes under the
+/// name of the kind.
 fn core_roots() -> Vec<(&'static str, SchemaFn)> {
     macro_rules! roots {
         ($($ty:ty),*) => { vec![$((std::any::type_name::<$ty>(), schema::<$ty> as SchemaFn)),*] };
     }
-    roots!(Event, Project, Run, Agent, Session, Account, Limit, Decided)
+    roots!(
+        Event, Project, Run, Agent, Session, Account, Limit, Decided, Task
+    )
 }
 
 /// The schemas of the contract as one generator makes them, or as the document holds them.

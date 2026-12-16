@@ -46,7 +46,9 @@ mod serve;
 mod words;
 
 pub use http::HEAD_MOST;
-pub use serve::{CONNECTIONS_MOST, MockApi, Options, REQUEST_MOST_MS, StartError, Wire, draw};
+pub use serve::{
+    CONNECTIONS_MOST, MockApi, Options, REQUEST_MOST_MS, StartError, Wire, draw, tasks,
+};
 
 use std::path::PathBuf;
 

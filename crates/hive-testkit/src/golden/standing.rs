@@ -191,11 +191,48 @@ struct Decision {
     decided: Decided,
 }
 
-/// What the log said of a task.
+/// What the log said of a task, whatever the order of its lines: its run, as its earliest
+/// `task.created` says, or its earliest `task.updated` where no creation came, and its owner and
+/// its status, as its latest `task.updated` says, or the owner of its creation and `todo` where
+/// no change came. Each event of a task is earlier or later by its time and then its id, as the
+/// projection of tasks orders them (`hive_store::projections::tasks`), so that a change counts
+/// against the creation whatever its time, and two changes that a log holds in another order than
+/// their times leave the task as the later of them does.
 struct TaskFacts {
-    run: Option<RunId>,
+    run: Option<((Timestamp, EventId), bool, Option<RunId>)>,
     owner: Option<AgentId>,
     status: TaskStatus,
+    changed: Option<(Timestamp, EventId)>,
+}
+
+impl Default for TaskFacts {
+    /// A task of which the log has said nothing yet: in no run, owned by nobody, `todo`.
+    fn default() -> Self {
+        Self {
+            run: None,
+            owner: None,
+            status: TaskStatus::Todo,
+            changed: None,
+        }
+    }
+}
+
+impl TaskFacts {
+    /// The run of the task, where the log names one.
+    fn run(&self) -> Option<RunId> {
+        self.run.and_then(|(_, _, run)| run)
+    }
+
+    /// Takes the run of an event of the task, a creation where `made`, where it is the earliest
+    /// creation, or the earliest change of a task with no creation.
+    fn take_run(&mut self, order: (Timestamp, EventId), made: bool, run: Option<RunId>) {
+        let earlier = self.run.is_none_or(|(had, by_creation, _)| {
+            (made && !by_creation) || (made == by_creation && order < had)
+        });
+        if earlier {
+            self.run = Some((order, made, run));
+        }
+    }
 }
 
 /// The reader of a log's standing.
@@ -701,20 +738,23 @@ impl Standing {
                 }
             }
             Data::TaskCreated(data) => {
-                self.tasks.entry(data.id).or_insert(TaskFacts {
-                    run: event.run,
-                    owner: data.owner,
-                    status: TaskStatus::Todo,
-                });
+                let task = self.tasks.entry(data.id).or_default();
+                let earliest = task
+                    .run
+                    .is_none_or(|(had, by_creation, _)| !by_creation || (at, event.id) < had);
+                task.take_run((at, event.id), true, event.run);
+                if earliest && task.changed.is_none() {
+                    task.owner = data.owner;
+                }
             }
             Data::TaskUpdated(data) => {
-                let task = self.tasks.entry(data.task).or_insert(TaskFacts {
-                    run: event.run,
-                    owner: None,
-                    status: TaskStatus::Todo,
-                });
-                task.status = data.status;
-                task.owner = data.owner;
+                let task = self.tasks.entry(data.task).or_default();
+                task.take_run((at, event.id), false, event.run);
+                if task.changed.is_none_or(|had| had < (at, event.id)) {
+                    task.changed = Some((at, event.id));
+                    task.status = data.status;
+                    task.owner = data.owner;
+                }
             }
             _ => {}
         }
@@ -1422,7 +1462,12 @@ impl<'a> Reading<'a> {
                         .count(),
                 )
                 .expect("fewer than 2^32 sessions"),
-                tasks: Self::progress(standing.tasks.values().filter(|task| task.run == Some(*id))),
+                tasks: Self::progress(
+                    standing
+                        .tasks
+                        .values()
+                        .filter(|task| task.run() == Some(*id)),
+                ),
                 quiet_since,
                 closes_at: quiet_since.map(|since| later(since, close_after())),
                 run,
@@ -3000,6 +3045,113 @@ mod tests {
         assert_eq!(
             agent_view(&views, "editor-1").tasks,
             Some(Progress { done: 1, of: 2 })
+        );
+    }
+
+    /// A task stands as the latest of its events by time left it, whatever the order of the lines
+    /// of the log: of two changes that the log holds in another order than their times, the later
+    /// one gives the status and the owner; a change counts against a creation that comes after it,
+    /// and a creation gives the run where a change in another run came first; and of two creations
+    /// the earlier one gives the run, and the owner where no change came.
+    #[test]
+    fn a_task_stands_as_its_latest_change_left_it_whatever_the_order_of_the_log() {
+        let log = seed_log();
+        let world = seed_world();
+        let ep7 = event_with(&log, r#""name":"ep-7""#);
+        let trailer = event_with(&log, r#""name":"trailer-2""#);
+        let editor = event_with(&log, r#""name":"editor-1""#)
+            .agent
+            .expect("the editor's start names it");
+        let seed_views = &log.views.checkpoints[log.views.checkpoints.len() - 1].views;
+        let coordinator = Some(agent_of_run(seed_views, "ep-7", "coordinator").agent.id);
+        let person = log.views.installation.person;
+        let by = Some(hive_core::actor::Actor::Person { person });
+        let title = body('b');
+        let id = |n: u8| {
+            let mut random = [0; hive_core::id::RANDOM_BYTES];
+            random[3] = n;
+            TaskId::new(minute(&log, 50), random)
+        };
+        let made = |like_event: &Event, at: i64, n: u8, task: TaskId, owner: Option<AgentId>| {
+            like(
+                like_event,
+                minute(&log, at),
+                n,
+                false,
+                by.clone(),
+                hive_core::event::task::Created {
+                    id: task,
+                    title: Some(title.clone()),
+                    description: None,
+                    owner,
+                    checklist: Vec::new(),
+                    ticket: None,
+                    harness_id: None,
+                },
+            )
+        };
+        let moved = |like_event: &Event,
+                     at: i64,
+                     n: u8,
+                     task: TaskId,
+                     status: TaskStatus,
+                     owner: Option<AgentId>| {
+            like(
+                like_event,
+                minute(&log, at),
+                n,
+                false,
+                by.clone(),
+                hive_core::event::task::Updated {
+                    task,
+                    status,
+                    owner,
+                    checklist: None,
+                },
+            )
+        };
+        let mut texts = log.texts.clone();
+        texts.extend([
+            // The first task: done at 55, then a line of doing at 53 after it.
+            made(&ep7, 51, 1, id(1), Some(editor)),
+            moved(&ep7, 55, 2, id(1), TaskStatus::Done, Some(editor)),
+            moved(&ep7, 53, 3, id(1), TaskStatus::Doing, coordinator),
+            // The second task: its change, in another run, before its creation, and a later
+            // creation in another run before the earlier one.
+            moved(&trailer, 54, 4, id(2), TaskStatus::Dropped, coordinator),
+            made(&trailer, 57, 5, id(2), Some(editor)),
+            made(&ep7, 52, 6, id(2), Some(editor)),
+            // The third task: a later creation in another run, then the earlier one, no change.
+            made(&trailer, 58, 7, id(3), coordinator),
+            made(&ep7, 52, 8, id(3), Some(editor)),
+            // The fourth task: its creation, then a later creation in another run.
+            made(&ep7, 51, 9, id(4), Some(editor)),
+            made(&trailer, 59, 10, id(4), coordinator),
+        ]);
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let run = |name: &str| {
+            views
+                .runs
+                .iter()
+                .find(|view| view.run.name.as_str() == name)
+                .unwrap_or_else(|| panic!("the run {name}"))
+                .tasks
+        };
+        assert_eq!(
+            (run("ep-7"), run("trailer-2")),
+            (Some(Progress { done: 1, of: 3 }), None),
+            "the four tasks are of ep-7, by their earliest creations: the first done, the second dropped, the third and the fourth todo"
+        );
+        assert_eq!(
+            (
+                agent_view(&views, "editor-1").tasks,
+                agent_of_run(&views, "ep-7", "coordinator").tasks
+            ),
+            (
+                Some(Progress { done: 1, of: 3 }),
+                Some(Progress { done: 0, of: 0 })
+            ),
+            "the editor owns the first by its latest change, and the third and the fourth by their earliest creations; the coordinator the dropped second"
         );
     }
 
