@@ -17,6 +17,14 @@
 //! The snapshots run against the mock, whose views are the golden views that the daemon of this
 //! build answers at every checkpoint of every golden log (`tests/daemon/examples.rs` of block B14).
 //! The looks run against the daemon itself in `daemon.rs` and `totals.rs`.
+//!
+//! The stored output holds the revision of the API, in what `hive status --json` prints of the
+//! answer of `GET /v1/installation`, as the placeholder `$revision` ([`REVISION`]), as the
+//! examples of the mock hold `$build` for the version of its build: so a raise of the revision,
+//! which every change that adds to the contract makes, changes no stored output, and the snapshot
+//! holds the rest of what every command printed as it printed it ([`as_stored`]). A test that
+//! reads the stored JSON as the types of the API puts back the revision of this build
+//! ([`filled`]). The text of a command shows no revision.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,6 +38,7 @@ use hive_testkit::golden::hold;
 use hive_testkit::mock_api::golden::GoldenLog;
 use hive_testkit::mock_api::logs as mock_logs;
 use hive_testkit::runner::server::{Mock, Server as _};
+use serde_json::Value;
 
 /// The command lines of the snapshots: every look of the table, and the words that show more of
 /// some of them. Each runs as text, and with `--json` but where its words clash with it.
@@ -51,6 +60,61 @@ pub const LINES: &[&str] = &[
 
 /// The words that clash with `--json`.
 pub const NOT_JSON: &[&str] = &["--mermaid"];
+
+/// What the stored output holds in the place of the revision of the API.
+pub const REVISION: &str = "$revision";
+
+/// The place of the revision of the API in what `hive status --json` prints: its member
+/// `installation` is the answer of `GET /v1/installation`.
+const REVISION_AT: &str = "/installation/api/revision";
+
+/// A line with `by` in the place of the revision of the API, where the line is JSON that
+/// `serde_json` writes back as it is and holds a revision there that `is` takes, and the line as it
+/// is otherwise.
+fn replaced(line: &str, is: impl Fn(&Value) -> bool, by: &Value) -> String {
+    let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+        return line.to_owned();
+    };
+    if serde_json::to_string(&value).ok().as_deref() != Some(line) {
+        return line.to_owned();
+    }
+    match value.pointer_mut(REVISION_AT) {
+        Some(revision) if is(revision) => revision.clone_from(by),
+        _ => return line.to_owned(),
+    }
+    serde_json::to_string(&value).unwrap_or_else(|_| line.to_owned())
+}
+
+/// Every line of `text` through `line`, each with its end of line as it was.
+fn by_line(text: &str, line: impl Fn(&str) -> String) -> String {
+    text.split_inclusive('\n')
+        .map(|whole| {
+            let body = whole.strip_suffix('\n').unwrap_or(whole);
+            let mut changed = line(body);
+            changed.push_str(&whole[body.len()..]);
+            changed
+        })
+        .collect()
+}
+
+/// What commands printed, as the stored output holds it: a revision of the API that is a whole
+/// number becomes the placeholder [`REVISION`], and anything else stays as the command printed
+/// it, so that the snapshot finds it.
+pub fn as_stored(printed: &str) -> String {
+    let placeholder = Value::from(REVISION);
+    by_line(printed, |line| {
+        replaced(line, |revision| revision.as_u64().is_some(), &placeholder)
+    })
+}
+
+/// The stored output with the revision `revision` in the place of the placeholder: what a daemon
+/// of that revision printed.
+pub fn filled(stored: &str, revision: u64) -> String {
+    let number = Value::from(revision);
+    by_line(stored, |line| {
+        replaced(line, |held| held.as_str() == Some(REVISION), &number)
+    })
+}
 
 /// The golden logs: the kit's, by name, then the seed log of the mock server.
 pub fn logs() -> Vec<(String, PathBuf)> {
@@ -228,7 +292,7 @@ fn snapshots_of(name: &str, folder: &Path) -> (Vec<String>, usize) {
     }
     drop(server);
     for (ending, held) in [("txt", &text), ("json", &json)] {
-        if let Err(why) = hold::snapshot(&fixture(name, ending), held) {
+        if let Err(why) = hold::snapshot(&fixture(name, ending), &as_stored(held)) {
             failures.push(why.to_string());
         }
     }
@@ -308,4 +372,144 @@ fn every_log_of_the_kit_has_its_snapshots_and_no_snapshot_names_another() {
         "every log of the kit and the seed log has its snapshots in {}, which misses {missing:?}: HIVE_SNAPSHOT=write writes them",
         folder.display()
     );
+}
+
+/// The stored output of a log, `txt` or `json`.
+fn stored(log: &str, ending: &str) -> String {
+    let file = fixture(log, ending);
+    std::fs::read_to_string(&file)
+        .unwrap_or_else(|why| panic!("the stored output {} reads: {why}", file.display()))
+}
+
+/// The values in the place of the revision of the API in the lines of `text`.
+fn revisions_in(text: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|value| value.pointer(REVISION_AT).cloned())
+        .collect()
+}
+
+#[test]
+fn the_stored_output_holds_the_revision_as_the_placeholder_and_a_daemon_of_any_revision_gives_the_same()
+ {
+    let build = u64::from(hive_api::contract::REVISION);
+    for (log, _) in logs() {
+        let json = stored(&log, "json");
+        assert_eq!(
+            revisions_in(&json),
+            [Value::from(REVISION)],
+            "{log}.json holds the revision of the API once, as the placeholder"
+        );
+        for given in [0, 3, 4, build, build + 1, 1_000, u64::from(u32::MAX)] {
+            let printed = filled(&json, given);
+            assert_eq!(revisions_in(&printed), [Value::from(given)], "{log}");
+            assert_eq!(
+                as_stored(&printed),
+                json,
+                "{log}.json is what a daemon of revision {given} printed"
+            );
+        }
+        let text = stored(&log, "txt");
+        assert_eq!(
+            as_stored(&text),
+            text,
+            "{log}.txt shows no revision of the API"
+        );
+    }
+}
+
+/// `printed` with `change` made to the JSON of its line of `hive status --json`.
+fn with_status(printed: &str, change: impl Fn(&mut Value)) -> String {
+    by_line(printed, |line| match serde_json::from_str::<Value>(line) {
+        Ok(mut value) if value.pointer(REVISION_AT).is_some() => {
+            change(&mut value);
+            serde_json::to_string(&value).expect("the JSON writes")
+        }
+        _ => line.to_owned(),
+    })
+}
+
+#[test]
+fn any_other_difference_from_what_the_commands_printed_fails_the_snapshot_a_revision_of_another_form_among_them()
+ {
+    let build = u64::from(hive_api::contract::REVISION);
+    let json = stored("cache", "json");
+    let printed = filled(&json, build);
+    assert_eq!(as_stored(&printed), json);
+    let set = |at: &'static str, to: Value| {
+        move |value: &mut Value| *value.pointer_mut(at).expect("the place is there") = to.clone()
+    };
+    let number = format!("\"revision\":{build}");
+    assert!(printed.contains(&number), "{number}");
+    let changes: Vec<(&str, String)> = vec![
+        (
+            "another major version",
+            with_status(&printed, set("/installation/api/major", Value::from(2))),
+        ),
+        (
+            "a revision that is text",
+            with_status(&printed, set(REVISION_AT, Value::from(build.to_string()))),
+        ),
+        (
+            "a revision that is no whole number",
+            with_status(&printed, set(REVISION_AT, Value::from(4.5))),
+        ),
+        (
+            "a revision below zero",
+            with_status(&printed, set(REVISION_AT, Value::from(-1))),
+        ),
+        (
+            "a revision that is null",
+            with_status(&printed, set(REVISION_AT, Value::Null)),
+        ),
+        (
+            "a revision written as a fraction",
+            printed.replace(&number, &format!("\"revision\":{build}.0")),
+        ),
+        (
+            "a revision written with an exponent",
+            printed.replace(&number, &format!("\"revision\":{build}e0")),
+        ),
+        (
+            "a revision written with a space",
+            printed.replace(&number, &format!("\"revision\": {build}")),
+        ),
+        (
+            "no revision",
+            with_status(&printed, |value| {
+                value
+                    .pointer_mut("/installation/api")
+                    .and_then(Value::as_object_mut)
+                    .expect("the API is an object")
+                    .remove("revision");
+            }),
+        ),
+        (
+            "another build",
+            with_status(&printed, set("/installation/build", Value::from("0.0.1"))),
+        ),
+        (
+            "another zone",
+            with_status(
+                &printed,
+                set("/installation/zone", Value::from("Europe/Lisbon")),
+            ),
+        ),
+        (
+            "one line fewer",
+            printed
+                .lines()
+                .skip(1)
+                .map(|line| format!("{line}\n"))
+                .collect(),
+        ),
+        (
+            "another code",
+            printed.replacen("-- hive status --json (0)", "-- hive status --json (1)", 1),
+        ),
+    ];
+    for (what, changed) in changes {
+        assert_ne!(changed, printed, "{what} changes what was printed");
+        assert_ne!(as_stored(&changed), json, "{what} fails the snapshot");
+    }
 }
