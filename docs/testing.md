@@ -58,6 +58,8 @@ A property test of any crate runs from the one configuration of `hive-core`, `st
 
 The router holds to its input by a scan as well. `crates/hive-router/tests/pure.rs` reads every source of the router but its contract, comments included, word by word, and fails on a word that reads a clock, a file, the environment, a thread or a process, keeps a value from one call to the next, or brings in a hash map or a floating point number. The properties of its rules then hold that two calls on one input give one answer.
 
+A snapshot holds what its block builds, and not what other blocks add to a shared file. The completions of the command line are the case of it. The table of the commands, `crates/hive/src/cli/mod.rs`, is shared: a block adds the line of its own command there. The snapshots of the four shells under `crates/hive/fixtures/cli/completions/` hold the scripts that the engine writes from a fixed table of their test, a few commands of each kind that the table knows, so a change of the engine or of `clap_complete` shows in them, and a command that a block adds to the table changes none of them. The table of the binary is held by what each script offers: at the place of each listed command, the script of each shell offers its name, every word that it declares and the values of each closed list where that shell offers values, and no script names a hidden command or a shim. The module doc of `crates/hive/src/cli/words/complete.rs` says the same.
+
 How many of each the blocks of the plan name. Each stands for a suite, not for a single case.
 
 <!-- generated:tests -->
