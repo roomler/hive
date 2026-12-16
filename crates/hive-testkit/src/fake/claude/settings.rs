@@ -18,10 +18,19 @@
 //! # Hooks
 //!
 //! `hooks` holds, under the name of each point, a list of groups: a `matcher` where the point has
-//! one, and the list `hooks` of its handlers. A handler of the type `command` runs; the fake runs
-//! no handler of another type (`http`, `mcp_tool`, `prompt`, `agent`), and no handler that has an
-//! `if`, which it does not read. `async` and `timeout` are read as the page "Hooks reference" of
-//! Claude Code says, and the rules of how they run are in `hooks.rs`.
+//! one, and the list `hooks` of its handlers. A handler of the type `command` runs, and one of the
+//! type `http` posts the input of its point; the fake runs no handler of another type
+//! (`mcp_tool`, `prompt`, `agent`), and no handler that has an `if`, which it does not read.
+//! `async` and `timeout` are read as the page "Hooks reference" of Claude Code says, and the rules
+//! of how they run are in `hooks.rs`.
+//!
+//! A handler of the type `http` names its `url`, and where it has them `headers`, each name with a
+//! string, `allowedEnvVars`, a list of the names of the variables that a header may name, and
+//! `onFailure`, `"continue"` or `"block"`, as the section "HTTP hook fields" of that page says.
+//! `async` is a field of a command alone there, and the fake waits for every handler of this type,
+//! whatever its `async` says. The start, `SessionStart`, takes a handler of the type `command` or
+//! `mcp_tool` alone, and `Setup` one of the type `command` alone, as the page says of each, so
+//! the fake runs no handler of the type `http` at either.
 //!
 //! # Exec form and shell form
 //!
@@ -115,15 +124,32 @@ pub struct Group {
 /// One handler of a group.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Handler {
-    /// The command, for a handler of the type `command`, or `None` for a handler of another type,
-    /// which the fake does not run.
+    /// The command, for a handler of the type `command`.
     pub command: Option<Command>,
+    /// The request, for a handler of the type `http`. A handler that has neither is of a type that
+    /// the fake does not run.
+    pub http: Option<Http>,
     /// Whether it runs in the background.
     pub background: bool,
     /// Its own timeout in milliseconds, where it names one.
     pub timeout_ms: Option<u64>,
     /// Whether it names an `if`, which the fake does not read: it does not run such a handler.
     pub conditional: bool,
+}
+
+/// A handler of the type `http`: where it posts the input of its point, and with which headers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Http {
+    /// The URL, as the file writes it.
+    pub url: String,
+    /// The headers, each name with its value as the file writes it, which may name variables
+    /// (`hooks.rs`).
+    pub headers: Vec<(String, String)>,
+    /// The names of the variables that a header may name: `allowedEnvVars`.
+    pub allowed: Vec<String>,
+    /// Whether a failure blocks the action: `onFailure` `"block"`. The fake plays its case all the
+    /// same, and its debug file says so (`hooks.rs`).
+    pub blocks: bool,
 }
 
 /// A command of a handler or of the status line.
@@ -164,6 +190,10 @@ pub struct Launch {
     /// Whether the program is a shell, which runs what the line says as processes of its own.
     pub shell: bool,
 }
+
+/// The points that take no handler of the type `http`: the start, which takes `command` and
+/// `mcp_tool` alone, and `Setup`, which takes `command` alone.
+const NO_HTTP: &[&str] = &["SessionStart", "Setup"];
 
 /// The points that have no matcher, whose groups all fire.
 const UNMATCHED: &[&str] = &[
@@ -249,7 +279,8 @@ impl Settings {
     }
 
     /// The handlers that fire at a point whose matcher is tested against `matched`, in the order
-    /// of the file, without those that the fake does not run.
+    /// of the file, without those that the fake does not run: a handler of a type other than
+    /// `command` and `http`, one of the type `http` at a point that takes none, and one with `if`.
     pub fn handlers(&self, point: &str, matched: Option<&str>) -> Vec<&Handler> {
         let Some(groups) = self.hooks.get(point) else {
             return Vec::new();
@@ -261,7 +292,11 @@ impl Settings {
                     || matches(group.matcher.as_deref(), point, matched.unwrap_or(""))
             })
             .flat_map(|group| group.hooks.iter())
-            .filter(|handler| handler.command.is_some() && !handler.conditional)
+            .filter(|handler| {
+                let runs = handler.command.is_some()
+                    || (handler.http.is_some() && !NO_HTTP.contains(&point));
+                runs && !handler.conditional
+            })
             .collect()
     }
 }
@@ -300,6 +335,11 @@ fn handler_of(handler: &Value, at: &str) -> Result<Handler, String> {
     } else {
         None
     };
+    let http = if kind == "http" {
+        Some(http_of(handler, at)?)
+    } else {
+        None
+    };
     let background = match handler.get("async") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,
@@ -321,9 +361,54 @@ fn handler_of(handler: &Value, at: &str) -> Result<Handler, String> {
     };
     Ok(Handler {
         command,
+        http,
         background,
         timeout_ms,
         conditional: handler.contains_key("if"),
+    })
+}
+
+/// Reads the fields of a handler of the type `http`: `url`, `headers`, `allowedEnvVars` and
+/// `onFailure`.
+fn http_of(handler: &serde_json::Map<String, Value>, at: &str) -> Result<Http, String> {
+    let Some(url) = handler.get("url").and_then(Value::as_str) else {
+        return Err(format!("`{at}.url` is no string"));
+    };
+    let headers = match handler.get("headers") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Object(headers)) => headers
+            .iter()
+            .map(|(name, value)| match value {
+                Value::String(value) => Ok((name.clone(), value.clone())),
+                _ => Err(format!("`{at}.headers.{name}` is no string")),
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => return Err(format!("`{at}.headers` is no object")),
+    };
+    let allowed = match handler.get("allowedEnvVars") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(names)) => names
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("`{at}.allowedEnvVars` holds a value that is no string"))?,
+        Some(_) => return Err(format!("`{at}.allowedEnvVars` is no list")),
+    };
+    let blocks = match handler.get("onFailure") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(said)) if said == "continue" => false,
+        Some(Value::String(said)) if said == "block" => true,
+        Some(_) => {
+            return Err(format!(
+                "`{at}.onFailure` is neither `continue` nor `block`"
+            ));
+        }
+    };
+    Ok(Http {
+        url: url.to_owned(),
+        headers,
+        allowed,
+        blocks,
     })
 }
 
@@ -569,7 +654,7 @@ mod tests {
               "hooks": {
                 "PreToolUse": [
                   { "matcher": "Bash", "hooks": [ { "type": "command", "command": "one", "args": ["a b"], "async": true, "timeout": 5 } ] },
-                  { "hooks": [ { "type": "http", "url": "http://127.0.0.1:1/" }, { "type": "command", "command": "two", "if": "Bash(git *)" } ] }
+                  { "hooks": [ { "type": "mcp_tool", "server": "notes", "tool": "append" }, { "type": "command", "command": "two", "if": "Bash(git *)" } ] }
                 ],
                 "Stop": [ { "matcher": "ignored", "hooks": [ { "type": "command", "command": "three", "timeout": 0.25, "shell": "powershell" } ] } ]
               },
@@ -626,6 +711,52 @@ mod tests {
         assert_eq!(Settings::read("{}"), Ok(Settings::default()));
     }
 
+    /// A handler of the type `http` is read with its headers, the variables that they may name and
+    /// what a failure does, and runs at every point but the start and `Setup`.
+    #[test]
+    fn a_handler_of_the_type_http_is_read_and_runs_where_the_point_takes_one() {
+        let handler = r#"{ "type": "http", "url": "http://127.0.0.1:9/hooks", "headers": { "Authorization": "Bearer $KEY", "X-Two": "${KEY}-$OTHER" }, "allowedEnvVars": ["KEY"], "onFailure": "block", "async": true, "timeout": 1 }"#;
+        let text = format!(
+            r#"{{ "hooks": {{ "SessionStart": [ {{ "hooks": [ {handler} ] }} ], "Setup": [ {{ "hooks": [ {handler} ] }} ], "Stop": [ {{ "hooks": [ {handler}, {{ "type": "http", "url": "u" }} ] }} ] }} }}"#
+        );
+        let settings =
+            Settings::read(&text).unwrap_or_else(|why| panic!("the settings did not read: {why}"));
+        let look = "look at http_of and Settings::handlers in crates/hive-testkit/src/fake/claude/settings.rs";
+        for point in ["SessionStart", "Setup"] {
+            assert!(
+                settings.handlers(point, Some("startup")).is_empty(),
+                "{point} takes no handler of the type http: {look}"
+            );
+        }
+        let stop = settings.handlers("Stop", None);
+        assert_eq!(stop.len(), 2, "{stop:?}: {look}");
+        assert_eq!(stop[0].command, None);
+        assert_eq!(stop[0].timeout_ms, Some(1000));
+        assert_eq!(
+            stop[0].http,
+            Some(Http {
+                url: "http://127.0.0.1:9/hooks".into(),
+                headers: vec![
+                    ("Authorization".into(), "Bearer $KEY".into()),
+                    ("X-Two".into(), "${KEY}-$OTHER".into()),
+                ],
+                allowed: vec!["KEY".into()],
+                blocks: true,
+            }),
+            "{look}"
+        );
+        assert_eq!(
+            stop[1].http,
+            Some(Http {
+                url: "u".into(),
+                headers: Vec::new(),
+                allowed: Vec::new(),
+                blocks: false,
+            }),
+            "a handler that names no headers and no `onFailure` goes on after a failure: {look}"
+        );
+    }
+
     #[test]
     fn a_settings_file_of_another_form_is_refused_with_its_place() {
         for (text, place) in [
@@ -647,6 +778,30 @@ mod tests {
             (
                 r#"{"statusLine":{"type":"text","command":"x"}}"#,
                 "`statusLine.type`",
+            ),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"http"}]}]}}"#,
+                "`hooks.Stop[0].hooks[0].url` is no string",
+            ),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"http","url":"u","headers":[]}]}]}}"#,
+                "`hooks.Stop[0].hooks[0].headers` is no object",
+            ),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"http","url":"u","headers":{"A":1}}]}]}}"#,
+                "`hooks.Stop[0].hooks[0].headers.A` is no string",
+            ),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"http","url":"u","allowedEnvVars":"KEY"}]}]}}"#,
+                "`hooks.Stop[0].hooks[0].allowedEnvVars` is no list",
+            ),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"http","url":"u","allowedEnvVars":[1]}]}]}}"#,
+                "`hooks.Stop[0].hooks[0].allowedEnvVars` holds",
+            ),
+            (
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"http","url":"u","onFailure":"stop"}]}]}}"#,
+                "`hooks.Stop[0].hooks[0].onFailure` is neither",
             ),
             (r#"{"env":[]}"#, "`env` is no object"),
             (r#"{"env":{"PORT":8080}}"#, "`env.PORT` is no string"),

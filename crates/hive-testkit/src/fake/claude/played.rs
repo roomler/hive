@@ -3,7 +3,9 @@
 //! command form on every point, the shim of the program, which sends each input to a recorder of
 //! the test on the loopback. The recorder holds what arrived and how it answered, in their order,
 //! and holds an answer back where a test says so. No test waits for a time: a hold ends where the
-//! input that a test waits for arrives, or where the hook was killed.
+//! input that a test waits for arrives, or where the hook was killed. A test that registers a
+//! handler of the type `http` points it at the recorder, which books the headers of each request
+//! and answers with the status that the test says.
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -118,6 +120,8 @@ struct Book {
     seen: Vec<Seen>,
     /// Each input that arrived, with its point, in their order.
     inputs: Vec<(String, Value)>,
+    /// The headers of the request of each input, with its point, in their order.
+    heads: Vec<(String, Vec<(String, String)>)>,
     /// What the shim `env` reported, for each input that it sent.
     reports: Vec<Report>,
     /// Each input of a hook that names a transcript in `transcript_path`, with the text of that
@@ -160,6 +164,9 @@ impl Book {
 /// the shim prints.
 type Says = fn(&str) -> &'static str;
 
+/// The status with which the recorder answers the hook of an input of a point.
+type Status = fn(&str) -> u16;
+
 /// The recorder: a server of the loopback that takes each connection on a thread of its own.
 struct Recorder {
     address: SocketAddr,
@@ -168,7 +175,7 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn start(hold: fn(&str, &Value) -> Hold, says: Says) -> Self {
+    fn start(hold: fn(&str, &Value) -> Hold, says: Says, status: Status) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap_or_else(|error| panic!("the recorder did not bind: {error}"));
         let address = listener
@@ -183,7 +190,7 @@ impl Recorder {
                 }
                 if let Ok(stream) = stream {
                     let book = Arc::clone(&book);
-                    thread::spawn(move || serve(&stream, &book, hold, says));
+                    thread::spawn(move || serve(&stream, &book, hold, (says, status)));
                 }
             }
         });
@@ -192,6 +199,21 @@ impl Recorder {
             shared,
             accepting: Some(accepting),
         }
+    }
+
+    /// The URL of a hook of the type `http` that posts its input here.
+    fn url(&self) -> String {
+        format!("http://{}/hooks/claude-code", self.address)
+    }
+
+    /// The headers of the requests of the inputs of one point, in their order.
+    fn heads(&self, point: &str) -> Vec<Vec<(String, String)>> {
+        lock(&self.shared.0)
+            .heads
+            .iter()
+            .filter(|(one, _)| one == point)
+            .map(|(_, head)| head.clone())
+            .collect()
     }
 
     /// The command of a hook in the exec form, which sends its input here.
@@ -325,13 +347,17 @@ fn lock(book: &Mutex<Book>) -> MutexGuard<'_, Book> {
     book.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Reads one request of HTTP/1.1, and gives its path and its body.
-fn request(stream: &TcpStream) -> Option<(String, Vec<u8>)> {
+/// One request of HTTP/1.1: its path, its headers and its body.
+type Asked = (String, Vec<(String, String)>, Vec<u8>);
+
+/// Reads one request of HTTP/1.1.
+fn request(stream: &TcpStream) -> Option<Asked> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
     let path = line.split(' ').nth(1)?.to_owned();
     let mut length = 0;
+    let mut headers = Vec::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header).ok()?;
@@ -339,15 +365,16 @@ fn request(stream: &TcpStream) -> Option<(String, Vec<u8>)> {
         if header.is_empty() {
             break;
         }
-        if let Some((name, value)) = header.split_once(':')
-            && name.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().ok()?;
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok()?;
+            }
+            headers.push((name.to_owned(), value.trim().to_owned()));
         }
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    Some((path, body))
+    Some((path, headers, body))
 }
 
 /// Whether the client of a connection whose request was read is gone: a client that waits for
@@ -370,11 +397,11 @@ fn serve(
     stream: &TcpStream,
     shared: &Arc<(Mutex<Book>, Condvar)>,
     hold: fn(&str, &Value) -> Hold,
-    says: Says,
+    (says, status): (Says, Status),
 ) {
     let (book_of, signal) = &**shared;
     let _ = stream.set_read_timeout(Some(WAIT));
-    let Some((path, body)) = request(stream) else {
+    let Some((path, head, body)) = request(stream) else {
         return;
     };
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -419,6 +446,7 @@ fn serve(
             book.found.push((input.clone(), found));
         }
         book.seen.push(Seen::Arrived(point.clone()));
+        book.heads.push((point.clone(), head));
         book.inputs.push((point.clone(), input));
         signal.notify_all();
         book.inputs.len()
@@ -451,15 +479,15 @@ fn serve(
     }
     // A run of the status line is answered with a line that names its place, and a hook with
     // what the test says.
-    let line = if point == STATUS {
-        format!("line {count}\n")
+    let (line, code) = if point == STATUS {
+        (format!("line {count}\n"), 200)
     } else if point == LOGS {
-        String::new()
+        (String::new(), 200)
     } else {
-        says(&point).to_owned()
+        (says(&point).to_owned(), status(&point))
     };
     let answer = format!(
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
+        "HTTP/1.1 {code} Said\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{line}",
         line.len()
     );
     let seen = if !gone(stream) && (&*stream).write_all(answer.as_bytes()).is_ok() {
@@ -574,6 +602,8 @@ struct Play {
     shell: bool,
     answer: Option<&'static str>,
     says: Says,
+    /// The status of the recorder's answers.
+    answers: Status,
     /// Whether every hook and the status line are the shim that reports its environment.
     reporting: bool,
     /// Variables of an outer session of the harness, in the environment of the program.
@@ -603,6 +633,7 @@ impl Play {
             shell: false,
             answer: None,
             says: |_| "",
+            answers: |_| 200,
             reporting: false,
             outer: &[],
             env: Vec::new(),
@@ -680,6 +711,12 @@ impl Play {
         self
     }
 
+    /// The recorder answers a hook with the status that `status` gives for its point.
+    fn answering_with(mut self, status: Status) -> Self {
+        self.answers = status;
+        self
+    }
+
     /// Every hook and the status line report their environment, and the program runs with
     /// `outer` in its own, as it does in a session of the harness.
     fn reporting(mut self, outer: &'static [(&'static str, &'static str)]) -> Self {
@@ -714,7 +751,7 @@ impl Play {
                 panic!("the folder {} was not made: {error}", folder.display())
             });
         }
-        let recorder = Recorder::start(self.hold, self.says);
+        let recorder = Recorder::start(self.hold, self.says, self.answers);
         let hook = if self.reporting {
             recorder.env_hook()
         } else if self.shell {
@@ -2908,4 +2945,228 @@ fn a_hook_of_the_shell_form_that_exits_with_2_is_seen_to_exit_with_2_in_each_she
             );
         }
     }
+}
+
+/// The value of the header `name` among the headers of a request, in any case.
+fn header<'a>(head: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    head.iter()
+        .find(|(given, _)| given.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// A hook of the type `http` posts the input of its point with its headers, its variables in
+/// place where `allowedEnvVars` lists them, and the fake reads the answer as the page says: a
+/// status of 2xx with an empty body or an object of JSON is success, and any other body or status
+/// is a non-blocking error. The start takes no hook of this type.
+#[test]
+fn a_hook_of_the_type_http_posts_its_input_and_reads_its_answer() {
+    let played = Play::of("prompt")
+        .with_env("HIVE_KEY", "k1")
+        .with_env("NOT_LISTED", "x")
+        .own(|_, recorder| {
+            Some(vec![json!({
+                "type": "http",
+                "url": recorder.url(),
+                "headers": {
+                    "Authorization": "Bearer $HIVE_KEY",
+                    "X-Mixed": "${HIVE_KEY}-$NOT_LISTED-${CLAUDE_CODE_SESSION_ID}-$-${}-a$",
+                },
+                "allowedEnvVars": ["HIVE_KEY", "CLAUDE_CODE_SESSION_ID"],
+                "timeout": 30,
+            })])
+        })
+        .saying(|point| match point {
+            "Stop" => r#"{"continue":true}"#,
+            "MessageDisplay" => "plain words",
+            _ => "",
+        })
+        .answering_with(|point| if point == "SessionEnd" { 401 } else { 200 })
+        .played();
+    let look = "look at Request and wait_out in crates/hive-testkit/src/fake/claude/hooks.rs";
+    assert_eq!(played.code, 0, "{}", played.log);
+    assert_eq!(
+        played.points(),
+        ["UserPromptSubmit", "Stop", "MessageDisplay", "SessionEnd"],
+        "every point but the start posts its input, as the start takes no hook of the type http: {look}. The debug file says:\n{}",
+        played.log
+    );
+    let heads = played.recorder.heads("UserPromptSubmit");
+    let head = &heads[0];
+    assert_eq!(
+        header(head, "Content-Type"),
+        Some("application/json"),
+        "{head:?}: {look}"
+    );
+    assert_eq!(
+        header(head, "Host"),
+        Some(played.recorder.address.to_string().as_str()),
+        "{head:?}: {look}"
+    );
+    assert_eq!(
+        header(head, "Authorization"),
+        Some("Bearer k1"),
+        "{head:?}: {look}"
+    );
+    assert_eq!(
+        header(head, "X-Mixed"),
+        Some("k1--s1-$-${}-a$"),
+        "a variable that allowedEnvVars does not list is an empty string, and a $ that names none stays: {head:?}: {look}"
+    );
+    let url = played.recorder.url();
+    assert_eq!(
+        played.logged("UserPromptSubmit"),
+        [format!(
+            "Hooks: UserPromptSubmit [{url}] answered with status 200; body: \"\""
+        )],
+        "{look}"
+    );
+    assert_eq!(
+        played.logged("Stop"),
+        [format!(
+            "Hooks: Stop [{url}] answered with status 200; body: \"{{\\\"continue\\\":true}}\""
+        )],
+        "{look}"
+    );
+    assert_eq!(
+        played.logged("MessageDisplay"),
+        [format!(
+            "Hooks: MessageDisplay [{url}] failed with a non-blocking error: status 200 with a body that is neither empty nor an object of JSON; body: \"plain words\""
+        )],
+        "{look}"
+    );
+    assert_eq!(
+        played.logged("SessionEnd"),
+        [format!(
+            "Hooks: SessionEnd:prompt_input_exit [{url}] failed with a non-blocking error: status 401; body: \"\""
+        )],
+        "{look}"
+    );
+    assert!(played.logged("SessionStart").is_empty(), "{}", played.log);
+}
+
+/// A hook of the type `http` that finds nothing on its port, or whose answer does not come within
+/// its wait, is a non-blocking error, or one that blocks the action where its `onFailure` says
+/// so, and the session goes on. A URL off loopback is posted to by no test.
+#[test]
+fn a_hook_of_the_type_http_that_fails_is_said_and_the_session_goes_on() {
+    let nobody = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| listener.local_addr())
+        .unwrap_or_else(|error| panic!("no port was handed out: {error}"));
+    let played = Play::of("prompt")
+        .hold(|point, _| {
+            if point == "MessageDisplay" {
+                Hold::Never
+            } else {
+                Hold::Now
+            }
+        })
+        .own(move |point, recorder| match point {
+            "UserPromptSubmit" => Some(vec![json!({
+                "type": "http",
+                "url": format!("http://{nobody}/hooks/claude-code"),
+                "timeout": 30,
+            })]),
+            "Stop" => Some(vec![json!({
+                "type": "http",
+                "url": format!("http://{nobody}/hooks/claude-code"),
+                "timeout": 30,
+                "onFailure": "block",
+            })]),
+            "MessageDisplay" => Some(vec![json!({
+                "type": "http",
+                "url": recorder.url(),
+                "timeout": 0.5,
+            })]),
+            "SessionEnd" => Some(vec![
+                json!({ "type": "http", "url": "http://192.0.2.1/hooks", "timeout": 30 }),
+                json!({ "type": "http", "url": format!("https://{}/hooks", recorder.address), "timeout": 30 }),
+            ]),
+            _ => None,
+        })
+        .played();
+    let look = "look at Request and wait_out in crates/hive-testkit/src/fake/claude/hooks.rs";
+    assert_eq!(
+        played.code, 0,
+        "the session goes on after every failure: {}",
+        played.log
+    );
+    assert_eq!(
+        played.points(),
+        ["SessionStart", "MessageDisplay"],
+        "{look}. The debug file says:\n{}",
+        played.log
+    );
+    let refused = format!(
+        "Hooks: UserPromptSubmit [http://{nobody}/hooks/claude-code] failed with a non-blocking error: the request failed: "
+    );
+    let prompt = played.logged("UserPromptSubmit");
+    assert!(
+        prompt.len() == 1 && prompt[0].starts_with(&refused),
+        "{prompt:?}: {look}"
+    );
+    let blocked = format!(
+        "Hooks: Stop [http://{nobody}/hooks/claude-code] failed, which blocks the action: the request failed: "
+    );
+    let stop = played.logged("Stop");
+    assert!(
+        stop.len() == 1 && stop[0].starts_with(&blocked),
+        "{stop:?}: {look}"
+    );
+    assert_eq!(
+        played.logged("MessageDisplay"),
+        [format!(
+            "Hooks: MessageDisplay [{}] failed with a non-blocking error: timed out after 500ms",
+            played.recorder.url()
+        )],
+        "{look}"
+    );
+    let end = played.logged("SessionEnd");
+    assert_eq!(end.len(), 2, "{end:?}");
+    for (line, why) in end.iter().zip([
+        "its host is not on loopback",
+        "it does not start with `http://`",
+    ]) {
+        assert!(
+            line.contains("failed to start: the fake posts to a URL of `http` on loopback alone")
+                && line.ends_with(why),
+            "{line}: {look}"
+        );
+    }
+}
+
+/// The harness waits for every hook of the type `http`, as `async` is a field of a command alone:
+/// a hook whose answer is held until a later point arrives runs out of its wait, and its request
+/// is cancelled, its connection closed, before the later point arrives.
+#[test]
+fn a_hook_of_the_type_http_is_waited_for_whatever_its_async_says() {
+    let played = Play::of("prompt")
+        .hold(|point, _| {
+            if point == "UserPromptSubmit" {
+                Hold::Until("Stop")
+            } else {
+                Hold::Now
+            }
+        })
+        .own(|point, recorder| {
+            (point == "UserPromptSubmit").then(|| {
+                vec![json!({ "type": "http", "url": recorder.url(), "async": true, "timeout": 1 })]
+            })
+        })
+        .played();
+    let look = "look at Hooks::start in crates/hive-testkit/src/fake/claude/hooks.rs";
+    assert_eq!(
+        played.logged("UserPromptSubmit"),
+        [format!(
+            "Hooks: UserPromptSubmit [{}] failed with a non-blocking error: timed out after 1000ms",
+            played.recorder.url()
+        )],
+        "{look}. The debug file says:\n{}",
+        played.log
+    );
+    let seen = played.recorder.seen();
+    assert!(
+        seen.contains(&Seen::Dropped("UserPromptSubmit".into()))
+            && !seen.contains(&Seen::Answered("UserPromptSubmit".into())),
+        "the answer that the end of the turn released found the request of the prompt cancelled: {seen:?}: {look}"
+    );
 }
