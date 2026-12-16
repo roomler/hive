@@ -51,6 +51,25 @@
 //! hook names, and the job of the tick ends the session, both on the thread of the keeper in their
 //! order, so the tick ends no session that a hook before its job moved to a process that runs.
 //!
+//! # A fold that fails
+//!
+//! The projections follow the log by folds: the one at the making of the hub, the catch up after
+//! each kept job, and a rebuild apart (`Rebuild`). A fold whose read of the store fails leaves
+//! every projection reset (`Followers::catch_up`), which answers every view as over an empty log.
+//! So the hub keeps the error of the fold that failed ([`Hub::unfolded`]), says the first such
+//! failure in the daemon's log, through the writer of diagnostics, and says when a fold passes
+//! again. The catch up after the next kept job rebuilds the projections under the lock of the hub,
+//! and the tick of the ends asks for a rebuild on the reader apart with no lock held where the last
+//! fold failed ([`Hub::refold`], `listen.rs`), so the projections follow the log again at the next
+//! tick where no hook comes. A rebuild apart that fails where the last fold failed leaves them
+//! reset as they stood: it is said, and the next tick asks again. One that fails where the
+//! projections that stand follow the log, as a rebuild for a new price table, or a refold that a
+//! catch up which passed overtook, leaves those that stand, which answer as before, and is said in
+//! a line of its own. The hub keeps the table that the registry gave last, and the tick rebuilds
+//! the projections by it where they price by another, so that a new table that a rebuild that
+//! failed, or a refold by the table before it that came late, left out is taken within a tick. The
+//! start of the daemon writes its `api.json` only once a fold passed (`listen.rs`, The start).
+//!
 //! # The ends taken again
 //!
 //! The job of a stamped hook whose events end a turn keeps its input while the session stands
@@ -131,6 +150,20 @@ use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
 use super::watch::{Watched, harness_process};
 use super::{parts, ui};
 
+/// What the daemon says where a fold of the log into the projections failed after one that passed,
+/// before the error (the module doc, A fold that fails).
+const UNFOLDED: &str = "hive daemon: the projections did not follow the log, as the store failed, so they stand empty until a fold passes, which the next hook or the next tick asks for";
+
+/// What the daemon says where a fold of the log into the projections passed after one that
+/// failed.
+const FOLLOWS_AGAIN: &str = "hive daemon: the projections follow the log again";
+
+/// What the daemon says where a rebuild of the projections apart failed while those that stand
+/// follow the log, as one for a new price table: they answer as before, and the tick rebuilds them
+/// where they price by another table than the registry gave last (the module doc, A fold that
+/// fails).
+const UNREBUILT: &str = "hive daemon: a rebuild of the projections failed, as the store failed, so those that stand answer as before, and the next tick rebuilds them where they price by a table that the registry no longer gives";
+
 /// The path under which a hook is posted, before the name of its harness.
 pub use super::paths::HOOKS;
 
@@ -166,11 +199,18 @@ pub struct Hub<S: Store> {
     /// The reader of the hub, through which its projections follow the log and the server reads it.
     reader: S::Reader,
     /// The reader apart, on which the log is read with no lock of the hub held: the pages of the
-    /// list of the events, and the projections rebuilt by a new price table, so that no request
-    /// waits for a read of the whole log. No call of the hub reads on it.
+    /// list of the events, and the projections rebuilt by a new price table or after a fold that
+    /// failed, so that no request waits for a read of the whole log. No call of the hub reads on
+    /// it.
     apart: Arc<dyn Reader + Send + Sync>,
     /// The projections, which follow the log with one cursor.
     followers: Arc<Mutex<Followers>>,
+    /// The error of the last fold of the log into the projections, where it failed: they stand
+    /// reset until a fold passes (the module doc, A fold that fails).
+    unfolded: Option<StoreError>,
+    /// The price table that the registry gave last, or one that prices nothing: the table by which
+    /// the projections are rebuilt ([`Hub::refold`]), whichever they price by now.
+    priced: PriceTable,
     /// The tree and what stands open as the writer sees them, which the jobs of the ingest read on
     /// the thread of the keeper (the module doc).
     viewed: Arc<Mutex<Viewed>>,
@@ -572,24 +612,32 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// The projections made again by a new price table, to rebuild from the log on the reader apart of
-/// the hub with no lock held ([`Hub::defined`]).
+/// The projections made again by a price table, to rebuild from the log on the reader apart of the
+/// hub with no lock held: by a new table ([`Hub::defined`]), or where they do not follow the log
+/// or price by another table than the registry gave last ([`Hub::refold`]).
 pub struct Rebuild {
     followers: Followers,
     reader: Arc<dyn Reader + Send + Sync>,
 }
 
 impl Rebuild {
-    /// Rebuilds the projections from the log. A failure leaves them without a position, and the
-    /// catch up of [`Hub::rebuilt`] rebuilds them.
+    /// Rebuilds the projections from the log. A failure leaves them reset, with its error, which
+    /// [`Hub::rebuilt`] says (the module doc, A fold that fails).
     pub fn run(mut self) -> Rebuilt {
-        let _ = self.followers.rebuild(self.reader.as_ref());
-        Rebuilt(self.followers)
+        let failed = self.followers.rebuild(self.reader.as_ref()).err();
+        Rebuilt {
+            followers: self.followers,
+            failed,
+        }
     }
 }
 
-/// The projections that a [`Rebuild`] rebuilt, for [`Hub::rebuilt`].
-pub struct Rebuilt(Followers);
+/// The projections that a [`Rebuild`] rebuilt, for [`Hub::rebuilt`], or left reset by a rebuild
+/// that failed, with its error.
+pub struct Rebuilt {
+    followers: Followers,
+    failed: Option<StoreError>,
+}
 
 /// A reader of its own for one live stream on its way from the writer of the store
 /// ([`Hub::open_reader`]).
@@ -732,13 +780,16 @@ where
         let reader = parts.store.reader();
         let apart = Arc::new(parts.store.reader());
         let world = homed(given.world, parts.installation.node);
-        let followers = followed(&parts.installation.zone, given.prices);
+        let priced = given.prices.unwrap_or_else(no_prices);
+        let followers = followed(&parts.installation.zone, Some(priced.clone()));
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             reader,
             apart,
             followers: Arc::new(Mutex::new(followers)),
+            unfolded: None,
+            priced,
             viewed: Arc::default(),
             projects: vec![unfiled(parts.ingest.home().unfiled)],
             ingest: parts.ingest,
@@ -1102,7 +1153,8 @@ where
     /// Takes the world of the views and the price table as [`Hub::define`] does, and gives the
     /// rebuild of the projections where the table differs from the one by which cost prices, to
     /// run on the reader apart of the hub with no lock held, and then to hand to [`Hub::rebuilt`].
-    /// Until then the projections that stand answer.
+    /// Until then the projections that stand answer, and where the rebuild fails, after it as well,
+    /// until the tick rebuilds them by the table ([`Hub::refold`]).
     ///
     /// The project tree at past positions stays, as a history in memory that a restart loses: where
     /// the newest tree of `world` differs from the one that stands, it holds after the newest
@@ -1113,6 +1165,7 @@ where
         let world = self.with_history(world);
         self.world = homed(world, self.installation.node);
         let prices = prices.unwrap_or_else(no_prices);
+        self.priced = prices.clone();
         let same = self
             .projections()
             .get::<Cost>()
@@ -1124,10 +1177,59 @@ where
     }
 
     /// Swaps in the projections that a [`Rebuild`] rebuilt, and catches them up with what came
-    /// meanwhile.
+    /// meanwhile. A rebuild that failed where those that stand follow the log, as one for a new
+    /// price table, or a refold that a catch up which passed overtook, leaves those that stand,
+    /// which answer as before, and is said; the tick rebuilds them where they price by another
+    /// table than the registry gave last. One that failed where the last fold failed is swapped in
+    /// reset, as those that stand are: the hub keeps its error and says it, and the next tick asks
+    /// again ([`Hub::refold`], the module doc, A fold that fails).
     pub fn rebuilt(&mut self, rebuilt: Rebuilt) {
-        *self.projections() = rebuilt.0;
+        let Rebuilt { followers, failed } = rebuilt;
+        match failed {
+            Some(error) if self.unfolded.is_none() => {
+                self.diagnostics.say(format!("{UNREBUILT}: {error}"));
+            }
+            failed => {
+                *self.projections() = followers;
+                match failed {
+                    None => self.catch_up(),
+                    Some(error) => self.record_fold(Err(error)),
+                }
+            }
+        }
+    }
+
+    /// The rebuild of the projections where the last fold of the log failed, or where they price by
+    /// another table than the registry gave last, as after a rebuild by a new table that failed or
+    /// a refold by the table before it that came late; `None` where they follow the log by that
+    /// table. It rebuilds by the table that the registry gave last, on the reader apart of the hub
+    /// with no lock held, and is then handed to [`Hub::rebuilt`], as the tick of the ends asks for
+    /// it (`listen.rs`, the module doc, A fold that fails).
+    pub fn refold(&self) -> Option<Rebuild> {
+        let priced = self
+            .projections()
+            .get::<Cost>()
+            .is_some_and(|cost| *cost.prices() == self.priced);
+        if self.unfolded.is_none() && priced {
+            return None;
+        }
+        Some(Rebuild {
+            followers: followed(&self.installation.zone, Some(self.priced.clone())),
+            reader: Arc::clone(&self.apart),
+        })
+    }
+
+    /// Brings the projections up to the log, as the catch up after each kept job does: where the
+    /// last fold failed, the fold rebuilds them here, under the lock of the hub where one holds it.
+    /// The start asks for it while the folds fail, before it serves (`listen.rs`, The start).
+    pub fn fold(&mut self) {
         self.catch_up();
+    }
+
+    /// The error of the last fold of the log into the projections, where it failed: they stand
+    /// reset until a fold passes (the module doc, A fold that fails).
+    pub fn unfolded(&self) -> Option<&StoreError> {
+        self.unfolded.as_ref()
     }
 
     /// The reader apart of the hub, on which the log is read with no lock of the hub held: the
@@ -1928,18 +2030,39 @@ where
         }
     }
 
-    /// Brings the projections up to the log. Where the store fails, the projections start again
-    /// from the beginning of the log at the next catch up (`Followers::catch_up`).
+    /// Brings the projections up to the log. Where the store fails, the projections stand reset and
+    /// start again from the beginning of the log at the next fold (`Followers::catch_up`), and the
+    /// hub keeps the error and says it (the module doc, A fold that fails).
     fn catch_up(&mut self) {
-        let reached = {
+        let (reached, fold) = {
             let mut followers = self.projections();
-            // A failure leaves the projections without a position, and the next pass rebuilds them.
-            let _ = followers.catch_up(&self.reader);
-            followers.at().copied()
+            let fold = followers.catch_up(&self.reader).map(drop);
+            (followers.at().copied(), fold)
         };
+        self.record_fold(fold);
         // The live streams wake to what the log holds now.
         if let Some(reached) = reached {
             self.growth.grew(reached);
+        }
+    }
+
+    /// Keeps what became of a fold of the log into the projections, and says it where that changed:
+    /// the first fold that failed after one that passed, and the first that passed after one that
+    /// failed (the module doc, A fold that fails). A failure that follows a failure is kept and not
+    /// said again, as every kept job asks for a fold.
+    fn record_fold(&mut self, fold: Result<(), StoreError>) {
+        match fold {
+            Ok(()) => {
+                if self.unfolded.take().is_some() {
+                    self.diagnostics.say(FOLLOWS_AGAIN.to_owned());
+                }
+            }
+            Err(error) => {
+                if self.unfolded.is_none() {
+                    self.diagnostics.say(format!("{UNFOLDED}: {error}"));
+                }
+                self.unfolded = Some(error);
+            }
         }
     }
 
@@ -2373,17 +2496,25 @@ impl Known for KnownSessions<'_> {
 pub(crate) mod testing {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hive_api::contract::door::{Door, OpenRequest, Token};
     use hive_api::contract::error::{ErrorCode, Problem};
     use hive_api::server::{Answer, InstallationFacts};
     use hive_claude::adapter::ClaudeCode;
     use hive_core::actor::Actor;
+    use hive_core::body::BodyRef;
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
-    use hive_core::id::{NodeId, PersonId, ProjectId};
+    use hive_core::id::{NodeId, PersonId, ProjectId, RunId};
+    use hive_core::name::RunName;
     use hive_core::time::Timestamp;
-    use hive_store::contract::{Counts, Entry, MemoryStore, Reader as _, Scope, StoreId, rebuild};
+    use hive_store::contract::{
+        Appended, BlobError, Blobs, Claim, Counts, Difference, Entry, MemoryReader, MemoryStore,
+        Page, Passed, Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored,
+        Writer, rebuild,
+    };
     use hive_store::ingest::{Home, Ingest};
+    use uuid::Uuid;
 
     use super::{Hub, Outstanding, Parts, Request};
     use crate::daemon::diagnostics::Diagnostics;
@@ -2515,6 +2646,105 @@ pub(crate) mod testing {
             .ok()
             .map(|problem| problem.error)
     }
+
+    /// A store in memory whose readers fail the next reads of the log, as many as `fails` holds,
+    /// as a read of a store on SQLite fails: the seam of the tests of a fold that fails (the module
+    /// doc, A fold that fails). The rest it does as the store in memory.
+    pub(crate) struct ReadsFail {
+        pub(crate) store: MemoryStore,
+        /// How many reads of the log its readers fail next, one fewer at each.
+        pub(crate) fails: Arc<AtomicUsize>,
+    }
+
+    /// A reader of a [`ReadsFail`] store.
+    pub(crate) struct ReadsFailReader {
+        reader: MemoryReader,
+        fails: Arc<AtomicUsize>,
+    }
+
+    impl Writer for ReadsFail {
+        fn store(&self) -> StoreId {
+            Writer::store(&self.store)
+        }
+
+        fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError> {
+            self.store.append(batch)
+        }
+
+        fn claim(
+            &mut self,
+            project: ProjectId,
+            name: &RunName,
+            run: RunId,
+        ) -> Result<Claim, StoreError> {
+            self.store.claim(project, name, run)
+        }
+    }
+
+    impl Blobs for ReadsFail {
+        fn put(&mut self, body: Passed) -> Result<BodyRef, BlobError> {
+            self.store.put(body)
+        }
+
+        fn get(&self, body: &BodyRef) -> Result<Vec<u8>, BlobError> {
+            self.store.get(body)
+        }
+    }
+
+    impl Store for ReadsFail {
+        type Reader = ReadsFailReader;
+
+        fn reader(&self) -> ReadsFailReader {
+            ReadsFailReader {
+                reader: self.store.reader(),
+                fails: Arc::clone(&self.fails),
+            }
+        }
+    }
+
+    impl Reader for ReadsFailReader {
+        fn store(&self) -> StoreId {
+            self.reader.store()
+        }
+
+        fn read(
+            &self,
+            scope: &Scope,
+            after: Option<&Position>,
+            limit: NonZeroUsize,
+        ) -> Result<Page, ReadError> {
+            let failed = self
+                .fails
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |fails| {
+                    fails.checked_sub(1)
+                })
+                .is_ok();
+            if failed {
+                return Err(ReadError::Store(StoreError::new("the test fails the read")));
+            }
+            self.reader.read(scope, after, limit)
+        }
+
+        fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
+            self.reader.get(id)
+        }
+
+        fn counts(&self) -> Result<Counts, StoreError> {
+            self.reader.counts()
+        }
+
+        fn difference(&self, id: Uuid) -> Result<Option<Difference>, StoreError> {
+            self.reader.difference(id)
+        }
+
+        fn run_named(
+            &self,
+            project: ProjectId,
+            name: &RunName,
+        ) -> Result<Option<RunId>, StoreError> {
+            self.reader.run_named(project, name)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2527,6 +2757,7 @@ mod late;
 mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hive_adapter::Known;
     use hive_api::contract::cursor::Cursor;
@@ -2548,11 +2779,14 @@ mod tests {
     use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId};
     use hive_core::spine::{Agent, AgentOutcome, check_agents};
     use hive_core::time::{Duration, Timestamp};
-    use hive_store::contract::{Entry, MemoryStore, Reader, Scope, StoreId};
+    use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store, StoreId};
     use hive_store::ingest::{Home, Ingest};
     use hive_testkit::mock_api::golden::GoldenLog;
 
-    use super::{HOOK_MOST, Hub, KnownSessions, Parts, Request};
+    use super::testing::ReadsFail;
+    use super::{
+        FOLLOWS_AGAIN, HOOK_MOST, Hub, KnownSessions, Parts, Request, UNFOLDED, UNREBUILT,
+    };
     use crate::cli::tree::render;
     use crate::daemon::diagnostics::Diagnostics;
 
@@ -2627,13 +2861,16 @@ mod tests {
     }
 
     /// Asks the hub with the host of the daemon and `bearer`, and nothing else in the head.
-    fn ask(
-        hub: &mut Hub<MemoryStore>,
+    fn ask<S: Store>(
+        hub: &mut Hub<S>,
         bearer: &str,
         method: &str,
         path: &str,
         body: &str,
-    ) -> (u16, Vec<u8>) {
+    ) -> (u16, Vec<u8>)
+    where
+        S::Reader: Reader + Send + Sync,
+    {
         let host = host();
         let answer = ask_with(
             hub,
@@ -2646,13 +2883,16 @@ mod tests {
     }
 
     /// Asks the hub with these headers. A query comes after the path, as a client writes it.
-    fn ask_with(
-        hub: &mut Hub<MemoryStore>,
+    fn ask_with<S: Store>(
+        hub: &mut Hub<S>,
         headers: &[(&str, &str)],
         method: &str,
         target: &str,
         body: &[u8],
-    ) -> Answer {
+    ) -> Answer
+    where
+        S::Reader: Reader + Send + Sync,
+    {
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         hub.handle(&Request {
             method,
@@ -2684,7 +2924,10 @@ mod tests {
     }
 
     /// The body of a `GET` that is answered `200`.
-    fn got(hub: &mut Hub<MemoryStore>, bearer: &str, target: &str) -> Vec<u8> {
+    fn got<S: Store>(hub: &mut Hub<S>, bearer: &str, target: &str) -> Vec<u8>
+    where
+        S::Reader: Reader + Send + Sync,
+    {
         let (status, body) = ask(hub, bearer, "GET", target, "");
         assert_eq!(
             status,
@@ -2826,6 +3069,260 @@ mod tests {
             let uses: One<Uses> = get!(&mut hub, &bearer, format!("/v1/agents/{agent}/uses"));
             assert_eq!(uses.item, used.uses, "what the agent {agent} used");
         }
+    }
+
+    /// A hub over `store`, whose readers fail as [`ReadsFail`] says, with the bearer of the token
+    /// of `api.json` and the lines that it says.
+    fn failing_hub(
+        clock: &Arc<SimulatedClock>,
+        store: ReadsFail,
+    ) -> (Hub<ReadsFail>, String, crate::daemon::diagnostics::Queue) {
+        let entropy = Arc::new(SeededEntropy::new(7));
+        let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
+        let (node, person, unfiled) = (
+            made().id(NodeId::new),
+            made().id(PersonId::new),
+            made().id(ProjectId::new),
+        );
+        let token = Token::from_bytes([7; 32]);
+        let bearer = format!("Bearer {}", token.as_str());
+        let (diagnostics, said) = Diagnostics::new();
+        let hub = Hub::with(
+            Parts {
+                store,
+                ingest: Ingest::new(Home {
+                    node,
+                    person,
+                    unfiled,
+                }),
+                adapters: vec![Arc::new(ClaudeCode::observing())],
+                door: Door::new(PORT, token.clone(), Actor::Person { person }, Vec::new()),
+                installation: InstallationFacts {
+                    node,
+                    person,
+                    zone: "UTC".to_owned(),
+                },
+                clock: Arc::clone(clock) as _,
+                entropy,
+                diagnostics,
+            },
+            super::Given {
+                token: Some(token),
+                ..super::Given::default()
+            },
+        );
+        (hub, bearer, said)
+    }
+
+    /// The golden log `permission` of the kit, the clock at its last checkpoint, and the ids of the
+    /// runs of its golden views at that checkpoint.
+    fn permission() -> (GoldenLog, Arc<SimulatedClock>, Vec<RunId>) {
+        let log = GoldenLog::read(&hive_testkit::golden::logs().join("permission"))
+            .unwrap_or_else(|why| panic!("{why}"));
+        let end = log.views.checkpoints.last().expect("a last checkpoint");
+        let clock = Arc::new(SimulatedClock::new(end.at));
+        let runs = end.views.runs.iter().map(|view| view.run.id).collect();
+        (log, clock, runs)
+    }
+
+    /// A store in memory that holds `texts`, whose readers fail the next `fails` reads of the log.
+    fn failing(clock: &SimulatedClock, texts: Vec<String>, fails: usize) -> ReadsFail {
+        use hive_store::contract::Writer as _;
+        let id = draw(clock, &SeededEntropy::new(3)).expect("seeded entropy draws");
+        let mut store = MemoryStore::new(StoreId::new(id));
+        store
+            .append(texts)
+            .expect("the store in memory takes the texts");
+        ReadsFail {
+            store,
+            fails: Arc::new(AtomicUsize::new(fails)),
+        }
+    }
+
+    /// The ids of the runs that `GET /v1/runs` lists.
+    fn runs_listed<S: Store>(hub: &mut Hub<S>, bearer: &str) -> Vec<RunId>
+    where
+        S::Reader: Reader + Send + Sync,
+    {
+        let runs: Page<RunView> = get!(hub, bearer, "/v1/runs");
+        runs.items.iter().map(|view| view.run.id).collect()
+    }
+
+    /// A fold of the log that fails at the making of the hub, as where the first read of its store
+    /// fails, leaves the projections reset, which list no run of a log that holds runs. The hub
+    /// keeps the error and says it once (the review of B15, D41), and the rebuild apart that the
+    /// tick of the ends asks for where the last fold failed ([`Hub::refold`]) follows the log
+    /// again, and says so: the runs of the golden views are listed. Where the projections follow
+    /// the log, no rebuild is asked for.
+    #[test]
+    fn a_fold_that_fails_is_said_and_the_refold_of_the_tick_follows_the_log_again() {
+        let (log, clock, golden) = permission();
+        let (mut hub, bearer, said) = failing_hub(&clock, failing(&clock, log.texts, 1));
+        assert!(!golden.is_empty(), "the log holds runs");
+        let failed = hub.unfolded().map(ToString::to_string);
+        let empty = runs_listed(&mut hub, &bearer);
+        let rebuild = hub.refold().expect("a rebuild where the last fold failed");
+        hub.rebuilt(rebuild.run());
+        let listed = runs_listed(&mut hub, &bearer);
+        assert_eq!(
+            failed.as_deref(),
+            Some("the store failed: the test fails the read"),
+            "the hub keeps the error of the fold"
+        );
+        assert!(empty.is_empty(), "the projections stand reset: {empty:?}");
+        assert_eq!(listed, golden, "the refold follows the log again");
+        assert!(hub.unfolded().is_none(), "the last fold passed");
+        assert!(
+            hub.refold().is_none(),
+            "no rebuild is asked for where the projections follow the log"
+        );
+        assert_eq!(
+            said.taken().lines().collect::<Vec<_>>(),
+            [
+                format!("{UNFOLDED}: the store failed: the test fails the read"),
+                FOLLOWS_AGAIN.to_owned()
+            ],
+            "the failure is said, and the fold that passed after it"
+        );
+    }
+
+    /// The catch up after a kept job whose read fails leaves the projections reset and is said, a
+    /// fold that fails after it is not said again, and the next that passes rebuilds them under the
+    /// lock and says so. A rebuild for a new price table that fails leaves the projections that
+    /// stand, which follow the log, and is said in a line of its own, and the refold of the tick
+    /// prices by the new table (the review of #420, F2).
+    #[test]
+    fn a_catch_up_or_a_rebuild_that_fails_is_said_and_folded_again() {
+        let (mut log, clock, golden) = permission();
+        let rest = log.texts.split_off(log.texts.len() / 2);
+        let store = failing(&clock, log.texts, 0);
+        let fails = Arc::clone(&store.fails);
+        let (mut hub, bearer, said) = failing_hub(&clock, store);
+        let before = runs_listed(&mut hub, &bearer);
+        // The catch up after the next kept job fails, and so does the fold after it.
+        fails.store(2, Ordering::SeqCst);
+        hub.grow(rest)
+            .unwrap_or_else(|_| panic!("the store of the hub takes the rest"));
+        let reset = runs_listed(&mut hub, &bearer);
+        hub.fold();
+        let kept = hub.unfolded().is_some();
+        hub.fold();
+        let listed = runs_listed(&mut hub, &bearer);
+        assert!(!before.is_empty(), "the first half of the log holds a run");
+        assert!(
+            reset.is_empty(),
+            "the catch up that failed left the projections reset"
+        );
+        assert!(kept, "a fold that fails after a failure is kept");
+        assert!(hub.unfolded().is_none(), "the third fold passed");
+        assert_eq!(listed, golden, "the fold that passed follows the whole log");
+        // A rebuild for a new price table whose read fails, and the refold of the tick after it.
+        let prices = hive_testkit::runner::bench::prices(Timestamp::MIN);
+        let rebuild = hub
+            .defined(World::default(), Some(prices.clone()))
+            .expect("a rebuild for a new price table");
+        fails.store(1, Ordering::SeqCst);
+        hub.rebuilt(rebuild.run());
+        let stayed = runs_listed(&mut hub, &bearer);
+        let followed = hub.unfolded().is_none();
+        let refold = hub.refold().expect(
+            "a rebuild where the projections price by another table than the registry gave",
+        );
+        hub.rebuilt(refold.run());
+        let priced = priced_by(&hub);
+        assert_eq!(stayed, golden, "the runs stay listed");
+        assert!(followed, "the projections that stand follow the log");
+        assert_eq!(priced, Some(prices), "the refold prices by the new table");
+        assert_eq!(
+            runs_listed(&mut hub, &bearer),
+            golden,
+            "the refold follows the log again"
+        );
+        assert!(
+            hub.refold().is_none(),
+            "no rebuild is asked for where the projections follow the log by the table of the registry"
+        );
+        let line = format!("{UNFOLDED}: the store failed: the test fails the read");
+        let unrebuilt = format!("{UNREBUILT}: the store failed: the test fails the read");
+        assert_eq!(
+            said.taken().lines().collect::<Vec<_>>(),
+            [line.as_str(), FOLLOWS_AGAIN, unrebuilt.as_str()],
+            "the failure of the catch up is said once, the fold that passed after it, and the rebuild that failed in a line of its own"
+        );
+    }
+
+    /// The price table by which the projections of `hub` price.
+    fn priced_by<S: Store>(hub: &Hub<S>) -> Option<hive_core::cost::PriceTable>
+    where
+        S::Reader: Reader + Send + Sync,
+    {
+        hub.projections()
+            .get::<super::Cost>()
+            .map(|cost| cost.prices().clone())
+    }
+
+    /// A refold that comes late loses nothing (the review of #420, F2). One by the table before,
+    /// made where the fold at the making of the hub failed and handed in after the rebuild by a new
+    /// table, leaves the projections priced by the table before, and the next refold rebuilds them
+    /// by the new one, which the hub keeps. A refold that a catch up which passed overtook, and
+    /// whose read fails, leaves the projections that follow the log, and says a line of its own and
+    /// not that they stand empty.
+    #[test]
+    fn a_refold_that_comes_late_keeps_the_new_table_and_the_projections_that_follow() {
+        let (log, clock, golden) = permission();
+        let store = failing(&clock, log.texts, 1);
+        let fails = Arc::clone(&store.fails);
+        let (mut hub, bearer, said) = failing_hub(&clock, store);
+        let late = hub.refold().expect("a rebuild where the last fold failed");
+        let prices = hive_testkit::runner::bench::prices(Timestamp::MIN);
+        let rebuild = hub
+            .defined(World::default(), Some(prices.clone()))
+            .expect("a rebuild for a new price table");
+        hub.rebuilt(rebuild.run());
+        hub.rebuilt(late.run());
+        let stale = priced_by(&hub);
+        let again = hub
+            .refold()
+            .expect("a rebuild where the projections price by the table before");
+        hub.rebuilt(again.run());
+        let priced = priced_by(&hub);
+        // A catch up that fails, a refold made then, and a catch up that passes before it.
+        fails.store(1, Ordering::SeqCst);
+        hub.fold();
+        let overtaken = hub.refold().expect("a rebuild where the last fold failed");
+        hub.fold();
+        fails.store(1, Ordering::SeqCst);
+        hub.rebuilt(overtaken.run());
+        let listed = runs_listed(&mut hub, &bearer);
+        assert_eq!(
+            stale,
+            Some(super::no_prices()),
+            "the late refold prices by the table before"
+        );
+        assert_eq!(
+            priced,
+            Some(prices),
+            "the next refold prices by the new table"
+        );
+        assert_eq!(listed, golden, "the runs stay listed");
+        assert!(hub.unfolded().is_none(), "the projections follow the log");
+        assert!(
+            hub.refold().is_none(),
+            "no rebuild is asked for where the projections follow the log by the table of the registry"
+        );
+        let line = format!("{UNFOLDED}: the store failed: the test fails the read");
+        let unrebuilt = format!("{UNREBUILT}: the store failed: the test fails the read");
+        assert_eq!(
+            said.taken().lines().collect::<Vec<_>>(),
+            [
+                line.as_str(),
+                FOLLOWS_AGAIN,
+                line.as_str(),
+                FOLLOWS_AGAIN,
+                unrebuilt.as_str()
+            ],
+            "the folds that failed and passed are said, and the refold that failed in a line of its own"
+        );
     }
 
     /// The price table and the context windows that the registry gives price the views: before
