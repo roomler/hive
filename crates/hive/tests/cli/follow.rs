@@ -226,13 +226,16 @@ fn follow_goes_on_through_a_restart_of_the_daemon_and_misses_nothing() {
         Some(format!("hive events: {BACK}")),
         "the daemon is said back once"
     );
-    // The reader of the output went: the follower ends with 0 at the next event that it would
-    // print, which the last third brings after one more restart.
-    closed.store(true, Ordering::SeqCst);
     again.stop();
     pauses
         .recv_timeout(WITHIN)
         .expect("the follower waits once the daemon went again");
+    // The reader of the output went: the follower ends with 0 at the next event that it would
+    // print, which the last third brings after one more restart. The output closes only while the
+    // follower waits: the line of a frame reaches the test at its write, before the flush that
+    // follows it, and a flush of `caught_up` after the close would end the follower before the
+    // daemon went.
+    closed.store(true, Ordering::SeqCst);
     append(home.folder(), &log, two_thirds..log.texts.len());
     let last = daemon();
     go.send(()).expect("the follower waits");
