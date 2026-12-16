@@ -188,9 +188,9 @@ impl Daemon {
         ))
     }
 
-    /// The id of the process that [`Daemon::start`] started, as the system names it: a test reads
-    /// the memory and the handles of the daemon by it. It names the process after the daemon
-    /// stopped as well, when the system may have given the id to another.
+    /// The id of the process that [`Daemon::start`] or [`Daemon::start_with`] started, as the
+    /// system names it: a test reads the memory and the handles of the daemon by it. It names the
+    /// process after the daemon stopped as well, when the system may have given the id to another.
     pub fn pid(&self) -> u32 {
         self.pid
     }
@@ -316,12 +316,12 @@ mod tests {
     /// The file of the home of [`stands_for_a_daemon`] that names the id of its process.
     const PID_FILE: &str = "pid";
 
-    /// The daemon of [`a_daemon_serves_once_its_api_file_is_whole_and_stops_at_the_end_of_its_input`]:
-    /// this test executable, run with this test alone, binds a port of the loopback and moves an
-    /// `api.json` that names it into the home that [`HOME_VAR`] names, as the daemon does once it
-    /// is bound, after it wrote the id of its process into [`PID_FILE`] of the home. At the end of
-    /// its standard input it removes the file and ends with 0. It does nothing where no home was
-    /// given, as in a run of every test.
+    /// The daemon of [`a_daemon_serves_once_its_api_file_is_whole_and_stops_at_the_end_of_its_input`]
+    /// and of [`a_daemon_names_the_process_that_it_started`]: this test executable, run with this
+    /// test alone, binds a port of the loopback and moves an `api.json` that names it into the
+    /// home that [`HOME_VAR`] names, as the daemon does once it is bound, after it wrote the id of
+    /// its process into [`PID_FILE`] of the home. At the end of its standard input it removes the
+    /// file and ends with 0. It does nothing where no home was given, as in a run of every test.
     #[test]
     #[ignore = "a daemon that a test of this module runs; it serves nothing"]
     fn stands_for_a_daemon() {

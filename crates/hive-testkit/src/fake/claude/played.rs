@@ -106,7 +106,9 @@ enum Hold {
     /// Never: until its hook is gone or the recorder ends.
     Never,
     /// Once the test released it ([`Recorder::release`]), after the end of the program: a hook
-    /// that is still there then gets its answer, and one that is gone does not.
+    /// whose connection is still open then gets its answer, and one whose connection ended does
+    /// not. The system closes the connection of a program that it ended some time after the
+    /// program is gone ([`GONE_WAIT`]).
     Released,
 }
 
@@ -244,6 +246,24 @@ impl Recorder {
             the_program().display(),
             self.address
         )
+    }
+
+    /// Waits within `wait` until what the recorder holds satisfies `ready`, and says whether it
+    /// did: the test goes on either way.
+    fn within(&self, wait: Duration, ready: impl Fn(&Book) -> bool) -> bool {
+        let (lock_of, signal) = &*self.shared;
+        let by = Deadline::after(wait);
+        let mut book = lock(lock_of);
+        while !ready(&book) {
+            if by.passed() {
+                return false;
+            }
+            book = signal
+                .wait_timeout(book, by.left())
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
 
     /// Waits within [`WAIT`] until what the recorder holds satisfies `ready`, and gives what it
@@ -2115,9 +2135,19 @@ fn stop_released(point: &str, _: &Value) -> Hold {
     }
 }
 
+/// How long a test of the end of a hook of the shell form waits, after the end of the fake, for
+/// the connection of the hook to end, before it answers the hook. The system closes the connection
+/// of a program that it ended some time after the program is gone, on a busy node after the end
+/// of the fake, and the recorder writes an answer that comes before that to a connection that no
+/// program reads, as it would to one that a program reads. A program that outlived its shell holds
+/// its connection open for as long as its shim waits for an answer, a minute: well past this
+/// wait, so that the program is still there to take the answer that follows it.
+const GONE_WAIT: Duration = Duration::from_secs(WAIT.as_secs() / 2);
+
 /// A hook of the shell form that the fake ends is ended with what its shell started, which a kill
-/// of the shell alone leaves running: the hook is answered after the end of the fake, and a
-/// program that outlived its shell would take the answer.
+/// of the shell alone leaves running: the hook is answered after the end of the fake, once its
+/// connection ended or [`GONE_WAIT`] passed, and a program that outlived its shell would take the
+/// answer.
 #[test]
 fn a_hook_of_the_shell_form_is_ended_with_what_its_shell_started() {
     let played = Play::of("prompt")
@@ -2133,13 +2163,17 @@ fn a_hook_of_the_shell_form_is_ended_with_what_its_shell_started() {
             .is_some_and(|line| line.ends_with(" cancelled")),
         "{logged:?}"
     );
+    let ended = played.recorder.within(GONE_WAIT, |book| {
+        book.seen.iter().any(|seen| seen.ends("Stop"))
+    });
     played.recorder.release();
     let seen = played.recorder.once("the end of the hook of Stop", |book| {
         book.seen.iter().any(|seen| seen.ends("Stop"))
     });
     assert!(
         seen.contains(&Seen::Dropped("Stop".into())),
-        "the program that the shell of the hook of Stop started outlived the end of the hook and took its answer: {seen:?}. Look at end_tree in crates/hive-testkit/src/fake/claude/hooks.rs"
+        "the program that the shell of the hook of Stop started outlived the end of the hook and took its answer, and its connection {} within {GONE_WAIT:?} after the end of the fake: {seen:?}. Look at end_tree in crates/hive-testkit/src/fake/claude/hooks.rs",
+        if ended { "ended" } else { "did not end" }
     );
 }
 

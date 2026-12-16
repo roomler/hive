@@ -30,10 +30,15 @@
 //! such a hook or run of the status line before its end, it ends the shell with every process
 //! under it, since the standard library ends one process: by `taskkill /T /F` on Windows, which
 //! the runner ends a tree with as well, and elsewhere by one `kill` of the processes that
-//! `pgrep -P` finds under the shell, level by level. Where `taskkill`, `pgrep` or `kill` cannot be
-//! started, or `pgrep` fails, the fake ends the shell, and what it found under it where `kill`
-//! starts, and the end of the hook fails: the debug file says so and why, in the place of `timed out` or `cancelled`, so
-//! that no process that outlived its shell takes the answer of a hook unseen.
+//! `pgrep -P` finds under the shell, level by level. There the fake then waits, within 10 seconds,
+//! until each process under the shell that it killed is gone or a zombie, whose files, and so its
+//! connections, are closed: the signal ends a process once the system runs it, after `kill` gave
+//! back, and the shell that the fake reaps is no sign of the processes under it. Where `taskkill`,
+//! `pgrep`, `kill` or `ps` cannot be started, `pgrep` fails, or a
+//! process that it killed is still there at the end of that wait, the fake ends the shell, and
+//! what it found under it where `kill` starts, and the end of the hook fails: the debug file says
+//! so and why, in the place of `timed out` or `cancelled`, so that no process that outlived its
+//! shell takes the answer of a hook unseen.
 //!
 //! What this does not hold, on Windows: `taskkill /T` follows the parent of each process, and finds
 //! no process whose parent is gone, as `runner/process.rs` says of the runner. Git Bash runs a line
@@ -123,7 +128,7 @@ use std::time::Duration;
 
 use super::case::{Fired, Then};
 use super::settings::{CONFIG_DIR, Command as Registered, Launch, Settings, Shells};
-use crate::runner::process::{Deadline, TICK, pause};
+use crate::runner::process::{Deadline, TICK, pause, until};
 
 /// The variable with which the harness tells a process that it runs it.
 pub const CLAUDECODE: &str = "CLAUDECODE";
@@ -233,24 +238,40 @@ struct Running {
 /// starts.
 const TREE_MOST: usize = 256;
 
+/// How long the end of a shell waits for the processes under it that it killed to be gone: far
+/// past the moment that the system takes to end a process that it killed, on a busy node as well.
+const TREE_GONE: Duration = Duration::from_secs(10);
+
 /// Ends a process and waits for its end: where it is a shell, with every process under it (the
 /// module doc). Gives why the end of what the shell started failed, where it did: the process
 /// itself is ended all the same.
 fn end_process(child: &mut Child, shell: bool) -> Result<(), String> {
+    end_process_with(child, shell, end_tree, TREE_GONE)
+}
+
+/// [`end_process`], with the end of the processes under a shell and the bound of the wait for them
+/// given, so that a test gives its own: [`end_tree`] and [`TREE_GONE`] in the fake.
+fn end_process_with(
+    child: &mut Child,
+    shell: bool,
+    end_tree: impl FnOnce(u32) -> Result<Vec<String>, String>,
+    bound: Duration,
+) -> Result<(), String> {
     let tree = if shell && matches!(child.try_wait(), Ok(None)) {
         end_tree(child.id())
     } else {
-        Ok(())
+        Ok(Vec::new())
     };
     let _ = child.kill();
     let _ = child.wait();
-    tree
+    tree.and_then(|under| gone(&under, bound))
 }
 
 /// Ends the process `id` with every process under it: by `taskkill /T /F` on Windows, and
-/// elsewhere by one `kill` of the processes that `pgrep -P` finds under it, level by level. Fails
-/// where one of those programs cannot be started, or `pgrep` fails, after it ended what it found.
-fn end_tree(id: u32) -> Result<(), String> {
+/// elsewhere by one `kill` of the processes that `pgrep -P` finds under it, level by level. Gives
+/// the processes under it that it killed, for [`gone`] to wait for: none on Windows. Fails where
+/// one of those programs cannot be started, or `pgrep` fails, after it ended what it found.
+fn end_tree(id: u32) -> Result<Vec<String>, String> {
     let quiet = |program: &str, args: &[String]| {
         Command::new(program)
             .args(args)
@@ -263,7 +284,7 @@ fn end_tree(id: u32) -> Result<(), String> {
     };
     if cfg!(windows) {
         let args = ["/T", "/F", "/PID", &id.to_string()].map(str::to_owned);
-        return quiet("taskkill", &args);
+        return quiet("taskkill", &args).map(|()| Vec::new());
     }
     let mut tree = vec![id.to_string()];
     let mut looked = 0;
@@ -301,10 +322,72 @@ fn end_tree(id: u32) -> Result<(), String> {
     let args: Vec<String> = ["-s", "KILL", "--"]
         .into_iter()
         .map(str::to_owned)
-        .chain(tree)
+        .chain(tree.iter().cloned())
         .collect();
     let killed = quiet("kill", &args);
-    failed.map_or(killed, Err)
+    match failed {
+        Some(why) => Err(why),
+        None => killed.map(|()| tree.split_off(1)),
+    }
+}
+
+/// Waits within `bound`, [`TREE_GONE`] at the end of a shell, until each process `under` it, which
+/// [`end_tree`] killed, is gone ([`runs`]): the signal ends a process after `kill` gave back, once
+/// the system ran it, and its shell, which the fake reaps, is no sign of it. Fails where `kill` or
+/// `ps` cannot be started, or a process still runs at the end of the bound.
+fn gone(under: &[String], bound: Duration) -> Result<(), String> {
+    let mut left = under.to_vec();
+    let looked = until(bound, TICK, || {
+        let mut kept = Vec::new();
+        for pid in std::mem::take(&mut left) {
+            match runs(&pid) {
+                Ok(true) => kept.push(pid),
+                Ok(false) => {}
+                Err(why) => return Some(Err(why)),
+            }
+        }
+        left = kept;
+        left.is_empty().then_some(Ok(()))
+    });
+    looked.unwrap_or_else(|| {
+        Err(format!(
+            "the process {} under the shell still ran {bound:?} after it was killed",
+            left.join(", ")
+        ))
+    })
+}
+
+/// Whether the process `pid` still runs: whether `kill -s 0`, which sends nothing, reaches it,
+/// and `ps -o stat=` then gives a state that is not that of a zombie, `Z`, on Linux and macOS
+/// alike. A zombie has ended and closed its files, so its connections are closed, and it waits
+/// only for its parent to reap it: no process does where nothing reaps an orphan, as in a
+/// container whose first process is the test runner.
+fn runs(pid: &str) -> Result<bool, String> {
+    let unseen = |program: &str, error: std::io::Error| {
+        format!(
+            "`{program}` could not be started, so the end of what the shell started was not seen: {error}"
+        )
+    };
+    let reached = Command::new("kill")
+        .args(["-s", "0", "--", pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|error| unseen("kill", error))?;
+    if !reached.success() {
+        return Ok(false);
+    }
+    let state = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|error| unseen("ps", error))?;
+    Ok(state.status.success()
+        && !String::from_utf8_lossy(&state.stdout)
+            .trim_start()
+            .starts_with('Z'))
 }
 
 /// How a process stands.
@@ -1090,5 +1173,62 @@ impl Shows {
             "Status line: [{}] finished with {code}",
             self.command.shown()
         ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// `cat` with its input piped from the test: it runs until the test ends it.
+    fn cat() -> Child {
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("`cat` starts")
+    }
+
+    #[test]
+    fn a_process_that_was_killed_and_not_reaped_is_gone() {
+        let mut shell = cat();
+        let mut under = cat();
+        let ended = end_process_with(
+            &mut shell,
+            true,
+            |_| {
+                under
+                    .kill()
+                    .map(|()| vec![under.id().to_string()])
+                    .map_err(|error| error.to_string())
+            },
+            TREE_GONE,
+        );
+        let _ = under.wait();
+        assert_eq!(
+            ended,
+            Ok(()),
+            "the end of a shell does not count as gone a process under it that it killed and that nothing reaped, a zombie, whose files are closed"
+        );
+    }
+
+    #[test]
+    fn a_process_that_still_runs_fails_the_end_with_its_id() {
+        let mut shell = cat();
+        let mut under = cat();
+        let pid = under.id().to_string();
+        let ended = end_process_with(
+            &mut shell,
+            true,
+            |_| Ok(vec![pid.clone()]),
+            Duration::from_millis(100),
+        );
+        let _ = under.kill();
+        let _ = under.wait();
+        assert!(
+            ended.as_ref().is_err_and(|why| why.contains(&pid)),
+            "the end of a shell gives {ended:?} where the process {pid} under it still runs, where it was to give an error that names it"
+        );
     }
 }
