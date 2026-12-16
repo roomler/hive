@@ -1,0 +1,352 @@
+== after 0 ==
+-- hive status (0)
+ HIVE  laptop, 0 nodes online, projects: all                    Tue 8 Jan  09:00
+ needs you  nothing
+ runs       0 live, 0 ended today
+ limits     no account
+ today      $0.00
+            cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ No run.
+-- hive runs --live (0)
+ No run.
+-- hive tree (4)
+! hive tree: The log holds no run yet.
+-- hive tree --mermaid (4)
+! hive tree: The log holds no run yet.
+-- hive sessions (0)
+No session.
+-- hive events (0)
+--after m1-f0c25dc7c8bcaeac.0 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  cost   requests  cold starts
+ total    $0.00         0            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ No session runs.
+== after 54 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  09:15
+ needs you  1  clerk  clients/billing/invoices  idle for you 6m
+ runs       2 live, 0 ended today
+            banner    clients/website  running     5m  $0.00
+            invoices  clients/billing  needs you  15m  $0.00
+ limits     no account
+ today      $0.01   no tier 100%
+            cache hit 0%  cold starts 0  $0.00
+-- hive inbox (0)
+ 1  clerk  clients/billing/invoices  idle for you  6m
+-- hive runs (0)
+ #  run       project          took  agents  cost   state
+ 1  banner    clients/website    5m       1  $0.00  running
+ 2  invoices  clients/billing   15m       1  $0.00  needs you
+-- hive runs --live (0)
+ #  run       project          took  agents  cost   state
+ 1  banner    clients/website    5m       1  $0.00  running
+ 2  invoices  clients/billing   15m       1  $0.00  needs you
+-- hive tree (0)
+banner · clients/website · running · 5m · $0.00 · agents 5m
+ #  agent     state    took  cost   req  tier        node    gen
+ 1  designer  running    5m  $0.00    2  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["designer<br/>5m · $0.00"]
+-- hive sessions (0)
+ #  agent     run       harness    gen  node     cost  state
+ 1  designer  banner    hive-fake  g1   laptop  $0.00  running 5m
+ 2  clerk     invoices  hive-fake  g1   laptop  $0.00  idle for you 6m
+-- hive events (0)
+2030-01-08T09:00:00Z  run.started                run 01b900c0
+2030-01-08T09:00:00Z  (unread: kind)
+2030-01-08T09:00:00Z  agent.started              run 01b900c0  agent 01b900c0
+2030-01-08T09:00:00Z  session.launched           run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  session.started            run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  session.reported           run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  turn.started               run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:03:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:03:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:06:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:06:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  turn.ended                 run 01b900c0  session 01b900c0
+2030-01-08T09:10:00Z  run.started                run 01b900c9
+2030-01-08T09:10:00Z  agent.started              run 01b900c9  agent 01b900c9
+2030-01-08T09:10:00Z  session.launched           run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  session.started            run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  session.reported           run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  turn.started               run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:13:20Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:13:20Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:16:40Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:16:40Z  tool.reported              run 01b900c9  session 01b900c9
+--after m1-f0c25dc7c8bcaeac.54 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.01         5            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.01         5            0  $0.00
+ total  $0.01         5            0  $0.00
+-- hive cost --by project,role,day (0)
+ project          role  day         cost   requests  cold starts
+ clients/billing  -     2030-01-08  $0.00         3            0  $0.00
+ clients/website  -     2030-01-08  $0.00         2            0  $0.00
+ total                              $0.01         5            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent     run       state         cache     lifetime  cold start  ctx
+ 1  designer  banner    running       no cache  -         -            0%
+ 2  clerk     invoices  idle for you  no cache  -         -            0%
+== after 65 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  09:20
+ needs you  1  clerk  internal/billing/invoices  idle for you 11m
+ runs       2 live, 0 ended today
+            banner    clients/website   running    10m  $0.00
+            invoices  internal/billing  needs you  20m  $0.00
+ limits     no account
+ today      $0.01   no tier 100%
+            cache hit 0%  cold starts 0  $0.00
+-- hive inbox (0)
+ 1  clerk  internal/billing/invoices  idle for you  11m
+-- hive runs (0)
+ #  run       project           took  agents  cost   state
+ 1  banner    clients/website    10m       1  $0.00  running
+ 2  invoices  internal/billing   20m       1  $0.00  needs you
+-- hive runs --live (0)
+ #  run       project           took  agents  cost   state
+ 1  banner    clients/website    10m       1  $0.00  running
+ 2  invoices  internal/billing   20m       1  $0.00  needs you
+-- hive tree (0)
+banner · clients/website · running · 10m · $0.00 · agents 10m
+ #  agent     state    took  cost   req  tier        node    gen
+ 1  designer  running   10m  $0.00    4  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["designer<br/>10m · $0.00"]
+-- hive sessions (0)
+ #  agent     run       harness    gen  node     cost  state
+ 1  designer  banner    hive-fake  g1   laptop  $0.00  running 10m
+ 2  clerk     invoices  hive-fake  g1   laptop  $0.00  idle for you 11m
+-- hive events (0)
+2030-01-08T09:00:00Z  run.started                run 01b900c0
+2030-01-08T09:00:00Z  (unread: kind)
+2030-01-08T09:00:00Z  agent.started              run 01b900c0  agent 01b900c0
+2030-01-08T09:00:00Z  session.launched           run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  session.started            run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  session.reported           run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  turn.started               run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:03:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:03:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:06:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:06:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  turn.ended                 run 01b900c0  session 01b900c0
+2030-01-08T09:10:00Z  run.started                run 01b900c9
+2030-01-08T09:10:00Z  agent.started              run 01b900c9  agent 01b900c9
+2030-01-08T09:10:00Z  session.launched           run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  session.started            run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  session.reported           run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  turn.started               run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:13:20Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:13:20Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:16:40Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:16:40Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:18:20Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:18:20Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:18:20Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:20:00Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:20:00Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:21:40Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:21:40Z  model_request.reported     run 01b900c9  session 01b900c9
+--after m1-f0c25dc7c8bcaeac.65 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.01         7            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.01         7            0  $0.00
+ total  $0.01         7            0  $0.00
+-- hive cost --by project,role,day (0)
+ project           role  day         cost   requests  cold starts
+ internal/billing  -     2030-01-08  $0.00         3            0  $0.00
+ clients/website   -     2030-01-08  $0.00         4            0  $0.00
+ total                               $0.01         7            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent     run       state         cache     lifetime  cold start  ctx
+ 1  designer  banner    running       no cache  -         -            0%
+ 2  clerk     invoices  idle for you  no cache  -         -            0%
+== after 113 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  09:34
+ needs you  1  designer  clients/website/banner     idle for you 4m
+            2  clerk     internal/billing/invoices  idle for you <1m
+ runs       2 live, 0 ended today
+            banner    clients/website   needs you  24m  $0.01
+            invoices  internal/billing  needs you  34m  $0.01
+ limits     no account
+ today      $0.02   no tier 100%
+            cache hit 0%  cold starts 0  $0.00
+-- hive inbox (0)
+ 1  designer  clients/website/banner     idle for you   4m
+ 2  clerk     internal/billing/invoices  idle for you  <1m
+-- hive runs (0)
+ #  run       project           took  agents  cost   state
+ 1  banner    clients/website    24m       1  $0.01  needs you
+ 2  invoices  internal/billing   34m       1  $0.01  needs you
+-- hive runs --live (0)
+ #  run       project           took  agents  cost   state
+ 1  banner    clients/website    24m       1  $0.01  needs you
+ 2  invoices  internal/billing   34m       1  $0.01  needs you
+-- hive tree (0)
+banner · clients/website · needs you · 24m · $0.01 · agents 24m
+ #  agent     state       took  cost   req  tier        node    gen
+ 1  designer  WAITING 4m   24m  $0.01    6  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["designer<br/>24m · $0.01"]
+-- hive sessions (0)
+ #  agent     run       harness    gen  node     cost  state
+ 1  designer  banner    hive-fake  g1   laptop  $0.01  idle for you 4m
+ 2  clerk     invoices  hive-fake  g1   laptop  $0.01  idle for you <1m
+-- hive events (0)
+2030-01-08T09:00:00Z  run.started                run 01b900c0
+2030-01-08T09:00:00Z  (unread: kind)
+2030-01-08T09:00:00Z  agent.started              run 01b900c0  agent 01b900c0
+2030-01-08T09:00:00Z  session.launched           run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  session.started            run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  session.reported           run 01b900c0  session 01b900c0
+2030-01-08T09:00:00Z  turn.started               run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:01:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:03:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:03:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:04:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:06:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:06:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:07:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:09:00Z  turn.ended                 run 01b900c0  session 01b900c0
+2030-01-08T09:10:00Z  run.started                run 01b900c9
+2030-01-08T09:10:00Z  agent.started              run 01b900c9  agent 01b900c9
+2030-01-08T09:10:00Z  session.launched           run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  session.started            run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  session.reported           run 01b900c9  session 01b900c9
+2030-01-08T09:10:00Z  turn.started               run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:11:40Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:13:20Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:13:20Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:15:00Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:16:40Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:16:40Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:18:20Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:18:20Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:18:20Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:20:00Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:20:00Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:21:40Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:21:40Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:21:40Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:23:20Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:23:20Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:25:00Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:25:00Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:25:00Z  turn.started               run 01b900c0  session 01b900c0
+2030-01-08T09:26:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:26:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:25:00Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:26:40Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:26:40Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:26:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:28:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:28:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:28:20Z  model_request.completed    run 01b900c9  session 01b900c9
+2030-01-08T09:28:20Z  model_request.reported     run 01b900c9  session 01b900c9
+2030-01-08T09:29:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:29:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:28:20Z  tool.called                run 01b900c9  session 01b900c9
+2030-01-08T09:30:00Z  tool.finished              run 01b900c9  session 01b900c9
+2030-01-08T09:30:00Z  tool.reported              run 01b900c9  session 01b900c9
+2030-01-08T09:29:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:31:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:31:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:30:00Z  turn.ended                 run 01b900c9  session 01b900c9
+2030-01-08T09:32:30Z  model_request.completed    run 01b900c0  session 01b900c0
+2030-01-08T09:32:30Z  model_request.reported     run 01b900c0  session 01b900c0
+2030-01-08T09:32:30Z  tool.called                run 01b900c0  session 01b900c0
+2030-01-08T09:34:00Z  tool.finished              run 01b900c0  session 01b900c0
+2030-01-08T09:34:00Z  tool.reported              run 01b900c0  session 01b900c0
+2030-01-08T09:34:00Z  turn.ended                 run 01b900c0  session 01b900c0
+--after m1-f0c25dc7c8bcaeac.113 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.02        12            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.02        12            0  $0.00
+ total  $0.02        12            0  $0.00
+-- hive cost --by project,role,day (0)
+ project           role  day         cost   requests  cold starts
+ internal/billing  -     2030-01-08  $0.01         6            0  $0.00
+ clients/website   -     2030-01-08  $0.01         6            0  $0.00
+ total                               $0.02        12            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent     run       state         cache     lifetime  cold start  ctx
+ 1  designer  banner    idle for you  no cache  -         -            0%
+ 2  clerk     invoices  idle for you  no cache  -         -            0%

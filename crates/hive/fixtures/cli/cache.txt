@@ -1,0 +1,385 @@
+== after 0 ==
+-- hive status (0)
+ HIVE  laptop, 0 nodes online, projects: all                    Wed 9 Jan  10:00
+ needs you  nothing
+ runs       0 live, 0 ended today
+ limits     no account
+ today      $0.00
+            cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ No run.
+-- hive runs --live (0)
+ No run.
+-- hive tree (4)
+! hive tree: The log holds no run yet.
+-- hive tree --mermaid (4)
+! hive tree: The log holds no run yet.
+-- hive sessions (0)
+No session.
+-- hive events (0)
+--after m1-d933a0f14d53638e.0 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  cost   requests  cold starts
+ total    $0.00         0            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ No session runs.
+== after 10 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            cache  research  running  <1m  $0.05
+ limits     no account
+ today      $0.05   no tier 100%
+            cache hit 0%  cold starts 1  $0.05
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   <1m       1  $0.05  running
+-- hive runs --live (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   <1m       1  $0.05  running
+-- hive tree (0)
+cache · research · running · <1m · $0.05 · agents <1m
+ #  agent    state    took  cost   req  tier        node    gen
+ 1  analyst  running   <1m  $0.05    1  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["analyst<br/>#lt;1m · $0.05"]
+-- hive sessions (0)
+ #  agent    run    harness    gen  node     cost  state
+ 1  analyst  cache  hive-fake  g1   laptop  $0.05  running <1m
+-- hive events (0)
+2030-01-09T10:00:00Z  run.started                run 01b9061d
+2030-01-09T10:00:00Z  (unread: kind)
+2030-01-09T10:00:00Z  agent.started              run 01b9061d  agent 01b9061d
+2030-01-09T10:00:00Z  session.launched           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.started            run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.reported           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.reported     run 01b9061d  session 01b9061d
+--after m1-d933a0f14d53638e.10 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.05         1            1  $0.05
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.05         1            1  $0.05
+ total  $0.05         1            1  $0.05
+-- hive cost --by project,role,day (0)
+ project   role  day         cost   requests  cold starts
+ research  -     2030-01-09  $0.05         1            1  $0.05
+ total                       $0.05         1            1  $0.05
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent    run    state    cache    lifetime  cold start  ctx
+ 1  analyst  cache  running  warm 5m  5m        $0.05       21%
+== after 13 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:02
+ needs you  nothing
+ runs       1 live, 0 ended today
+            cache  research  running  2m  $0.06
+ limits     no account
+ today      $0.06   no tier 100%
+            cache hit 48%  cold starts 1  $0.05
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research    2m       1  $0.06  running
+-- hive runs --live (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research    2m       1  $0.06  running
+-- hive tree (0)
+cache · research · running · 2m · $0.06 · agents 2m
+ #  agent    state    took  cost   req  tier        node    gen
+ 1  analyst  running    2m  $0.06    2  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["analyst<br/>2m · $0.06"]
+-- hive sessions (0)
+ #  agent    run    harness    gen  node     cost  state
+ 1  analyst  cache  hive-fake  g1   laptop  $0.06  running 2m
+-- hive events (0)
+2030-01-09T10:00:00Z  run.started                run 01b9061d
+2030-01-09T10:00:00Z  (unread: kind)
+2030-01-09T10:00:00Z  agent.started              run 01b9061d  agent 01b9061d
+2030-01-09T10:00:00Z  session.launched           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.started            run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.reported           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.reported     run 01b9061d  session 01b9061d
+--after m1-d933a0f14d53638e.13 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.06         2            1  $0.05
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.06         2            1  $0.05
+ total  $0.06         2            1  $0.05
+-- hive cost --by project,role,day (0)
+ project   role  day         cost   requests  cold starts
+ research  -     2030-01-09  $0.06         2            1  $0.05
+ total                       $0.06         2            1  $0.05
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent    run    state    cache    lifetime  cold start  ctx
+ 1  analyst  cache  running  warm 5m  5m        $0.05       20%
+== after 14 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:10
+ needs you  1  analyst  research/cache  idle for you 7m
+ runs       1 live, 0 ended today
+            cache  research  needs you  10m  $0.06
+ limits     no account
+ today      $0.06   no tier 100%
+            cache hit 48%  cold starts 1  $0.05
+-- hive inbox (0)
+ 1  analyst  research/cache  idle for you  7m
+-- hive runs (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   10m       1  $0.06  needs you
+-- hive runs --live (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   10m       1  $0.06  needs you
+-- hive tree (0)
+cache · research · needs you · 10m · $0.06 · agents 10m
+ #  agent    state       took  cost   req  tier        node    gen
+ 1  analyst  WAITING 7m   10m  $0.06    2  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["analyst<br/>10m · $0.06"]
+-- hive sessions (0)
+ #  agent    run    harness    gen  node     cost  state
+ 1  analyst  cache  hive-fake  g1   laptop  $0.06  idle for you 7m
+-- hive events (0)
+2030-01-09T10:00:00Z  run.started                run 01b9061d
+2030-01-09T10:00:00Z  (unread: kind)
+2030-01-09T10:00:00Z  agent.started              run 01b9061d  agent 01b9061d
+2030-01-09T10:00:00Z  session.launched           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.started            run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.reported           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  turn.ended                 run 01b9061d  session 01b9061d
+--after m1-d933a0f14d53638e.14 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.06         2            1  $0.05
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.06         2            1  $0.05
+ total  $0.06         2            1  $0.05
+-- hive cost --by project,role,day (0)
+ project   role  day         cost   requests  cold starts
+ research  -     2030-01-09  $0.06         2            1  $0.05
+ total                       $0.06         2            1  $0.05
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent    run    state         cache  lifetime  cold start  ctx
+ 1  analyst  cache  idle for you  cold   5m        $0.05       20%
+== after 18 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
+ needs you  nothing
+ runs       1 live, 0 ended today
+            cache  research  running  12m  $0.12
+ limits     no account
+ today      $0.12   no tier 100%
+            cache hit 31%  cold starts 2  $0.11
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   12m       1  $0.12  running
+-- hive runs --live (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   12m       1  $0.12  running
+-- hive tree (0)
+cache · research · running · 12m · $0.12 · agents 12m
+ #  agent    state    took  cost   req  tier        node    gen
+ 1  analyst  running   12m  $0.12    3  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["analyst<br/>12m · $0.12"]
+-- hive sessions (0)
+ #  agent    run    harness    gen  node     cost  state
+ 1  analyst  cache  hive-fake  g1   laptop  $0.12  running <1m
+-- hive events (0)
+2030-01-09T10:00:00Z  run.started                run 01b9061d
+2030-01-09T10:00:00Z  (unread: kind)
+2030-01-09T10:00:00Z  agent.started              run 01b9061d  agent 01b9061d
+2030-01-09T10:00:00Z  session.launched           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.started            run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.reported           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  turn.ended                 run 01b9061d  session 01b9061d
+2030-01-09T10:12:30Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  model_request.reported     run 01b9061d  session 01b9061d
+--after m1-d933a0f14d53638e.18 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.12         3            2  $0.11
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.12         3            2  $0.11
+ total  $0.12         3            2  $0.11
+-- hive cost --by project,role,day (0)
+ project   role  day         cost   requests  cold starts
+ research  -     2030-01-09  $0.12         3            2  $0.11
+ total                       $0.12         3            2  $0.11
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent    run    state    cache    lifetime  cold start  ctx
+ 1  analyst  cache  running  warm 5m  5m        $0.05       21%
+== after 19 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
+ needs you  nothing
+ runs       1 live, 0 ended today
+            cache  research  running  12m  $0.12
+ limits     no account
+ today      $0.12   no tier 100%
+            cache hit 31%  cold starts 2  $0.11
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   12m       1  $0.12  running
+-- hive runs --live (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   12m       1  $0.12  running
+-- hive tree (0)
+cache · research · running · 12m · $0.12 · agents 12m
+ #  agent    state    took  cost   req  tier        node    gen
+ 1  analyst  running   12m  $0.12    3  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["analyst<br/>12m · $0.12"]
+-- hive sessions (0)
+ #  agent    run    harness    gen  node     cost  state
+ 1  analyst  cache  hive-fake  g1   laptop  $0.12  running <1m
+-- hive events (0)
+2030-01-09T10:00:00Z  run.started                run 01b9061d
+2030-01-09T10:00:00Z  (unread: kind)
+2030-01-09T10:00:00Z  agent.started              run 01b9061d  agent 01b9061d
+2030-01-09T10:00:00Z  session.launched           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.started            run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.reported           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  turn.ended                 run 01b9061d  session 01b9061d
+2030-01-09T10:12:30Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  session.compacted          run 01b9061d  session 01b9061d
+--after m1-d933a0f14d53638e.19 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.12         3            2  $0.11
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.12         3            2  $0.11
+ total  $0.12         3            2  $0.11
+-- hive cost --by project,role,day (0)
+ project   role  day         cost   requests  cold starts
+ research  -     2030-01-09  $0.12         3            2  $0.11
+ total                       $0.12         3            2  $0.11
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent    run    state    cache    lifetime  cold start  ctx
+ 1  analyst  cache  running  warm 5m  5m        $0.05       21%
+== after 20 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
+ needs you  1  analyst  research/cache  idle for you <1m  cold in 5m
+ runs       1 live, 0 ended today
+            cache  research  needs you  12m  $0.12
+ limits     no account
+ today      $0.12   no tier 100%
+            cache hit 31%  cold starts 2  $0.11
+-- hive inbox (0)
+ 1  analyst  research/cache  idle for you  <1m  cold in 5m
+-- hive runs (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   12m       1  $0.12  needs you
+-- hive runs --live (0)
+ #  run    project   took  agents  cost   state
+ 1  cache  research   12m       1  $0.12  needs you
+-- hive tree (0)
+cache · research · needs you · 12m · $0.12 · agents 12m
+ #  agent    state        took  cost   req  tier        node    gen
+ 1  analyst  WAITING <1m   12m  $0.12    3  fake-model  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["analyst<br/>12m · $0.12"]
+-- hive sessions (0)
+ #  agent    run    harness    gen  node     cost  state
+ 1  analyst  cache  hive-fake  g1   laptop  $0.12  idle for you <1m
+-- hive events (0)
+2030-01-09T10:00:00Z  run.started                run 01b9061d
+2030-01-09T10:00:00Z  (unread: kind)
+2030-01-09T10:00:00Z  agent.started              run 01b9061d  agent 01b9061d
+2030-01-09T10:00:00Z  session.launched           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.started            run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  session.reported           run 01b9061d  session 01b9061d
+2030-01-09T10:00:00Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:00:20Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:02:30Z  turn.ended                 run 01b9061d  session 01b9061d
+2030-01-09T10:12:30Z  turn.started               run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  model_request.completed    run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  model_request.reported     run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  session.compacted          run 01b9061d  session 01b9061d
+2030-01-09T10:12:50Z  turn.ended                 run 01b9061d  session 01b9061d
+--after m1-d933a0f14d53638e.20 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.12         3            2  $0.11
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ -      $0.12         3            2  $0.11
+ total  $0.12         3            2  $0.11
+-- hive cost --by project,role,day (0)
+ project   role  day         cost   requests  cold starts
+ research  -     2030-01-09  $0.12         3            2  $0.11
+ total                       $0.12         3            2  $0.11
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent    run    state         cache    lifetime  cold start  ctx
+ 1  analyst  cache  idle for you  warm 5m  5m        $0.05       21%

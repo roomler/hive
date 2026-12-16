@@ -1,0 +1,2967 @@
+== after 0 ==
+-- hive status (0)
+ HIVE  laptop, 0 nodes online, projects: all                    Mon 7 Jan  10:00
+ needs you  nothing
+ runs       0 live, 0 ended today
+ limits     no account
+ today      $0.00
+            cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ No run.
+-- hive runs --live (0)
+ No run.
+-- hive tree (4)
+! hive tree: The log holds no run yet.
+-- hive tree --mermaid (4)
+! hive tree: The log holds no run yet.
+-- hive sessions (0)
+No session.
+-- hive events (0)
+--after m1-2f39a380217bbcdf.0 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  cost   requests  cold starts
+ total    $0.00         0            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ No session runs.
+== after 638 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  11:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  1h00m  $15.79
+ limits     no account
+ today      $15.79   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    1h00m       2  $15.79  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    1h00m       2  $15.79  running
+-- hive tree (0)
+ep-7 · media · running · 1h00m · $15.79 · agents 1h38m · tasks 0/4
+ #  agent        state     took  cost   req  tier      node    gen
+ 1  coordinator  running  1h00m  $6.78   64  opus-5.5  laptop  g1
+ 2  `- render-1  running    38m  $9.01  108  opus-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>1h00m · $6.78"]
+    a2["render-1<br/>38m · $9.01"]
+    a1 --> a2
+-- hive sessions (0)
+ #  agent        run   harness    gen  node     cost  state
+ 1  render-1     ep-7  hive-fake  g1   laptop  $9.01  running 38m
+ 2  coordinator  ep-7  hive-fake  g1   laptop  $6.78  running 1h00m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $15.79       172            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $15.79       172            0  $0.00
+ total  $15.79       172            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost    requests  cold starts
+ media    -     2030-01-07  $15.79       172            0  $0.00
+ total                      $15.79       172            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  render-1     ep-7  running  no cache  -         -            8%
+ 2  coordinator  ep-7  running  no cache  -         -           11%
+== after 1915 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  12:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  2h00m  $44.85
+ limits     no account
+ today      $44.85   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    2h00m       5  $44.85  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    2h00m       5  $44.85  running
+-- hive tree (0)
+ep-7 · media · running · 2h00m · $44.85 · agents 3h54m · tasks 0/4
+ #  agent            state     took  cost    req  tier      node    gen
+ 1  coordinator      running  2h00m  $13.57  128  opus-5.5  laptop  g1
+ 2  |- render-1      done       41m  $9.84   118  opus-5.5  laptop  g1
+ 3  |- pilot-review  done       16m  $8.41   119  opus-5.5  laptop  g1
+ 4  |- render-2      done       41m  $9.84   118  opus-5.5  laptop  g1
+ 5  `- render-3      running    16m  $3.17    38  opus-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>2h00m · $13.57"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>16m · $3.17"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+-- hive sessions (0)
+ #  agent         run   harness    gen  node      cost  state
+ 1  render-3      ep-7  hive-fake  g1   laptop   $3.17  running 16m
+ 2  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 41m
+ 3  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 16m
+ 4  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 57m
+ 5  coordinator   ep-7  hive-fake  g1   laptop  $13.57  running 2h00m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $44.85       521            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $44.85       521            0  $0.00
+ total  $44.85       521            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost    requests  cold starts
+ media    -     2030-01-07  $44.85       521            0  $0.00
+ total                      $44.85       521            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  render-3     ep-7  running  no cache  -         -            8%
+ 2  coordinator  ep-7  running  no cache  -         -           11%
+== after 2906 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  13:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  3h00m  $68.21
+ limits     no account
+ today      $68.21   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    3h00m      10  $68.21  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    3h00m      10  $68.21  running
+-- hive tree (0)
+ep-7 · media · running · 3h00m · $68.21 · agents 6h02m · tasks 0/4
+  #  agent            state     took  cost    req  tier      node    gen
+  1  coordinator      running  3h00m  $20.25  191  opus-5.5  laptop  g1
+  2  |- render-1      done       41m  $9.84   118  opus-5.5  laptop  g1
+  3  |- pilot-review  done       16m  $8.41   119  opus-5.5  laptop  g1
+  4  |- render-2      done       41m  $9.84   118  opus-5.5  laptop  g1
+  5  |- render-3      done       41m  $9.84   118  opus-5.5  laptop  g1
+  6  |- render-4      running    35m  $8.17    98  opus-5.5  laptop  g1
+  7  |- reader-4      running     2m  $0.45     5  opus-5.5  laptop  g1
+  8  |- reader-3      running     2m  $0.45     5  opus-5.5  laptop  g1
+  9  |- reader-1      running     2m  $0.45     5  opus-5.5  laptop  g1
+ 10  `- reader-2      running     2m  $0.45     5  opus-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>3h00m · $20.25"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>35m · $8.17"]
+    a7["reader-4<br/>2m · $0.45"]
+    a8["reader-3<br/>2m · $0.45"]
+    a9["reader-1<br/>2m · $0.45"]
+    a10["reader-2<br/>2m · $0.45"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  reader-4      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  2  reader-1      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  3  reader-3      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  4  reader-2      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  5  render-4      ep-7  hive-fake  g1   laptop   $8.17  running 35m
+  6  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 35m
+  7  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 1h41m
+  8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 1h16m
+  9  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 1h57m
+ 10  coordinator   ep-7  hive-fake  g1   laptop  $20.25  running 3h00m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $68.21       782            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $68.21       782            0  $0.00
+ total  $68.21       782            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost    requests  cold starts
+ media    -     2030-01-07  $68.21       782            0  $0.00
+ total                      $68.21       782            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  reader-4     ep-7  running  no cache  -         -            9%
+ 2  reader-1     ep-7  running  no cache  -         -            9%
+ 3  reader-3     ep-7  running  no cache  -         -            9%
+ 4  reader-2     ep-7  running  no cache  -         -            9%
+ 5  render-4     ep-7  running  no cache  -         -            8%
+ 6  coordinator  ep-7  running  no cache  -         -           11%
+== after 3980 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  14:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  4h00m  $91.12
+ limits     no account
+ today      $91.12   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    4h00m      10  $91.12  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    4h00m      10  $91.12  running
+-- hive tree (0)
+ep-7 · media · running · 4h00m · $91.12 · agents 8h25m · tasks 2/4
+  #  agent            state     took  cost    req  tier      node    gen
+  1  coordinator      running  4h00m  $23.65  223  opus-5.5  laptop  g1
+  2  |- render-1      done       41m  $9.84   118  opus-5.5  laptop  g1
+  3  |- pilot-review  done       16m  $8.41   119  opus-5.5  laptop  g1
+  4  |- render-2      done       41m  $9.84   118  opus-5.5  laptop  g1
+  5  |- render-3      done       41m  $9.84   118  opus-5.5  laptop  g1
+  6  |- render-4      done       41m  $9.92   119  opus-5.5  laptop  g1
+  7  |- reader-4      done       21m  $4.82    53  opus-5.5  laptop  g1
+  8  |- reader-3      done       21m  $4.91    54  opus-5.5  laptop  g1
+  9  |- reader-1      done       21m  $4.91    54  opus-5.5  laptop  g1
+ 10  `- reader-2      done       21m  $4.91    54  opus-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>4h00m · $23.65"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 40m
+  2  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
+  3  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
+  4  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
+  5  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 54m
+  6  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 1h35m
+  7  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 2h41m
+  8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 2h16m
+  9  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 2h57m
+ 10  coordinator   ep-7  hive-fake  g1   laptop  $23.65  running 10m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $91.12      1030            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $91.12      1030            0  $0.00
+ total  $91.12      1030            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost    requests  cold starts
+ media    -     2030-01-07  $91.12      1030            0  $0.00
+ total                      $91.12      1030            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  running  no cache  -         -           11%
+== after 4303 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  14:34
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  4h34m  $97.72
+ limits     no account
+ today      $97.72   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    4h34m      11  $97.72  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost    state
+ 1  ep-7  media    4h34m      11  $97.72  running
+-- hive tree (0)
+ep-7 · media · running · 4h34m · $97.72 · agents 9h15m · tasks 2/4
+  #  agent            state        took  cost    req  tier        node    gen
+  1  coordinator      running     4h34m  $27.46  259  opus-5.5    laptop  g1
+  2  |- render-1      done          41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done          16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done          41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done          41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done          41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done          21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done          21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done          21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done          21m  $4.91    54  opus-5.5    laptop  g1
+ 11  `- finish        no session    16m  $2.78    62  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>4h34m · $27.46"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>16m · $2.78"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  finish        ep-7  hive-fake  g1   laptop   $2.78  ended <1m
+  2  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 1h14m
+  3  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
+  4  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
+  5  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
+  6  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 1h28m
+  7  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 2h09m
+  8  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 3h15m
+  9  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 2h50m
+ 10  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 3h31m
+ 11  coordinator   ep-7  hive-fake  g1   laptop  $27.46  running 44m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost    requests  cold starts
+ total  $97.72      1128            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost    requests  cold starts
+ -      $97.72      1128            0  $0.00
+ total  $97.72      1128            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost    requests  cold starts
+ media    -     2030-01-07  $97.72      1128            0  $0.00
+ total                      $97.72      1128            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  running  no cache  -         -           11%
+== after 4734 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  15:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  5h00m  $105.14
+ limits     no account
+ today      $105.14   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    5h00m      11  $105.14  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    5h00m      11  $105.14  running
+-- hive tree (0)
+ep-7 · media · running · 5h00m · $105.14 · agents 10h07m · tasks 2/4
+  #  agent            state     took  cost    req  tier        node    gen
+  1  coordinator      running  5h00m  $30.43  287  opus-5.5    laptop  g1
+  2  |- render-1      done       41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done       16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done       41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done       41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done       41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done       21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done       21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 11  `- finish        running    42m  $7.23   161  sonnet-5.5  laptop  g3
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>5h00m · $30.43"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>42m · $7.23"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  finish        ep-7  hive-fake  g3   laptop   $1.66  running 10m
+  2  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 10m
+  3  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 26m
+  4  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 1h40m
+  5  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
+  6  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
+  7  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
+  8  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 1h54m
+  9  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 2h35m
+ 10  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 3h41m
+ 11  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 3h16m
+ 12  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 3h57m
+ 13  coordinator   ep-7  hive-fake  g1   laptop  $30.43  running 1h10m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $105.14      1255            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $105.14      1255            0  $0.00
+ total  $105.14      1255            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $105.14      1255            0  $0.00
+ total                      $105.14      1255            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  finish       ep-7  running  no cache  -         -            7%
+ 2  coordinator  ep-7  running  no cache  -         -           11%
+== after 5699 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  16:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  6h00m  $121.15
+ limits     no account
+ today      $121.15   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    6h00m      11  $121.15  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    6h00m      11  $121.15  running
+-- hive tree (0)
+ep-7 · media · running · 6h00m · $121.15 · agents 12h07m · tasks 2/4
+  #  agent            state     took  cost    req  tier        node    gen
+  1  coordinator      running  6h00m  $36.05  340  opus-5.5    laptop  g1
+  2  |- render-1      done       41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done       16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done       41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done       41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done       41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done       21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done       21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 11  `- finish        running  1h42m  $17.61  392  sonnet-5.5  laptop  g7
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>6h00m · $36.05"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>1h42m · $17.61"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  finish        ep-7  hive-fake  g7   laptop   $0.89  running 6m
+  2  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6m
+  3  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 22m
+  4  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 38m
+  5  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 54m
+  6  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 1h10m
+  7  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 1h26m
+  8  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 2h40m
+  9  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
+ 10  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
+ 11  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
+ 12  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 2h54m
+ 13  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 3h35m
+ 14  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 4h41m
+ 15  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 4h16m
+ 16  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 4h57m
+ 17  coordinator   ep-7  hive-fake  g1   laptop  $36.05  running 10m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $121.15      1539            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $121.15      1539            0  $0.00
+ total  $121.15      1539            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $121.15      1539            0  $0.00
+ total                      $121.15      1539            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  finish       ep-7  running  no cache  -         -            7%
+ 2  coordinator  ep-7  running  no cache  -         -           11%
+== after 6386 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  16:42
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  6h42m  $133.38
+ limits     no account
+ today      $133.38   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    6h42m      11  $133.38  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    6h42m      11  $133.38  running
+-- hive tree (0)
+ep-7 · media · running · 6h42m · $133.38 · agents 13h31m · tasks 2/4
+  #  agent            state        took  cost    req  tier        node    gen
+  1  coordinator      running     6h42m  $40.83  385  opus-5.5    laptop  g1
+  2  |- render-1      done          41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done          16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done          41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done          41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done          41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done          21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done          21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done          21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done          21m  $4.91    54  opus-5.5    laptop  g1
+ 11  `- finish        no session  2h24m  $25.08  558  sonnet-5.5  laptop  g9
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>6h42m · $40.83"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h24m · $25.08"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  finish        ep-7  hive-fake  g9   laptop   $2.78  ended <1m
+  2  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 16m
+  3  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 32m
+  4  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 48m
+  5  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 1h04m
+  6  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 1h20m
+  7  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 1h36m
+  8  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 1h52m
+  9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 2h08m
+ 10  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 3h22m
+ 11  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
+ 12  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
+ 13  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
+ 14  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 3h36m
+ 15  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 4h17m
+ 16  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 5h23m
+ 17  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 4h58m
+ 18  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 5h39m
+ 19  coordinator   ep-7  hive-fake  g1   laptop  $40.83  running 52m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $133.38      1750            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $133.38      1750            0  $0.00
+ total  $133.38      1750            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $133.38      1750            0  $0.00
+ total                      $133.38      1750            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  running  no cache  -         -           11%
+== after 6692 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  17:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  7h00m  $138.64
+ limits     no account
+ today      $138.64   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    7h00m      12  $138.64  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    7h00m      12  $138.64  running
+-- hive tree (0)
+ep-7 · media · running · 7h00m · $138.64 · agents 14h07m · tasks 3/4
+  #  agent            state     took  cost    req  tier        node    gen
+  1  coordinator      running  7h00m  $42.84  404  opus-5.5    laptop  g1
+  2  |- render-1      done       41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done       16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done       41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done       41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done       41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done       21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done       21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done     2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  `- texts         running     1m  $0.19     3  sonnet-5.5  laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>7h00m · $42.84"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>1m · $0.19"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  texts         ep-7  hive-fake  g1   laptop   $0.19  running 1m
+  2  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 1m
+  3  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 18m
+  4  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 34m
+  5  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 50m
+  6  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 1h06m
+  7  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 1h22m
+  8  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 1h38m
+  9  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 1h54m
+ 10  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 2h10m
+ 11  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 2h26m
+ 12  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 3h40m
+ 13  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
+ 14  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
+ 15  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
+ 16  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 3h54m
+ 17  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 4h35m
+ 18  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 5h41m
+ 19  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 5h16m
+ 20  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 5h57m
+ 21  coordinator   ep-7  hive-fake  g1   laptop  $42.84  running 1h10m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $138.64      1840            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $138.64      1840            0  $0.00
+ total  $138.64      1840            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $138.64      1840            0  $0.00
+ total                      $138.64      1840            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  texts        ep-7  running  no cache  -         -           11%
+ 2  coordinator  ep-7  running  no cache  -         -           11%
+== after 7444 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  18:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  8h00m  $150.79
+ limits     no account
+ today      $150.79   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    8h00m      13  $150.79  running
+-- hive runs --live (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    8h00m      13  $150.79  running
+-- hive tree (0)
+ep-7 · media · running · 8h00m · $150.79 · agents 15h46m · tasks 4/5
+  #  agent            state     took  cost    req  tier        node    gen
+  1  coordinator      running  8h00m  $47.40  447  opus-5.5    laptop  g1
+  2  |- render-1      done       41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done       16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done       41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done       41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done       41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done       21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done       21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done       21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done     2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  |- texts         done       14m  $2.98    47  sonnet-5.5  laptop  g1
+ 13  `- thumbnail     done       26m  $4.78   122  sonnet-5.5  laptop  g2
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>8h00m · $47.40"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>14m · $2.98"]
+    a13["thumbnail<br/>26m · $4.78"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+    a1 --> a13
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 21m
+  2  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 34m
+  3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 47m
+  4  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 1h01m
+  5  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 1h18m
+  6  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 1h34m
+  7  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 1h50m
+  8  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 2h06m
+  9  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 2h22m
+ 10  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 2h38m
+ 11  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 2h54m
+ 12  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 3h10m
+ 13  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 3h26m
+ 14  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 4h40m
+ 15  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
+ 16  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
+ 17  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
+ 18  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 4h54m
+ 19  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 5h35m
+ 20  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 6h41m
+ 21  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 6h16m
+ 22  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 6h57m
+ 23  coordinator   ep-7  hive-fake  g1   laptop  $47.40  running <1m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $150.79      2049            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $150.79      2049            0  $0.00
+ total  $150.79      2049            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $150.79      2049            0  $0.00
+ total                      $150.79      2049            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  running  no cache  -         -           11%
+== after 8217 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  19:00
+ needs you  1  coordinator  media/ep-7  idle for you 10m
+ runs       1 live, 0 ended today
+            ep-7  media  needs you  9h00m  $164.20
+ limits     no account
+ today      $164.20   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+ 1  coordinator  media/ep-7  idle for you  10m
+-- hive runs (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    9h00m      14  $164.20  needs you
+-- hive runs --live (0)
+ #  run   project   took  agents  cost     state
+ 1  ep-7  media    9h00m      14  $164.20  needs you
+-- hive tree (0)
+ep-7 · media · needs you · 9h00m · $164.20 · agents 17h30m · tasks 5/5
+  #  agent            state         took  cost    req  tier        node    gen
+  1  coordinator      WAITING 10m  9h00m  $52.92  499  opus-5.5    laptop  g1
+  2  |- render-1      done           41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done           16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done           41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done           41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done           41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done           21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done           21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done           21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done           21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done         2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  |- texts         done           14m  $2.98    47  sonnet-5.5  laptop  g1
+ 13  |- thumbnail     done           26m  $4.78   122  sonnet-5.5  laptop  g2
+ 14  `- second-pass   done           44m  $7.89   170  sonnet-5.5  laptop  g3
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>9h00m · $52.92"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>14m · $2.98"]
+    a13["thumbnail<br/>26m · $4.78"]
+    a14["second-pass<br/>44m · $7.89"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+    a1 --> a13
+    a1 --> a14
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 13m
+  2  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 27m
+  3  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 42m
+  4  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 1h21m
+  5  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 1h34m
+  6  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 1h47m
+  7  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 2h01m
+  8  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 2h18m
+  9  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 2h34m
+ 10  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 2h50m
+ 11  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 3h06m
+ 12  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 3h22m
+ 13  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 3h38m
+ 14  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 3h54m
+ 15  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 4h10m
+ 16  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 4h26m
+ 17  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 5h40m
+ 18  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 5h40m
+ 19  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 5h40m
+ 20  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 5h40m
+ 21  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 5h54m
+ 22  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 6h35m
+ 23  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 7h41m
+ 24  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 7h16m
+ 25  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 7h57m
+ 26  coordinator   ep-7  hive-fake  g1   laptop  $52.92  idle for you 10m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $164.20      2271            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $164.20      2271            0  $0.00
+ total  $164.20      2271            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $164.20      2271            0  $0.00
+ total                      $164.20      2271            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state         cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  idle for you  no cache  -         -           11%
+== after 8530 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  20:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  10h00m  $172.89
+ limits     no account
+ today      $172.89   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    10h00m      15  $172.89  running
+-- hive runs --live (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    10h00m      15  $172.89  running
+-- hive tree (0)
+ep-7 · media · running · 10h00m · $172.89 · agents 18h53m · tasks 5/6
+  #  agent            state      took  cost    req  tier        node    gen
+  1  coordinator      running  10h00m  $56.31  531  opus-5.5    laptop  g1
+  2  |- render-1      done        41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done        16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done        41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done        41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done        41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done        21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done        21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done      2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  |- texts         done        14m  $2.98    47  sonnet-5.5  laptop  g1
+ 13  |- thumbnail     done        26m  $4.78   122  sonnet-5.5  laptop  g2
+ 14  |- second-pass   done        44m  $7.89   170  sonnet-5.5  laptop  g3
+ 15  `- voice         running     23m  $5.29    64  opus-5.5    laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>10h00m · $56.31"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>14m · $2.98"]
+    a13["thumbnail<br/>26m · $4.78"]
+    a14["second-pass<br/>44m · $7.89"]
+    a15["voice<br/>23m · $5.29"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+    a1 --> a13
+    a1 --> a14
+    a1 --> a15
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  voice         ep-7  hive-fake  g1   laptop   $5.29  running 23m
+  2  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 1h13m
+  3  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 1h27m
+  4  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 1h42m
+  5  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 2h21m
+  6  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 2h34m
+  7  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 2h47m
+  8  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 3h01m
+  9  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 3h18m
+ 10  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 3h34m
+ 11  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 3h50m
+ 12  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 4h06m
+ 13  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 4h22m
+ 14  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 4h38m
+ 15  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 4h54m
+ 16  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 5h10m
+ 17  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 5h26m
+ 18  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 6h40m
+ 19  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
+ 20  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
+ 21  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
+ 22  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 6h54m
+ 23  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 7h35m
+ 24  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 8h41m
+ 25  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 8h16m
+ 26  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 8h57m
+ 27  coordinator   ep-7  hive-fake  g1   laptop  $56.31  running 30m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $172.89      2367            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $172.89      2367            0  $0.00
+ total  $172.89      2367            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $172.89      2367            0  $0.00
+ total                      $172.89      2367            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  voice        ep-7  running  no cache  -         -            8%
+ 2  coordinator  ep-7  running  no cache  -         -           11%
+== after 9261 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  21:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  11h00m  $191.91
+ limits     no account
+ today      $191.91   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    11h00m      16  $191.91  running
+-- hive runs --live (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    11h00m      16  $191.91  running
+-- hive tree (0)
+ep-7 · media · running · 11h00m · $191.91 · agents 20h53m · tasks 5/7
+  #  agent            state      took  cost    req  tier        node    gen
+  1  coordinator      running  11h00m  $61.93  584  opus-5.5    laptop  g1
+  2  |- render-1      done        41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done        16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done        41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done        41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done        41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done        21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done        21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done      2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  |- texts         done        14m  $2.98    47  sonnet-5.5  laptop  g1
+ 13  |- thumbnail     done        26m  $4.78   122  sonnet-5.5  laptop  g2
+ 14  |- second-pass   done        44m  $7.89   170  sonnet-5.5  laptop  g3
+ 15  |- voice         running   1h23m  $18.62  225  opus-5.5    laptop  g4
+ 16  `- reshoot       running     <1m  $0.06     1  opus-5.5    laptop  g1
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>11h00m · $61.93"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>14m · $2.98"]
+    a13["thumbnail<br/>26m · $4.78"]
+    a14["second-pass<br/>44m · $7.89"]
+    a15["voice<br/>1h23m · $18.62"]
+    a16["reshoot<br/>#lt;1m · $0.06"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+    a1 --> a13
+    a1 --> a14
+    a1 --> a15
+    a1 --> a16
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  reshoot       ep-7  hive-fake  g1   laptop   $0.06  running <1m
+  2  voice         ep-7  hive-fake  g4   laptop   $2.23  running 11m
+  3  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 11m
+  4  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 35m
+  5  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 59m
+  6  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 2h13m
+  7  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 2h27m
+  8  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 2h42m
+  9  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 3h21m
+ 10  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 3h34m
+ 11  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 3h47m
+ 12  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 4h01m
+ 13  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 4h18m
+ 14  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 4h34m
+ 15  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 4h50m
+ 16  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 5h06m
+ 17  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 5h22m
+ 18  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 5h38m
+ 19  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 5h54m
+ 20  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 6h10m
+ 21  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 6h26m
+ 22  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 7h40m
+ 23  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
+ 24  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
+ 25  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
+ 26  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 7h54m
+ 27  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 8h35m
+ 28  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 9h41m
+ 29  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 9h16m
+ 30  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 9h57m
+ 31  coordinator   ep-7  hive-fake  g1   laptop  $61.93  running 10m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $191.91      2582            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $191.91      2582            0  $0.00
+ total  $191.91      2582            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $191.91      2582            0  $0.00
+ total                      $191.91      2582            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  reshoot      ep-7  running  no cache  -         -            7%
+ 2  voice        ep-7  running  no cache  -         -            8%
+ 3  coordinator  ep-7  running  no cache  -         -           11%
+== after 10709 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  22:00
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  12h00m  $226.23
+ limits     no account
+ today      $226.23   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    12h00m      16  $226.23  running
+-- hive runs --live (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    12h00m      16  $226.23  running
+-- hive tree (0)
+ep-7 · media · running · 12h00m · $226.23 · agents 23h44m · tasks 7/8
+  #  agent            state      took  cost    req  tier        node    gen
+  1  coordinator      running  12h00m  $67.66  638  opus-5.5    laptop  g1
+  2  |- render-1      done        41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done        16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done        41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done        41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done        41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done        21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done        21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done      2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  |- texts         done        14m  $2.98    47  sonnet-5.5  laptop  g1
+ 13  |- thumbnail     done        26m  $4.78   122  sonnet-5.5  laptop  g2
+ 14  |- second-pass   done        44m  $7.89   170  sonnet-5.5  laptop  g3
+ 15  |- voice         done      2h22m  $32.53  393  opus-5.5    laptop  g6
+ 16  `- reshoot       done        52m  $14.74  220  opus-5.5    laptop  g3
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>12h00m · $67.66"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>14m · $2.98"]
+    a13["thumbnail<br/>26m · $4.78"]
+    a14["second-pass<br/>44m · $7.89"]
+    a15["voice<br/>2h22m · $32.53"]
+    a16["reshoot<br/>52m · $14.74"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+    a1 --> a13
+    a1 --> a14
+    a1 --> a15
+    a1 --> a16
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  voice         ep-7  hive-fake  g6   laptop   $5.38  ended 1m
+  2  reshoot       ep-7  hive-fake  g3   laptop   $4.89  ended 8m
+  3  reshoot       ep-7  hive-fake  g2   laptop   $4.89  ended 25m
+  4  voice         ep-7  hive-fake  g5   laptop   $5.38  ended 24m
+  5  reshoot       ep-7  hive-fake  g1   laptop   $4.96  ended 42m
+  6  voice         ep-7  hive-fake  g4   laptop   $5.38  ended 47m
+  7  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 1h11m
+  8  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 1h35m
+  9  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 1h59m
+ 10  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 3h13m
+ 11  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 3h27m
+ 12  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 3h42m
+ 13  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 4h21m
+ 14  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 4h34m
+ 15  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 4h47m
+ 16  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 5h01m
+ 17  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 5h18m
+ 18  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 5h34m
+ 19  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 5h50m
+ 20  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6h06m
+ 21  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 6h22m
+ 22  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 6h38m
+ 23  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 6h54m
+ 24  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 7h10m
+ 25  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 7h26m
+ 26  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 8h40m
+ 27  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
+ 28  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
+ 29  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
+ 30  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 8h54m
+ 31  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 9h35m
+ 32  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 10h41m
+ 33  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 10h16m
+ 34  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 10h57m
+ 35  coordinator   ep-7  hive-fake  g1   laptop  $67.66  running <1m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $226.23      3023            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $226.23      3023            0  $0.00
+ total  $226.23      3023            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $226.23      3023            0  $0.00
+ total                      $226.23      3023            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  running  no cache  -         -           11%
+== after 10789 ==
+-- hive status (0)
+ HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  22:25
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-7  media  running  12h25m  $228.99
+ limits     no account
+ today      $228.99   no tier 100%
+            cache hit 95%  cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    12h25m      16  $228.99  running
+-- hive runs --live (0)
+ #  run   project    took  agents  cost     state
+ 1  ep-7  media    12h25m      16  $228.99  running
+-- hive tree (0)
+ep-7 · media · running · 12h25m · $228.99 · agents 24h09m · tasks 7/8
+  #  agent            state      took  cost    req  tier        node    gen
+  1  coordinator      running  12h25m  $70.42  664  opus-5.5    laptop  g1
+  2  |- render-1      done        41m  $9.84   118  opus-5.5    laptop  g1
+  3  |- pilot-review  done        16m  $8.41   119  opus-5.5    laptop  g1
+  4  |- render-2      done        41m  $9.84   118  opus-5.5    laptop  g1
+  5  |- render-3      done        41m  $9.84   118  opus-5.5    laptop  g1
+  6  |- render-4      done        41m  $9.92   119  opus-5.5    laptop  g1
+  7  |- reader-4      done        21m  $4.82    53  opus-5.5    laptop  g1
+  8  |- reader-3      done        21m  $4.91    54  opus-5.5    laptop  g1
+  9  |- reader-1      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 10  |- reader-2      done        21m  $4.91    54  opus-5.5    laptop  g1
+ 11  |- finish        done      2h41m  $28.13  626  sonnet-5.5  laptop  g10
+ 12  |- texts         done        14m  $2.98    47  sonnet-5.5  laptop  g1
+ 13  |- thumbnail     done        26m  $4.78   122  sonnet-5.5  laptop  g2
+ 14  |- second-pass   done        44m  $7.89   170  sonnet-5.5  laptop  g3
+ 15  |- voice         done      2h22m  $32.53  393  opus-5.5    laptop  g6
+ 16  `- reshoot       done        52m  $14.74  220  opus-5.5    laptop  g3
+-- hive tree --mermaid (0)
+flowchart TB
+    a1["coordinator<br/>12h25m · $70.42"]
+    a2["render-1<br/>41m · $9.84"]
+    a3["pilot-review<br/>16m · $8.41"]
+    a4["render-2<br/>41m · $9.84"]
+    a5["render-3<br/>41m · $9.84"]
+    a6["render-4<br/>41m · $9.92"]
+    a7["reader-4<br/>21m · $4.82"]
+    a8["reader-3<br/>21m · $4.91"]
+    a9["reader-1<br/>21m · $4.91"]
+    a10["reader-2<br/>21m · $4.91"]
+    a11["finish<br/>2h41m · $28.13"]
+    a12["texts<br/>14m · $2.98"]
+    a13["thumbnail<br/>26m · $4.78"]
+    a14["second-pass<br/>44m · $7.89"]
+    a15["voice<br/>2h22m · $32.53"]
+    a16["reshoot<br/>52m · $14.74"]
+    a1 --> a2
+    a1 --> a3
+    a1 --> a4
+    a1 --> a5
+    a1 --> a6
+    a1 --> a7
+    a1 --> a8
+    a1 --> a9
+    a1 --> a10
+    a1 --> a11
+    a1 --> a12
+    a1 --> a13
+    a1 --> a14
+    a1 --> a15
+    a1 --> a16
+-- hive sessions (0)
+  #  agent         run   harness    gen  node      cost  state
+  1  voice         ep-7  hive-fake  g6   laptop   $5.38  ended 26m
+  2  reshoot       ep-7  hive-fake  g3   laptop   $4.89  ended 33m
+  3  reshoot       ep-7  hive-fake  g2   laptop   $4.89  ended 50m
+  4  voice         ep-7  hive-fake  g5   laptop   $5.38  ended 49m
+  5  reshoot       ep-7  hive-fake  g1   laptop   $4.96  ended 1h07m
+  6  voice         ep-7  hive-fake  g4   laptop   $5.38  ended 1h12m
+  7  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 1h36m
+  8  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 2h00m
+  9  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 2h24m
+ 10  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 3h38m
+ 11  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 3h52m
+ 12  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 4h07m
+ 13  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 4h46m
+ 14  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 4h59m
+ 15  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 5h12m
+ 16  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 5h26m
+ 17  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 5h43m
+ 18  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 5h59m
+ 19  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 6h15m
+ 20  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6h31m
+ 21  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 6h47m
+ 22  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 7h03m
+ 23  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 7h19m
+ 24  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 7h35m
+ 25  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 7h51m
+ 26  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 9h05m
+ 27  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
+ 28  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
+ 29  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
+ 30  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 9h19m
+ 31  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 10h00m
+ 32  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 11h06m
+ 33  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 10h41m
+ 34  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 11h22m
+ 35  coordinator   ep-7  hive-fake  g1   laptop  $70.42  running 25m
+-- hive events (0)
+2030-01-07T10:00:00Z  run.started                run 01b8fbd1
+2030-01-07T10:00:00Z  (unread: kind)
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  task.created               run 01b8fbd1
+2030-01-07T10:00:00Z  agent.started              run 01b8fbd1  agent 01b8fbd1
+2030-01-07T10:00:00Z  session.launched           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.started            run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  session.reported           run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:00Z  turn.started               run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:28Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:00:56Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:24Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:01:53Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:21Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:02:49Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:18Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:03:46Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:14Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:04:43Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:11Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:05:39Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:07Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:06:36Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:04Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:07:32Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:01Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:29Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:08:57Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:26Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:09:54Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:22Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:10:50Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:19Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:11:47Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:15Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:12:44Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:12Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:13:40Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:09Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:14:37Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:05Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:15:33Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:02Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:30Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:16:58Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:27Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:17:55Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:23Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:18:52Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:20Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:19:48Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:16Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:20:45Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:13Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:21:41Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:10Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:00Z  agent.started              run 01b8fbd1  agent 01b8fbe5
+2030-01-07T10:22:00Z  session.launched           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.started            run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  session.reported           run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:00Z  turn.started               run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:08Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:16Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:10Z  tool.called                run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:38Z  tool.finished              run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:16Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:25Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:33Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:42Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:23:06Z  model_request.completed    run 01b8fbd1  session 01b8fbd1
+2030-01-07T10:22:42Z  tool.called                run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:50Z  tool.finished              run 01b8fbd1  session 01b8fbe5
+2030-01-07T10:22:59Z  model_request.completed    run 01b8fbd1  session 01b8fbe5
+--after m1-2f39a380217bbcdf.100 goes on from here.
+-- hive cost (0)
+        cost     requests  cold starts
+ total  $228.99      3049            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost     requests  cold starts
+ -      $228.99      3049            0  $0.00
+ total  $228.99      3049            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  role  day         cost     requests  cold starts
+ media    -     2030-01-07  $228.99      3049            0  $0.00
+ total                      $228.99      3049            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ #  agent        run   state    cache     lifetime  cold start  ctx
+ 1  coordinator  ep-7  running  no cache  -         -           11%

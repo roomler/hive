@@ -1,0 +1,79 @@
+== after 0 ==
+-- hive status (0)
+ HIVE  laptop, 0 nodes online, projects: all                    Wed 9 Jan  15:00
+ needs you  nothing
+ runs       0 live, 0 ended today
+ limits     no account
+ today      $0.00
+            cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ No run.
+-- hive runs --live (0)
+ No run.
+-- hive tree (4)
+! hive tree: The log holds no run yet.
+-- hive tree --mermaid (4)
+! hive tree: The log holds no run yet.
+-- hive sessions (0)
+No session.
+-- hive events (0)
+--after m1-bb731fe2f236a276.0 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  cost   requests  cold starts
+ total    $0.00         0            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ No session runs.
+== after 6 ==
+-- hive status (0)
+ HIVE  laptop, 0 nodes online, projects: all                    Wed 9 Jan  15:09
+ needs you  nothing
+ runs       1 live, 0 ended today
+            ep-8  media  running  9m  $0.00
+ limits     no account
+ today      $0.00
+            cold starts 0  $0.00
+-- hive inbox (0)
+Nothing needs you.
+-- hive runs (0)
+ #  run   project  took  agents  cost   state
+ 1  ep-8  media      9m       0  $0.00  running
+-- hive runs --live (0)
+ #  run   project  took  agents  cost   state
+ 1  ep-8  media      9m       0  $0.00  running
+-- hive tree (0)
+ep-8 · media · running · 9m · $0.00 · agents <1m
+-- hive tree --mermaid (0)
+flowchart TB
+-- hive sessions (0)
+No session.
+-- hive events (0)
+2030-01-09T15:00:00Z  run.started                run 01b90730
+2030-01-09T15:00:00Z  (unread: kind)
+2030-01-09T15:00:00Z  plan.matched               run 01b90730
+2030-01-09T15:00:00Z  plan.checked               run 01b90730
+2030-01-09T15:00:00Z  plan.question_asked        run 01b90730
+2030-01-09T15:00:00Z  needs_you.raised           run 01b90730
+--after m1-bb731fe2f236a276.6 goes on from here.
+-- hive cost (0)
+        cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by tier (0)
+ tier   cost   requests  cold starts
+ total  $0.00         0            0  $0.00
+-- hive cost --by project,role,day (0)
+ project  cost   requests  cold starts
+ total    $0.00         0            0  $0.00
+-- hive accounts (0)
+ No account.
+-- hive cache (0)
+ No session runs.
