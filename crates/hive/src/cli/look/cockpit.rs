@@ -22,7 +22,7 @@ use hive_api::contract::views::Installation;
 use hive_core::time::Timestamp;
 use hive_tui::load::{self, Asked, Loaded, More, Stamp};
 use hive_tui::page::zone::Zone;
-use hive_tui::page::{CardState, Page, RunState};
+use hive_tui::page::{CardState, Page, RunRow, RunState};
 use serde_json::Value;
 
 use super::{Fault, Look};
@@ -163,11 +163,22 @@ pub fn page(loaded: &Loaded) -> Page {
     Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone))
 }
 
-/// What a run's state reads as, in the words of the cockpit ([`figure::run_state`]), and its
-/// mark: a run that needs the person is marked so.
-pub fn run_word(state: RunState) -> (String, Option<Mark>) {
-    let mark = matches!(state, RunState::NeedsYou(_)).then_some(Mark::NeedsYou);
-    (figure::run_state(state), mark)
+/// What a run's state reads as, in the words of the cockpit with its times in `zone`
+/// ([`figure::run_state_in`]): `quiet since 14:02, closes 15:02` for a run started by hand whose
+/// sessions all ended. And its mark: a run that needs the person is marked so.
+pub fn run_word(state: RunState, zone: &Zone) -> (String, Option<Mark>) {
+    (figure::run_state_in(zone, state), run_mark(state))
+}
+
+/// What the row of a run on the cockpit's page says of its state, in the words that the page made
+/// in the zone of the installation ([`RunRow::words`]), and its mark as [`run_word`] gives it.
+pub fn row_word(row: &RunRow) -> (String, Option<Mark>) {
+    (row.words.clone(), run_mark(row.state))
+}
+
+/// The mark of a run's state: a run that needs the person is marked so.
+fn run_mark(state: RunState) -> Option<Mark> {
+    matches!(state, RunState::NeedsYou(_)).then_some(Mark::NeedsYou)
 }
 
 /// What a card's state reads as, in the words of the cockpit ([`figure::card_state`]), and its

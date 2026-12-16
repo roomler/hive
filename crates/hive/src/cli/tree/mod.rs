@@ -17,6 +17,8 @@
 //! ([`cockpit`]), so a card's number, branch, words and figures are those of the terminal cockpit.
 //! A card's number is its place in the order of the tree that the API gives, from 1. Each row
 //! carries the agent's duration beside its cost: time does not add up along the tree, cost does.
+//! The line of a run started by hand whose sessions all ended says `quiet since 14:02, closes
+//! 15:02` for its state, and once it closed `closed 15:02`, in the zone of the installation.
 //! A span that runs to now runs to the `at` of the answer, as the command line reads no clock for a
 //! figure. An observed placement has no tier, and the row shows its model in its place; an agent
 //! inside its parent's session has no generation. Where the cards do not fit 80 columns whole, the
@@ -43,7 +45,7 @@ use hive_core::placement::PlacementFields;
 use hive_core::spine::{AgentOutcome, Hosting};
 
 use super::code::Code;
-use super::look::cockpit::{self, card_word, run_word};
+use super::look::cockpit::{self, card_word, row_word};
 use super::look::{Fault, Look};
 use super::out::Style;
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable};
@@ -183,7 +185,7 @@ pub fn page_in(read: &Read, style: Style) -> String {
         return String::new();
     };
     let row = &block.row;
-    let (state, mark) = run_word(row.state);
+    let (state, mark) = row_word(row);
     let mut head = vec![
         printable(&row.name).into_owned(),
         printable(&row.project).into_owned(),
@@ -434,8 +436,8 @@ mod tests {
     use hive_core::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId};
     use hive_core::placement::{Placement, PlacementFields};
     use hive_core::spine::{
-        Agent, AgentEnd, AgentFields, AgentOutcome, EndCause, Generation, Hosting, Run, RunFields,
-        Session, SessionEnd, SessionFields, Shape, Trigger,
+        Agent, AgentEnd, AgentFields, AgentOutcome, EndCause, Generation, Hosting, Run, RunEnd,
+        RunFields, RunOutcome, Session, SessionEnd, SessionFields, Shape, Trigger,
     };
     use hive_core::time::{Duration, Timestamp};
     use serde_json::json;
@@ -717,6 +719,42 @@ mod tests {
              \x204  |  `- writer   running      <1m  $0.00    0\n\
              \x205  `- reviewer    no session   <1m  $0.00    0  laptop  g2\n\
              \x206     `- checker  stopped      <1m  $0.00    0\n"
+        );
+    }
+
+    /// The line of a run started by hand says where it stands: quiet since the last end of its
+    /// sessions and when it closes, and once it closed, when, in the zone of the installation.
+    #[test]
+    fn the_line_of_a_run_started_by_hand_says_when_it_went_quiet_and_when_it_closes() {
+        let hour = Duration::from_millis(3_600_000).expect("an hour");
+        let closes = at().checked_add(hour).expect("a time");
+        let mut quiet = three_levels();
+        quiet.run.quiet_since = Some(at());
+        quiet.run.closes_at = Some(closes);
+        let mut closed = quiet.clone();
+        let mut fields = closed.run.run.clone().into_fields();
+        fields.end = Some(RunEnd {
+            at: closes,
+            outcome: RunOutcome::Closed,
+        });
+        closed.run.run = Run::new(fields).expect("a run");
+        let heads: Vec<String> = [quiet, closed]
+            .into_iter()
+            .map(|tree| {
+                page(&read(tree))
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                // The line holds 80 columns, and the time of the agents gives way at its end.
+                "session-coordina \u{b7} unfiled \u{b7} quiet since 08:00, closes 09:00 \u{b7} <1m \u{b7} $0.00 \u{b7} ag~",
+                "session-coordina \u{b7} unfiled \u{b7} closed 09:00 \u{b7} <1m \u{b7} $0.00 \u{b7} agents <1m",
+            ]
         );
     }
 

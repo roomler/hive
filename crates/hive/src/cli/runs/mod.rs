@@ -8,7 +8,10 @@
 //! ```
 //!
 //! A run's time is its duration as the answer gives it, to its outcome or to the `at` of the
-//! answer, and its state is in the words of the cockpit's runs. `--live` keeps the runs that have
+//! answer, and its state is in the words of the cockpit's runs, with its times in the zone of the
+//! installation: a run started by hand whose sessions all ended reads `quiet since 14:02, closes
+//! 15:02`, and once it closed `closed 15:02`, and its time stands at the last end of its
+//! sessions. `--live` keeps the runs that have
 //! not ended, `--ended` those that have. `--limit` and `--next` page as the API does, and where a
 //! page follows, the last line gives its `--next`, to be added to the same words. The token
 //! stands whole on that line, since a cut token names no page: the daemon's take some 52 columns,
@@ -17,6 +20,7 @@
 
 use hive_api::contract::views::RunPage;
 use hive_tui::page::RunState;
+use hive_tui::page::zone::Zone;
 
 use super::code::Code;
 use super::look::cockpit::run_word;
@@ -124,19 +128,19 @@ const STATE: usize = 6;
 /// The words of a page with no run.
 pub const NO_RUN: &str = "No run.";
 
-/// The text of a page of runs, within 80 columns.
-pub fn render(page: &RunPage) -> String {
-    render_in(page, Style::PLAIN)
+/// The text of a page of runs, within 80 columns, with the times of a state in `zone`.
+pub fn render(page: &RunPage, zone: &Zone) -> String {
+    render_in(page, zone, Style::PLAIN)
 }
 
 /// [`render`], with the marks coloured where `style` colours.
-pub fn render_in(page: &RunPage, style: Style) -> String {
+pub fn render_in(page: &RunPage, zone: &Zone, style: Style) -> String {
     if page.items.is_empty() {
         return format!(" {NO_RUN}\n");
     }
     let mut table = Table::new(&COLUMNS);
     for (at, view) in page.items.iter().enumerate() {
-        let (state, mark) = run_word(RunState::of(view));
+        let (state, mark) = run_word(RunState::of(view), zone);
         table.row(vec![
             (at + 1).to_string(),
             printable(view.run.name.as_str()).into_owned(),
@@ -173,8 +177,9 @@ fn run(call: &mut Call<'_, '_>) -> Code {
             params.push((&name[2..], value.to_owned()));
         }
     }
+    let zone = Zone::or_utc(&look.installation.typed.zone);
     match look.get::<RunPage>("runs.list", "/v1/runs", &params) {
-        Ok(got) => call.show(&got.raw, |style| render_in(&got.typed, style)),
+        Ok(got) => call.show(&got.raw, |style| render_in(&got.typed, &zone, style)),
         Err(fault) => call.fault(&fault),
     }
 }
@@ -257,6 +262,66 @@ mod tests {
         let empty = Fake::new();
         let (_, output, _) = ran(&empty, &["runs"]);
         assert_eq!(output, " No run.\n");
+    }
+
+    /// Three runs started by hand, in the three states of such a run: one whose session runs, one
+    /// whose sessions all ended and that closes an hour after the last end, and one that closed.
+    fn by_hand() -> serde_json::Value {
+        let mut quiet = run_view(5, "session-a", "shop", 32, (0, 0), 1, 0, None);
+        quiet["quiet_since"] = json!(fake::after(-28));
+        quiet["closes_at"] = json!(fake::after(32));
+        let mut closed = run_view(
+            4,
+            "session-b",
+            "shop",
+            30,
+            (0, 0),
+            1,
+            0,
+            Some(RunOutcome::Closed),
+        );
+        closed["quiet_since"] = json!(fake::after(-60));
+        closed["closes_at"] = json!(fake::after(0));
+        json!([
+            run_view(6, "session-c", "shop", 5, (0, 0), 1, 0, None),
+            quiet,
+            closed,
+        ])
+    }
+
+    #[test]
+    fn a_run_started_by_hand_reads_running_quiet_since_and_closed_in_the_zone() {
+        let page = fake::page(by_hand());
+        let daemon = Fake::new().with("/v1/runs", page.clone());
+        let (code, output, errors) = ran(&daemon, &["runs"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert_eq!(
+            output,
+            " #  run        project  took  agents  cost   state\n\
+             \x201  session-c  shop       5m       1  $0.00  running\n\
+             \x202  session-a  shop      32m       1  $0.00  quiet since 07:32, closes 08:32\n\
+             \x203  session-b  shop      30m       1  $0.00  closed 08:00\n"
+        );
+        let vienna = Fake::new()
+            .with("/v1/installation", fake::installation("Europe/Vienna"))
+            .with("/v1/runs", page.clone());
+        let (_, output, _) = ran(&vienna, &["runs"]);
+        assert!(
+            output.contains("quiet since 08:32, closes 09:32") && output.contains("closed 09:00"),
+            "the times in the zone of the installation:\n{output}"
+        );
+        let (code, output, _) = ran(&daemon, &["runs", "--json"]);
+        assert_eq!(code, Code::Done);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
+        assert_eq!(value, page, "the page as the daemon gave it");
+        assert_eq!(
+            (
+                &value["items"][1]["quiet_since"],
+                &value["items"][1]["closes_at"]
+            ),
+            (&json!(fake::after(-28)), &json!(fake::after(32))),
+            "with both times of the quiet run"
+        );
     }
 
     #[test]
