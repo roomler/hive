@@ -446,8 +446,9 @@ pub struct ContextView {
     pub share: Option<Share>,
 }
 
-/// A placement that the router decided for a session, beside what the session runs with. The list
-/// is newest first: by `at`, then by event id, both descending.
+/// A placement that the router decided for a session, or for a worker hosted in a session, beside
+/// what the session runs with. The list is newest first: by `at`, then by event id, both
+/// descending.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PlacementView {
     /// The event `placement.decided`.
@@ -456,7 +457,8 @@ pub struct PlacementView {
     pub at: Timestamp,
     /// The session it is for.
     pub session: SessionId,
-    /// The agent of that session.
+    /// The agent it is for: the agent of that session, where the decision is the session's, or a
+    /// worker hosted in that session, where it is the worker's.
     pub agent: AgentId,
     /// The run of that agent.
     pub run: RunId,

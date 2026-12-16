@@ -107,10 +107,11 @@ use hive_api::contract::query::{
     SessionsQuery,
 };
 use hive_api::contract::resource::Resource;
-use hive_api::contract::router::{RouterDecision, RouterSessionView};
+use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
 use hive_api::contract::routes::{Method, Route, path_value};
 use hive_api::contract::views::{
-    ActorView, AgentView, ApiVersion, Installation, One, Page, RunTree, SessionView, Uses,
+    ActorView, AgentView, ApiVersion, Installation, One, Page, PlacementView, RunTree, SessionView,
+    Uses,
 };
 use hive_api::contract::{MAJOR, REVISION};
 use hive_core::actor::Actor;
@@ -1948,41 +1949,56 @@ impl Place {
 }
 
 /// A session as the router sees it, as far as a golden log says it: the session, its agent's role
-/// and its counts from the views, and the decision from the placements of the views, the first of
-/// the session where it has more than one: the earliest by `at`, and of those at the same `at` the
-/// one with the least event id, as the contract says. A golden log holds the views that its
-/// builder intends and no request of a session one by one, so the mock prices nothing again and
-/// judges no model: `prediction` and `drift` are `null`, as the contract says of a server that does
-/// not hold the requests. A refusal is no fact of a log, and the mock holds no policy, so no
-/// session reads as refused.
+/// and its counts from the views, and the decisions from the placements of the views. The session's
+/// own decision is the first placement of the session whose agent is the agent of the session, and
+/// each worker hosted in the session has the first placement of the session that names it as its
+/// agent: the earliest by `at`, and of those at the same `at` the one with the least event id, as
+/// the contract says. A golden log holds the views that its builder intends and no request of a
+/// session one by one, so the mock prices nothing again and judges no model: `prediction` and
+/// `drift` are `null`, as the contract says of a server that does not hold the requests. A refusal
+/// is no fact of a log, and the mock holds no policy, so no session reads as refused.
 fn router_session(view: &SessionView, views: &super::golden::Views) -> RouterSessionView {
     let agent = views
         .agents
         .iter()
         .find(|agent| agent.agent.id == view.session.agent);
-    let first = views
+    let mut first: BTreeMap<AgentId, &PlacementView> = BTreeMap::new();
+    for placement in views
         .placements
         .iter()
         .filter(|placement| placement.session == view.session.id)
-        .min_by_key(|placement| (placement.at, placement.event));
-    RouterSessionView {
-        session: view.session.id,
-        agent: view.session.agent,
-        run: view.run,
-        project: view.project,
-        role: agent.and_then(|agent| agent.agent.role.clone()),
-        started_at: view.session.started_at,
-        decision: first.map_or(RouterDecision::Undecided, |placement| {
+    {
+        let held = first.entry(placement.agent).or_insert(placement);
+        if (placement.at, placement.event) < (held.at, held.event) {
+            *held = placement;
+        }
+    }
+    let own = first.remove(&view.session.agent);
+    let workers = first
+        .into_values()
+        .map(|placement| {
+            WorkerDecision::new(placement.agent, placement.event, placement.decided.clone())
+        })
+        .collect();
+    RouterSessionView::new(
+        view.session.id,
+        view.session.agent,
+        view.run,
+        view.project,
+        agent.and_then(|agent| agent.agent.role.clone()),
+        view.session.started_at,
+        own.map_or(RouterDecision::Undecided, |placement| {
             RouterDecision::Decided {
                 event: placement.event,
                 decided: Box::new(placement.decided.clone()),
             }
         }),
-        requests: view.requests,
-        measured: view.cost,
-        prediction: None,
-        drift: None,
-    }
+        view.requests,
+        view.cost,
+        None,
+        None,
+    )
+    .with_workers(workers)
 }
 
 /// The findings of the detectors that the first `after` texts of a log hold, as the route of the
@@ -3354,6 +3370,86 @@ Authorization: Bearer {}
             decided: Box::new(decided.decided.clone()),
         };
         (views, decided.session, first)
+    }
+
+    /// The views of [`decided_thrice`], with two workers hosted in the session decided three times:
+    /// the one of the greater id decided once, and the other twice, both of its decisions before
+    /// the first of the session's own, so that a server that takes the first placement of the
+    /// session whatever its agent gives the decision of a worker as the session's. Gives the views,
+    /// the session, its own first decision, and the decisions of the workers as the list gives
+    /// them: the first of each, in the order of the ids of the agents.
+    pub(crate) fn with_workers() -> (Views, SessionId, RouterDecision, Vec<WorkerDecision>) {
+        let (mut views, session, first) = decided_thrice();
+        let own = views
+            .placements
+            .iter()
+            .find(|placement| placement.session == session)
+            .cloned()
+            .expect("the session decided three times has a decision");
+        let mut workers: Vec<AgentId> = ["a1f0c2e17b6d04e58", "b2e9d3f28c7e15f69"]
+            .into_iter()
+            .map(|harness_id| {
+                let harness_id = hive_core::id::ExternalId::try_from(harness_id.to_owned())
+                    .expect("a text of the test is an id of the harness");
+                AgentId::worker(session, &harness_id)
+            })
+            .collect();
+        workers.sort();
+        let id = |last: &str| -> hive_core::event::EventId {
+            format!("01a24a9e-f0a0-700e-8009-0000000000{last}")
+                .parse()
+                .expect("an id of the test reads as an event id")
+        };
+        let before = |minutes: i64| {
+            hive_core::time::Timestamp::from_unix_millis(own.at.unix_millis() - minutes * 60_000)
+                .expect("a time of the test")
+        };
+        let made = |event, at, agent| PlacementView {
+            event,
+            at,
+            agent,
+            ..own.clone()
+        };
+        views.placements.extend([
+            made(id("d0"), before(3), workers[1]),
+            made(id("e0"), before(2), workers[0]),
+            made(id("f0"), before(3), workers[0]),
+        ]);
+        let decided = own.decided.clone();
+        let given = vec![
+            WorkerDecision::new(workers[0], id("f0"), decided.clone()),
+            WorkerDecision::new(workers[1], id("d0"), decided),
+        ];
+        (views, session, first, given)
+    }
+
+    #[test]
+    fn a_decision_of_a_worker_hosted_in_a_session_is_given_under_workers_and_not_as_the_sessions() {
+        let (views, session, first, workers) = with_workers();
+        let view = views
+            .sessions
+            .iter()
+            .find(|view| view.session.id == session)
+            .expect("the session with workers is a session of the views");
+        let item = router_session(view, &views);
+        assert_eq!(
+            item.decision, first,
+            "the decision of a session is the first placement whose agent is the agent of the session, and never one of a worker hosted in it (RouterSessionView::decision in contract/router.rs, router_session() in mock_api/serve.rs)"
+        );
+        assert_eq!(
+            item.workers, workers,
+            "each worker hosted in the session has its first decision under workers, in the order of the ids of the agents (RouterSessionView::workers)"
+        );
+        let others: Vec<RouterSessionView> = views
+            .sessions
+            .iter()
+            .filter(|other| other.session.id != session)
+            .map(|other| router_session(other, &views))
+            .collect();
+        assert!(
+            others.iter().all(|item| item.workers.is_empty()),
+            "a session with no worker decided has none: {others:?}"
+        );
     }
 
     #[test]

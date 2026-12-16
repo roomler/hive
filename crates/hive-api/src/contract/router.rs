@@ -14,6 +14,12 @@
 //! and every count a whole number. The answer holds no quotient and no number below zero: a reader
 //! makes a rate or a saving from the counts and the sums.
 //!
+//! A worker that a harness started inside a session, as Claude Code starts its native workers, has
+//! no session of its own. The router decides it once all the same, and its decision is a
+//! `placement.decided` of the session whose agent is the worker. The item gives it under
+//! [`RouterSessionView::workers`], beside the session's own decision, which is the one whose agent
+//! is the agent of the session.
+//!
 //! # What a reader makes of a session
 //!
 //! | Figure | From |
@@ -28,6 +34,7 @@
 //! | the tier, the model and the effort decided | the placement of [`RouterDecision::Decided`] |
 //! | the rule that gave the tier, with its project | the tier of the reason of that placement |
 //! | the level of the decision | the level of [`RouterDecision::Decided`] |
+//! | the decisions of the workers hosted in the session, each with its agent | [`RouterSessionView::workers`] |
 //! | the requests that drifted, and those that could not be judged | [`DriftCounts`] |
 //!
 //! A sum over several sessions is made by the reader, who adds each part by itself: the money to
@@ -77,30 +84,71 @@ pub struct RouterSessionView {
     pub role: Option<AgentRole>,
     /// When the session started.
     pub started_at: Timestamp,
-    /// What the router did for the session.
+    /// What the router did for the session: its own decision, a `placement.decided` whose agent is
+    /// the agent of the session, and never one of a worker hosted in it.
     pub decision: RouterDecision,
     /// The model requests of the session, as `sessions.list` counts them.
     pub requests: Count,
     /// The measured cost: what those requests cost as they ran, as `sessions.list` gives the cost
     /// of the session.
     pub measured: CostSum,
-    /// What those requests would have cost at the model decided. `null` where the router decided
-    /// nothing for the session, and where the server cannot price its requests again because it
-    /// does not hold them one by one. A session without one is not compared: it adds to no
-    /// predicted cost and to no saving.
+    /// What those requests would have cost at the model decided: each at the decision of its own
+    /// agent, the session's, or that of a worker hosted in the session in `workers`, and a request
+    /// of a worker that the router did not decide at none, counted among those that cannot be
+    /// priced. `null` where the router decided nothing for the session, and where the server cannot
+    /// price its requests again because it does not hold them one by one. A session without one is
+    /// not compared: it adds to no predicted cost and to no saving.
     pub prediction: Option<CostPrediction>,
     /// The model that answered each request against the model that the request asked for. `null`
     /// where the server does not hold the requests of the session one by one.
     pub drift: Option<DriftCounts>,
+    /// The decisions of the workers hosted in the session, each with its agent and its decision:
+    /// for each agent other than the agent of the session that a `placement.decided` of the
+    /// session is for, a worker that a harness started inside the session, the first such decision,
+    /// in the order of the ids of the agents. Empty where the router decided no worker of the
+    /// session. A server of this revision always gives it; an answer without it reads as empty.
+    /// The requests of a decided worker are priced at its own decision in `prediction`.
+    #[serde(default)]
+    pub workers: Vec<WorkerDecision>,
+}
+
+/// The decision of a worker hosted in a session: the agent of the worker, which is the agent of
+/// the `placement.decided` that holds it, and the decision as that event holds it. Serialised as
+/// `{"agent":"<id>","event":"<id>","decided":{...}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerDecision {
+    /// The worker: the agent that the decision is for, hosted in the session.
+    pub agent: AgentId,
+    /// The event `placement.decided` that holds the decision, which `placements.list` shows under
+    /// the same id. Where the log holds more than one for the worker, it is the first: the one
+    /// whose `at` in `placements.list` is the earliest, and of those at the same `at` the one whose
+    /// id is the least, as the texts of two ids compare.
+    pub event: EventId,
+    /// What the router decided for the worker, as that event holds it: the placement with its
+    /// reason, and the level.
+    pub decided: Box<Decided>,
+}
+
+impl WorkerDecision {
+    /// The decision of the worker `agent` that the event `event` holds. A server makes it with
+    /// this and never by its fields, so that its code builds unchanged as the type grows.
+    pub fn new(agent: AgentId, event: EventId, decided: Decided) -> Self {
+        Self {
+            agent,
+            event,
+            decided: Box::new(decided),
+        }
+    }
 }
 
 impl RouterSessionView {
     /// The item of a session from each of its members, in the order of the view.
     ///
     /// A server makes an item with this, and never by its fields: a member that a later revision
-    /// adds comes empty from here and is filled by a method of its own, so that the code of
-    /// another block that makes an item builds unchanged as the view grows. Each member is of a
-    /// type of its own, so no two can be given in each other's place.
+    /// adds comes empty from here and is filled by a method of its own, as [`Self::workers`] is by
+    /// [`Self::with_workers`], so that the code of another block that makes an item builds
+    /// unchanged as the view grows. Each member is of a type of its own, so no two can be given in
+    /// each other's place.
     #[allow(
         clippy::too_many_arguments,
         reason = "each member of the view is of its own type, so no two can be swapped"
@@ -130,7 +178,17 @@ impl RouterSessionView {
             measured,
             prediction,
             drift,
+            workers: Vec::new(),
         }
+    }
+
+    /// The item with the decisions of the workers hosted in its session ([`Self::workers`]), in
+    /// the order of the ids of their agents.
+    #[must_use]
+    pub fn with_workers(mut self, mut workers: Vec<WorkerDecision>) -> Self {
+        workers.sort_by_key(|worker| worker.agent);
+        self.workers = workers;
+        self
     }
 }
 
@@ -254,6 +312,10 @@ mod tests {
     const RUN: &str = "019af463-8f9b-7006-8203-040506070809";
     const PROJECT: &str = "019af463-8f9b-7003-8203-040506070809";
     const EVENT: &str = "019af463-8f9b-700e-8203-040506070809";
+    const WORKER: &str = "019af463-8f9b-7010-8203-040506070809";
+    const OTHER_WORKER: &str = "019af463-8f9b-7011-8203-040506070809";
+    const WORKER_EVENT: &str = "019af463-8f9b-7012-8203-040506070809";
+    const OTHER_WORKER_EVENT: &str = "019af463-8f9b-7013-8203-040506070809";
 
     /// A decision at the level `shadow` as the event `placement.decided` holds it: the tier from
     /// a rule of a project, and no source of what the router did not choose.
@@ -293,7 +355,8 @@ mod tests {
             "requests": 12,
             "measured": { "money": 420_000, "unpriced": 0 },
             "prediction": prediction,
-            "drift": drift
+            "drift": drift,
+            "workers": []
         })
     }
 
@@ -340,6 +403,72 @@ mod tests {
             written(&made),
             value,
             "a made view is written as the route gives it"
+        );
+    }
+
+    /// The decisions of the workers hosted in a session travel under `workers`, each with its
+    /// agent, its event and its record, beside the session's own decision. An item made by its
+    /// constructor holds none until `with_workers` gives them, which it keeps in the order of their
+    /// agents, and an answer of an earlier revision, without the member, reads as an item with none.
+    #[test]
+    fn the_decisions_of_the_workers_hosted_in_a_session_travel_beside_its_own() {
+        let worker = |agent: &str, event: &str| json!({ "agent": agent, "event": event, "decided": decided() });
+        let mut value = view(
+            json!({ "kind": "decided", "event": EVENT, "decided": decided() }),
+            Value::Null,
+            Value::Null,
+        );
+        value["workers"] = json!([
+            worker(WORKER, WORKER_EVENT),
+            worker(OTHER_WORKER, OTHER_WORKER_EVENT)
+        ]);
+        let item = read(&value);
+        assert_eq!(
+            written(&item),
+            value,
+            "a view with workers is written as it was read"
+        );
+        let agents: Vec<String> = item
+            .workers
+            .iter()
+            .map(|worker| worker.agent.to_string())
+            .collect();
+        assert_eq!(agents, [WORKER, OTHER_WORKER]);
+        let alone = RouterSessionView::new(
+            item.session,
+            item.agent,
+            item.run,
+            item.project,
+            item.role.clone(),
+            item.started_at,
+            item.decision.clone(),
+            item.requests,
+            item.measured,
+            item.prediction,
+            item.drift,
+        );
+        assert_eq!(alone.workers, Vec::new(), "the constructor gives no worker");
+        let mut turned = item.workers.clone();
+        turned.reverse();
+        let made = alone.with_workers(
+            turned
+                .into_iter()
+                .map(|worker| WorkerDecision::new(worker.agent, worker.event, *worker.decided))
+                .collect(),
+        );
+        assert_eq!(
+            made, item,
+            "with_workers keeps the workers in the order of their agents: RouterSessionView::with_workers"
+        );
+        let mut earlier = value.clone();
+        earlier
+            .as_object_mut()
+            .expect("a view is an object")
+            .remove("workers");
+        assert_eq!(
+            read(&earlier).workers,
+            Vec::new(),
+            "an answer without the member reads as a session with no worker decided"
         );
     }
 
