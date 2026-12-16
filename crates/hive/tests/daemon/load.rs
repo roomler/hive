@@ -774,8 +774,10 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
         "the passes of the drain empty the spool within {WAIT:?}: {left:?} hooks left; {numbers}"
     );
     let mut held = Held::default();
-    // The place in the log of the end of each session, and of the stop of each worker.
-    let (mut ended_at, mut stopped_at) = (BTreeMap::new(), BTreeMap::new());
+    // The place in the log of the end of each session, and of the stop of each worker, and the
+    // harness's id of each session by the id of the session in the envelope.
+    let (mut ended_at, mut stopped_at, mut harness_ids) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for (at, item) in every_event_in_order(&daemon).iter().enumerate() {
         let event = &item["event"];
         let worker = event["data"]["worker"]["harness_id"]
@@ -785,11 +787,15 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
             (Some("session.started"), _) => {
                 let session = event["data"]["harness_id"].as_str().unwrap_or_default();
                 count(&mut held.sessions, session.to_owned());
+                if let Some(id) = event["session"].as_str() {
+                    harness_ids.insert(id.to_owned(), session.to_owned());
+                }
             }
             (Some("session.ended"), _) => {
                 held.ends += 1;
-                let session = event["data"]["harness_id"].as_str().unwrap_or_default();
-                ended_at.insert(session.to_owned(), at);
+                // The envelope names the session of an end, whose `harness_id` names its prompt.
+                let session = event["session"].as_str().and_then(|id| harness_ids.get(id));
+                ended_at.insert(session.cloned().unwrap_or_default(), at);
             }
             (Some("agent.started"), Some(worker)) => count(&mut held.workers, worker),
             (Some("agent.finished"), Some(worker)) => {

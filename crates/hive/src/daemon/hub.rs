@@ -29,10 +29,11 @@
 //! that another hook of its group took, and the ingest opens the run of a new session once. Once
 //! the job is kept, the hub answers the request under its lock again ([`Hub::answer_kept`]). The
 //! projections follow the log with one cursor (`hive_store::log::follow`): the tree and the
-//! activity of the run tree, and cost, time and limits, caught up after each commit and before the
-//! answer. The tree of the writer is kept apart from them, on the thread of the keeper: it holds
-//! what a group wrote before its commit, which no reader sees yet, and it follows the writer's own
-//! view again where a group is rolled back.
+//! activity of the run tree, cost, time and limits, and what stands open in each session
+//! (`open.rs`), caught up after each commit and before the answer. The tree of the writer, and
+//! what stands open as the writer sees it, are kept apart from them, on the thread of the keeper:
+//! they hold what a group wrote before its commit, which no reader sees yet, and they follow the
+//! writer's own view again where a group is rolled back.
 //!
 //! The made ids of a hook are drawn from its stamp: the observation and the ingest draw from the
 //! one clock and source of randomness of the stamp (`stamp.rs`). A hook comes again under its
@@ -44,7 +45,28 @@
 //! answer of the writer settles it (`Hub::hand_off_settled`): a group that commits keeps it, and
 //! one that does not, or a job that is undone, lets it go, so the next take of the input takes it
 //! whole. The hub closes a run that the ingest opened once its sessions ended long enough ago, on
-//! the tick of the socket ([`Hub::close_runs`]).
+//! the tick of the socket ([`Hub::close_runs`]), and on the same tick ends `lost` each session
+//! whose harness, as the hooks of the session named its process, that tick and the tick before
+//! found gone ([`Hub::lose_gone`], `watch.rs`). The job of a hook watches the process that the
+//! hook names, and the job of the tick ends the session, both on the thread of the keeper in their
+//! order, so the tick ends no session that a hook before its job moved to a process that runs.
+//!
+//! # The ends taken again
+//!
+//! The job of a stamped hook whose events end a turn keeps its input while the session stands
+//! (`ends.rs`). A stamped input that the adapter asks the ends of its turn of is not told an end
+//! at or after its time whose input the hub keeps, and where the input then opens a call or a
+//! request of that turn and its agent, at or before the time of the end, the job takes the input
+//! of the first such end again after it, in the same batch: under the stamp of the end, so with
+//! its time and its made ids, and with the adapter told that what the late input opened stands
+//! beside what stood at the end. The end then closes the late call as it closed what stood at its
+//! first take, by what its own input says. Where the late input opens nothing so, the job observes
+//! it again with every end told, and takes that. The record of the takes is not asked of the end
+//! taken again (`taken.rs` holds its stamp, which keeps out the end where its hook comes again):
+//! this take is made inside the job of the late input alone, under the stamp of that input, which
+//! the record holds once the batch is kept, so that a late input that comes again takes nothing
+//! twice. Of two calls of one turn whose inputs both come after its end, each is closed as though
+//! it stood alone, a known limit.
 //!
 //! A reading that an adapter skipped, with why, is said on the daemon's standard error, one line
 //! for each, and nothing of the input with it but the name of a point. The hub hands its lines to
@@ -55,13 +77,14 @@
 //! same: a harness goes on whatever Hive could not read, and the person sees what Hive did not
 //! take.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use hive_adapter::{
-    Adapter, Cx, Input, Known, ObserveError, Observed, Skipped, Tested, Tree as SessionTree,
+    Adapter, Cx, EndedTurn, Input, Known, ObserveError, Observed, OpenCall, Skipped, Standing,
+    Tested, Tree as SessionTree,
 };
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::door::{Admitted, Asked, Door, Token, admit, headers};
@@ -74,8 +97,8 @@ use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::cost::{PriceTable, PriceTableFields};
-use hive_core::event::Source;
-use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId};
+use hive_core::event::{Data, Event, Source};
+use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
@@ -97,12 +120,15 @@ use hive_store::projections::tree::decisions::Decisions;
 use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
+use super::ends::{Ends, KeptEnd};
 use super::keep::{Busy, Keeper};
 use super::live::{Growth, OwnReader, Place, Places, Watch};
+use super::open::{Opens, Outstanding, opens};
 use super::paths::{Own, installation_only};
 use super::stamp::{Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
 use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
+use super::watch::{Watched, harness_process};
 use super::{parts, ui};
 
 /// The path under which a hook is posted, before the name of its harness.
@@ -145,8 +171,8 @@ pub struct Hub<S: Store> {
     apart: Arc<dyn Reader + Send + Sync>,
     /// The projections, which follow the log with one cursor.
     followers: Arc<Mutex<Followers>>,
-    /// The tree as the writer sees it, which the jobs of the ingest read on the thread of the
-    /// keeper (the module doc).
+    /// The tree and what stands open as the writer sees them, which the jobs of the ingest read on
+    /// the thread of the keeper (the module doc).
     viewed: Arc<Mutex<Viewed>>,
     ingest: Ingest,
     projects: Vec<Project>,
@@ -181,9 +207,15 @@ pub struct Hub<S: Store> {
     places: Places,
     /// The newest position of the log, which wakes the live streams, and their end at the stop.
     growth: Growth,
+    /// The process of the harness of each session that a hook named (`watch.rs`), which the jobs
+    /// of the hooks and of the tick change on the thread of the keeper, in their order.
+    watch: Arc<Mutex<Watched>>,
     /// The inputs of hooks that the hub took, by their stamps (`taken.rs`), which the jobs of the
     /// hooks read and record on the thread of the keeper.
     taken: Arc<Mutex<Taken>>,
+    /// The inputs of the hooks that ended a turn, kept while their sessions stand (`ends.rs`), which
+    /// the jobs of the hooks read and keep on the thread of the keeper.
+    ends: Arc<Mutex<Ends>>,
 }
 
 /// What the daemon gives its hub beside the parts of the walking skeleton, which a test of block
@@ -260,6 +292,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The guard of a lock where no one holds it, and `None` where someone does: a lock that a panic
+/// under it left poisoned is one that was let go.
+fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// The settling of a job that the hub handed to a keeper ([`Hub::hand_off_settled`]): called once
 /// from its `done`, or with `false` where the keeper drops the `done` without a call.
 struct Settling(Option<Box<dyn FnOnce(bool) + Send>>);
@@ -286,29 +328,36 @@ fn read_own<S: Store>(store: &S, read: &mut dyn FnMut(&dyn Reader)) {
     read(&store.reader());
 }
 
-/// The tree as the writer sees it: what the commits and the jobs before the job that reads it in
-/// its open group wrote. It starts from the tree of the projections of the hub, and each job of the
-/// ingest catches it up through the writer's own view before it reads it. Where a group is rolled
-/// back, its position names a change that the store no longer holds, and the next catch up builds
-/// it again from the log (`hive_store::contract::catch_up`).
+/// The tree, and what stands open in each session, as the writer sees them: what the commits and
+/// the jobs before the job that reads them in its open group wrote. They start from the projections
+/// of the hub, and each job of the ingest catches them up through the writer's own view before it
+/// reads them. Where a group is rolled back, a position names a change that the store no longer
+/// holds, and the next catch up builds its projection again from the log
+/// (`hive_store::contract::catch_up`).
 #[derive(Default)]
 struct Viewed {
     tree: Tree,
     at: Option<Position>,
+    open: Outstanding,
+    open_at: Option<Position>,
 }
 
 impl Viewed {
-    /// Takes what the writer holds after the position of the tree, through its own view. Where the
-    /// store fails, the tree starts again from the beginning of the log at the next catch up.
+    /// Takes what the writer holds after the position of each projection, through its own view.
+    /// Where the store fails, both start again from the beginning of the log at the next catch up.
     fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
-        let mut caught = Ok(None);
+        let mut caught = Ok((None, None));
         let (tree, at) = (&mut self.tree, self.at);
+        let (open, open_at) = (&mut self.open, self.open_at);
         view(writer, &mut |reader| {
-            caught = catch_up(tree, reader, at.as_ref());
+            caught = catch_up(tree, reader, at.as_ref()).and_then(|tree_at| {
+                catch_up(open, reader, open_at.as_ref()).map(|open_at| (tree_at, open_at))
+            });
         });
         match caught {
-            Ok(reached) => {
+            Ok((reached, open_reached)) => {
                 self.at = reached;
+                self.open_at = open_reached;
                 Ok(())
             }
             Err(error) => {
@@ -333,6 +382,8 @@ enum Took {
     Telemetry { content_type: String },
     /// The close of the runs whose sessions ended ([`Hub::close_runs`]).
     Closed,
+    /// The ends of the sessions whose harness is gone ([`Hub::lose_gone`]).
+    Lost,
 }
 
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
@@ -383,6 +434,7 @@ impl std::fmt::Debug for Took {
             Self::Hook { .. } => "Hook",
             Self::Telemetry { .. } => "Telemetry",
             Self::Closed => "Closed",
+            Self::Lost => "Lost",
         })
     }
 }
@@ -709,7 +761,9 @@ where
             assets: ui::ASSETS,
             places: Places::new(),
             growth: Growth::new(None),
+            watch: Arc::new(Mutex::new(Watched::default())),
             taken,
+            ends: Arc::new(Mutex::new(Ends::in_memory())),
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -718,6 +772,8 @@ where
             Viewed {
                 tree: tree_of(&followers).clone(),
                 at: followers.at().copied(),
+                open: one_of::<Outstanding>(&followers).clone(),
+                open_at: followers.at().copied(),
             }
         };
         *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
@@ -750,13 +806,44 @@ where
         )
     }
 
-    /// Forgets the takes that no input can come again for, on a tick of the daemon, and says where
-    /// the record of the home was not written or a file of it not removed (`Taken::forget`): on
-    /// the tick of the ends of the socket (`listen.rs`). The clock of the hub names a generation
-    /// that begins, and does not measure the hold.
+    /// Takes `ends`, the record of the inputs of the ends of turns of the home (`ends.rs`), in
+    /// place of the record in memory with which the hub was made: the daemon gives it before it
+    /// serves.
+    pub fn record_ends(&mut self, ends: Ends) {
+        *lock(&self.ends) = ends;
+    }
+
+    /// Forgets the takes that no input can come again for, on a tick of the daemon, and the inputs
+    /// of the ends of turns of the sessions that ended, as the projections hold them, and says
+    /// where a record of the home was not written or a file of it not removed (`Taken::forget`,
+    /// `Ends::forget`): on the tick of the ends of the socket (`listen.rs`). The clock of the hub
+    /// names a generation of the takes that begins, and does not measure their hold; of the inputs
+    /// of the ends, it measures the day past which they go all the same. The job of a hook holds
+    /// the record of the inputs of the ends across its writes, so the hub, under its own lock,
+    /// never waits for that record: where a job holds it, the next tick forgets them.
     pub fn forget_takes(&mut self) {
-        let said = lock(&self.taken).forget(self.clock.now());
+        let now = self.clock.now();
+        let said = lock(&self.taken).forget(now);
         for line in said {
+            self.diagnostics.say(line);
+        }
+        let Some(sessions) = try_lock(&self.ends).map(|ends| ends.sessions()) else {
+            return;
+        };
+        let ended: BTreeMap<SessionId, Timestamp> = {
+            let followers = self.projections();
+            let open = one_of::<Outstanding>(&followers);
+            sessions
+                .into_iter()
+                .filter_map(|session| open.ended(session).map(|at| (session, at)))
+                .collect()
+        };
+        let Some(mut ends) = try_lock(&self.ends) else {
+            return;
+        };
+        let said = ends.forget(|session| ended.get(&session).copied(), now);
+        drop(ends);
+        if let Some(line) = said {
             self.diagnostics.say(line);
         }
     }
@@ -765,6 +852,24 @@ where
     /// the body (the module doc of `listen.rs`, The serving).
     pub fn door(&self) -> &Door {
         &self.door
+    }
+
+    /// Asks `processes` what runs, in place of the system, for the watch of the harnesses.
+    #[cfg(test)]
+    pub(crate) fn watch_with(&mut self, processes: Arc<dyn super::watch::Processes>) {
+        *lock(&self.watch) = Watched::new(processes);
+    }
+
+    /// The watch of the harnesses, under its lock.
+    #[cfg(test)]
+    pub(crate) fn watched(&self) -> MutexGuard<'_, Watched> {
+        lock(&self.watch)
+    }
+
+    /// How many inputs of ends of turns the hub keeps (`ends.rs`).
+    #[cfg(test)]
+    pub(crate) fn ends_kept(&self) -> usize {
+        lock(&self.ends).len()
     }
 
     /// Hands the store of the hub to the thread of a keeper that `start` starts with it, and gives
@@ -1372,6 +1477,12 @@ where
                 return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
             }
         };
+        let process = match harness_process(request.headers) {
+            Ok(process) => process,
+            Err(why) => {
+                return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
+            }
+        };
         if request.body.len() > HOOK_MOST {
             return Served::Whole(refused(
                 ErrorCode::BodyTooLarge,
@@ -1379,6 +1490,9 @@ where
             ));
         }
         let taking = Taking::of(stamp, &self.clock, &self.entropy);
+        // When the harness fired the hook, by which the watch orders the hooks of a session where
+        // the system does not (`watch.rs`): the time of its stamp, or now for a hook with none.
+        let fired = stamp.map_or_else(|| self.clock.now(), |stamp| stamp.at);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
         let (source, body) = (source.clone(), request.body.to_vec());
@@ -1386,6 +1500,8 @@ where
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let harness = harness.to_owned();
         let taken = Arc::clone(&self.taken);
+        let ends = Arc::clone(&self.ends);
+        let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         // The stamp that the job took, which the answer of the writer settles.
         let recorded: Arc<Mutex<Option<Stamp>>> = Arc::default();
         let settle = {
@@ -1402,15 +1518,49 @@ where
                 }
             }
         };
+        let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
             // An input that the hub took is observed for its answer alone.
             let again = stamp.is_some_and(|stamp| lock(&taken).holds(&stamp));
-            let (clock, entropy) = taking.sources();
-            let known = KnownSessions { tree: &viewed.tree };
-            let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-            let observed = match adapter.observe(Input::new(&source, &body), &cx) {
+            let kept_ends = lock(&ends);
+            // A stamped input is not told the ends after it whose inputs the hub keeps (the module
+            // doc, The ends taken again).
+            let hiding = stamp
+                .filter(|_| !again)
+                .map(|stamp| Hiding::new(&kept_ends, stamp.at));
+            let mut taking = taking;
+            let known = KnownSessions {
+                tree: &viewed.tree,
+                open: &viewed.open,
+                at: taking.sources().0.now(),
+                hiding: hiding.as_ref(),
+                beside: None,
+            };
+            let mut observed = {
+                let (clock, entropy) = taking.sources();
+                let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+                adapter.observe(Input::new(&source, &body), &cx)
+            };
+            let mut late = None;
+            if let (Ok(seen), Some(hiding)) = (&observed, &hiding) {
+                late = hiding.late(&seen.events);
+                if late.is_none() && hiding.hid() {
+                    // The input opens nothing before an end that it was not told: it is taken as
+                    // though it was told every end, under its stamp again, and the ingest draws on
+                    // from the sources of this observation, as the take of any input does.
+                    taking = Taking::of(stamp, &hub_clock, &hub_entropy);
+                    let known = KnownSessions {
+                        hiding: None,
+                        ..known
+                    };
+                    let (clock, entropy) = taking.sources();
+                    let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+                    observed = adapter.observe(Input::new(&source, &body), &cx);
+                }
+            }
+            let observed = match observed {
                 Ok(observed) => observed,
                 Err(not) => {
                     return Ok(Took::Hook {
@@ -1428,7 +1578,22 @@ where
                 seen,
                 ..
             } = observed;
+            // The process of the harness that the hook named, with the sessions that its events
+            // name, which the job watches once it took the input (`watch.rs`).
+            let process = process.map(|id| {
+                let mut sessions: Vec<SessionId> =
+                    events.iter().filter_map(|event| event.session).collect();
+                sessions.sort_unstable();
+                sessions.dedup();
+                (id, sessions)
+            });
+            let watched = |process: Option<(u32, Vec<SessionId>)>| {
+                if let Some((id, sessions)) = process {
+                    lock(&watch).watch(&sessions, id, fired);
+                }
+            };
             if again {
+                watched(process);
                 return Ok(Took::Hook {
                     adapter,
                     harness,
@@ -1447,10 +1612,49 @@ where
                 .and_then(|checkouts| declared_below(checkouts, &seen, &viewed.tree, node))
                 .unwrap_or(declarations);
             let around = taking.around(declarations.as_ref());
+            let ended = stamp.map(|stamp| ends_of(&events, stamp, &harness, &body));
             let handed = Handed { events, seen };
-            let appended = ingest
+            let mut appended = ingest
                 .take_given(handed, &viewed.tree, writer, &around)
                 .map_err(not_taken)?;
+            if let Some((session, end, opened)) = late {
+                // The end that the late input came before, taken again after it (the module doc,
+                // The ends taken again).
+                let taking = Taking::of(Some(end.stamp), &hub_clock, &hub_entropy);
+                let (clock, entropy) = taking.sources();
+                let known = KnownSessions {
+                    tree: &viewed.tree,
+                    open: &viewed.open,
+                    at: clock.now(),
+                    hiding: None,
+                    beside: Some((session, opened.as_slice())),
+                };
+                let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+                if end.harness == harness
+                    && let Ok(observed) = adapter.observe(Input::new(&source, &end.input), &cx)
+                {
+                    let seen: Vec<SeenSession> = observed.seen.into_iter().map(seen_of).collect();
+                    let handed = Handed {
+                        events: observed.events,
+                        seen,
+                    };
+                    let around = taking.around(declarations.as_ref());
+                    // Its changes are of this job: the record of the take holds the newest.
+                    appended.extend(
+                        ingest
+                            .take_given(handed, &viewed.tree, writer, &around)
+                            .map_err(not_taken)?,
+                    );
+                }
+            }
+            drop(hiding);
+            drop(kept_ends);
+            if let Some(ended) = ended {
+                let mut kept = lock(&ends);
+                for (session, end) in ended {
+                    kept.keep(session, end);
+                }
+            }
             if let Some(stamp) = stamp {
                 // The settling is told before the stamp is recorded, so that no stamp is held
                 // whose job no settling lets go.
@@ -1462,6 +1666,7 @@ where
                     .or(viewed.at);
                 lock(&taken).take(stamp, at);
             }
+            watched(process);
             Ok(Took::Hook {
                 adapter,
                 harness,
@@ -1579,6 +1784,79 @@ where
         self.hand_off(job).ok()
     }
 
+    /// Ends `lost` each session that the watch of the harnesses holds whose harness this tick and
+    /// the tick before found gone and whose end the tree does not hold (`watch.rs`): the end that
+    /// the ingest writes for a session whose process is gone, which the socket asks for on the tick
+    /// of the ends (`listen.rs`). The hub looks at the watch with the tree of its projections, and
+    /// hands what it found to a job of the writer, which reads the tree as the writer sees it,
+    /// after the jobs of the hooks handed before it: the job lets go of each session that both
+    /// trees hold no start of, or an end of, and ends each session whose harness is gone that the
+    /// watch still holds as gone, or under the process that the look found gone (`Watched::still`).
+    /// It is `None` where the look found nothing to let go of or to end, or where the keeper takes
+    /// no job now, and the next tick looks again; otherwise it is the wait for the job, which the
+    /// caller hands back to [`Hub::lost`]. A session that ended so is let go of at a later tick, as
+    /// one that ended.
+    pub fn lose_gone(&mut self) -> Option<Waiting> {
+        let looked = {
+            let followers = self.projections();
+            let tree = tree_of(&followers);
+            lock(&self.watch).look(|session| done(tree, session))
+        };
+        if looked.is_empty() {
+            return None;
+        }
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let watch = Arc::clone(&self.watch);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            let lose: Vec<SessionId> = {
+                let mut watch = lock(&watch);
+                for session in looked.done {
+                    if done(&viewed.tree, session) {
+                        watch.let_go(session);
+                    }
+                }
+                let mut lose = Vec::new();
+                for (session, held) in looked.gone {
+                    if !watch.still(session, held) {
+                        // A hook moved it to another process after the look.
+                        continue;
+                    }
+                    if done(&viewed.tree, session) {
+                        watch.let_go(session);
+                    } else {
+                        lose.push(session);
+                    }
+                }
+                lose
+            };
+            let around = taking.around(declarations.as_ref());
+            for session in lose {
+                ingest
+                    .lost(session, &viewed.tree, writer, &around)
+                    .map_err(not_taken)?;
+                // The tree of the writer takes the end before the next one, so that each reads it.
+                viewed.catch_up(writer, view)?;
+            }
+            Ok(Took::Lost)
+        };
+        self.hand_off(job).ok()
+    }
+
+    /// Brings the projections up to the ends of the sessions whose harness is gone that the tick
+    /// asked for, once their job is kept, and says why where it was not: the next tick asks again.
+    pub fn lost(&mut self, kept: Kept) {
+        match kept.0 {
+            Ok(_) => self.catch_up(),
+            Err(not) => self.diagnostics.say(format!(
+                "hive daemon: the sessions whose harness is gone were not ended, and the next tick tries again: {not}"
+            )),
+        }
+    }
+
     /// Brings the projections up to the close of runs that the tick asked for, once its job is
     /// kept, and says why where it was not: the next tick asks again.
     pub fn closed(&mut self, kept: Kept) {
@@ -1640,8 +1918,13 @@ where
                 observed: Err(_), ..
             } => refused(ErrorCode::Internal, "The adapter did not take the hook."),
             Took::Telemetry { content_type } => telemetry::received(&content_type),
-            // The close of the tick answers no request ([`Hub::closed`]).
+            // The close of the tick answers no request ([`Hub::closed`]), nor its ends
+            // ([`Hub::lost`]).
             Took::Closed => refused(ErrorCode::Internal, "A close of runs answers no request."),
+            Took::Lost => refused(
+                ErrorCode::Internal,
+                "An end of the sessions whose harness is gone answers no request.",
+            ),
         }
     }
 
@@ -1710,10 +1993,11 @@ fn no_prices() -> PriceTable {
     .unwrap_or_else(|_| unreachable!("a table without rows is a price table"))
 }
 
-/// The projections of the daemon, before the first event: the tree, the activity and every
-/// decision of a placement, and cost, time and limits. Cost counts its days in the zone of the
-/// installation, or in UTC where that is no zone it knows, and prices with `prices`, or with a
-/// table that prices nothing where there is none: every request stays unpriced.
+/// The projections of the daemon, before the first event: the tree, the activity and every decision
+/// of a placement, cost, time and limits, what stands open in each session and the ends of its
+/// turns. Cost counts its days in the zone of the installation, or in UTC where that is no zone it
+/// knows, and prices with `prices`, or with a table that prices nothing where there is none: every
+/// request stays unpriced.
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
     let zone = Zone::named(zone).unwrap_or_else(|_| Zone::utc());
     let prices = prices.unwrap_or_else(no_prices);
@@ -1724,7 +2008,8 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Decisions::default())?;
         followers.add(Cost::new(prices, zone))?;
         followers.add(Time::default())?;
-        followers.add(Limits::default())
+        followers.add(Limits::default())?;
+        followers.add(Outstanding::default())
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
     followers
@@ -1767,6 +2052,16 @@ fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
             "the projections of the hub hold {}",
             std::any::type_name::<P>()
         )
+    })
+}
+
+/// Whether the watch of the harnesses lets go of a session: the tree holds no start of it, which
+/// no end of the ingest could end, or an end of it that stands.
+fn done(tree: &Tree, session: SessionId) -> bool {
+    tree.run_and_agent(session).is_none_or(|(_, agent)| {
+        tree.sessions(agent)
+            .iter()
+            .any(|record| record.id == session && record.end.is_some())
     })
 }
 
@@ -1896,12 +2191,133 @@ fn skip_line(harness: &str, skipped: &Skipped) -> String {
 /// the tree of a session started by hand from the harness's own id of it. Whether a session
 /// started is the tree's to answer, for a session by hand as for any: the log holds its start.
 ///
-/// What stands open in a session ([`Known::standing`]) is answered as nothing: no projection of
-/// the log holds the calls of tools and the requests of permissions that stand open, and the
-/// adapter of Claude Code of this build closes none. Block B12, whose adapter asks for them, builds
-/// that answer over the tree as the writer sees it, beside this one.
+/// What stands open in a session ([`Known::standing`]) is what the log holds open as the writer
+/// sees it (`open.rs`), beside the tree: every hook taken before this one, those of its own group
+/// that are not yet committed among them, in the order of their times and not of their arrival. It
+/// is answered as of the time of the input, the time of its stamp: the calls and the requests at or
+/// before it, so that an end of a turn that reaches Hive after a later call of its turn closes
+/// nothing of that call. The ends of a turn ([`Known::turn_ends`]) are answered from the same view.
 struct KnownSessions<'t> {
     tree: &'t Tree,
+    open: &'t Outstanding,
+    /// The time of the input, by the clock of its take.
+    at: Timestamp,
+    /// The ends that the input is not told, where it is stamped (the module doc of the hub, The
+    /// ends taken again).
+    hiding: Option<&'t Hiding<'t>>,
+    /// What a late input opened in a session, told as standing beside what the log holds, where
+    /// the input is that of an end taken again.
+    beside: Option<(SessionId, &'t [Opens])>,
+}
+
+/// The ends of turns that a stamped input is not told, since the hub keeps their inputs and takes
+/// them again after it: those at or after the time of the input (the module doc, The ends taken
+/// again).
+struct Hiding<'e> {
+    ends: &'e Ends,
+    /// The time of the input.
+    at: Timestamp,
+    /// Each end that the input was not told, with its session and its turn.
+    hid: Mutex<Vec<(SessionId, TurnId, EndedTurn)>>,
+}
+
+impl<'e> Hiding<'e> {
+    fn new(ends: &'e Ends, at: Timestamp) -> Self {
+        Self {
+            ends,
+            at,
+            hid: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The ends of `turn` of `session` that the input is told: `ends`, but those at or after its
+    /// time whose inputs the hub keeps, which it notes.
+    fn told(&self, session: SessionId, turn: TurnId, ends: Vec<EndedTurn>) -> Vec<EndedTurn> {
+        let mut hid = lock(&self.hid);
+        ends.into_iter()
+            .filter(|ended| {
+                let hidden = self.at <= ended.end.at
+                    && self.ends.holds(session, turn, ended.agent, ended.end.at);
+                if hidden {
+                    hid.push((session, turn, ended.clone()));
+                }
+                !hidden
+            })
+            .collect()
+    }
+
+    /// Whether the input was not told an end.
+    fn hid(&self) -> bool {
+        !lock(&self.hid).is_empty()
+    }
+
+    /// The first end that the input was not told before which `events` open a call or a request
+    /// of its turn and its agent that they do not close, with its session and what they open
+    /// there: the end to take again after the input.
+    fn late(&self, events: &[Event]) -> Option<(SessionId, KeptEnd, Vec<Opens>)> {
+        let hid = lock(&self.hid);
+        let mut first: Option<(SessionId, KeptEnd, Vec<Opens>)> = None;
+        for (session, turn, ended) in hid.iter() {
+            let opened: Vec<Opens> = events
+                .iter()
+                .filter(|event| {
+                    event.session == Some(*session)
+                        && event.turn == Some(*turn)
+                        && event.agent == Some(ended.agent)
+                        && event.at <= ended.end.at
+                })
+                .filter_map(opens)
+                .filter(|opened| match opened {
+                    Opens::Call(call) => !closes(events, call),
+                    Opens::Request(_) => true,
+                })
+                .collect();
+            let Some(end) = self.ends.of(*session, *turn, ended.agent, ended.end.at) else {
+                continue;
+            };
+            if opened.is_empty() || first.as_ref().is_some_and(|(_, kept, _)| kept.at <= end.at) {
+                continue;
+            }
+            first = Some((*session, end.clone(), opened));
+        }
+        first
+    }
+}
+
+/// Whether `events` end `call`, by the harness's id of the call.
+fn closes(events: &[Event], call: &OpenCall) -> bool {
+    call.harness_id.as_ref().is_some_and(|id| {
+        events.iter().any(|event| match &event.data {
+            Data::ToolFinished(finished) => finished.harness_id.as_ref() == Some(id),
+            _ => false,
+        })
+    })
+}
+
+/// The ends of turns that `events` write, each with its session, as the hub keeps them for an
+/// input under `stamp` (`ends.rs`).
+fn ends_of(
+    events: &[Event],
+    stamp: Stamp,
+    harness: &str,
+    input: &[u8],
+) -> Vec<(SessionId, KeptEnd)> {
+    events
+        .iter()
+        .filter(|event| matches!(event.data, Data::TurnEnded(_)))
+        .filter_map(|event| {
+            let (session, turn, agent) = (event.session?, event.turn?, event.agent?);
+            let end = KeptEnd {
+                turn,
+                agent,
+                at: event.at,
+                stamp,
+                harness: harness.to_owned(),
+                input: input.to_vec(),
+            };
+            Some((session, end))
+        })
+        .collect()
 }
 
 impl Known for KnownSessions<'_> {
@@ -1921,6 +2337,35 @@ impl Known for KnownSessions<'_> {
     fn started(&self, session: SessionId) -> bool {
         self.tree.started(session)
     }
+
+    /// The calls and the requests that stand open in the session, as the writer sees the log, as
+    /// of the time of the input.
+    fn standing(&self, session: SessionId) -> Standing {
+        let standing = self.open.standing_at(session, self.at);
+        match self.beside {
+            Some((of, opened)) if of == session => {
+                let (mut calls, mut requests) = (standing.calls, standing.requests);
+                for opened in opened {
+                    match opened {
+                        Opens::Call(call) => calls.push(call.clone()),
+                        Opens::Request(request) => requests.push(request.clone()),
+                    }
+                }
+                Standing::new(calls, requests)
+            }
+            _ => standing,
+        }
+    }
+
+    /// The ends of a turn of the session, as the writer sees the log, but those that a stamped
+    /// input is not told (`Hiding`).
+    fn turn_ends(&self, session: SessionId, turn: TurnId) -> Vec<EndedTurn> {
+        let ends = self.open.turn_ends(session, turn);
+        match self.hiding {
+            Some(hiding) => hiding.told(session, turn, ends),
+            None => ends,
+        }
+    }
 }
 
 /// A hub of a test without a socket, for the tests of the paths of the daemon's own.
@@ -1937,10 +2382,10 @@ pub(crate) mod testing {
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::id::{NodeId, PersonId, ProjectId};
     use hive_core::time::Timestamp;
-    use hive_store::contract::{Counts, Entry, MemoryStore, Reader as _, Scope, StoreId};
+    use hive_store::contract::{Counts, Entry, MemoryStore, Reader as _, Scope, StoreId, rebuild};
     use hive_store::ingest::{Home, Ingest};
 
-    use super::{Hub, Parts, Request};
+    use super::{Hub, Outstanding, Parts, Request};
     use crate::daemon::diagnostics::Diagnostics;
 
     /// The port of the daemon of a test.
@@ -2046,6 +2491,22 @@ pub(crate) mod testing {
         pub(crate) fn counts(&self) -> Counts {
             self.hub.reader.counts().expect("the store counts")
         }
+
+        /// The three views of what stands open (`open.rs`): the projection that the hub follows,
+        /// the writer's view of it as the last job left it, and a rebuild of it from the log.
+        pub(crate) fn outstanding(&self) -> [Outstanding; 3] {
+            let live = super::one_of::<Outstanding>(&self.hub.projections()).clone();
+            let writer = self
+                .hub
+                .viewed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .open
+                .clone();
+            let mut rebuilt = Outstanding::default();
+            rebuild(&mut rebuilt, &self.hub.reader).expect("the store reads");
+            [live, writer, rebuilt]
+        }
     }
 
     /// The code of a refusal, or `None` for an answer whose body is no problem.
@@ -2055,6 +2516,12 @@ pub(crate) mod testing {
             .map(|problem| problem.error)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod closer;
+
+#[cfg(test)]
+mod late;
 
 #[cfg(test)]
 mod tests {
@@ -2081,7 +2548,7 @@ mod tests {
     use hive_core::id::{AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId};
     use hive_core::spine::{Agent, AgentOutcome, check_agents};
     use hive_core::time::{Duration, Timestamp};
-    use hive_store::contract::{MemoryStore, Reader, StoreId};
+    use hive_store::contract::{Entry, MemoryStore, Reader, Scope, StoreId};
     use hive_store::ingest::{Home, Ingest};
     use hive_testkit::mock_api::golden::GoldenLog;
 
@@ -2487,7 +2954,14 @@ mod tests {
             .session_of(&harness(), &id)
             .expect("the tree holds the session that the person started");
         let tree = hub.tree();
-        let known = KnownSessions { tree: &tree };
+        let open = super::Outstanding::default();
+        let known = KnownSessions {
+            tree: &tree,
+            open: &open,
+            at: start(),
+            hiding: None,
+            beside: None,
+        };
         assert_eq!(known.session(&id), None, "no session that Hive launched");
         assert_eq!(known.ended(session), None, "no session that Hive ended");
         assert!(
@@ -2502,7 +2976,10 @@ mod tests {
 
     /// A session starts once. Claude Code reports the start of a session again when it compacts
     /// it, with the folder that the session moved to by a `cd`: the session keeps the folder of
-    /// its first start, the log holds no second start, and the store counts no difference.
+    /// its first start, the log holds no second start, and the store counts no difference. An
+    /// adapter that names the folder in which it saw the session, as that of block B12 does, has
+    /// the ingest record the new folder as a place, which is no start: the test counts the starts,
+    /// and not every event.
     #[test]
     fn a_compact_start_after_a_cd_keeps_the_folder_of_the_first_start() {
         let clock = Arc::new(SimulatedClock::new(start()));
@@ -2519,7 +2996,26 @@ mod tests {
             assert_eq!(sessions.len(), 1, "one session of the coordinator");
             sessions[0].placement.workspace()
         };
-        let first = (folder(&hub), held(&hub));
+        let starts = |hub: &Hub<MemoryStore>| {
+            let read = hub
+                .reader
+                .read(
+                    &Scope::All,
+                    None,
+                    std::num::NonZeroUsize::new(4096).expect("a page"),
+                )
+                .expect("the store reads");
+            read.entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Event(stored) => stored.stated.kind.clone(),
+                    Entry::Left { .. } => None,
+                })
+                .filter(|kind| kind.as_str() == "session.started")
+                .count()
+        };
+        let first = (folder(&hub), starts(&hub));
+        assert_eq!(first.1, 1, "one start");
         let compacted = r#"{"hook_event_name":"SessionStart","session_id":"coordinator","cwd":"/work/shop/app","source":"compact"}"#;
         post(&mut hub, &bearer, &clock, &[compacted.to_owned()]);
         let counts = hub.reader.counts().expect("the store counts");
@@ -2527,7 +3023,7 @@ mod tests {
             counts.differing, 0,
             "a compaction of a session that started is no second start of it"
         );
-        assert_eq!((folder(&hub), held(&hub)), first);
+        assert_eq!((folder(&hub), starts(&hub)), first);
     }
 
     /// A deep folder of Cyrillic names, 65 characters and 312 once percent-encoded, which no
@@ -3368,11 +3864,17 @@ mod tests {
         use std::sync::mpsc;
 
         use hive_adapter::{
-            Adapter, Control, Cx, Declaration, Input, ObserveError, Observed, Seen, Tested,
+            Adapter, Control, Cx, Declaration, EndedTurn, Input, ObserveError, Observed, OpenCall,
+            OpenRequest, Seen, Standing, Tested,
         };
+        use hive_core::event::{
+            Data, Event, EventFields, EventId, EventKey, KindName, Source, permission, tool, turn,
+        };
+        use hive_core::id::{RANDOM_BYTES, SessionId, TurnId};
         use hive_core::place::Folder;
+        use hive_core::spine::{TurnEnd, TurnEndCause};
         use hive_rules::contract::{Answer as RuleAnswer, Point};
-        use hive_store::contract::{Entry, Scope, Store, StoreError};
+        use hive_store::contract::{Entry, Scope, Store, StoreError, Writer as _};
         use hive_store::ingest::CLOSE_AFTER_MS;
         use hive_store::log::writer::{Log, Running};
         use hive_store::sqlite::SqliteStore;
@@ -3672,6 +4174,717 @@ mod tests {
             assert!(
                 recorded < started,
                 "the record comes before the first event of its session: {texts:#?}"
+            );
+        }
+
+        /// What the daemon tells an adapter of a session: what stands open in it, and the ends of
+        /// the turn of the tests.
+        type Told = (Standing, Vec<EndedTurn>);
+
+        /// A stand-in for the adapter of Claude Code that notes, at each input, what the daemon
+        /// tells it of the session that the test named to it, once it named one.
+        struct Asking {
+            adapter: ClaudeCode,
+            session: Arc<std::sync::Mutex<Option<SessionId>>>,
+            told: Arc<std::sync::Mutex<Vec<Told>>>,
+        }
+
+        impl Adapter for Asking {
+            fn declaration(&self) -> &Declaration {
+                self.adapter.declaration()
+            }
+
+            fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+                let session = *self
+                    .session
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(session) = session {
+                    self.told
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((
+                            cx.known.standing(session),
+                            cx.known.turn_ends(session, the_turn()),
+                        ));
+                }
+                self.adapter.observe(input, cx)
+            }
+
+            fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+                self.adapter.reply(point, answer, tested)
+            }
+
+            fn control(&self) -> Option<&dyn Control> {
+                self.adapter.control()
+            }
+        }
+
+        /// The ids of the tree of one session of a test, and the turn in which its events stand.
+        #[derive(Clone, Copy)]
+        struct Placed {
+            node: NodeId,
+            run: RunId,
+            agent: AgentId,
+            session: SessionId,
+            turn: TurnId,
+        }
+
+        /// The turn in which the events of the tests stand.
+        fn the_turn() -> TurnId {
+            TurnId::new(start(), [5; RANDOM_BYTES])
+        }
+
+        /// The texts of the calls and the requests of a session: a call of `Bash` and its request,
+        /// which stand open, a call of `Read` that ended, and an end of the turn before them, after
+        /// which the turn went on, as where a hook of the person's keeps its agent going.
+        fn calls_and_requests(placed: Placed) -> Vec<String> {
+            let id = |text: &str| ExternalId::from_reported(text).expect("an external id");
+            let event = |second: u64, made: u8, data: Data, key: Option<(&str, KindName)>| {
+                let at = start().checked_add(seconds(second)).expect("a time");
+                let id = key.map_or_else(
+                    || EventId::new(at, [made; RANDOM_BYTES]),
+                    |(harness_id, kind)| {
+                        EventId::derived(&EventKey {
+                            session: placed.session,
+                            kind,
+                            harness_id: id(harness_id),
+                        })
+                    },
+                );
+                let event = Event::new(EventFields {
+                    id,
+                    at,
+                    node: placed.node,
+                    source: Source::Hook,
+                    run: Some(placed.run),
+                    agent: Some(placed.agent),
+                    session: Some(placed.session),
+                    turn: Some(placed.turn),
+                    actor: None,
+                    data,
+                })
+                .expect("the event keeps the rules of its kind");
+                serde_json::to_string(&event).expect("an event is written as JSON")
+            };
+            let called = |call: &str, tool: &str| -> Data {
+                tool::Called {
+                    harness_id: Some(id(call)),
+                    tool: id(tool),
+                    class: None,
+                }
+                .into()
+            };
+            let ended = tool::Finished {
+                harness_id: Some(id("toolu_02")),
+                tool: id("Read"),
+                outcome: tool::ToolOutcome::Ok,
+            };
+            let requested = permission::Requested {
+                harness_id: None,
+                tool: id("Bash"),
+                class: None,
+            };
+            let (call, end) = (
+                KindName::of::<tool::Called>(),
+                KindName::of::<tool::Finished>(),
+            );
+            vec![
+                event(
+                    1,
+                    1,
+                    called("toolu_01", "Bash"),
+                    Some(("toolu_01", call.clone())),
+                ),
+                event(2, 2, called("toolu_02", "Read"), Some(("toolu_02", call))),
+                event(3, 3, ended.into(), Some(("toolu_02", end))),
+                event(0, 5, turn_end().into(), None),
+                event(4, 4, requested.into(), None),
+            ]
+        }
+
+        /// The end of the turn of the tests that [`calls_and_requests`] holds.
+        fn turn_end() -> turn::Ended {
+            turn::Ended {
+                cause: TurnEndCause::Finished {},
+            }
+        }
+
+        /// The ends of the turn of the tests that [`calls_and_requests`] holds.
+        fn left_ended(placed: Placed) -> Vec<EndedTurn> {
+            let end = TurnEnd {
+                at: start(),
+                cause: turn_end().cause,
+            };
+            vec![EndedTurn::new(placed.agent, end)]
+        }
+
+        /// What [`calls_and_requests`] leaves standing.
+        fn left_standing(placed: Placed) -> Standing {
+            let id = |text: &str| ExternalId::from_reported(text).expect("an external id");
+            Standing::new(
+                vec![OpenCall::new(
+                    Some(id("toolu_01")),
+                    id("Bash"),
+                    placed.agent,
+                    placed.turn,
+                )],
+                vec![OpenRequest::new(id("Bash"), placed.agent, placed.turn)],
+            )
+        }
+
+        /// Each observation is told what stands open in its session as the writer sees the log
+        /// (`Known::standing`): the calls that no end followed and the requests that no decision
+        /// followed, those that the log took after the last hook among them, as of the time of its
+        /// input, the time of its stamp; and the ends of a turn of the session
+        /// (`Known::turn_ends`). The events of the calls are written into the log by hand, so
+        /// that the test leans on no reading of a call by the adapter.
+        #[test]
+        fn an_observation_is_told_what_stands_open_in_its_session() {
+            let told = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let asked = Arc::new(std::sync::Mutex::new(None));
+            let (noted, named) = (Arc::clone(&told), Arc::clone(&asked));
+            let mut hubbed = super::super::testing::hub_with(7, move |mut parts, token| {
+                parts.adapters = vec![Arc::new(Asking {
+                    adapter: ClaudeCode::observing(),
+                    session: named,
+                    told: noted,
+                })];
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let token = hubbed.token.clone();
+            let start_of = session_start("coordinator");
+            let answer = hubbed.ask(
+                "POST",
+                "/hooks/claude-code",
+                &token,
+                &[],
+                start_of.as_bytes(),
+            );
+            assert_eq!(answer.status, 200);
+            let id = ExternalId::from_reported("coordinator").expect("an external id");
+            let (run, agent, session) = hubbed
+                .hub
+                .tree()
+                .session_of(&harness(), &id)
+                .expect("the tree holds the session that the person started");
+            let placed = Placed {
+                node: hubbed.hub.installation.node,
+                run,
+                agent,
+                session,
+                turn: the_turn(),
+            };
+            *asked.lock().expect("the session to ask of") = Some(session);
+            // Each worker's hook is stamped at `second`, as the daemon answers what stands as of
+            // the time of the input: the second after the calls and the requests of the test.
+            let post = |hubbed: &mut super::super::testing::Hubbed, second: u64, worker: &str| {
+                let hook = super::worker("SubagentStart", "coordinator", worker, "Explore");
+                let at = start().checked_add(seconds(second)).expect("a time");
+                let stamp = format!("{}.{}", at.unix_millis(), format!("{second:02}").repeat(16));
+                let stamped = [(super::super::super::stamp::STAMP, stamp.as_str())];
+                let answer = hubbed.ask(
+                    "POST",
+                    "/hooks/claude-code",
+                    &token,
+                    &stamped,
+                    hook.as_bytes(),
+                );
+                assert_eq!(answer.status, 200);
+            };
+            post(&mut hubbed, 0, "a1");
+            hubbed
+                .hub
+                .grow(calls_and_requests(placed))
+                .expect("the log grows");
+            post(&mut hubbed, 5, "a2");
+            post(&mut hubbed, 2, "a3");
+            let id = |text: &str| ExternalId::from_reported(text).expect("an external id");
+            let call = OpenCall::new(Some(id("toolu_01")), id("Bash"), placed.agent, placed.turn);
+            assert_eq!(
+                *told.lock().expect("the notes"),
+                vec![
+                    (Standing::default(), Vec::new()),
+                    (left_standing(placed), left_ended(placed)),
+                    (Standing::new(vec![call], Vec::new()), left_ended(placed)),
+                ],
+                "nothing stands at the start, and the call and the request of Bash stand after, \
+                 beside the end of the turn; an input from before the request is told the call \
+                 alone"
+            );
+        }
+
+        /// The writer's view of what stands open starts from the projections of the hub, as its
+        /// view of the tree does: the first hook after a start is told what the log held before
+        /// the start, and the writer reads no log for it.
+        #[test]
+        fn the_writers_view_of_what_stands_open_starts_from_the_projections() {
+            let at = start();
+            let placed = Placed {
+                node: NodeId::new(at, [1; RANDOM_BYTES]),
+                run: RunId::new(at, [2; RANDOM_BYTES]),
+                agent: AgentId::new(at, [3; RANDOM_BYTES]),
+                session: SessionId::new(at, [4; RANDOM_BYTES]),
+                turn: TurnId::new(at, [5; RANDOM_BYTES]),
+            };
+            let hubbed = super::super::testing::hub_with(7, move |mut parts, token| {
+                parts
+                    .store
+                    .append(calls_and_requests(placed))
+                    .expect("the store takes the events");
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let viewed = hubbed
+                .hub
+                .viewed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(viewed.open.standing(placed.session), left_standing(placed));
+            assert_eq!(
+                viewed.open_at, viewed.at,
+                "both views stand at one position"
+            );
+            assert!(viewed.open_at.is_some());
+        }
+
+        /// The end of a turn leaves nothing of it in what stands open but its ends, which the
+        /// daemon tells an adapter alike in both views, and the end of its session nothing of the
+        /// session but the time of the end, in the projection of the hub and in the writer's view
+        /// alike, which takes the events of a job at the start of the next (`open.rs`, What it
+        /// forgets).
+        #[test]
+        fn the_ends_of_a_turn_and_of_its_session_leave_nothing_of_them_in_either_view() {
+            let mut hubbed = super::super::testing::hub_with(7, |mut parts, token| {
+                parts.adapters = vec![Arc::new(super::super::closer::Closer::new())];
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let token = hubbed.token.clone();
+            // Each hook after the calls of the test is stamped a second later than the one before.
+            let post = |hubbed: &mut super::super::testing::Hubbed, second: u64, hook: &str| {
+                let at = start().checked_add(seconds(second)).expect("a time");
+                let stamp = format!("{}.{}", at.unix_millis(), "0".repeat(32));
+                let stamped = [(super::super::super::stamp::STAMP, stamp.as_str())];
+                let answer = hubbed.ask(
+                    "POST",
+                    "/hooks/claude-code",
+                    &token,
+                    &stamped,
+                    hook.as_bytes(),
+                );
+                assert_eq!(answer.status, 200, "{hook}");
+            };
+            post(&mut hubbed, 0, &session_start("coordinator"));
+            let id = ExternalId::from_reported("coordinator").expect("an external id");
+            let (run, agent, session) = hubbed
+                .hub
+                .tree()
+                .session_of(&harness(), &id)
+                .expect("the tree holds the session that the person started");
+            let prompt = ExternalId::from_reported("p1").expect("an external id");
+            let placed = Placed {
+                node: hubbed.hub.installation.node,
+                run,
+                agent,
+                session,
+                turn: TurnId::derived(session, &prompt),
+            };
+            hubbed
+                .hub
+                .grow(calls_and_requests(placed))
+                .expect("the log grows");
+            let writers = |hubbed: &super::super::testing::Hubbed| {
+                hubbed
+                    .hub
+                    .viewed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .open
+                    .clone()
+            };
+            let projected = |hubbed: &super::super::testing::Hubbed| {
+                super::super::one_of::<super::super::Outstanding>(&hubbed.hub.projections()).clone()
+            };
+            assert_eq!(projected(&hubbed).standing(session), left_standing(placed));
+            post(
+                &mut hubbed,
+                10,
+                r#"{"hook_event_name":"Stop","session_id":"coordinator","prompt_id":"p1"}"#,
+            );
+            let mut ends = left_ended(placed);
+            let at = start().checked_add(seconds(10)).expect("a time");
+            ends.extend(
+                left_ended(placed)
+                    .into_iter()
+                    .map(|ended| EndedTurn::new(ended.agent, TurnEnd { at, ..ended.end })),
+            );
+            let turn_left = |view: &super::super::Outstanding| {
+                assert!(
+                    view.keeps_nothing_but_the_ends_of(session, placed.turn),
+                    "the turn that ended is dropped: {view:#?}"
+                );
+                assert_eq!(
+                    view.turn_ends(session, placed.turn),
+                    ends,
+                    "both ends of the turn are told"
+                );
+            };
+            turn_left(&projected(&hubbed));
+            post(
+                &mut hubbed,
+                11,
+                r#"{"hook_event_name":"SessionEnd","session_id":"coordinator","prompt_id":"p1","reason":"prompt_input_exit"}"#,
+            );
+            turn_left(&writers(&hubbed));
+            let session_left = |view: &super::super::Outstanding| {
+                assert!(
+                    view.keeps_nothing_but_the_end_of(session),
+                    "the session that ended is dropped: {view:#?}"
+                );
+                assert!(
+                    view.turn_ends(session, placed.turn).is_empty(),
+                    "the ends of its turns go with the session"
+                );
+            };
+            session_left(&projected(&hubbed));
+            post(&mut hubbed, 12, &session_start("another"));
+            session_left(&writers(&hubbed));
+            assert_eq!(writers(&hubbed), projected(&hubbed), "the two views agree");
+        }
+
+        /// A turn that goes on after its end, as where a hook of the person's keeps its agent going
+        /// at `Stop`, gets a second end, which closes the call that came between the two: what
+        /// stands open keeps what came after the first end (`open.rs`, What it forgets), and the
+        /// second `Stop` refuses the call that it finds standing.
+        #[test]
+        fn a_call_between_two_ends_of_a_turn_is_closed_by_the_second() {
+            let mut hubbed = super::super::testing::hub_with(7, |mut parts, token| {
+                parts.adapters = vec![Arc::new(super::super::closer::Closer::new())];
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let token = hubbed.token.clone();
+            // Each hook is stamped a second later than the one before, in the order of the harness.
+            let post = |hubbed: &mut super::super::testing::Hubbed, second: u64, hook: &str| {
+                let at = start().checked_add(seconds(second)).expect("a time");
+                let stamp = format!("{}.{}", at.unix_millis(), "0".repeat(32));
+                let stamped = [(super::super::super::stamp::STAMP, stamp.as_str())];
+                let answer = hubbed.ask(
+                    "POST",
+                    "/hooks/claude-code",
+                    &token,
+                    &stamped,
+                    hook.as_bytes(),
+                );
+                assert_eq!(answer.status, 200, "{hook}");
+            };
+            let stop = r#"{"hook_event_name":"Stop","session_id":"coordinator","prompt_id":"p1"}"#;
+            post(&mut hubbed, 0, &session_start("coordinator"));
+            post(&mut hubbed, 1, stop);
+            post(
+                &mut hubbed,
+                2,
+                r#"{"hook_event_name":"PreToolUse","session_id":"coordinator","prompt_id":"p1","tool_name":"Bash","tool_use_id":"toolu_01"}"#,
+            );
+            let id = ExternalId::from_reported("coordinator").expect("an external id");
+            let (_, _, session) = hubbed
+                .hub
+                .tree()
+                .session_of(&harness(), &id)
+                .expect("the tree holds the session that the person started");
+            let prompt = ExternalId::from_reported("p1").expect("an external id");
+            let turn = TurnId::derived(session, &prompt);
+            let projected = |hubbed: &super::super::testing::Hubbed| {
+                super::super::one_of::<super::super::Outstanding>(&hubbed.hub.projections()).clone()
+            };
+            let calls: Vec<_> = projected(&hubbed)
+                .standing(session)
+                .calls
+                .iter()
+                .map(|call| (call.turn, call.tool.as_str().to_owned()))
+                .collect();
+            assert_eq!(
+                calls,
+                [(turn, "Bash".to_owned())],
+                "the call after the first end stands"
+            );
+            post(&mut hubbed, 3, stop);
+            let closings: Vec<String> = hubbed
+                .texts()
+                .into_iter()
+                .filter(|text| {
+                    (text.contains("\"kind\":\"tool.finished\"") && text.contains("\"refused\""))
+                        || (text.contains("\"kind\":\"permission.decided\"")
+                            && text.contains("\"deny\""))
+                })
+                .collect();
+            assert_eq!(
+                closings.len(),
+                2,
+                "the second end refuses the call between the two ends: {closings:#?}"
+            );
+            assert!(projected(&hubbed).standing(session).is_empty());
+        }
+
+        /// A first end of a turn that reaches the daemon after a later call of its turn, as a
+        /// `Stop` that waited in the spool while a hook of the person's kept the agent going,
+        /// closes nothing of that call: the daemon tells the adapter what stands as of the time of
+        /// the input (`open.rs`). The later call ends `ok` with its `allow`, as in the order of
+        /// the harness, and neither end refuses anything.
+        #[test]
+        fn a_late_end_of_a_turn_closes_nothing_of_a_later_call_of_its_turn() {
+            let mut hubbed = super::super::testing::hub_with(7, |mut parts, token| {
+                parts.adapters = vec![Arc::new(super::super::closer::Closer::new())];
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let token = hubbed.token.clone();
+            // Each hook is stamped at the second at which the harness ran it, with a seed of its
+            // own.
+            let post = |hubbed: &mut super::super::testing::Hubbed, second: u64, hook: &str| {
+                let at = start().checked_add(seconds(second)).expect("a time");
+                let stamp = format!("{}.{}", at.unix_millis(), format!("{second:02}").repeat(16));
+                let stamped = [(super::super::super::stamp::STAMP, stamp.as_str())];
+                let answer = hubbed.ask(
+                    "POST",
+                    "/hooks/claude-code",
+                    &token,
+                    &stamped,
+                    hook.as_bytes(),
+                );
+                assert_eq!(answer.status, 200, "{hook}");
+            };
+            let call = |point: &str, call: &str| {
+                format!(
+                    r#"{{"hook_event_name":"{point}","session_id":"coordinator","prompt_id":"p1","tool_name":"Bash","tool_use_id":"{call}","tool_input":{{}},"tool_response":{{}}}}"#
+                )
+            };
+            let stop = r#"{"hook_event_name":"Stop","session_id":"coordinator","prompt_id":"p1"}"#;
+            post(&mut hubbed, 0, &session_start("coordinator"));
+            post(&mut hubbed, 1, &call("PreToolUse", "toolu_01"));
+            post(&mut hubbed, 2, &call("PostToolUse", "toolu_01"));
+            // The harness ran the first Stop at 3; it reaches the daemon after the next call.
+            post(&mut hubbed, 4, &call("PreToolUse", "toolu_02"));
+            post(&mut hubbed, 3, stop);
+            post(&mut hubbed, 5, &call("PostToolUse", "toolu_02"));
+            post(&mut hubbed, 6, stop);
+            let mut of_the_call: Vec<(String, String)> = hubbed
+                .texts()
+                .iter()
+                .filter_map(|text| {
+                    let event: serde_json::Value =
+                        serde_json::from_str(text).expect("an event of the log reads");
+                    let data = &event["data"];
+                    (data["harness_id"] == "toolu_02").then(|| {
+                        let word = data["outcome"]
+                            .as_str()
+                            .or_else(|| data["verdict"].as_str());
+                        (
+                            event["kind"].as_str().unwrap_or_default().to_owned(),
+                            word.unwrap_or_default().to_owned(),
+                        )
+                    })
+                })
+                .collect();
+            of_the_call.sort();
+            let pair = |kind: &str, word: &str| (kind.to_owned(), word.to_owned());
+            assert_eq!(
+                of_the_call,
+                [
+                    pair("permission.decided", "allow"),
+                    pair("tool.called", ""),
+                    pair("tool.finished", "ok"),
+                ],
+                "the call after the first end ran, and the late first end refused it not"
+            );
+            let refusals = hubbed
+                .texts()
+                .iter()
+                .filter(|text| text.contains("\"refused\"") || text.contains("\"deny\""))
+                .count();
+            assert_eq!(refusals, 0, "neither end refuses a call that ran");
+        }
+
+        /// A stand-in for the adapter of the tests that closes (`closer.rs`), which at the point
+        /// `Drawn` asks the ends of the turn of its input in the session `s1`, draws one id for
+        /// each end that it is told and one more, and writes the start of the session `s2` with a
+        /// request of a permission in it under the last id that it drew: an adapter whose made ids
+        /// depend on the ends that it is told.
+        struct Drawing(super::super::closer::Closer);
+
+        impl Adapter for Drawing {
+            fn declaration(&self) -> &Declaration {
+                self.0.declaration()
+            }
+
+            fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+                let point: serde_json::Value =
+                    serde_json::from_slice(input.bytes).unwrap_or_default();
+                if point["hook_event_name"] != "Drawn" {
+                    return self.0.observe(input, cx);
+                }
+                let id = |text: &str| ExternalId::from_reported(text).expect("an external id");
+                let declaration = self.declaration();
+                let tree = |session: &str| {
+                    hive_adapter::Tree::by_hand(
+                        &declaration.harness,
+                        declaration.session_ids,
+                        cx.node,
+                        &id(session),
+                    )
+                };
+                let first = tree("s1");
+                let told = cx
+                    .known
+                    .turn_ends(first.session, TurnId::derived(first.session, &id("p1")));
+                let mut made = None;
+                for _ in 0..=told.len() {
+                    made = draw(cx.clock, cx.entropy)
+                        .ok()
+                        .map(|drawn| drawn.id(EventId::new));
+                }
+                let start = r#"{"hook_event_name":"SessionStart","session_id":"s2","cwd":"/work/shop","source":"startup"}"#;
+                let mut observed = self
+                    .0
+                    .observe(Input::new(input.source, start.as_bytes()), cx)?;
+                let other = tree("s2");
+                let requested = permission::Requested {
+                    harness_id: None,
+                    tool: id("Bash"),
+                    class: None,
+                };
+                let event = Event::new(EventFields {
+                    id: made.expect("the source of the input draws"),
+                    at: cx.clock.now(),
+                    node: cx.node,
+                    source: Source::Hook,
+                    run: Some(other.run),
+                    agent: Some(other.agent),
+                    session: Some(other.session),
+                    turn: Some(TurnId::derived(other.session, &id("p1"))),
+                    actor: None,
+                    data: requested.into(),
+                })
+                .expect("the request keeps the rules of its kind");
+                observed.events.push(event);
+                Ok(observed)
+            }
+
+            fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+                self.0.reply(point, answer, tested)
+            }
+
+            fn control(&self) -> Option<&dyn Control> {
+                self.0.control()
+            }
+        }
+
+        /// An input that comes after an end of its turn that it was not told, and that opens
+        /// nothing before that end, is observed again with every end told, and the ingest draws on
+        /// from the sources of that observation: the ids that the adapter made, which depend on
+        /// the ends that it was told, and those that the ingest made for the run that the input
+        /// opens, are the draws of its stamp in their order, one source for both.
+        #[test]
+        fn an_input_observed_again_draws_its_ids_and_those_of_the_ingest_from_one_source() {
+            let mut hubbed = super::super::testing::hub_with(7, |mut parts, token| {
+                parts.adapters = vec![Arc::new(Drawing(super::super::closer::Closer::new()))];
+                Hub::with(
+                    parts,
+                    super::super::Given {
+                        token: Some(token),
+                        ..super::super::Given::default()
+                    },
+                )
+            });
+            let token = hubbed.token.clone();
+            // Each hook is stamped at the second at which the harness ran it, with a seed of its
+            // own.
+            let stamp_of = |second: u64| {
+                let at = start().checked_add(seconds(second)).expect("a time");
+                format!("{}.{}", at.unix_millis(), format!("{second:02}").repeat(16))
+            };
+            let mut post = |second: u64, hook: &str| {
+                let stamp = stamp_of(second);
+                let stamped = [(super::super::super::stamp::STAMP, stamp.as_str())];
+                let answer = hubbed.ask(
+                    "POST",
+                    "/hooks/claude-code",
+                    &token,
+                    &stamped,
+                    hook.as_bytes(),
+                );
+                assert_eq!(answer.status, 200, "{hook}");
+            };
+            post(0, &session_start("s1"));
+            post(
+                30,
+                r#"{"hook_event_name":"Interrupt","session_id":"s1","prompt_id":"p1","reason":"stop"}"#,
+            );
+            post(
+                20,
+                r#"{"hook_event_name":"Drawn","session_id":"s1","prompt_id":"p1"}"#,
+            );
+            let stamp = super::super::super::stamp::Stamp::parse(&stamp_of(20))
+                .expect("the stamp of the test reads");
+            let (clock, entropy) = (SimulatedClock::new(start()), SeededEntropy::new(0));
+            let sources = super::super::super::stamp::Sources::of(Some(stamp), &clock, &entropy);
+            let drawn: Vec<String> = (0..3)
+                .map(|_| {
+                    draw(sources.clock(), sources.entropy())
+                        .expect("a stamp draws")
+                        .id(EventId::new)
+                        .to_string()
+                })
+                .collect();
+            let id_of = |kind: &str| {
+                hubbed
+                    .texts()
+                    .iter()
+                    .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .filter(|event| event["kind"] == kind)
+                    .map(|event| event["id"].as_str().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                id_of("permission.requested"),
+                [drawn[1].clone()],
+                "the adapter, told the end, drew two ids from the stamp"
+            );
+            assert_eq!(
+                id_of("run.started")
+                    .into_iter()
+                    .filter(|id| *id == drawn[2])
+                    .count(),
+                1,
+                "the ingest drew the start of the run of s2 next, from the same source: {:?}",
+                id_of("run.started")
             );
         }
 
@@ -4627,7 +5840,9 @@ mod tests {
 
     /// A hook with its stamp gives the same events whenever it comes: posted to a daemon at once,
     /// and to a daemon of the same home whose own sources moved on before it came, as a hook that
-    /// the shim spooled comes after a restart. Without its stamp it opens another run.
+    /// the shim spooled comes after a restart. Without its stamp it opens another run. The hook
+    /// that moves the sources on is of a session in another folder: the ingest records a folder
+    /// once, so a folder that the daemon recorded before the hook came gets no second record.
     #[test]
     fn a_hook_with_its_stamp_writes_the_same_events_whenever_it_comes() {
         let hook = session_start("coordinator");
@@ -4643,7 +5858,7 @@ mod tests {
             let answer = first.ask("POST", "/hooks/claude-code", &token, more, hook.as_bytes());
             assert_eq!(answer.status, 200);
             let mut later = daemons_hub();
-            let other = session_start("another");
+            let other = r#"{"hook_event_name":"SessionStart","session_id":"another","cwd":"/work/other","source":"startup"}"#;
             let answer = later.ask("POST", "/hooks/claude-code", &token, &[], other.as_bytes());
             assert_eq!(
                 answer.status, 200,
