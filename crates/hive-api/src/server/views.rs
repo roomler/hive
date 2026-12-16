@@ -448,7 +448,14 @@ fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView 
                 || (shown == SessionState::Idle && idle_for == Some(IdleFor::Person))
         })
         .count();
-    let until = run.end.as_ref().map_or(state.at, |end| end.at);
+    // A run that Hive opened around a session started by hand says when it went quiet and when it
+    // closes, by the one rule of the tree that the ingest closes it by, which also says which runs
+    // are not quiet, a stopped one among them.
+    let quiet = state.tree.quiet(run.id);
+    let until = quiet.map_or_else(
+        || run.end.as_ref().map_or(state.at, |end| end.at),
+        |quiet| quiet.since,
+    );
     let time = state.time.run(&reading.spine, run.id, state.at);
     let amounts = reading.run(run.id);
     RunView {
@@ -461,8 +468,8 @@ fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView 
         agents: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
         needs_you: u32::try_from(needs_you).unwrap_or(u32::MAX),
         tasks: None,
-        quiet_since: None,
-        closes_at: None,
+        quiet_since: quiet.map(|quiet| quiet.since),
+        closes_at: quiet.map(|quiet| quiet.closes_at),
     }
 }
 
