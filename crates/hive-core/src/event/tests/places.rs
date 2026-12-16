@@ -456,6 +456,7 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("task.created", "/checklist/#/by(verifier)/role", ROLE),
     ("task.created", "/checklist/#/text", Label),
     ("task.created", "/description", Label),
+    ("task.created", "/harness_id", Label),
     ("task.created", "/ticket", Label),
     ("task.created", "/title", Label),
     ("task.updated", "/checklist/#/by(script)/command", Label),

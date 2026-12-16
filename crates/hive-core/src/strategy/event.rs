@@ -365,26 +365,34 @@ fn task_kinds() -> Vec<Generator> {
             .prop_map(|(id, text, by)| crate::task::ChecklistItemSpec { id, text, by })
     };
     let list = move || proptest::collection::vec(spec(), 0..3).prop_filter("an item twice", once);
+    // A task that Hive keeps, with its title, and now and then one mirrored from a harness's own
+    // list, by the harness's id of it, with a title or none. A task with neither is drawn as well,
+    // and breaks a rule. A harness numbers the tasks of its list, so the id is a whole number.
+    let numbered = (1..10_000_u32).prop_map(|n| {
+        crate::id::ExternalId::try_from(n.to_string()).expect("a number is an external id")
+    });
     let created = (
         (
             id(TaskId::new),
-            body_ref(),
+            proptest::option::weighted(0.8, body_ref()),
             proptest::option::of(body_ref()),
         ),
         (
             proptest::option::of(id(AgentId::new)),
             list(),
             proptest::option::of(external_id()),
+            proptest::option::weighted(0.3, numbered),
         ),
     )
         .prop_map(
-            |((id, title, description), (owner, checklist, ticket))| task::Created {
+            |((id, title, description), (owner, checklist, ticket, harness_id))| task::Created {
                 id,
                 title,
                 description,
                 owner,
                 checklist,
                 ticket,
+                harness_id,
             },
         );
     let updated = (
@@ -841,7 +849,8 @@ fn parts() -> impl Strategy<Value = Parts> {
 /// for a keyed kind and a report. Where `fit` holds, the ids reach the kind's depth, the actor is
 /// there exactly when the kind admits one, an agent that acts is now and then the envelope's own
 /// or the parent of an agent that starts, and the id is derived as the kind's keying says: from
-/// the key where the data names one, and from the event a report is about. Otherwise each of them
+/// the key where the data names one, and from the event a report is about. A task mirrored from a
+/// harness's own list sits in a session then, under the id derived from it. Otherwise each of them
 /// is left as drawn, so the fields often break a rule.
 fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
     let ((run, agent, session, turn), (at, node, random), mut actor, drawn) = parts;
@@ -853,7 +862,14 @@ fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
         Writer::Harness | Writer::Any => source,
     };
     let depth = if fit {
-        let (least, most) = data.depth();
+        let (mut least, most) = data.depth();
+        if let Data::TaskCreated(task::Created {
+            harness_id: Some(_),
+            ..
+        }) = &data
+        {
+            least = Depth::Session;
+        }
         let span = most as usize - least as usize + 1;
         least as usize + drawn % span
     } else {
@@ -912,6 +928,17 @@ fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
         }) = &event.data
     {
         event.agent = Some(AgentId::worker(worker.session, &worker.harness_id));
+    }
+    // A mirrored task has the id derived from its session and the harness's id of it.
+    if fit
+        && let Some(session) = event.session
+        && let Data::TaskCreated(task::Created {
+            id,
+            harness_id: Some(harness_id),
+            ..
+        }) = &mut event.data
+    {
+        *id = TaskId::derived(session, harness_id);
     }
     if fit || random[0] % 2 == 0 {
         derive_id(&mut event);

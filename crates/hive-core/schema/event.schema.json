@@ -1332,7 +1332,7 @@
     {
       "properties": {
         "data": {
-          "$ref": "#/$defs/task.created"
+          "$ref": "#/$defs/task.created.v1"
         },
         "kind": {
           "const": "task.created"
@@ -1342,6 +1342,28 @@
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run"
+      ]
+    },
+    {
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/task.created"
+        },
+        "kind": {
+          "const": "task.created"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -8704,7 +8726,7 @@
       ]
     },
     "task.created": {
-      "description": "`task.created`: a task was made, with its checklist.\n\nThe actor is none, a person, an agent, a schedule or a rule: who made it, such as the\ncoordinator or a person, and none where Hive mirrored the task from a ticket. Serialised as\n`{\"id\":\"<id>\",\"title\":\"sha256:...\",\"description\":null,\"owner\":null,\"checklist\":[...],\"ticket\":\"214\"}`.",
+      "description": "`task.created`: a task was made, with its checklist.\n\nThe actor is none, a person, an agent, a schedule or a rule: who made it, such as the\ncoordinator or a person, and none where Hive mirrored the task from a ticket or from a\nharness's own list. A task that Hive keeps has a title. A task mirrored from a harness's own\nlist names the harness's id of the task, sits in the envelope's session, has the id derived from\nthat session and that id, and has a title only where the store could keep it.\n\nThe second version adds the harness's id and lets the title be missing. A task is written in\nthe lowest version that holds it: a task that Hive keeps in the first, byte for byte as before\nthe second version, and a mirrored task in the second. The reader reads both, the first as a\ntask that Hive keeps, and refuses a text of the second version that the first holds. Serialised\nas `{\"id\":\"<id>\",\"title\":\"sha256:...\",\"description\":null,\"owner\":null,\"checklist\":[...],\"ticket\":\"214\"}`,\nand in the second version as\n`{\"id\":\"<id>\",\"title\":null,\"description\":null,\"owner\":\"<id>\",\"checklist\":[],\"ticket\":null,\"harness_id\":\"3\"}`.",
       "type": "object",
       "properties": {
         "checklist": {
@@ -8724,6 +8746,10 @@
               "type": "null"
             }
           ]
+        },
+        "harness_id": {
+          "description": "The harness's id of the task in its own list, such as `\"3\"`, for a task mirrored from it, or\n`None` for a task that Hive keeps. It stands only in the second version, which this build\nwrites for a mirrored task alone, so the schema of that version asks for it.",
+          "$ref": "#/$defs/ExternalId"
         },
         "id": {
           "description": "The task's id.",
@@ -8752,7 +8778,68 @@
           ]
         },
         "title": {
-          "description": "What to do, in a few words, as a body.",
+          "description": "What to do, in a few words, as a body, or `None` for a task of a harness's own list whose\ntitle the store could not keep. A task that Hive keeps has a title.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BodyRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "checklist",
+        "harness_id"
+      ]
+    },
+    "task.created.v1": {
+      "description": "The first version of `task.created`, which this build writes for a task that Hive keeps and\nreads through the upcast of the second: the task with its title, and no harness's id.\nSerialised as\n`{\"id\":\"<id>\",\"title\":\"sha256:...\",\"description\":null,\"owner\":null,\"checklist\":[...],\"ticket\":\"214\"}`.",
+      "type": "object",
+      "properties": {
+        "checklist": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChecklistItemSpec"
+          }
+        },
+        "description": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BodyRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "owner": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ticket": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
           "$ref": "#/$defs/BodyRef"
         }
       },

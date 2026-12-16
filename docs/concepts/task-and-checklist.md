@@ -52,7 +52,7 @@ flowchart LR
 
 | Already exists | Hive adds |
 |---|---|
-| the harness's own task list, which agents already keep while they work | a mirror of it through events and hooks, so the cockpit shows it without asking the agent |
+| the harness's own task list, which agents already keep while they work | a mirror of it through events and hooks, so the cockpit shows it without asking the agent: each task with the harness's id of it, its status and the agent that last moved it, and its title once the store may keep a body. A mirrored task has no checklist of Hive's, and no rule of Hive is held to it, since the agent keeps its own list |
 | task lists that live and die with a session | tasks that belong to the run and survive rotation |
 | a plan written into a handoff by hand | ownership and status as data |
 | acceptance criteria in a ticket | the same criteria as checkable items, each with evidence |

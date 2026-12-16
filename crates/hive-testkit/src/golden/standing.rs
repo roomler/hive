@@ -2845,11 +2845,12 @@ mod tests {
                 by.clone(),
                 hive_core::event::task::Created {
                     id,
-                    title: title.clone(),
+                    title: Some(title.clone()),
                     description: None,
                     owner: (n < 3).then_some(editor),
                     checklist: Vec::new(),
                     ticket: None,
+                    harness_id: None,
                 },
             ));
         }
@@ -2890,6 +2891,69 @@ mod tests {
             .find(|view| view.run.name.as_str() == "trailer-2")
             .expect("the run trailer-2");
         assert_eq!(trailer.tasks, None, "trailer-2 records no task");
+    }
+
+    /// A task mirrored from a harness's own list is written in the second version of
+    /// `task.created`, with the harness's id of it and no title, and counts as any task does: for
+    /// its run, and for the agent that owns it.
+    #[test]
+    fn a_task_mirrored_from_a_harness_list_counts_as_any_task() {
+        let log = seed_log();
+        let world = seed_world();
+        let editor = event_with(&log, r#""name":"editor-1""#)
+            .agent
+            .expect("the editor's start names it");
+        let in_session = event_with(&log, &format!(r#""agent":"{editor}","session":""#));
+        let session = in_session
+            .session
+            .expect("an event of the editor's session");
+        let harness = |id: &str| hive_core::id::ExternalId::try_from(id.to_owned()).expect("an id");
+        let mut texts = log.texts.clone();
+        for n in 1..=2 {
+            let harness_id = harness(&n.to_string());
+            let text = like(
+                &in_session,
+                minute(&log, 50 + i64::from(n)),
+                n,
+                false,
+                None,
+                hive_core::event::task::Created {
+                    id: TaskId::derived(session, &harness_id),
+                    title: None,
+                    description: None,
+                    owner: Some(editor),
+                    checklist: Vec::new(),
+                    ticket: None,
+                    harness_id: Some(harness_id),
+                },
+            );
+            assert!(text.contains(r#""version":2,"#), "{text}");
+            texts.push(text);
+        }
+        texts.push(like(
+            &in_session,
+            minute(&log, 53),
+            3,
+            false,
+            None,
+            hive_core::event::task::Updated {
+                task: TaskId::derived(session, &harness("1")),
+                status: TaskStatus::Done,
+                owner: Some(editor),
+                checklist: None,
+            },
+        ));
+        let views = standing_of(&world, &texts).views(minute(&log, 60));
+        let run = views
+            .runs
+            .iter()
+            .find(|view| view.run.name.as_str() == "ep-7")
+            .expect("the run ep-7");
+        assert_eq!(run.tasks, Some(Progress { done: 1, of: 2 }));
+        assert_eq!(
+            agent_view(&views, "editor-1").tasks,
+            Some(Progress { done: 1, of: 2 })
+        );
     }
 
     #[test]
