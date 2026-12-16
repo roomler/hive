@@ -288,6 +288,10 @@ struct State {
     /// What a test holds each pass at, inside the pass and before its checkpoint.
     #[cfg(test)]
     hold: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The layer of files of SQLite through which a test opens the connection of the checkpointer,
+    /// where it names one.
+    #[cfg(test)]
+    through: Option<&'static core::ffi::CStr>,
 }
 
 impl Checkpoints {
@@ -410,7 +414,11 @@ fn work(file: &Path, synced: bool, shared: &Shared) {
             }
         }
         if connection.is_none() {
-            connection = own(file, synced).ok();
+            #[cfg(test)]
+            let through = shared.lock().through;
+            #[cfg(not(test))]
+            let through = None;
+            connection = own(file, synced, through).ok();
         }
         if let Some(open) = &connection {
             let _ = Journal::copied_by(open);
@@ -424,10 +432,18 @@ fn work(file: &Path, synced: bool, shared: &Shared) {
 }
 
 /// The connection of the checkpointer: one that may write, so that it may checkpoint, which only
-/// checkpoints, waits for no lock, and syncs as the writer's commits do.
-fn own(file: &Path, synced: bool) -> rusqlite::Result<Connection> {
+/// checkpoints, waits for no lock, and syncs as the writer's commits do. A test may open it
+/// `through` a layer of files of its own.
+fn own(
+    file: &Path,
+    synced: bool,
+    through: Option<&core::ffi::CStr>,
+) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = Connection::open_with_flags(file, flags)?;
+    let connection = match through {
+        Some(layer) => Connection::open_with_flags_and_vfs(file, flags, layer)?,
+        None => Connection::open_with_flags(file, flags)?,
+    };
     // rusqlite waits five seconds for a lock by default, which would be a wait for real time.
     connection.busy_timeout(Duration::ZERO)?;
     connection.execute_batch(match synced {
@@ -454,6 +470,12 @@ impl Checkpoints {
         self.shared.lock().hold = Some(Arc::new(hold));
     }
 
+    /// Opens the connection of the checkpointer through a layer of files of the test, which holds
+    /// for a checkpointer that starts after it.
+    pub(super) fn through(&self, layer: &'static core::ffi::CStr) {
+        self.shared.lock().through = Some(layer);
+    }
+
     /// The wakes of the checkpointer.
     pub(super) fn wakes(&self) -> u64 {
         self.wakes
@@ -472,19 +494,32 @@ impl Checkpoints {
     /// Waits until no pass is wanted and none runs, within `wait`, a bound far past what a pass
     /// takes, and fails the test past it.
     pub(super) fn settled(&self, wait: Duration) {
-        let state = self.shared.lock();
-        let (state, waited) = self
-            .shared
-            .changed
-            .wait_timeout_while(state, wait, |state| state.wanted || state.passing)
-            .unwrap_or_else(PoisonError::into_inner);
-        assert!(
-            !waited.timed_out(),
-            "the checkpointer settles within {wait:?}: a pass is wanted ({}) or runs ({})",
-            state.wanted,
-            state.passing
-        );
+        settled(&self.shared, wait);
     }
+
+    /// What waits as [`Self::settled`] does, for a test whose store moved to the thread of its
+    /// writer.
+    pub(super) fn settles(&self) -> impl Fn(Duration) + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move |wait| settled(&shared, wait)
+    }
+}
+
+/// Waits until no pass of the checkpointer is wanted and none runs, within `wait`, and fails the
+/// test past it.
+#[cfg(test)]
+fn settled(shared: &Shared, wait: Duration) {
+    let state = shared.lock();
+    let (state, waited) = shared
+        .changed
+        .wait_timeout_while(state, wait, |state| state.wanted || state.passing)
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        !waited.timed_out(),
+        "the checkpointer settles within {wait:?}: a pass is wanted ({}) or runs ({})",
+        state.wanted,
+        state.passing
+    );
 }
 
 #[cfg(test)]

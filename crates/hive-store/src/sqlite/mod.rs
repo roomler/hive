@@ -12,16 +12,22 @@
 //! The writer is a reader as well, of its own view: a job on the writer thread reads what the jobs
 //! before it in the same group wrote, before the group commits.
 //!
-//! # Durable when answered
+//! # Durable when answered, and synced behind
 //!
-//! The journal is the journal of write-ahead (`journal_mode=WAL`) with `synchronous=FULL`: a
-//! commit returns once the system says that the journal is on the disk, and on macOS
-//! `fullfsync=ON` asks the drive to say so too. Every connection that may copy the journal into
-//! the file, the checkpointer's and the one of a check, syncs as the writer's does, from the one
-//! place that names the flags of the drive (`flushed`). A caller is answered after the commit of
-//! its group returned, never before. A commit that fails is answered with its error, and the
-//! journal may hold it all the same: the next opening then recovers it, with the files of its
-//! bodies, which the store keeps until then (`SqliteStore::commit_group`). The writer takes every
+//! The journal is the journal of write-ahead (`journal_mode=WAL`). A job says what it asks
+//! before it is answered ([`Durability`]): that what it wrote is written, or that it is synced. A
+//! group whose jobs ask only that commits under `synchronous=NORMAL`: the commit writes its frames
+//! to the journal through the system and syncs nothing, so a crash of the process loses nothing of
+//! it, and the syncer of the store syncs the journal behind it (`syncer`). A group with a job that
+//! asks for a sync commits under `synchronous=FULL`: the commit returns once the system says that
+//! the journal is on the disk, and on macOS `fullfsync=ON` asks the drive to say so too. The store
+//! says how far it is synced ([`Syncs`]), and from a sync that failed on it commits every group
+//! under `FULL`. Every connection that may copy the journal into the file, the checkpointer's and
+//! the one of a check, syncs as the writer's does, from the one place that names the flags of the
+//! drive (`flushed`). A caller is answered after the commit of its group returned, never before. A
+//! commit that fails is answered with its error, and the journal may hold it all the same: the next
+//! opening then recovers it, with the files of its bodies, which the store keeps until then
+//! (`SqliteStore::commit_group`). The writer takes every
 //! job that waits when it starts a group, so a busy store commits many jobs at once and an idle
 //! one commits each at once, and no timer gathers them. No call of the store sleeps or sets a
 //! timer of its own: a move onto a name waits only by the pause that its caller gives (`moving`).
@@ -76,6 +82,7 @@ pub mod local;
 pub mod moving;
 pub mod rollup;
 pub mod schema;
+pub mod syncer;
 
 mod append;
 mod bodies;
@@ -119,6 +126,7 @@ use crate::contract::{
 use local::{NotLocal, Roots};
 use rollup::{NotRolled, RollUp, RolledUp};
 use schema::{Migration, NotTaken};
+pub use syncer::{Durability, Syncs};
 
 /// The name of the database file in the home.
 pub const FILE: &str = "hive.db";
@@ -147,6 +155,11 @@ pub struct SqliteStore {
     /// The checkpoints of the journal, and the checkpointer once it started. Its drop stops the
     /// checkpointer and closes its connection before the connection that writes closes.
     checkpoints: checkpoint::Checkpoints,
+    /// The syncer of the journal, once it started. Its drop ends it and closes its handle of the
+    /// journal before the connection that writes closes.
+    syncer: syncer::Syncer,
+    /// The setting `synchronous` of the connection that writes, which a group sets as its jobs ask.
+    level: Level,
     /// The connections of readers that were let go. They drop before the connection that writes,
     /// so that it is the last to close, and the close of the store takes them first.
     idle: Idle,
@@ -158,13 +171,31 @@ pub struct SqliteStore {
 }
 
 /// A group of jobs of the writer thread, inside one transaction.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Group {
     /// The jobs that ran in it.
     jobs: u32,
     /// How many bodies waited on the list of the blob store when the group began: those that the
     /// group puts or removes come after them ([`Files::leave_to_the_sweep`]).
     waiting: usize,
+    /// What its jobs ask before they are answered: a sync, or that what they wrote is written.
+    durability: Durability,
+    /// Whether its commit syncs the journal, where the group changed a row.
+    syncs: bool,
+    /// The rows that the connection had changed when the group began: a commit of a group that
+    /// changed none returns at once, and writes and syncs nothing.
+    changes: u64,
+}
+
+/// The setting `synchronous` of the connection that writes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Level {
+    /// Nothing is synced: the store of a test that holds what the store keeps and not the disk.
+    Off,
+    /// A commit syncs nothing, and a checkpoint syncs the journal and the file.
+    Normal,
+    /// A commit syncs the journal before it returns.
+    Full,
 }
 
 /// A reader of a store on SQLite, on a connection of its own: one that a reader of the store let
@@ -501,6 +532,11 @@ impl SqliteStore {
                 id,
                 blobs,
                 checkpoints: checkpoint::Checkpoints::new(file.clone(), care.synced),
+                syncer: syncer::Syncer::new(&file, care.synced),
+                level: match care.synced {
+                    true => Level::Full,
+                    false => Level::Off,
+                },
                 file,
                 group: None,
                 idle: Idle::default(),
@@ -557,9 +593,25 @@ impl SqliteStore {
     #[cfg(test)]
     pub(crate) fn sync_off(&mut self) -> Result<(), StoreError> {
         self.checkpoints.sync_off();
+        self.syncer.sync_off();
         self.connection
             .pragma_update(None, "synchronous", "OFF")
-            .map_err(StoreError::new)
+            .map_err(StoreError::new)?;
+        self.level = Level::Off;
+        Ok(())
+    }
+
+    /// How far the journal of the store is synced, for whoever asks: a clone stays with the caller
+    /// once the store moves to the writer thread.
+    pub fn syncs(&self) -> Syncs {
+        self.syncer.syncs()
+    }
+
+    /// The number of the commit that the group that is open makes where it commits, counted from 1
+    /// after the opening as [`Syncs::committed`] counts, where a group is open.
+    #[cfg(test)]
+    pub(crate) fn group_commit(&self) -> Option<u64> {
+        self.group.map(|_| self.syncer.syncs().committed() + 1)
     }
 
     /// Runs `work` as one unit of writing, on the connection of the writer and the files of the
@@ -579,7 +631,7 @@ impl SqliteStore {
             self.group_writes().map_err(stored)?;
             return work(&self.connection, &mut self.blobs);
         }
-        self.begin_group().map_err(stored)?;
+        self.begin_group(Durability::Synced).map_err(stored)?;
         let done = match work(&self.connection, &mut self.blobs) {
             Ok(value) => self.commit_group().map(|()| value).map_err(stored),
             Err(error) => {
@@ -600,12 +652,15 @@ impl SqliteStore {
             lock,
             idle,
             checkpoints,
+            syncer,
             ..
         } = self;
         // The checkpointer ends after the pass that it is in, and its connection and those that
         // readers let go close first, so that the writer's is the last: its checkpoint below then
-        // finds the lock of the checkpoint free.
+        // finds the lock of the checkpoint free. The syncer ends after one last pass and closes its
+        // handle of the journal, which SQLite removes as the writer's connection closes.
         drop(checkpoints);
+        drop(syncer);
         drop(idle);
         let closed = closed(connection, &mut blobs);
         // The lock of the writer ends once its connection is closed, and not before.
@@ -633,32 +688,70 @@ impl SqliteStore {
     /// until the next opening, which knows whether the removal lasted.
     ///
     /// Inside a group whose transaction SQLite rolled back, it is refused, and it marks nothing
-    /// and removes no file (`SqliteStore::group_writes`).
+    /// and removes no file (`SqliteStore::group_writes`). Inside a group that does not sync its
+    /// commit, of jobs handed as [`Durability::Written`], it is refused as well: the file goes once
+    /// the mark is committed, and a loss of power could take a mark that was not synced, and leave
+    /// a reference whose file is gone.
     pub fn remove_body(&mut self, body: &BodyRef) -> Result<bool, BlobError> {
+        if let Some(group) = self.group
+            && group.durability == Durability::Written
+        {
+            return Err(BlobError::Store(StoreError::new(
+                "a body is removed only in a job handed as synced, so that its file goes after its mark is on the disk",
+            )));
+        }
         self.unit(BlobError::Store, |connection, files| {
             bodies::remove(connection, files, body)
         })
     }
 
     /// Begins a group of the writer thread: `BEGIN IMMEDIATE`, which takes the lock of the writer
-    /// at once, so that a second writer is refused here and not at a later write. It notes how
-    /// many bodies wait on the list of the blob store, so that a commit that fails leaves to the
-    /// sweep only those of the group ([`SqliteStore::commit_group`]).
-    pub(crate) fn begin_group(&mut self) -> Result<(), StoreError> {
+    /// at once, so that a second writer is refused here and not at a later write. Before it, it
+    /// sets `synchronous` as the jobs of the group ask, which SQLite takes only between
+    /// transactions: `NORMAL` where each asks only that what it writes be written, and `FULL` where
+    /// one asks for a sync, or where a sync failed ([`syncer`]). It notes how many bodies wait on
+    /// the list of the blob store, so that a commit that fails leaves to the sweep only those of the
+    /// group ([`SqliteStore::commit_group`]).
+    pub(crate) fn begin_group(&mut self, durability: Durability) -> Result<(), StoreError> {
         if self.group.is_some() || !self.connection.is_autocommit() {
             return Err(StoreError::new(
                 "a group begins only where no group and no transaction is open",
             ));
         }
+        let syncs = self.set_level(durability)?;
         self.connection
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(StoreError::new)?;
         self.group = Some(Group {
             jobs: 0,
             waiting: self.blobs.waiting(),
+            durability,
+            syncs,
+            changes: self.connection.total_changes(),
         });
         point!(GroupBegun);
         Ok(())
+    }
+
+    /// Sets `synchronous` for a group of jobs that ask `durability`, where it differs, and gives
+    /// whether the commit of the group syncs the journal. A store that syncs nothing, which only a
+    /// test opens, stays so, and its group counts as synced where its jobs ask for a sync.
+    fn set_level(&mut self, durability: Durability) -> Result<bool, StoreError> {
+        let wanted = match (self.level, durability, self.syncer.failed()) {
+            (Level::Off, ..) => return Ok(durability == Durability::Synced),
+            (_, Durability::Written, false) => Level::Normal,
+            _ => Level::Full,
+        };
+        if wanted != self.level {
+            self.connection
+                .execute_batch(match wanted {
+                    Level::Normal => "PRAGMA synchronous = NORMAL",
+                    Level::Off | Level::Full => "PRAGMA synchronous = FULL",
+                })
+                .map_err(StoreError::new)?;
+            self.level = wanted;
+        }
+        Ok(wanted == Level::Full)
     }
 
     /// Marks the start of a job of the group: `SAVEPOINT job`. It refuses where the transaction
@@ -707,6 +800,15 @@ impl SqliteStore {
     /// removes the others ([`Files::leave_to_the_sweep`]). A body that waited before the group
     /// began, whose file the system did not let go, is no body of the group: the rollback tries
     /// its file again, as the end of every group does.
+    ///
+    /// A commit that ended is counted, and one that synced the journal moves what the store is
+    /// synced through to it ([`Syncs`]): a commit under `FULL` of a group that changed a row. A
+    /// group that changed none, as of a job that only reads, writes no frame, so SQLite's commit
+    /// returns at once and syncs nothing, under `FULL` too. A row
+    /// changed and rolled back to the savepoint of its job leaves its pages written all the same,
+    /// so its commit writes and syncs the journal. A commit whose sync of the journal failed,
+    /// under `FULL` or at the head of a journal that starts again, is a sync that failed: the
+    /// store commits every group under `FULL` from then on, and is never synced through more.
     pub(crate) fn commit_group(&mut self) -> Result<(), StoreError> {
         if let Err(error) = self.group_open() {
             self.rollback_group();
@@ -714,14 +816,24 @@ impl SqliteStore {
         }
         point!(Committing);
         let committed = self.connection.execute_batch("COMMIT");
-        let waiting = self.group.take().map_or(0, |group| group.waiting);
+        let group = self.group.take();
+        let waiting = group.map_or(0, |group| group.waiting);
         match committed {
             Ok(()) => {
+                let changed = self.connection.total_changes();
+                self.syncer
+                    .committed(group.is_some_and(|group| group.syncs && changed > group.changes));
                 point!(Committed);
                 bodies::settle(&self.connection, &mut self.blobs);
                 Ok(())
             }
             Err(error) => {
+                if unsynced(&error) {
+                    self.syncer.fail(format!(
+                        "the sync of the journal of {} at a commit failed: {error}",
+                        self.file.display()
+                    ));
+                }
                 self.blobs.leave_to_the_sweep(waiting);
                 self.rollback_group();
                 Err(StoreError::new(error))
@@ -738,6 +850,13 @@ impl SqliteStore {
         if self.group.is_none() && self.connection.is_autocommit() {
             self.checkpoints.after_group(&self.connection);
         }
+    }
+
+    /// What the writer thread does after a group, once its callers are answered: it wakes the
+    /// syncer where a commit is not synced, once the queue of the thread is `idle`, and otherwise
+    /// once [`syncer::EVERY`] groups committed since the last wake.
+    pub(crate) fn sync_behind(&mut self, idle: bool) {
+        self.syncer.behind(idle);
     }
 
     /// Rolls the group back, and leaves no transaction open, whatever it finds: a group whose
@@ -776,6 +895,15 @@ impl SqliteStore {
             None => Ok(()),
         }
     }
+}
+
+/// Whether a commit failed at a sync of the journal.
+fn unsynced(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC
+    )
 }
 
 /// What the header and the schema of a file say, read before anything is written to it.
@@ -2649,17 +2777,32 @@ mod tests {
         assert_eq!(bytes(&file), damaged, "the file is left as it was");
     }
 
-    /// D1 and D21.3: the store that the daemon opens syncs each commit of its writer thread, with
-    /// the journal of write-ahead: `synchronous` is FULL, and on macOS `fullfsync` and
-    /// `checkpoint_fullfsync` are on, so that the drive flushes its cache too. It syncs the file of
-    /// each body that it puts as well. The stores that the tests of what the store keeps open
-    /// (`SqliteStore::open_for_a_test`) sync nothing, so this is the test that holds the sync.
+    /// D1 and D21.3: the store that the daemon opens syncs each commit of its writer thread that a
+    /// job asks to sync, with the journal of write-ahead: `synchronous` is FULL, and on macOS
+    /// `fullfsync` and `checkpoint_fullfsync` are on, so that the drive flushes its cache too. It
+    /// syncs the file of each body that it puts as well. A group of jobs handed as written commits
+    /// under NORMAL, which syncs at a checkpoint and not at a commit. The stores that the tests of
+    /// what the store keeps open (`SqliteStore::open_for_a_test`) sync nothing, so this is the test
+    /// that holds the sync.
     #[test]
-    fn a_store_opened_as_the_daemon_opens_it_syncs_each_commit() {
+    fn a_store_opened_as_the_daemon_opens_it_syncs_each_commit_that_a_job_asks_to_sync() {
         let home = home("store-synced");
         let store = open(&home, 1).store;
         let (log, running) =
             Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+        let (level, levels) = std::sync::mpsc::channel();
+        log.run_as(
+            Durability::Written,
+            |store: &mut SqliteStore| Ok(number(&store.connection, "PRAGMA synchronous")),
+            move |read| {
+                let _ = level.send(read.map_err(|error| error.to_string()));
+            },
+        )
+        .expect("the job is queued");
+        let written = levels
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the job was answered within the wait")
+            .expect("the job read the setting of the connection");
         let (answer, answered) = std::sync::mpsc::channel();
         log.run(
             |store: &mut SqliteStore| {
@@ -2694,11 +2837,17 @@ mod tests {
             .expect("the store closes");
         /// The number of `synchronous` for FULL.
         const FULL: i64 = 2;
+        /// The number of `synchronous` for NORMAL.
+        const NORMAL: i64 = 1;
         let macos = i64::from(cfg!(target_os = "macos"));
         assert_eq!(journal, "wal");
         assert_eq!(
             synchronous, FULL,
-            "the writer syncs each commit (2 is FULL, 1 NORMAL, 0 OFF)"
+            "the writer syncs each commit that a job asks to sync (2 is FULL, 1 NORMAL, 0 OFF)"
+        );
+        assert_eq!(
+            written, NORMAL,
+            "the writer syncs no commit of jobs handed as written"
         );
         assert_eq!(
             (fullfsync, checkpoint),
@@ -2709,6 +2858,78 @@ mod tests {
             bodies, 1,
             "the store syncs the file of the body that it puts"
         );
+    }
+
+    /// A body is removed only in a job handed as synced: in a job handed as written, whose commit
+    /// syncs nothing, the removal is refused, and the body and its file stay, so that a loss of
+    /// power cannot take a mark that was not synced after its file went.
+    #[test]
+    fn a_body_is_removed_only_in_a_job_handed_as_synced() {
+        let home = home("store-removed-synced");
+        let mut store = open(&home, 1).store;
+        let body = store
+            .put(crate::blobs::clean::passed(b"a body that is removed later"))
+            .expect("a body is put");
+        let place = store.blobs.root().to_path_buf();
+        let (log, running) =
+            Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+        let removal = |durable: Durability| {
+            let (answer, answered) = std::sync::mpsc::channel();
+            let body = body.clone();
+            log.run_as(
+                durable,
+                move |store: &mut SqliteStore| store.remove_body(&body).map_err(StoreError::new),
+                move |removed| {
+                    let _ = answer.send(removed.map_err(|error| error.to_string()));
+                },
+            )
+            .expect("the job is queued");
+            answered
+                .recv_timeout(Duration::from_secs(60))
+                .expect("the job was answered within the wait")
+        };
+        let files = || {
+            walk(&place)
+                .into_iter()
+                .filter(|path| path.is_file())
+                .count()
+        };
+        let refused = removal(Durability::Written);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.contains("handed as synced")),
+            "a removal in a job handed as written gives {refused:?}"
+        );
+        assert_eq!(files(), 1, "the file of the body stays");
+        assert_eq!(
+            removal(Durability::Synced),
+            Ok(true),
+            "a removal in a job handed as synced removes the body"
+        );
+        assert_eq!(
+            files(),
+            0,
+            "the file of the body goes once its mark is committed"
+        );
+        running
+            .stop()
+            .expect("the writer thread gives the store back")
+            .close()
+            .expect("the store closes");
+    }
+
+    /// Every path under a folder, at any depth.
+    fn walk(folder: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(walk(&path));
+            }
+            found.push(path);
+        }
+        found
     }
 
     /// Opens the store of a home a second time, which is refused as busy, or fails the test.
@@ -2737,7 +2958,9 @@ mod tests {
             "a handler, not a timeout, bounds the writer's tries (SQLite reads 0 under any handler)"
         );
         refused_as_busy(&home, "while the first is idle");
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         refused_as_busy(&home, "while the first holds a group");
         store.commit_group().expect("the group commits");
         refused_as_busy(&home, "after a group of the first");
@@ -2850,7 +3073,9 @@ mod tests {
     fn a_group_keeps_the_jobs_that_it_keeps_and_no_other() {
         let home = home("store-group");
         let mut store = open(&home, 1).store;
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         for (job, keep) in [(1, true), (2, false), (3, true)] {
             store.mark_job().expect("a job begins");
             write(&store, job, 16).expect("the job writes");
@@ -2878,7 +3103,9 @@ mod tests {
             &store.connection,
             &format!("PRAGMA max_page_count = {pages}"),
         );
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         write(&store, 1, 16).expect("a small record fits");
         store.keep_job().expect("the job is kept");
@@ -2912,7 +3139,9 @@ mod tests {
         assert_eq!(jobs(&store), [] as [u8; 0], "nothing of the group is kept");
 
         // The next group begins and commits.
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         write(&store, 4, 16).expect("a small record fits");
         store.keep_job().expect("the job is kept");
@@ -2924,7 +3153,9 @@ mod tests {
     fn a_group_whose_commit_fails_leaves_no_transaction_open() {
         let home = home("store-commit");
         let mut store = open(&home, 1).store;
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         // An event at a change that the store never made, refused by its foreign key at the
         // commit and not before.
@@ -2938,7 +3169,9 @@ mod tests {
         assert!(store.commit_group().is_err(), "the commit fails");
         assert!(store.connection.is_autocommit(), "the group is rolled back");
         assert_eq!(number(&store.connection, "SELECT count(*) FROM events"), 0);
-        store.begin_group().expect("the next group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("the next group begins");
         store.commit_group().expect("the next group commits");
         store.close().expect("the store closes");
     }
@@ -3034,7 +3267,9 @@ mod tests {
     /// does.
     fn rolled_back_in_a_group(store: &mut SqliteStore) {
         full(store);
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         let error = write(store, 9, 64 * 1024).expect_err("the file is full");
         assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DiskFull));
@@ -3218,7 +3453,9 @@ mod tests {
             );
 
             // The same write in a group that is open runs, and is dropped with its job.
-            store.begin_group().expect("a group begins");
+            store
+                .begin_group(Durability::Synced)
+                .expect("a group begins");
             store.mark_job().expect("a job begins");
             let ran = written(store, &write, &texts, &roll, &bodies);
             store.drop_job().expect("the job is dropped");
@@ -3269,7 +3506,9 @@ mod tests {
         let held = store
             .put(crate::blobs::clean::passed(b"a body held before the group"))
             .expect("a body is put");
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         let again = store
             .put(crate::blobs::clean::passed(b"a body held before the group"))
@@ -3351,7 +3590,9 @@ mod tests {
             for (writes, ending) in &run {
                 let grouped = !matches!(ending, Ending::Alone);
                 if grouped {
-                    store.begin_group().expect("a group begins");
+                    store
+                        .begin_group(Durability::Synced)
+                        .expect("a group begins");
                     store.mark_job().expect("a job begins");
                 }
                 for write in writes {
@@ -3415,7 +3656,9 @@ mod tests {
         let before = held(&store);
 
         // A job of a group that is open: the writer's own view sees it, and no other reader.
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         store.append(texts[1..].to_vec()).expect("the job appends");
         store.keep_job().expect("the job is kept");

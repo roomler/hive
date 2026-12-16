@@ -14,7 +14,15 @@
 //! 2. starts the child, this test executable with the test [`child`], in a home of the kit and in
 //!    a group of the kit's process layer, with the seed and the home in [`ROUND`], the point in
 //!    [`PARK_AT`], and its standard output in a pipe. The child appends the batches in waves of
-//!    one to four jobs in flight, and writes `answered <n>` once the job of batch `n` was answered;
+//!    one to four jobs in flight, three waves in four in jobs handed as written, whose groups
+//!    commit without a sync, and the fourth in jobs handed as synced, and writes `answered <n>`
+//!    once the job of batch `n` was answered. A parked round ends the child at the third visit of
+//!    its point. For every point but `DifferenceRecorded` and `OldMoved` that visit falls in one
+//!    of the first three waves, so in a group that commits without a sync, and for those two in
+//!    the eighth wave, which is handed as synced. The points at which the group's own commit
+//!    matters, `Committing`, `Committed` and `Answered`, are among the first: a round holds that a
+//!    process ended at any point of an append loses no commit that was written and not synced,
+//!    since the system keeps what a process wrote;
 //! 3. reads the lines of the child on a thread of its own, which sends each on a channel, and
 //!    waits on the channel within [`ROUND_WAIT`] for `parked <point>`, or for the answer that the
 //!    loose round counts to. The child of a loose round goes on appending, so the system ends it
@@ -74,7 +82,7 @@ use super::local::Roots;
 use super::points::{PARK_AT, Point};
 use super::rollup::RollUp;
 use super::schema::{self, Migration};
-use super::{Care, FILE, SqliteStore};
+use super::{Care, Durability, FILE, SqliteStore};
 use crate::blobs::{FOLDER, clean};
 use crate::contract::{
     BlobError, Blobs, Claim, Counts, MemoryStore, Position, Reader, Scope, Store, StoreId, Writer,
@@ -1161,7 +1169,8 @@ fn work(seed: u64, home: &Path) -> Result<Option<SqliteStore>, String> {
 }
 
 /// Appends the batches of a round through the writer thread, in waves of one to four jobs in
-/// flight, and says each answer. Once every batch is answered it stops the thread and gives the
+/// flight, the jobs of every fourth wave handed as synced and those of the others as written, and
+/// says each answer. Once every batch is answered it stops the thread and gives the
 /// store back open, for the child to keep.
 fn appended(seed: u64, store: SqliteStore) -> Result<SqliteStore, String> {
     let batches = batches(seed);
@@ -1174,12 +1183,17 @@ fn appended(seed: u64, store: SqliteStore) -> Result<SqliteStore, String> {
     let mut wave = 0;
     while batches.peek().is_some() {
         let size = 1 + usize::try_from((seed + wave) % 4).unwrap_or_default();
+        let durable = match wave % 4 {
+            3 => Durability::Synced,
+            _ => Durability::Written,
+        };
         wave += 1;
         let jobs: Vec<(usize, Vec<String>)> = batches.by_ref().take(size).collect();
         let count = jobs.len();
         for (n, batch) in jobs {
             let answers = answers.clone();
-            log.run(
+            log.run_as(
+                durable,
                 move |store: &mut SqliteStore| Writer::append(store, batch),
                 move |appended| {
                     let _ =

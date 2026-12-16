@@ -21,6 +21,12 @@
 //! ([`layer::on_the_index`]), which may hold the connection there. So a test of the writer
 //! (`checkpoint`) makes a connection read the head of the index while a commit writes it.
 //!
+//! The layer counts the syncs of each file that it opened, by its path ([`layer::syncs_of`]), and
+//! keeps a model of the disk where a test asks ([`Disk`]): the database file and its journal, each
+//! as it stood at the start of its last sync, through the layer or through the syncer of the store.
+//! What a loss of power leaves of a store is that, or that with any part of what was written since
+//! ([`torn`]).
+//!
 //! The layer fails the sync of a folder of the bodies as well (D22.6), which a put on Linux and
 //! macOS runs after the move of its file onto its name. The blob store asks the layer before it
 //! syncs a folder, in a test build alone ([`folder_synced`]), and the layer fails the sync where
@@ -28,8 +34,12 @@
 //! test that runs beside it meets the failure.
 
 use core::cell::Cell;
+use core::num::NonZeroUsize;
+use core::time::Duration;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
@@ -40,10 +50,12 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
+use super::checkpoint::Bounds;
 use super::local::Roots;
-use super::{FILE, Opened, SqliteStore, moving, set_up};
+use super::{Durability, FILE, Opened, SqliteStore, Syncs, moving, set_up};
 use crate::blobs::{FOLDER, clean};
 use crate::contract::{BlobError, Blobs, Reader as _, Store as _, Writer as _};
+use crate::log::writer::Log;
 
 /// The layer of files, the one place of the tests of the crate that calls SQLite through its
 /// interface of C.
@@ -55,8 +67,9 @@ pub(super) mod layer {
     use core::cell::RefCell;
     use core::ffi::{CStr, c_int};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-    use std::sync::{Once, OnceLock};
+    use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
     use rusqlite::ffi;
 
@@ -90,6 +103,91 @@ pub(super) mod layer {
         methods: ffi::sqlite3_io_methods,
         locks: Option<Locks>,
         barrier: Option<Barrier>,
+        synced: Option<Synced>,
+    }
+
+    /// The files opened through the layer whose methods it replaced, each by the address of its
+    /// `sqlite3_file` and its canonical path.
+    static NAMES: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
+
+    /// The syncs through the layer of each file, by its canonical path, that did not fail.
+    static SYNCS: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+    /// The model of the disk that a test keeps, where one does.
+    static DISK: Mutex<Option<Arc<super::Disk>>> = Mutex::new(None);
+
+    /// Notes the canonical path of a file opened through the layer.
+    fn named(file: *mut ffi::sqlite3_file, name: ffi::sqlite3_filename) {
+        if name.is_null() {
+            return;
+        }
+        // SAFETY: SQLite gives the name of the file that it opens, a string of C that lives for as
+        // long as the file is open.
+        let Ok(text) = unsafe { CStr::from_ptr(name) }.to_str() else {
+            return;
+        };
+        let Ok(path) = std::fs::canonicalize(text) else {
+            return;
+        };
+        let mut names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        names.retain(|(at, _)| *at != file.addr());
+        names.push((file.addr(), path));
+    }
+
+    /// Counts a sync of a file opened through the layer, and has the model of the disk take the
+    /// file as it stands, where the test keeps one: what the sync puts on the disk.
+    fn noted(file: *mut ffi::sqlite3_file) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let path = NAMES
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .find(|(at, _)| *at == file.addr())
+                .map(|(_, path)| path.clone());
+            let Some(path) = path else {
+                return;
+            };
+            {
+                let mut syncs = SYNCS.lock().unwrap_or_else(PoisonError::into_inner);
+                match syncs.iter_mut().find(|(each, _)| *each == path) {
+                    Some((_, count)) => *count += 1,
+                    None => syncs.push((path.clone(), 1)),
+                }
+            }
+            let disk = DISK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(disk) = disk {
+                disk.synced(&path);
+            }
+        }));
+    }
+
+    /// The syncs through the layer of a file, by its path, that did not fail.
+    pub(in crate::sqlite) fn syncs_of(path: &Path) -> u64 {
+        let Ok(path) = std::fs::canonicalize(path) else {
+            return 0;
+        };
+        SYNCS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(each, _)| *each == path)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    /// Has the layer keep `disk` as the model of the disk, until the guard that this gives is
+    /// dropped.
+    pub(super) fn keep(disk: Arc<super::Disk>) -> Kept {
+        *DISK.lock().unwrap_or_else(PoisonError::into_inner) = Some(disk);
+        Kept
+    }
+
+    /// What [`keep`] gives: its drop ends the model of the disk.
+    pub(super) struct Kept;
+
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            *DISK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
     }
 
     /// What a connection opened through the layer does on the index of the journal, which a test
@@ -233,19 +331,23 @@ pub(super) mod layer {
                 let mut copy = unsafe { *methods };
                 let locks = copy.xShmLock;
                 let barrier = copy.xShmBarrier;
+                let synced = copy.xSync;
                 copy.xShmLock = locks.map(|_| -> Locks { lock });
                 copy.xShmBarrier = barrier.map(|_| -> Barrier { pass });
+                copy.xSync = synced.map(|_| -> Synced { flush });
                 Database {
                     system: methods.addr(),
                     methods: copy,
                     locks,
                     barrier,
+                    synced,
                 }
             });
             if database.system == methods.addr() {
                 // SAFETY: the methods are those of the layer of the system but for the lock and the
-                // barrier of the index, and live as long as the process.
+                // barrier of the index and the sync, and live as long as the process.
                 unsafe { (*file).pMethods = &raw const database.methods };
+                named(file, name);
             }
             return opened;
         }
@@ -262,7 +364,19 @@ pub(super) mod layer {
         // SAFETY: the methods are those of the layer of the system but for the sync, and live as
         // long as the process.
         unsafe { (*file).pMethods = &raw const journal.methods };
+        named(file, name);
         opened
+    }
+
+    /// Syncs a database file through the layer of the system, once the model of the disk took it.
+    unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
+        noted(file);
+        match DATABASE.get().and_then(|database| database.synced) {
+            // SAFETY: the file is a database file that the layer of the system opened, whose sync
+            // this is.
+            Some(synced) => unsafe { synced(file, flags) },
+            None => ffi::SQLITE_IOERR_FSYNC,
+        }
     }
 
     /// Takes or lets go slots of the index of the journal through the layer of the system, and
@@ -306,6 +420,7 @@ pub(super) mod layer {
             FAILED.fetch_add(1, Ordering::SeqCst);
             return ffi::SQLITE_IOERR_FSYNC;
         }
+        noted(file);
         match JOURNAL.get().and_then(|journal| journal.synced) {
             // SAFETY: the file is a journal that the layer of the system opened, whose sync this
             // is.
@@ -498,7 +613,9 @@ fn stopped(from: &Home, to: &Home) {
 fn a_group_whose_commit_failed(home: &Home, store: &mut SqliteStore) -> (BodyRef, BodyRef, Uuid) {
     let held = store.put(clean::passed(HELD)).expect("a body is put");
     let (text, id) = first_text();
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     assert!(
         store.remove_body(&held).expect("a removal"),
@@ -646,7 +763,9 @@ fn a_later_group_that_sqlite_rolled_back_leaves_the_file_of_a_commit_that_failed
     let _one = one_at_a_time();
     let home = Home::new("unsynced-later").expect("a home of the kit");
     let mut store = opened(&home);
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     let body = store.put(clean::passed(BODY)).expect("a body is put");
     store.keep_job().expect("the job is kept");
@@ -662,7 +781,9 @@ fn a_later_group_that_sqlite_rolled_back_leaves_the_file_of_a_commit_that_failed
             row.get(0)
         })
         .expect("the file grows by no page");
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     assert_eq!(
         store
@@ -710,7 +831,9 @@ fn a_body_of_a_commit_that_failed_reads_as_unknown_and_a_put_again_holds_it() {
     let _one = one_at_a_time();
     let home = Home::new("unsynced-again").expect("a home of the kit");
     let mut store = opened(&home);
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     let left = store.put(clean::passed(BODY)).expect("a body is put");
     let gone = store.put(clean::passed(GONE)).expect("a body is put");
@@ -739,7 +862,9 @@ fn a_body_of_a_commit_that_failed_reads_as_unknown_and_a_put_again_holds_it() {
         Blobs::get(&store, &left).expect("the body put again reads"),
         BODY
     );
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     assert_eq!(
         store
@@ -793,7 +918,9 @@ fn a_commit_that_failed_leaves_to_the_sweep_only_the_bodies_of_its_own_group() {
     std::fs::remove_dir_all(&file).expect("the folder goes");
     std::fs::write(&file, HELD).expect("the file is there again");
 
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     let body = store.put(clean::passed(BODY)).expect("a body is put");
     store.keep_job().expect("the job is kept");
@@ -842,7 +969,9 @@ fn a_put_whose_folder_was_not_synced_leaves_no_file_without_its_row() {
         "a put outside a group whose folder was not synced left its file with no row"
     );
 
-    store.begin_group().expect("a group begins");
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
     store.mark_job().expect("a job begins");
     let (put, failed) = with_a_failing_sync_of_a_folder(|| store.put(clean::passed(IN_A_JOB)));
     assert_eq!(failed, 1, "the put synced its folder through the layer");
@@ -873,4 +1002,857 @@ fn a_put_whose_folder_was_not_synced_leaves_no_file_without_its_row() {
         "the close after a put whose folder was not synced left the store to be swept"
     );
     again.store.close().expect("the store closes");
+}
+
+/// How long a test waits for what a thread of the store sends or does, by the timeout of a channel
+/// or a condition: far past what it takes.
+const WAIT: Duration = Duration::from_secs(30);
+
+/// The model of the disk of a store, which a test keeps through the layer ([`layer::keep`]): the
+/// database file and its journal, each as it stood at the start of its last sync. A sync through
+/// the layer takes the file that it syncs, and the syncer of the store takes the journal through
+/// its seam ([`watched`]).
+pub(super) struct Disk {
+    /// The canonical path of the database file and of its journal, each with its bytes at its last
+    /// sync.
+    files: [(PathBuf, Mutex<Vec<u8>>); 2],
+}
+
+impl Disk {
+    /// The model of the disk of the store of a home that was opened as the daemon opens it, whose
+    /// opening synced what it wrote: each file as it stands.
+    fn of(home: &Home) -> Arc<Self> {
+        let at = |name: String| {
+            let path = home.folder().join(name);
+            let path = std::fs::canonicalize(&path)
+                .unwrap_or_else(|error| panic!("{} is there: {error}", path.display()));
+            let bytes = Mutex::new(bytes_of(&path));
+            (path, bytes)
+        };
+        Arc::new(Self {
+            files: [at(FILE.to_owned()), at(format!("{FILE}-wal"))],
+        })
+    }
+
+    /// Takes a file of the model as it stands: what a sync that begins now puts on the disk.
+    fn synced(&self, path: &Path) {
+        for (each, bytes) in &self.files {
+            if each == path {
+                *bytes.lock().unwrap_or_else(PoisonError::into_inner) = bytes_of(each);
+            }
+        }
+    }
+
+    /// What a loss of power now leaves of the database file and of its journal: each as it stood
+    /// at its last sync, and where `draws` are given, with any part of what was written to it
+    /// since ([`torn`]).
+    fn left(&self, draws: Option<&mut Draws>) -> [Vec<u8>; 2] {
+        let synced = |at: usize| {
+            self.files[at]
+                .1
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        match draws {
+            None => [synced(0), synced(1)],
+            Some(draws) => [
+                torn(&synced(0), &bytes_of(&self.files[0].0), draws),
+                torn(&synced(1), &bytes_of(&self.files[1].0), draws),
+            ],
+        }
+    }
+}
+
+/// The bytes of a file, none where it is not there.
+fn bytes_of(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+
+/// A seeded source of numbers for the parts of a file that a loss of power keeps (splitmix64).
+struct Draws(u64);
+
+impl Draws {
+    /// The next number.
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+/// A file as a loss of power may leave it: the bytes `synced` at its last sync, and of each sector
+/// of 512 bytes that was written since, the sector as it stands `now` or as it was synced, as the
+/// draws say, with the length of either.
+fn torn(synced: &[u8], now: &[u8], draws: &mut Draws) -> Vec<u8> {
+    const SECTOR: usize = 512;
+    let length = match draws.next() % 2 {
+        0 => synced.len(),
+        _ => now.len(),
+    };
+    let padded = |bytes: &[u8]| {
+        let mut padded = bytes.to_vec();
+        padded.resize(length, 0);
+        padded
+    };
+    let (old, new) = (padded(synced), padded(now));
+    let mut file = old.clone();
+    for start in (0..length).step_by(SECTOR) {
+        let end = (start + SECTOR).min(length);
+        if old[start..end] != new[start..end] && draws.next() % 2 == 1 {
+            file[start..end].copy_from_slice(&new[start..end]);
+        }
+    }
+    file
+}
+
+/// A gate that holds each pass of the syncer, or of the checkpointer, of a store while it is shut,
+/// within [`WAIT`].
+#[derive(Default)]
+struct Gate {
+    /// Whether the gate is open, and the passes that it holds.
+    state: Mutex<(bool, u32)>,
+    changed: Condvar,
+}
+
+impl Gate {
+    /// Opens or shuts the gate.
+    fn set(&self, open: bool) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).0 = open;
+        self.changed.notify_all();
+    }
+
+    /// Waits while the gate is shut, within [`WAIT`].
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.1 += 1;
+        self.changed.notify_all();
+        let (mut state, _) = self
+            .changed
+            .wait_timeout_while(state, WAIT, |state| !state.0)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.1 -= 1;
+    }
+
+    /// Waits until the gate holds a pass, within [`WAIT`], and fails the test past it.
+    fn holding(&self) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_state, waited) = self
+            .changed
+            .wait_timeout_while(state, WAIT, |state| state.1 == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!waited.timed_out(), "the gate holds a pass within {WAIT:?}");
+    }
+}
+
+/// Has each pass of the syncer of a store take the journal into the model of the disk, where one is
+/// given, as the sync of the pass begins, and then wait at `gate`: a pass held there is a sync that
+/// takes long, and what the writer commits meanwhile came after the sync began.
+fn watched(store: &SqliteStore, gate: &Arc<Gate>, disk: Option<&Arc<Disk>>) {
+    let (gate, disk) = (Arc::clone(gate), disk.map(Arc::clone));
+    store.syncer.seam(move || {
+        if let Some(disk) = &disk {
+            disk.synced(&disk.files[1].0);
+        }
+        gate.pass();
+        Ok(())
+    });
+}
+
+/// The id and the text of the end of the run `n`, an event of its own.
+fn ended(n: u32) -> (Uuid, String) {
+    let id = format!("019af81b-6c00-7707-8707-0707{n:08x}");
+    let text = format!(
+        r#"{{"id":"{id}","at":"2026-12-07T10:00:00.000Z","node":"019af81b-6c00-7707-8707-070707070700","source":"hook","run":"{id}","kind":"run.ended","version":1,"data":{{"outcome":"closed"}}}}"#
+    );
+    (Uuid::parse_str(&id).expect("the id is a UUID"), text)
+}
+
+/// The journal of the store of a home.
+fn journal_of(home: &Home) -> PathBuf {
+    home.folder().join(format!("{FILE}-wal"))
+}
+
+/// What a job of these tests saw, from its job and from its answer.
+#[derive(Debug)]
+struct Seen {
+    /// The commit of its group, as the job read it.
+    commit: Option<u64>,
+    /// `PRAGMA synchronous` of the writer, as the job read it: 1 is NORMAL and 2 FULL.
+    level: i64,
+    /// The syncs of the journal through the layer at its answer.
+    journal: u64,
+    /// The passes of the syncer that ended at its answer.
+    passes: u64,
+    /// What the store was synced through at its answer.
+    through: u64,
+}
+
+/// Runs a job that appends the end of the run `n` and is answered once it is as `durable` as it
+/// asks, and gives what it saw.
+fn seen(log: &Log, home: &Home, n: u32, durable: Durability) -> Seen {
+    let (journal, syncs) = (journal_of(home), log.syncs().clone());
+    let (answer, answered) = channel();
+    log.run_as(
+        durable,
+        move |store: &mut SqliteStore| {
+            let commit = store.group_commit();
+            let level: i64 = store
+                .connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .map_err(crate::contract::StoreError::new)?;
+            store.append(vec![ended(n).1])?;
+            Ok((commit, level))
+        },
+        move |done| {
+            let _ = answer.send(done.map(|(commit, level)| Seen {
+                commit,
+                level,
+                journal: layer::syncs_of(&journal),
+                passes: syncs.passes(),
+                through: syncs.synced_through(),
+            }));
+        },
+    )
+    .expect("the writer thread runs");
+    answered
+        .recv_timeout(WAIT)
+        .expect("the job is answered")
+        .unwrap_or_else(|error| panic!("the job of the run {n} failed: {error}"))
+}
+
+/// Waits until the syncer of a store ended `passes` passes, within [`WAIT`].
+fn passed(syncs: &Syncs, passes: u64) {
+    syncs.passed(passes, WAIT);
+}
+
+/// A job handed as written is answered with no sync between its commit and its answer: its commit
+/// syncs nothing, under `synchronous=NORMAL`, and the syncer, held at its gate, ended no pass. Once
+/// the gate opens, the syncer syncs the journal behind the answer, and the store is synced through
+/// the commit.
+#[test]
+fn a_job_handed_as_written_is_answered_with_no_sync_between_its_commit_and_its_answer() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-written").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    watched(&store, &gate, None);
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let before = layer::syncs_of(&journal_of(&home));
+    let job = seen(&log, &home, 1, Durability::Written);
+    assert_eq!(job.commit, Some(1), "the job is of the first commit");
+    assert_eq!(job.level, 1, "the group commits under NORMAL");
+    assert_eq!(
+        job.journal, before,
+        "the commit of a job handed as written syncs no journal"
+    );
+    assert_eq!(
+        (job.passes, job.through),
+        (0, 0),
+        "the answer waits for no pass of the syncer, and the store is not synced through it yet"
+    );
+    gate.set(true);
+    passed(log.syncs(), 1);
+    assert_eq!(
+        log.syncs().synced_through(),
+        1,
+        "the syncer syncs the journal behind the answer"
+    );
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+}
+
+/// A job handed as synced is answered after the sync of its commit: its group commits under
+/// `synchronous=FULL`, which synced the journal once before the answer, and the store is synced
+/// through it at its answer, with no pass of the syncer.
+#[test]
+fn a_job_handed_as_synced_is_answered_after_the_sync_of_its_commit() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-synced").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    watched(&store, &gate, None);
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let written = seen(&log, &home, 1, Durability::Written);
+    let synced = seen(&log, &home, 2, Durability::Synced);
+    assert_eq!((written.level, synced.level), (1, 2));
+    assert_eq!(
+        synced.journal,
+        written.journal + 1,
+        "the commit of the job synced the journal once before its answer"
+    );
+    assert_eq!(
+        (synced.commit, synced.through, synced.passes),
+        (Some(2), 2, 0),
+        "the store is synced through the commit at its answer, with no pass of the syncer"
+    );
+    gate.set(true);
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+}
+
+/// A job handed as synced whose group changes no row, after a job handed as written whose commit
+/// the syncer did not sync yet, moves what the store is synced through past no commit: SQLite's
+/// commit of a group that changed nothing writes no frame and syncs nothing, under `FULL` too. The
+/// syncer syncs the commit before it behind the answer, and a loss of power before that pass
+/// leaves a store that the store never said was synced through it.
+#[test]
+fn a_job_handed_as_synced_that_changes_no_row_moves_synced_through_past_no_commit() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty").expect("a home of the kit");
+    let store = opened(&home);
+    let disk = Disk::of(&home);
+    let _kept = layer::keep(Arc::clone(&disk));
+    let gate = Arc::new(Gate::default());
+    watched(&store, &gate, Some(&disk));
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let first = seen(&log, &home, 1, Durability::Written);
+    assert_eq!((first.commit, first.through), (Some(1), 0));
+    let (answer, answered) = channel();
+    log.run(
+        |store: &mut SqliteStore| {
+            let level: i64 = store
+                .connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .map_err(crate::contract::StoreError::new)?;
+            Ok((store.group_commit(), level))
+        },
+        move |done| {
+            let _ = answer.send(done.map_err(|error| error.to_string()));
+        },
+    )
+    .expect("the writer thread runs");
+    assert_eq!(
+        answered.recv_timeout(WAIT).expect("the job is answered"),
+        Ok((Some(2), 2)),
+        "the job is of the second commit, under FULL"
+    );
+    assert_eq!(
+        layer::syncs_of(&journal_of(&home)),
+        first.journal,
+        "the commit of a group that changed no row syncs no journal"
+    );
+    assert_eq!(
+        (log.syncs().committed(), log.syncs().synced_through()),
+        (2, 0),
+        "the store is synced through no commit, the held pass of the syncer aside"
+    );
+    let left = disk.left(None);
+    let after = Home::new("unsynced-empty-after").expect("a home of the kit");
+    std::fs::write(after.folder().join(FILE), &left[0]).expect("the file is written");
+    if !left[1].is_empty() {
+        std::fs::write(journal_of(&after), &left[1]).expect("the journal is written");
+    }
+    let copy = SqliteStore::open(
+        after.folder(),
+        made(),
+        &Roots::default(),
+        moving::Pause::none(),
+    )
+    .expect("the copy opens");
+    let held = copy
+        .store
+        .reader()
+        .get(ended(1).0)
+        .expect("a read")
+        .is_some();
+    copy.store.close().expect("the copy closes");
+    assert!(
+        held || log.syncs().synced_through() < 1,
+        "a loss of power leaves the commit 1 wherever the store said it was synced through it"
+    );
+    gate.set(true);
+    passed(log.syncs(), 1);
+    assert!(
+        log.syncs().synced_through() >= 1,
+        "the syncer syncs the written commit behind the answer"
+    );
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+}
+
+/// The syncer's handle of the journal stays the file of the name of the journal while the journal
+/// starts again many times and is cut back to nothing at each start: SQLite starts the journal
+/// again in the same file and cuts that file, and removes it only as the last connection closes.
+/// A handle of a file that the name no longer named would sync nothing of the journal.
+#[cfg(unix)]
+#[test]
+fn on_unix_the_syncers_handle_stays_the_journal_as_it_starts_again_and_is_cut() {
+    use std::os::unix::fs::MetadataExt as _;
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-handle").expect("a home of the kit");
+    let mut store = opened(&home);
+    store.checkpoints.bound(Bounds {
+        after: u32::MAX,
+        most: 4,
+    });
+    store
+        .connection
+        .execute_batch("PRAGMA journal_size_limit = 0")
+        .expect("the journal is cut back to nothing at each start");
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let journal = journal_of(&home);
+    let mut each = Vec::new();
+    for n in 1..=40 {
+        let job = seen(&log, &home, n, Durability::Written);
+        log.syncs().synced(job.commit.expect("a commit"), WAIT);
+        let named = std::fs::metadata(&journal).expect("the journal is there");
+        each.push((log.syncs().handle(), Some((named.dev(), named.ino()))));
+    }
+    let restarts = bytes_of(&journal).get(12..16).map_or(0, |count| {
+        u32::from_be_bytes([count[0], count[1], count[2], count[3]])
+    });
+    assert!(restarts >= 5, "the journal started again {restarts} times");
+    assert!(
+        each.iter().all(|(handle, named)| handle == named),
+        "the syncer synced the file of the name of the journal at each pass: {each:?}"
+    );
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+}
+
+/// A sync of the syncer that fails leaves what the store is synced through, then and later, and
+/// turns the writer to `synchronous=FULL`: every later group syncs its commit, also of a job
+/// handed as written. What waited for a sync, and what asks for one after the failure, is dropped
+/// without a call. The store keeps the failure, and tells it once to what asked before it, and at
+/// once to what asks after it.
+#[test]
+fn a_sync_of_the_syncer_that_fails_leaves_synced_through_and_turns_the_writer_to_full() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-syncer-fails").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    let shut = Arc::clone(&gate);
+    store.syncer.seam(move || {
+        shut.pass();
+        Err(std::io::Error::other(
+            "the test fails the sync of the syncer",
+        ))
+    });
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let first = seen(&log, &home, 1, Durability::Written);
+    assert_eq!((first.level, first.through), (1, 0));
+    let (waited, waits) = channel::<()>();
+    log.syncs().once_synced(move || {
+        let _ = waited.send(());
+    });
+    let (tell, told) = channel::<String>();
+    let early = tell.clone();
+    log.syncs().once_failed(move |why| {
+        let _ = early.send(why.to_owned());
+    });
+    gate.set(true);
+    passed(log.syncs(), 1);
+    let failure = log.syncs().failure().expect("the store keeps the failure");
+    assert!(
+        failure.contains("the test fails the sync of the syncer"),
+        "{failure}"
+    );
+    // The syncer tells the failure on its thread once the pass ended.
+    assert_eq!(
+        told.recv_timeout(WAIT),
+        Ok(failure.clone()),
+        "what asked before the failure is told why"
+    );
+    log.syncs().once_failed(move |why| {
+        let _ = tell.send(why.to_owned());
+    });
+    assert_eq!(
+        told.try_recv(),
+        Ok(failure.clone()),
+        "what asks after the failure is told at once"
+    );
+    assert_eq!(
+        waits.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected),
+        "what waited for the sync is dropped without a call"
+    );
+    let second = seen(&log, &home, 2, Durability::Written);
+    assert_eq!(
+        second.level, 2,
+        "after a failed sync a group of jobs handed as written commits under FULL"
+    );
+    assert_eq!(
+        second.journal,
+        first.journal + 1,
+        "its commit syncs the journal before its answer"
+    );
+    assert_eq!(
+        log.syncs().synced_through(),
+        0,
+        "a sync that passes after the failure does not move what the store is synced through"
+    );
+    assert_eq!(
+        told.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected),
+        "the failure is told once to each that asked"
+    );
+    let (asked, asks) = channel::<()>();
+    log.syncs().once_synced(move || {
+        let _ = asked.send(());
+    });
+    assert_eq!(
+        asks.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected),
+        "what asks for a sync after the failure is dropped without a call"
+    );
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+}
+
+/// A commit under `synchronous=FULL` whose sync of the journal fails, through the layer, is
+/// answered with its error, leaves what the store is synced through, and turns the writer to
+/// `FULL` for every later group, as a sync of the syncer that fails does.
+#[test]
+fn a_commit_whose_sync_failed_leaves_synced_through_and_turns_the_writer_to_full() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-commit-fails").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    gate.set(true);
+    watched(&store, &gate, None);
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let first = seen(&log, &home, 1, Durability::Written);
+    assert_eq!(first.level, 1);
+    passed(log.syncs(), 1);
+    assert_eq!(log.syncs().synced_through(), 1);
+    let (failed, syncs) = layer::with_a_failing_sync(|| {
+        let (answer, answered) = channel();
+        log.run(
+            |store: &mut SqliteStore| store.append(vec![ended(2).1]),
+            move |done| {
+                let _ = answer.send(done.map(drop).map_err(|error| error.to_string()));
+            },
+        )
+        .expect("the writer thread runs");
+        answered.recv_timeout(WAIT).expect("the job is answered")
+    });
+    assert_eq!(syncs, 1, "the commit synced the journal through the layer");
+    assert!(
+        failed.is_err(),
+        "the job of a commit whose sync failed is answered with the error"
+    );
+    assert!(
+        log.syncs().failure().is_some(),
+        "the store keeps the failure"
+    );
+    let third = seen(&log, &home, 3, Durability::Written);
+    assert_eq!(
+        third.level, 2,
+        "after a failed sync a group of jobs handed as written commits under FULL"
+    );
+    assert_eq!(
+        log.syncs().synced_through(),
+        1,
+        "the store is synced through what it was before the failure, and no further"
+    );
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+}
+
+/// Who copies the journal into the database file in a round of a loss of power.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Copier {
+    /// The writer, after a group, once the journal holds a few frames.
+    Writer,
+    /// The checkpointer, woken after nearly every group, on a connection through the layer.
+    Checkpointer,
+}
+
+/// What the rounds of a loss of power saw.
+#[derive(Default, Debug)]
+struct Losses {
+    /// The copies that a loss of power left, each opened and read.
+    copies: u64,
+    /// Those that lacked a tail of the commits.
+    short: u64,
+    /// The times that the journal started again.
+    restarts: u32,
+}
+
+/// One round of losses of power. The store, opened as the daemon opens it, commits groups of one
+/// to three jobs, five in six handed as written and the others as synced, each after a group of
+/// one written job that holds the writer while they are queued, while the syncer passes
+/// where its gate is open and waits where it is shut, as the draws of the round say, and the
+/// journal is copied into the file and starts again after every few groups. The checkpointer, which
+/// syncs the journal before it copies it, copies where a gate of its own is open and waits before
+/// its copy where it is shut, as the draws say too. Before a loss, the draws may darken the group
+/// and the one before it: both gates are shut through the two, and the jobs of the first are
+/// handed as written, so that the pass of the syncer that the first woke is held. At the loss, that
+/// pass ends, and the next is held before its sync begins: the store is synced through the first
+/// group, and a loss finds the second's commits unsynced. After each group, the round waits until the writer is done
+/// with it: until it woke the syncer, where the group was not synced at its commit, and until the
+/// next group's holding job runs. Then it waits until the syncer synced the group where its gate is
+/// open, or holds a pass where it is shut, and until the checkpointer settles where its gate is
+/// open, so that what a loss of power finds comes from the draws and not from how soon a thread
+/// runs. Every fourth group, a
+/// loss of power: the copy that the model of the disk leaves, and three copies with any part of
+/// what was written since the last sync of each file, as draws of their own say, are each opened as
+/// the daemon opens a store.
+/// Each holds every commit up to some commit, whole, and none after it, and holds every commit
+/// that the store was synced through before the loss. Every commit appends an event of its own,
+/// the holding group's too, so that a store that says it is synced through one commit more than
+/// it is fails the round.
+fn losses_of_power(copier: Copier, seed: u64) -> Losses {
+    const GROUPS: u32 = 48;
+    let home = Home::new(&format!("unsynced-power-{seed}")).expect("a home of the kit");
+    let mut store = opened(&home);
+    match copier {
+        Copier::Writer => store.checkpoints.bound(Bounds {
+            after: u32::MAX,
+            most: 12,
+        }),
+        Copier::Checkpointer => {
+            store.checkpoints.through(layer::NAME);
+            store.checkpoints.bound(Bounds {
+                after: 4,
+                most: u32::MAX,
+            });
+        }
+    }
+    let disk = Disk::of(&home);
+    let _kept = layer::keep(Arc::clone(&disk));
+    let gate = Arc::new(Gate::default());
+    let late = Arc::new(Gate::default());
+    late.set(true);
+    {
+        let (gate, late, disk) = (Arc::clone(&gate), Arc::clone(&late), Arc::clone(&disk));
+        store.syncer.seam(move || {
+            late.pass();
+            disk.synced(&disk.files[1].0);
+            gate.pass();
+            Ok(())
+        });
+    }
+    let copying = Arc::new(Gate::default());
+    let held = Arc::clone(&copying);
+    store.checkpoints.hold(move || held.pass());
+    let copies_settle = store.checkpoints.settles();
+    let (log, running) = Log::start(store, NonZeroUsize::new(8).expect("a queue"))
+        .expect("the writer thread starts");
+    let syncs = log.syncs().clone();
+    let mut draws = Draws(seed);
+    let mut tearing = Draws(!seed);
+    let mut commits: BTreeMap<u64, Vec<Uuid>> = BTreeMap::new();
+    let mut losses = Losses::default();
+    let mut n = 0;
+    let mut dark = false;
+    let mut copied = true;
+    for group in 1..=GROUPS {
+        if group % 4 == 3 {
+            dark = draws.next().is_multiple_of(3);
+        }
+        let dark = dark && group % 4 != 1 && group % 4 != 2;
+        let open = !dark && !draws.next().is_multiple_of(3);
+        gate.set(open);
+        let copies = !dark
+            && match copier {
+                Copier::Writer => true,
+                Copier::Checkpointer => !draws.next().is_multiple_of(3),
+            };
+        let jobs = 1 + draws.next() % 3;
+        let wakes = syncs.wakes();
+        let (go, gone) = channel::<()>();
+        let (running_hold, runs) = channel::<()>();
+        let (answer, answers): (_, Receiver<(Uuid, Option<u64>)>) = channel();
+        n += 1;
+        let (held_id, held_text) = ended(n);
+        let held_answer = answer.clone();
+        log.run_as(
+            Durability::Written,
+            move |store: &mut SqliteStore| {
+                let _ = running_hold.send(());
+                let _ = gone.recv_timeout(WAIT);
+                let commit = store.group_commit();
+                store.append(vec![held_text])?;
+                Ok(commit)
+            },
+            move |done| {
+                if let Ok(commit) = done {
+                    let _ = held_answer.send((held_id, commit));
+                }
+            },
+        )
+        .expect("the writer thread runs");
+        runs.recv_timeout(WAIT).expect("the holding job runs");
+        if copied {
+            copies_settle(WAIT);
+        }
+        copying.set(copies);
+        copied = copies;
+        let mut synced = false;
+        for _ in 0..jobs {
+            n += 1;
+            let (id, text) = ended(n);
+            let durable = match draws.next() % 6 {
+                0 if !dark => Durability::Synced,
+                _ => Durability::Written,
+            };
+            synced |= durable == Durability::Synced;
+            let answer = answer.clone();
+            log.run_as(
+                durable,
+                move |store: &mut SqliteStore| {
+                    let commit = store.group_commit();
+                    store.append(vec![text])?;
+                    Ok(commit)
+                },
+                move |done| {
+                    if let Ok(commit) = done {
+                        let _ = answer.send((id, commit));
+                    }
+                },
+            )
+            .expect("the writer thread runs");
+        }
+        drop(go);
+        for _ in 0..=jobs {
+            let (id, commit) = answers.recv_timeout(WAIT).expect("every job is answered");
+            commits
+                .entry(commit.expect("a job runs in a group"))
+                .or_default()
+                .push(id);
+        }
+        if !synced {
+            syncs.woken(wakes + 1, WAIT);
+        }
+        if open {
+            syncs.synced(syncs.committed(), WAIT);
+        } else if !synced {
+            gate.holding();
+        }
+        if copies {
+            copies_settle(WAIT);
+        }
+        if !group.is_multiple_of(4) {
+            continue;
+        }
+        if dark {
+            late.set(false);
+            let passes = syncs.passes();
+            gate.set(true);
+            syncs.passed(passes + 1, WAIT);
+        }
+        let through = syncs.synced_through();
+        for variant in 0..4 {
+            let left = match variant {
+                0 => disk.left(None),
+                _ => disk.left(Some(&mut tearing)),
+            };
+            let after = Home::new(&format!("unsynced-lost-{seed}-{group}-{variant}"))
+                .expect("a home of the kit");
+            std::fs::write(after.folder().join(FILE), &left[0]).expect("the file is written");
+            if !left[1].is_empty() {
+                std::fs::write(journal_of(&after), &left[1]).expect("the journal is written");
+            }
+            let opened = SqliteStore::open(
+                after.folder(),
+                made(),
+                &Roots::default(),
+                moving::Pause::none(),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "the copy of {copier:?} {seed} after the group {group}, variant {variant}, opens: {error}"
+                )
+            });
+            let reader = opened.store.reader();
+            let mut ended_at = None;
+            for (commit, ids) in &commits {
+                let held = ids
+                    .iter()
+                    .filter(|id| reader.get(**id).expect("a read").is_some())
+                    .count();
+                assert!(
+                    held == 0 || held == ids.len(),
+                    "{copier:?} {seed}, group {group}, variant {variant}: the commit {commit} is there in part, {held} of {}",
+                    ids.len()
+                );
+                match (held > 0, ended_at) {
+                    (true, None) => {}
+                    (true, Some(gap)) => panic!(
+                        "{copier:?} {seed}, group {group}, variant {variant}: the commit {commit} is there after the commit {gap}, which is not"
+                    ),
+                    (false, None) => ended_at = Some(*commit),
+                    (false, Some(_)) => {}
+                }
+            }
+            assert!(
+                ended_at.is_none_or(|gap| gap > through),
+                "{copier:?} {seed}, group {group}, variant {variant}: the store was synced through {through}, and the copy ends before the commit {ended_at:?}"
+            );
+            losses.copies += 1;
+            if ended_at.is_some() {
+                losses.short += 1;
+            }
+            drop(reader);
+            opened.store.close().expect("the copy closes");
+        }
+        if dark {
+            late.set(true);
+            syncs.synced(syncs.committed(), WAIT);
+        }
+    }
+    gate.set(true);
+    copying.set(true);
+    let journal = bytes_of(&journal_of(&home));
+    losses.restarts = journal.get(12..16).map_or(0, |count| {
+        u32::from_be_bytes([count[0], count[1], count[2], count[3]])
+    });
+    running
+        .stop()
+        .expect("the writer thread stops")
+        .close()
+        .expect("the store closes");
+    losses
+}
+
+/// A copy of a store that drops what was written after the last sync of each file, whole or in
+/// part, opens to every commit up to some commit and none after it, never with a gap, and to at
+/// least every commit that the store was synced through. The writer copies the journal into the
+/// file, and the journal starts again over it.
+#[test]
+fn a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_writer_copies_the_journal() {
+    let _one = one_at_a_time();
+    for seed in [1, 2] {
+        let losses = losses_of_power(Copier::Writer, seed);
+        assert!(
+            losses.restarts >= 3 && losses.short >= 1 && losses.copies == 48,
+            "the round {seed} saw too little: {losses:?}"
+        );
+    }
+}
+
+/// As [`a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_writer_copies_the_journal`],
+/// where the checkpointer copies the journal beside the writer.
+#[test]
+fn a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_checkpointer_copies_it() {
+    let _one = one_at_a_time();
+    for seed in [3, 4] {
+        let losses = losses_of_power(Copier::Checkpointer, seed);
+        assert!(
+            losses.restarts >= 3 && losses.short >= 1 && losses.copies == 48,
+            "the round {seed} saw too little: {losses:?}"
+        );
+    }
 }

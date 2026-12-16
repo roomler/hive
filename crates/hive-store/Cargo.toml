@@ -33,5 +33,8 @@ hive-core = { path = "../hive-core", features = ["testing"] }
 hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }

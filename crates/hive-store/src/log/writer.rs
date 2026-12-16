@@ -1,5 +1,6 @@
 //! The writer thread: a thread of its own owns the one writer of a store on SQLite, takes jobs
-//! from a bounded queue, and answers each once what it wrote is on the disk.
+//! from a bounded queue, and answers each once what it wrote is written, or synced to the disk, as
+//! the job asks ([`Durability`]).
 //!
 //! A job is a closure that gets the writer, `&mut SqliteStore`, which is the contract's `Writer`,
 //! `Blobs` and a `Reader` of its own view, so the ingest's `take<W: Writer>` runs in a job as it
@@ -11,11 +12,20 @@
 //!
 //! The thread takes the first job that waits and every job that waits behind it, up to
 //! [`GROUP_MOST`], into one transaction, each job in a savepoint of its own: a job that fails is
-//! rolled back alone, and the others of the group are kept. One commit, one sync of the journal,
-//! answers them all, in the order in which they came. So an idle store commits a job at once, and
-//! a busy one commits many at once, and no timer gathers them. A job that panics is rolled back,
-//! and its `done` is dropped without a call, which a oneshot channel reports as a sender that went
-//! away. A `done` that panics stops neither the thread nor the answers after it.
+//! rolled back alone, and the others of the group are kept. One commit answers them all, in the
+//! order in which they came. So an idle store commits a job at once, and a busy one commits many at
+//! once, and no timer gathers them. A job that panics is rolled back, and its `done` is dropped
+//! without a call, which a oneshot channel reports as a sender that went away. A `done` that
+//! panics stops neither the thread nor the answers after it.
+//!
+//! A job is handed with what it asks before it is answered. [`Log::run`] and [`Log::try_run`]
+//! hand it as [`Durability::Synced`]: its group commits under `synchronous=FULL`, one sync of the
+//! journal for the group where it changed a row, and it is answered after it. [`Log::run_as`] and [`Log::try_run_as`]
+//! may hand it as [`Durability::Written`]: a group of such jobs alone commits without a sync and
+//! is answered at once, and the syncer of the store syncs the journal behind it
+//! (`crate::sqlite::syncer`). The thread wakes the syncer once its queue is empty, and at least
+//! once every [`EVERY`](crate::sqlite::syncer::EVERY) groups of a stream that never empties it. [`Log::syncs`] says how far the
+//! store is synced.
 //!
 //! No commit copies the journal into the database file. Once the jobs of a group are answered, the
 //! thread wakes the checkpointer of the store each time that the journal grew by its bound, and
@@ -36,11 +46,11 @@ use core::fmt;
 use core::num::NonZeroUsize;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 
 use crate::contract::StoreError;
-use crate::sqlite::SqliteStore;
+use crate::sqlite::{Durability, SqliteStore, Syncs};
 
 /// The most jobs in one group, so that one commit stays short.
 pub const GROUP_MOST: usize = 256;
@@ -64,8 +74,8 @@ type Job = Box<dyn FnOnce(Option<&mut SqliteStore>) -> (bool, Finish) + Send>;
 
 /// What the queue carries.
 enum Command {
-    /// A job.
-    Job(Job),
+    /// A job, and what it asks before it is answered.
+    Job(Job, Durability),
     /// The end: the jobs before it run, and the thread gives the store back.
     Stop,
 }
@@ -74,6 +84,8 @@ enum Command {
 #[derive(Clone)]
 pub struct Log {
     queue: SyncSender<Command>,
+    /// How far the store is synced.
+    syncs: Syncs,
 }
 
 /// The writer thread, which gives the store back when it stops.
@@ -106,37 +118,70 @@ impl Log {
     /// Starts the writer thread with the store and a queue of `queue` jobs.
     pub fn start(store: SqliteStore, queue: NonZeroUsize) -> io::Result<(Self, Running)> {
         let (sender, receiver) = sync_channel(queue.get());
+        let syncs = store.syncs();
         let thread = std::thread::Builder::new()
             .name("hive-store-writer".to_owned())
             .spawn(move || work(store, &receiver))?;
-        let log = Self { queue: sender };
+        let log = Self {
+            queue: sender,
+            syncs,
+        };
         Ok((log.clone(), Running { thread, log }))
     }
 
-    /// Queues a job, and waits for room while the queue is full.
+    /// Queues a job that is answered once what it wrote is synced, and waits for room while the
+    /// queue is full.
     pub fn run<R, J, D>(&self, job: J, done: D) -> Result<(), Refused>
     where
         R: Send + 'static,
         J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
-        self.queue
-            .send(Command::Job(boxed(job, done)))
-            .map_err(|_| Refused::Stopped)
+        self.run_as(Durability::Synced, job, done)
     }
 
-    /// Queues a job where there is room, and refuses it at once where there is none.
+    /// Queues a job that is answered once what it wrote is synced, where there is room, and
+    /// refuses it at once where there is none.
     pub fn try_run<R, J, D>(&self, job: J, done: D) -> Result<(), Refused>
     where
         R: Send + 'static,
         J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static,
     {
-        match self.queue.try_send(Command::Job(boxed(job, done))) {
+        self.try_run_as(Durability::Synced, job, done)
+    }
+
+    /// Queues a job that is answered once what it wrote is as `durable` as it asks, and waits for
+    /// room while the queue is full.
+    pub fn run_as<R, J, D>(&self, durable: Durability, job: J, done: D) -> Result<(), Refused>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        self.queue
+            .send(Command::Job(boxed(job, done), durable))
+            .map_err(|_| Refused::Stopped)
+    }
+
+    /// Queues a job that is answered once what it wrote is as `durable` as it asks, where there is
+    /// room, and refuses it at once where there is none.
+    pub fn try_run_as<R, J, D>(&self, durable: Durability, job: J, done: D) -> Result<(), Refused>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        match self.queue.try_send(Command::Job(boxed(job, done), durable)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(Refused::Full),
             Err(TrySendError::Disconnected(_)) => Err(Refused::Stopped),
         }
+    }
+
+    /// How far the store of the thread is synced, which stays readable once the thread stopped.
+    pub fn syncs(&self) -> &Syncs {
+        &self.syncs
     }
 }
 
@@ -195,45 +240,68 @@ fn shared(error: &StoreError) -> StoreError {
     )
 }
 
-/// The loop of the thread: a group after a group, until the end comes or every log is gone.
+/// The loop of the thread: a group after a group, until the end comes or every log is gone. After
+/// each group the thread wakes the syncer at least once every
+/// [`EVERY`](crate::sqlite::syncer::EVERY) groups, and once its queue
+/// is empty, before it waits for the next job, and before it gives the store back.
 fn work(mut store: SqliteStore, queue: &Receiver<Command>) -> SqliteStore {
-    while let Ok(first) = queue.recv() {
-        let (jobs, stop) = gather(first, queue);
+    loop {
+        let first = match queue.try_recv() {
+            Ok(command) => command,
+            Err(TryRecvError::Empty) => {
+                store.sync_behind(true);
+                match queue.recv() {
+                    Ok(command) => command,
+                    Err(_) => break,
+                }
+            }
+            Err(TryRecvError::Disconnected) => break,
+        };
+        let (jobs, durability, stop) = gather(first, queue);
         if !jobs.is_empty() {
-            run_group(&mut store, jobs);
+            run_group(&mut store, jobs, durability);
+            store.sync_behind(false);
         }
         if stop {
             break;
         }
     }
+    store.sync_behind(true);
     store
 }
 
 /// The jobs of one group: the first command and every job that waits behind it, up to
-/// [`GROUP_MOST`], and whether the end came among them. What waits behind the end is not taken:
-/// it is dropped with the queue once the thread gives the store back.
-fn gather(first: Command, queue: &Receiver<Command>) -> (Vec<Job>, bool) {
+/// [`GROUP_MOST`], what the group asks before its jobs are answered, a sync where one of them asks
+/// for it, and whether the end came among them. What waits behind the end is not taken: it is
+/// dropped with the queue once the thread gives the store back.
+fn gather(first: Command, queue: &Receiver<Command>) -> (Vec<Job>, Durability, bool) {
     let mut jobs = Vec::new();
+    let mut durability = Durability::Written;
     let mut next = Some(first);
     while let Some(command) = next {
         match command {
-            Command::Job(job) => jobs.push(job),
-            Command::Stop => return (jobs, true),
+            Command::Job(job, asked) => {
+                if asked == Durability::Synced {
+                    durability = Durability::Synced;
+                }
+                jobs.push(job);
+            }
+            Command::Stop => return (jobs, durability, true),
         }
         if jobs.len() == GROUP_MOST {
             break;
         }
         next = queue.try_recv().ok();
     }
-    (jobs, false)
+    (jobs, durability, false)
 }
 
 /// Runs the jobs of one group in one transaction, each in a savepoint, commits, and answers each
 /// in its order. Where the transaction fails before the commit, the jobs after the failure do not
 /// run, and the group is rolled back.
-fn run_group(store: &mut SqliteStore, jobs: Vec<Job>) {
+fn run_group(store: &mut SqliteStore, jobs: Vec<Job>, durability: Durability) {
     let mut answers: Vec<Finish> = Vec::with_capacity(jobs.len());
-    let mut failed = store.begin_group().err();
+    let mut failed = store.begin_group(durability).err();
     for job in jobs {
         if failed.is_none()
             && let Err(error) = store.mark_job()
@@ -767,6 +835,70 @@ mod tests {
             "the first group takes the 256 jobs that wait, and the second the 44 after them"
         );
         drop(reader);
+        stopped(running);
+    }
+
+    /// The thread wakes the syncer once its queue is empty after a group that did not sync, and at
+    /// least once every 64 groups of a stream that never empties it. Each answer of the stream
+    /// queues the next job, so the queue holds a job after every group but the last: of 200
+    /// groups, the 64th, the 128th and the 192nd wake the syncer, and the last once the queue is
+    /// empty. A group that syncs its commit wakes nothing.
+    #[test]
+    fn the_syncer_is_woken_once_the_queue_is_empty_and_every_64_groups_of_a_stream() {
+        const GROUPS: u16 = 200;
+        /// Queues the job `n` of the stream, whose answer queues the next.
+        fn stream(log: Log, n: u16, last: Sender<u64>) {
+            let next = log.clone();
+            log.try_run_as(
+                Durability::Written,
+                move |store: &mut SqliteStore| store.append(vec![ended(n).1]),
+                move |done| {
+                    assert!(done.is_ok(), "the job {n} of the stream appends");
+                    match n < GROUPS {
+                        true => stream(next, n + 1, last),
+                        false => {
+                            let _ = last.send(next.syncs().wakes());
+                        }
+                    }
+                },
+            )
+            .expect("the queue has room for the next job of the stream");
+        }
+        let (_home, store) = opened("writer-wakes");
+        let (log, running) = Log::start(store, queue(4)).expect("the writer thread starts");
+        let syncs = log.syncs().clone();
+        let (last, lasts) = channel();
+        stream(log.clone(), 1, last);
+        assert_eq!(
+            lasts.recv_timeout(WAIT),
+            Ok(3),
+            "a stream of 200 groups woke the syncer at the 64th, the 128th and the 192nd"
+        );
+        syncs.synced(u64::from(GROUPS), WAIT);
+        assert_eq!(
+            syncs.wakes(),
+            4,
+            "the last group woke the syncer once the queue was empty"
+        );
+        assert_eq!(
+            syncs.synced_through(),
+            u64::from(GROUPS),
+            "the syncer synced the store through the last group"
+        );
+        let (answer, answered) = channel();
+        log.run(
+            |store: &mut SqliteStore| store.append(vec![ended(GROUPS + 1).1]),
+            move |done| {
+                let _ = answer.send(done.is_ok());
+            },
+        )
+        .expect("the writer thread runs");
+        assert_eq!(answered.recv_timeout(WAIT), Ok(true));
+        assert_eq!(
+            (syncs.wakes(), syncs.synced_through()),
+            (4, u64::from(GROUPS) + 1),
+            "a group that syncs its commit wakes nothing, and the store is synced through it"
+        );
         stopped(running);
     }
 
