@@ -1,0 +1,15 @@
+{
+  "language": "français",
+  "outputStyle": "説明",
+  "env": {
+    "GREETING": "Grüße 👋",
+    "ESCAPED": "café 😀 \/ \"quoted\" \\ back",
+    "NUMBERS": [0, -1.5e+3, 2E-2, 1e10]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "~/.claude/état.sh",
+    "padding": 0
+  },
+  "spinnerTipsEnabled": null
+}

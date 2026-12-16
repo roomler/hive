@@ -270,13 +270,17 @@ B12 = [
   "crates/hive-claude/src/setup/**",
   "crates/hive-claude/src/versions/**",
   "crates/hive-claude/fixtures/hooks/**",
+  "crates/hive-claude/fixtures/setup/**",
   "crates/hive-claude/tests/fixtures.rs",
   "crates/hive-claude/tests/keys.rs",
+  "crates/hive-claude/tests/setup.rs",
   "crates/hive/fixtures/skeleton/log/**",
   "crates/hive/fixtures/skeleton/tree.txt",
   "crates/hive/src/cli/hook/**",
   "crates/hive/src/cli/statusline/**",
   "crates/hive/src/setup/claude/**",
+  "crates/hive/tests/hook_budget.rs",
+  "crates/hive/tests/setup_claude.rs",
 ]
 
 B13 = [

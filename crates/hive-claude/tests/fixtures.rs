@@ -18,27 +18,45 @@
 //! a command names is kept: a prompt, a path, the name and the arguments of a slash command, a
 //! message, a branch, the name of a role, a skill or a server.
 //!
-//! The tests over the fixtures run everywhere, CI among them. The adapter reads every recorded
-//! hook of the four points that it reads into its events, and skips every other point as one that
-//! it does not read yet. The test of C8 in `keys.rs` reads the same fixtures for the keys of the
-//! keyed kinds.
+//! The runs of a release are a recording of their own, a recording folder for each run under one
+//! folder, for releases 2.1.346 and 2.1.347 ([`RELEASES`]). The test
+//! `a_recording_of_runs_becomes_their_fixtures` runs only where `HIVE_RECORDING_OF_RUNS` names such
+//! a folder, and scrubs the hooks and the status line of each run of the release that the runs
+//! name into `fixtures/hooks/release-<version>/<run>/` with one scrubber, so that the session that
+//! a run takes up again is the session of the run before it. It leaves out what the runs hold of
+//! another surface, and checks what it wrote as the first scrub does. The runs of release 2.1.347
+//! were scrubbed twice: the second scrub read the fixtures of the first, in which the three keys
+//! of a shell in the background that no rule named then were given back their names of the
+//! harness, and the rules named them.
+//!
+//! The tests over the fixtures run everywhere, CI among them. The adapter reads the recorded hooks
+//! in order, as the daemon takes them, each of a point that it reads into its events by the rules
+//! of the module doc of `hive_claude::hooks`, and skips every other point as one that it does not
+//! read. The test of C8 in `keys.rs` reads the same fixtures for the keys of the keyed kinds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{Mutex, PoisonError};
 
-use hive_adapter::{Adapter, Cx, Input, Known, Observed, Tree, Warning};
+use hive_adapter::{
+    Adapter, Cx, EndedTurn, Input, Known, Observed, OpenCall, OpenRequest, Skipped, Standing, Tree,
+    Warning,
+};
 use hive_claude::adapter::{ClaudeCode, declaration, harness};
-use hive_claude::hooks::not_read_yet;
+use hive_claude::hooks::not_read;
+use hive_claude::hooks::point::HookPoint;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
-use hive_core::event::{Data, EventId, EventKey, KindName, Source, agent, session};
+use hive_core::event::permission::PermissionVerdict;
+use hive_core::event::{Data, Event, Keying, Source};
 use hive_core::id::{
-    AgentId, ExternalId, NodeId, RANDOM_BYTES, ReportedName, SessionId, WorkspaceId,
+    AgentId, ExternalId, NodeId, ProfileKey, RANDOM_BYTES, ReportedName, SessionId, TurnId,
+    WorkspaceId,
 };
 use hive_core::name::AgentName;
-use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting};
+use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEnd};
 use hive_core::time::Timestamp;
 use hive_testkit::scrub::check;
 use hive_testkit::scrub::{BASE_MS, Class, Report, Rules, SCRUBBED, Scrubber, Sort};
@@ -143,10 +161,47 @@ const HOOK: &[(&str, Class)] = &[
     ("input.background_tasks[].status", Class::Keep),
     ("input.background_tasks[].description", Class::Text),
     ("input.background_tasks[].agent_type", ROLE),
+    // As of release 2.1.347: the command of a shell that runs in the background, the person's or
+    // the model's text.
+    ("input.background_tasks[].command", Class::Text),
     ("input.session_crons[].id", Class::Id),
     ("input.session_crons[].schedule", Class::Text),
     ("input.session_crons[].recurring", Class::Keep),
     ("input.session_crons[].prompt", Class::Text),
+    // The window of the model, which the points of a call name as of release 2.1.346.
+    ("input.context_window.context_window_size", Class::Keep),
+    // A start of a session taken up again, as of release 2.1.346: how long it was idle and what
+    // its cache would cost again.
+    ("input.seconds_since_last_response", Class::Keep),
+    ("input.context_tokens", Class::Keep),
+    ("input.prompt_cache_likely_expired", Class::Keep),
+    ("input.estimated_cache_write_usd", Class::Keep),
+    // Setup, PreCompact and PostCompact. The summary and the instructions are the session's.
+    ("input.trigger", Class::Keep),
+    ("input.compact_summary", Class::Text),
+    ("input.custom_instructions", Class::Text),
+    // PreSkillShellCommand.
+    ("input.invoked_by", Class::Keep),
+    // The server of a tool of MCP: its name is the person's or a plugin's, and where it comes from
+    // is a word of the harness.
+    ("input.mcp_server.name", Class::Text),
+    ("input.mcp_server.source", Class::Keep),
+    ("input.permission_suggestions[].mode", Class::Keep),
+    // PostToolUseFailure and StopFailure: the text of an error, and whether the person broke off.
+    ("input.error", Class::Text),
+    ("input.is_interrupt", Class::Keep),
+    // Interrupt: where the person broke off.
+    ("input.via", Class::Keep),
+    // Notification.
+    ("input.notification_type", Class::Keep),
+    ("input.message", Class::Text),
+    // PreModelSwitch and PostModelSwitch. The prices are written as a text.
+    ("input.from_model", Class::Model),
+    ("input.to_model", Class::Model),
+    ("input.requested_model", Class::Model),
+    ("input.cache_ttl", Class::Keep),
+    ("input.pricing", Class::Text),
+    ("input.prompt_cache_warm", Class::Keep),
 ];
 
 /// Where the input of a tool stands: in a hook of a call, in a batch of calls, in a call that a
@@ -168,6 +223,17 @@ const TOOL_INPUT: &[(&str, Class)] = &[
     ("description", Class::Text),
     ("prompt", Class::Text),
     ("subagent_type", ROLE),
+    // As of release 2.1.346: of writing a file, of a search, of a tool found by a search, of a
+    // skill, and of a shell.
+    ("content", Class::Text),
+    ("entry", Class::Text),
+    ("query", Class::Text),
+    ("max_results", Class::Keep),
+    ("output_mode", Class::Keep),
+    // A skill is named by a person or a plugin.
+    ("skill", Class::Text),
+    ("run_in_background", Class::Keep),
+    ("timeout", Class::Keep),
 ];
 
 /// Where the result of a tool stands: in the hook after a call, and in the transcript.
@@ -202,6 +268,36 @@ const TOOL_RESULT: &[(&str, Class)] = &[
     ("outputFile", Class::Path),
     ("canReadOutputFile", Class::Keep),
     ("canContinueAgent", Class::Keep),
+    // As of release 2.1.346: of a skill, of writing a file, of a search, of a tool of MCP, and of a
+    // worker that ended.
+    ("success", Class::Keep),
+    ("commandName", Class::Text),
+    // The rules that a skill allows, as a pattern of a tool and its arguments, which may name a
+    // command of the person.
+    ("allowedTools[]", Class::Text),
+    ("filePath", Class::Path),
+    ("content", Class::Text),
+    ("content[].type", Class::Keep),
+    ("content[].text", Class::Text),
+    ("userModified", Class::Keep),
+    ("matches[]", Class::Text),
+    ("mode", Class::Keep),
+    ("query", Class::Text),
+    ("agentType", ROLE),
+    ("totalDurationMs", Class::Keep),
+    ("totalTokens", Class::Keep),
+    ("totalToolUseCount", Class::Keep),
+    ("toolStats.readCount", Class::Keep),
+    ("toolStats.searchCount", Class::Keep),
+    ("toolStats.bashCount", Class::Keep),
+    ("toolStats.editFileCount", Class::Keep),
+    ("toolStats.linesAdded", Class::Keep),
+    ("toolStats.linesRemoved", Class::Keep),
+    ("toolStats.otherToolCount", Class::Keep),
+    // As of release 2.1.347: of a shell launched in the background, the id of its task, which the
+    // task names at the end of a turn, and the file of its output.
+    ("backgroundTaskId", Class::Id),
+    ("backgroundOutputPath", Class::Path),
 ];
 
 /// The input of the status-line command.
@@ -261,6 +357,11 @@ const STATUS_LINE: &[(&str, Class)] = &[
     ("prompt_cache.miss_causes.*", Class::Text),
     ("rate_limits.seven_day.used_percentage", Class::Keep),
     ("rate_limits.seven_day.resets_at", Class::Time),
+    // The other windows that the page of the status line names, which no recording holds yet.
+    ("rate_limits.five_hour.used_percentage", Class::Keep),
+    ("rate_limits.five_hour.resets_at", Class::Time),
+    ("rate_limits.spend_limit.used_percentage", Class::Keep),
+    ("rate_limits.spend_limit.resets_at", Class::Time),
 ];
 
 /// The lines of the transcript, each of a type. A line of a type that the harness adds later is
@@ -685,7 +786,12 @@ struct Views(PathBuf);
 
 impl Views {
     fn new() -> Self {
-        let folder = env::temp_dir().join(format!("hive-claude-recording-{}", process::id()));
+        Self::named("recording")
+    }
+
+    /// The views of the scrub `what`, in a folder of their own.
+    fn named(what: &str) -> Self {
+        let folder = env::temp_dir().join(format!("hive-claude-{what}-{}", process::id()));
         let _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder)
             .unwrap_or_else(|why| panic!("the folder of the views is not made: {why}"));
@@ -860,13 +966,211 @@ fn each_key_has_one_class() {
     assert_eq!(rules().0.len(), classes.len());
 }
 
-/// The points of the hooks that the adapter reads (the module doc of `hive_claude::hooks`).
-const READ: &[&str] = &[
-    "SessionStart",
-    "SubagentStart",
-    "SubagentStop",
-    "SessionEnd",
-];
+/// The variable that names a recording of runs to scrub: a folder that holds a recording folder for
+/// each run of one release of [`RELEASES`].
+const RECORDING_OF_RUNS: &str = "HIVE_RECORDING_OF_RUNS";
+
+/// A release recorded as a run for each case.
+struct Release {
+    /// The version of the harness that the runs name.
+    version: &'static str,
+    /// The fixtures of the runs, from the folder of this crate: a folder for each run, under the
+    /// name of the run.
+    folder: &'static str,
+    /// The runs, in the order in which they were recorded. A run whose session another takes up
+    /// comes before it.
+    runs: &'static [&'static str],
+    /// The calls of the runs that no point of their own ends, in the order of the runs.
+    unended: &'static [Unended],
+}
+
+/// A call that no point of its own ends: its run, the last four characters of the harness's id of
+/// the call, and how it ends, or `None` where it stays open.
+type Unended = (&'static str, &'static str, Option<&'static str>);
+
+/// The runs of release 2.1.346: a start with nothing done, a run of one call, the same session
+/// taken up again and forked, two refusals, a change of the model, a run ended from outside, two
+/// terminals that ran out and closed, a run that waited for a worker, a start with nothing done
+/// under its own environment, and an interactive run of the person with the status line.
+const RELEASE_2_1_346: Release = Release {
+    version: "2.1.346",
+    folder: "fixtures/hooks/release-2.1.346",
+    runs: &[
+        "h0-dry",
+        "h1-base",
+        "h2-resume",
+        "h3-fork",
+        "h4-refused",
+        "h5-refused-none",
+        "h6-model",
+        "h7-killed",
+        "h8-pty-ran-out",
+        "h9-pty-closed",
+        "h10-subagent-wait",
+        "h11-dry-env",
+        "i1-sitting",
+    ],
+    unended: UNENDED_2_1_346,
+};
+
+/// The runs of release 2.1.347, each with the hooks and the status line as `hive setup claude`
+/// writes them, so that the harness runs a hook only at a point that the adapter reads: a start
+/// that loads nothing of the person's and asks no model, a run without a terminal whose hooks that
+/// do not wait slept before their shims, so that its teardown cancelled two of them before they
+/// reached Hive, a run ended from outside while a command ran, and an interactive run of the
+/// person with the status line through each case of the closings.
+const RELEASE_2_1_347: Release = Release {
+    version: "2.1.347",
+    folder: "fixtures/hooks/release-2.1.347",
+    runs: &["c0-init", "h1-async-teardown", "h2-killed", "i1-sitting"],
+    unended: UNENDED_2_1_347,
+};
+
+/// The releases recorded as a run for each case.
+const RELEASES: &[Release] = &[RELEASE_2_1_346, RELEASE_2_1_347];
+
+/// The files of a run that its fixture takes: the hooks, and the status line where the run drew
+/// one. The stream of a run that the harness ran without a terminal is the surface of block B32,
+/// and is left out.
+const RUN_FILES: &[&str] = &["hooks.jsonl", "status-line.jsonl"];
+
+impl Views {
+    /// The view of one run: links to the files of [`RUN_FILES`] that the run holds, and a
+    /// `recording.json` that says the harness, the version and the system of the run's own and
+    /// names the surfaces that the view holds, and no other.
+    fn of_run(&self, run: &Path, name: &str) -> PathBuf {
+        let view = self.0.join(name);
+        fs::create_dir_all(&view)
+            .unwrap_or_else(|why| panic!("the view {name} is not made: {why}"));
+        let described: Value = serde_json::from_str(
+            &fs::read_to_string(run.join("recording.json"))
+                .unwrap_or_else(|why| panic!("the run {name} holds no recording.json: {why}")),
+        )
+        .unwrap_or_else(|why| panic!("recording.json of the run {name} is no JSON: {why}"));
+        let mut surfaces = Vec::new();
+        for file in RUN_FILES {
+            let from = run.join(file);
+            if !from.is_file() {
+                continue;
+            }
+            fs::hard_link(&from, view.join(file)).unwrap_or_else(|why| {
+                panic!("{file} of the run {name} is not linked into its view, which copies nothing: {why}")
+            });
+            surfaces.push(if *file == "hooks.jsonl" {
+                "hook_command"
+            } else {
+                "status_line"
+            });
+        }
+        let kept = |key: &str| {
+            described
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("recording.json of the run {name} names no {key}"))
+                .to_owned()
+        };
+        let recording = serde_json::json!({
+            "harness": kept("harness"),
+            "version": kept("version"),
+            "system": kept("system"),
+            "surfaces": surfaces,
+        });
+        fs::write(view.join("recording.json"), format!("{recording:#}\n")).unwrap_or_else(|why| {
+            panic!("recording.json of the view {name} is not written: {why}")
+        });
+        view
+    }
+}
+
+/// The release of [`RELEASES`] whose runs a recording of runs holds, each run in a folder of its
+/// name whose `recording.json` names the version of the release.
+fn release_of(recording: &Path) -> &'static Release {
+    let version_of = |run: &str| {
+        let text = fs::read_to_string(recording.join(run).join("recording.json")).ok()?;
+        let described: Value = serde_json::from_str(&text).ok()?;
+        described
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    RELEASES
+        .iter()
+        .find(|release| {
+            release
+                .runs
+                .iter()
+                .all(|run| version_of(run).as_deref() == Some(release.version))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{RECORDING_OF_RUNS} names no folder that holds each run of a release, with the version of the release"
+            )
+        })
+}
+
+/// The runs of a release become their fixtures, one folder for each run, with one scrubber, so that
+/// one id of the recording is one id in every run: the session that a run takes up again is the
+/// session of the run before it. It runs only where `HIVE_RECORDING_OF_RUNS` names the folder of
+/// the runs, as `a_recording_becomes_the_first_fixtures` does for its variable, and writes the
+/// fixtures of the release whose version the runs name, once.
+#[test]
+fn a_recording_of_runs_becomes_their_fixtures() {
+    let Some(recording) = env::var_os(RECORDING_OF_RUNS).filter(|named| !named.is_empty()) else {
+        return;
+    };
+    let recording = PathBuf::from(recording);
+    let release = release_of(&recording);
+    let fixtures = crate_folder().join(release.folder);
+    assert!(
+        !fixtures.exists(),
+        "{} exists: a fixture is written once, so remove it to scrub again",
+        release.folder
+    );
+    let views = Views::named("runs");
+    let mut written = Written(vec![fixtures.clone()]);
+    let mut scrubber = Scrubber::new(rules(), Vec::new());
+    for run in release.runs {
+        let view = views.of_run(&recording.join(run), run);
+        let folder = fixtures.join(run);
+        let report = scrubber
+            .folder(&view, &folder)
+            .unwrap_or_else(|why| panic!("the run {run} does not scrub: {why}"));
+        println!("{run}: {}", counted(&report));
+    }
+    let root = checkout();
+    let own = check::own_names(&root)
+        .unwrap_or_else(|why| panic!("the names to look for do not read: {why}"));
+    let mut findings = Vec::new();
+    for run in release.runs {
+        for file in ["recording.json", SCRUBBED].iter().chain(RUN_FILES) {
+            let path = Path::new("crates/hive-claude")
+                .join(release.folder)
+                .join(run)
+                .join(file);
+            let Ok(bytes) = fs::read(root.join(&path)) else {
+                continue;
+            };
+            findings.extend(check::check(&path, &bytes, Some(&root), &own));
+        }
+    }
+    let listed: Vec<String> = findings
+        .iter()
+        .map(|finding| {
+            format!(
+                "{}:{} breaks the rule {}",
+                finding.file.display(),
+                finding.line,
+                finding.rule
+            )
+        })
+        .collect();
+    assert!(
+        listed.is_empty(),
+        "the scrubbed fixtures break the rules of the check:\n{}",
+        listed.join("\n")
+    );
+    written.0.clear();
+}
 
 /// Each line of a file of a fixture that is not empty, with its number, read as JSON.
 fn lines_of(fixture: &str, file: &str) -> Vec<(usize, Value)> {
@@ -915,11 +1219,78 @@ fn node() -> NodeId {
     NodeId::new(start(), [7; RANDOM_BYTES])
 }
 
-/// Hive launched no session of the recording and ended none: the person started it. Each hook is
-/// read alone, so Hive holds the start of no session.
-struct Nothing;
+/// What Hive holds of the sessions of a recording as it takes the events of its hooks, one after
+/// the other: the starts that it took, the calls and the requests that stand open, in the order of
+/// the hooks, as the daemon answers them in the order of their stamps, and the ends of each turn. Hive launched no
+/// session of a recording, since the person started each, so it ended none either: an end that
+/// the harness reported is no end that Hive made, and a session that the person takes up again
+/// ends again, as the daemon has it.
+#[derive(Default)]
+struct Taken {
+    started: Mutex<BTreeSet<SessionId>>,
+    open: Mutex<BTreeMap<SessionId, Standing>>,
+    ends: Mutex<BTreeMap<(SessionId, TurnId), Vec<EndedTurn>>>,
+}
 
-impl Known for Nothing {
+impl Taken {
+    fn take(&self, events: &[Event]) {
+        for event in events {
+            let Some(session) = event.session else {
+                continue;
+            };
+            if let Data::SessionStarted(_) = &event.data {
+                self.started
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(session);
+            }
+            if let (Data::TurnEnded(ended), Some(agent), Some(turn)) =
+                (&event.data, event.agent, event.turn)
+            {
+                let end = TurnEnd {
+                    at: event.at,
+                    cause: ended.cause,
+                };
+                self.ends
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry((session, turn))
+                    .or_default()
+                    .push(EndedTurn::new(agent, end));
+            }
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            let open = open.entry(session).or_default();
+            match (&event.data, event.agent, event.turn) {
+                (Data::ToolCalled(called), Some(agent), Some(turn)) => open.calls.push(
+                    OpenCall::new(called.harness_id.clone(), called.tool.clone(), agent, turn),
+                ),
+                (Data::ToolFinished(finished), _, _) => open
+                    .calls
+                    .retain(|call| call.harness_id != finished.harness_id),
+                (Data::PermissionRequested(requested), Some(agent), Some(turn)) => open
+                    .requests
+                    .push(OpenRequest::new(requested.tool.clone(), agent, turn)),
+                (Data::PermissionDecided(decided), Some(agent), _) => open
+                    .requests
+                    .retain(|request| (request.agent, &request.tool) != (agent, &decided.tool)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The calls that stand open in every session, by the harness's id of each.
+    fn open_calls(&self) -> BTreeSet<String> {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .flat_map(|open| &open.calls)
+            .filter_map(|call| call.harness_id.as_ref().map(|id| id.as_str().to_owned()))
+            .collect()
+    }
+}
+
+impl Known for Taken {
     fn session(&self, _: &ExternalId) -> Option<Tree> {
         None
     }
@@ -928,243 +1299,632 @@ impl Known for Nothing {
         None
     }
 
-    fn started(&self, _: SessionId) -> bool {
-        false
+    fn started(&self, session: SessionId) -> bool {
+        self.started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session)
+    }
+
+    fn standing(&self, session: SessionId) -> Standing {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn turn_ends(&self, session: SessionId, turn: TurnId) -> Vec<EndedTurn> {
+        self.ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(session, turn))
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
 /// What the adapter makes of the input of a recorded hook, at the start of the tests and with
-/// entropy of the seed 7.
-fn observed(input: &Value) -> Observed {
+/// entropy of the seed 7, with what Hive took before it.
+fn observed(input: &Value, known: &dyn Known) -> Observed {
     let bytes = serde_json::to_vec(input)
         .unwrap_or_else(|why| panic!("an input of the fixture is JSON: {why}"));
     let clock = SimulatedClock::new(start());
     let entropy = SeededEntropy::new(7);
-    let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+    let cx = Cx::new(node(), &clock, &entropy, known);
     ClaudeCode::observing()
         .observe(Input::new(&Source::Hook, &bytes), &cx)
         .unwrap_or_else(|error| panic!("the adapter reads no hook: {error:?}"))
 }
 
-#[test]
-fn each_recorded_hook_of_a_point_that_is_read_gives_its_events() {
-    let hooks = lines_of(HOOKS, "hooks.jsonl");
-    // The workers whose start the recording holds.
-    let started: BTreeSet<&str> = hooks
-        .iter()
-        .filter(|(_, line)| point_of(line) == "SubagentStart")
-        .filter_map(|(_, line)| text(&line["input"], "agent_id"))
-        .collect();
-    let declared = declaration();
-    let mut read: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut unstarted = Vec::new();
-    for (number, line) in &hooks {
-        let point = point_of(line);
-        if !READ.contains(&point) {
-            continue;
+/// What a recording of hooks gave, read in order: the events of each kind, and each skip by what
+/// it says, a point not read by its name.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct Tally {
+    events: BTreeMap<&'static str, usize>,
+    skipped: BTreeMap<String, usize>,
+}
+
+impl Tally {
+    /// A tally of these counts, for the expected one of a fixture.
+    fn of(events: &[(&'static str, usize)], skipped: &[(&str, usize)]) -> Self {
+        Self {
+            events: events.iter().copied().collect(),
+            skipped: skipped
+                .iter()
+                .map(|(what, count)| ((*what).to_owned(), *count))
+                .collect(),
         }
+    }
+}
+
+/// What a skip says, for a tally.
+fn said(skipped: &Skipped) -> String {
+    match skipped {
+        Skipped::PointNotRead { point } => format!("not read: {}", point.as_str()),
+        Skipped::BadId { what } | Skipped::Unreadable { what } | Skipped::NoId { what } => {
+            (*what).to_owned()
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+/// The harness's id that keys an event of a kind keyed by its occurrence, as the module doc of
+/// `hive_claude::hooks` says: `Some` of the id of the input that keys it, or `None` where its id
+/// is made.
+fn key_of<'a>(kind: &str, point: &str, input: &'a Value) -> Option<&'a str> {
+    let named = |key: &str| {
+        Some(text(input, key).unwrap_or_else(|| panic!("{point} names no {key} for {kind}")))
+    };
+    match kind {
+        "session.started" => named("session_id"),
+        // An end at no prompt names no id of the harness, and has a made id.
+        "session.ended" => text(input, "prompt_id"),
+        "turn.started" => named("prompt_id"),
+        "agent.started" | "agent.finished" => named("agent_id"),
+        "tool.called" | "tool.finished" | "permission.decided" => named("tool_use_id"),
+        "skill.loaded" if point == "PostToolUse" => named("tool_use_id"),
+        _ => None,
+    }
+}
+
+/// Reads the recorded hooks of a fixture in order, as the daemon takes them, and holds each event
+/// to the rules of the module doc of `hive_claude::hooks`: the source, the time and the node of
+/// the hook, the tree of the session that the person started, the worker of `agent_id`, the turn
+/// of `prompt_id`, and the key that the input gives, or for a closing the key of a call that
+/// stood open before the hook. It gives the tally of what the hooks gave.
+fn read_hooks(fixture: &str) -> Tally {
+    let mut tally = Tally::default();
+    read_hooks_into(fixture, &Taken::default(), &mut tally);
+    tally
+}
+
+/// Reads the recorded hooks of a fixture as [`read_hooks`] does, with what Hive took before them,
+/// into a tally.
+fn read_hooks_into(fixture: &str, taken: &Taken, tally: &mut Tally) {
+    let declared = declaration();
+    for (number, line) in lines_of(fixture, "hooks.jsonl") {
+        let point = point_of(&line);
         let input = &line["input"];
         assert_eq!(
             text(input, "hook_event_name"),
             Some(point),
-            "line {number}: the recorder names the point of its input"
+            "{fixture} line {number}: the recorder names the point of its input"
         );
-        let observed = observed(input);
-        assert!(
-            observed.skipped.is_empty(),
-            "line {number}, {point}, was skipped: {:?}",
-            observed.skipped
-        );
-        assert_eq!(observed.warnings, [Warning::NoVersion], "line {number}");
-        let [event] = observed.events.as_slice() else {
-            panic!(
-                "line {number}, {point}, gave {} events, not one",
-                observed.events.len()
-            );
-        };
-        let harness_id = external(
-            text(input, "session_id").unwrap_or_else(|| panic!("line {number} names no session")),
-        );
-        let tree = Tree::by_hand(&declared.harness, declared.session_ids, node(), &harness_id);
+        let open_before = taken.open_calls();
+        let observed = observed(input, taken);
+        taken.take(&observed.events);
         assert_eq!(
-            (&event.source, event.at, event.node, event.actor.as_ref()),
-            (&Source::Hook, start(), node(), None),
-            "line {number}, {point}"
+            observed.warnings,
+            [Warning::NoVersion],
+            "{fixture} line {number}"
         );
-        match point {
-            "SessionStart" => {
-                let folder = text(input, "cwd")
-                    .unwrap_or_else(|| panic!("line {number}, SessionStart, names no folder"));
-                let started = session::Started {
-                    harness: harness(),
-                    workspace: WorkspaceId::derived(node(), folder),
-                    harness_id: Some(harness_id.clone()),
-                };
-                assert_eq!(
-                    event.data,
-                    Data::SessionStarted(started),
-                    "line {number}, SessionStart"
+        for skipped in &observed.skipped {
+            *tally.skipped.entry(said(skipped)).or_default() += 1;
+        }
+        let session = external(
+            text(input, "session_id")
+                .unwrap_or_else(|| panic!("{fixture} line {number} names no session")),
+        );
+        let tree = Tree::by_hand(&declared.harness, declared.session_ids, node(), &session);
+        let worker = text(input, "agent_id").map(|id| AgentId::worker(tree.session, &external(id)));
+        let turn = text(input, "prompt_id").map(|id| TurnId::derived(tree.session, &external(id)));
+        for event in &observed.events {
+            let kind = event.data.name();
+            let at = format!("{fixture} line {number}, {point}, {kind}");
+            assert_eq!(
+                (&event.source, event.at, event.node, event.run),
+                (&Source::Hook, start(), node(), Some(tree.run)),
+                "{at}"
+            );
+            let place = match kind {
+                "agent.started" | "agent.finished" => (worker, None, None),
+                "session.started" | "session.reported" | "session.ended" | "session.resumed"
+                | "session.compacted" => (Some(tree.agent), Some(tree.session), None),
+                _ => (Some(worker.unwrap_or(tree.agent)), Some(tree.session), turn),
+            };
+            assert_eq!(
+                (event.agent, event.session, event.turn),
+                place,
+                "{at}: the agent, the session and the turn"
+            );
+            assert_eq!(event.actor, None, "{at}: Hive knows no person here");
+            let closing = matches!(point, "Stop" | "StopFailure" | "Interrupt")
+                && matches!(kind, "tool.finished" | "permission.decided");
+            if closing {
+                let key = event.data.key().map(ExternalId::as_str);
+                assert!(
+                    key.is_some_and(|key| open_before.contains(key)) && event.id.is_derived(),
+                    "{at}: a closing is keyed by a call that stood open, {key:?}"
                 );
-                let key = EventKey {
-                    session: tree.session,
-                    kind: KindName::of::<session::Started>(),
-                    harness_id,
-                };
+            } else if event.data.keying() == Keying::Occurrence {
+                let key = key_of(kind, point, input);
                 assert_eq!(
-                    event.id,
-                    EventId::derived(&key),
-                    "line {number}: the start is keyed by the harness's id of the session"
+                    event.data.key().map(ExternalId::as_str),
+                    key,
+                    "{at}: the key"
                 );
-                assert_eq!(
-                    (event.run, event.agent, event.session),
-                    (Some(tree.run), Some(tree.agent), Some(tree.session)),
-                    "line {number}, SessionStart"
-                );
+                assert_eq!(event.id.is_derived(), key.is_some(), "{at}: the id");
             }
-            "SessionEnd" => {
-                let key = EventKey {
-                    session: tree.session,
-                    kind: KindName::of::<session::Ended>(),
-                    harness_id: harness_id.clone(),
-                };
-                assert_eq!(
-                    event.data,
-                    Data::SessionEnded(session::Ended {
-                        cause: EndCause::Closed {},
-                        harness_id: Some(harness_id),
-                    }),
-                    "line {number}, SessionEnd"
-                );
-                assert_eq!(
-                    event.id,
-                    EventId::derived(&key),
-                    "line {number}: the end is keyed by the harness's id of the session"
-                );
-                assert_eq!(
-                    (event.run, event.agent, event.session),
-                    (Some(tree.run), Some(tree.agent), Some(tree.session)),
-                    "line {number}, SessionEnd"
-                );
-            }
-            _ => {
-                let id = text(input, "agent_id")
-                    .unwrap_or_else(|| panic!("line {number}, {point}, names no agent"));
-                let worker = AgentId::worker(tree.session, &external(id));
-                assert_eq!(
-                    (event.run, event.agent, event.session),
-                    (Some(tree.run), Some(worker), None),
-                    "line {number}, {point}: the worker of its agent_id, hosted in the session"
-                );
-                let named = agent::Worker {
-                    session: tree.session,
-                    harness_id: external(id),
-                };
-                let kind = if point == "SubagentStart" {
-                    KindName::of::<agent::Started>()
-                } else {
-                    KindName::of::<agent::Finished>()
-                };
-                let key = EventKey {
-                    session: tree.session,
-                    kind,
-                    harness_id: external(id),
-                };
-                assert_eq!(
-                    event.id,
-                    EventId::derived(&key),
-                    "line {number}, {point}: keyed by the session and the worker's agent_id"
-                );
-                let role = text(input, "agent_type").unwrap_or_default();
-                if point == "SubagentStart" {
-                    let Data::AgentStarted(started) = &event.data else {
-                        panic!("line {number}, SubagentStart, gave {:?}", event.data);
-                    };
+            match &event.data {
+                Data::SessionStarted(started) => {
+                    let folder = text(input, "cwd")
+                        .unwrap_or_else(|| panic!("{at}: a start that names no folder"));
+                    assert_eq!(
+                        (&started.harness, started.workspace),
+                        (&harness(), WorkspaceId::derived(node(), folder)),
+                        "{at}"
+                    );
+                }
+                Data::AgentStarted(started) => {
+                    let role = text(input, "agent_type").unwrap_or_default();
                     let name = if role.is_empty() {
                         "worker".to_owned()
                     } else {
                         role.to_ascii_lowercase()
                     };
                     let name: AgentName = name.parse().unwrap_or_else(|error| {
-                        panic!("line {number}: {name} is no name of an agent: {error:?}")
+                        panic!("{at}: {name} is no name of an agent: {error:?}")
                     });
-                    assert_eq!(started.parent, Some(tree.agent), "line {number}");
                     assert_eq!(
-                        started.name, name,
-                        "line {number}: the worker is named by its role"
+                        (started.parent, &started.name, started.hosting),
+                        (Some(tree.agent), &name, Hosting::InSession),
+                        "{at}"
                     );
                     assert_eq!(
                         started.role,
                         ReportedName::from_reported(role).map(|name| AgentRole::Reported { name }),
-                        "line {number}: the role keeps the type as the harness spelled it"
+                        "{at}: the role keeps the type as the harness spelled it"
                     );
-                    assert_eq!(started.hosting, Hosting::InSession, "line {number}");
-                    assert_eq!(started.worker, Some(named), "line {number}");
-                    assert!(
-                        started.step.is_none()
-                            && started.template.is_none()
-                            && started.brief.is_none(),
-                        "line {number}"
-                    );
-                } else {
-                    assert_eq!(
-                        event.data,
-                        Data::AgentFinished(agent::Finished {
-                            outcome: AgentOutcome::Done,
-                            worker: Some(named),
-                        }),
-                        "line {number}, SubagentStop"
-                    );
-                    if role.is_empty() && !started.contains(id) {
-                        unstarted.push(*number);
-                    }
                 }
+                Data::AgentFinished(finished) => {
+                    assert_eq!(finished.outcome, AgentOutcome::Done, "{at}");
+                }
+                _ => {}
             }
+            *tally.events.entry(kind).or_default() += 1;
         }
-        *read.entry(point).or_default() += 1;
+        if HookPoint::named(point).is_some() {
+            assert_eq!(
+                observed.seen.first().map(|seen| seen.session),
+                Some(tree.session),
+                "{fixture} line {number}: the session was seen"
+            );
+        } else {
+            assert_eq!(
+                (observed.events.len(), observed.skipped.as_slice()),
+                (0, [not_read(point)].as_slice()),
+                "{fixture} line {number}: a point that the adapter does not read"
+            );
+        }
     }
-    let read: Vec<(&str, usize)> = read.into_iter().collect();
-    assert_eq!(
-        read,
-        [
-            ("SessionEnd", 1),
-            ("SessionStart", 1),
-            ("SubagentStart", 2),
-            ("SubagentStop", 4),
+}
+
+/// The hooks of each tested version map to their expected events: those of the first session of
+/// release 2.1.332, and those of the runs of releases 2.1.346 and 2.1.347, each release read in the
+/// order of its runs with what Hive took before, so that the run that takes a session up again
+/// finds its start held. The counts follow the table of the module doc of `hive_claude::hooks`
+/// point by point; each event is held to its source, its tree, its turn and its key by
+/// [`read_hooks_into`].
+#[test]
+fn each_recorded_payload_of_each_supported_version_maps_to_its_expected_events() {
+    let tested: Vec<&str> = hive_claude::versions::TESTED
+        .iter()
+        .map(|(first, last)| {
+            assert_eq!(first, last, "each range is one version, as B04 asks");
+            *first
+        })
+        .collect();
+    assert_eq!(tested, ["2.1.332", "2.1.346", "2.1.347"]);
+    let mut recordings = vec![("2.1.332", crate_folder().join(HOOKS).join("recording.json"))];
+    for release in RELEASES {
+        recordings.extend(release.runs.iter().map(|run| {
+            let folder = crate_folder().join(release.folder).join(run);
+            (release.version, folder.join("recording.json"))
+        }));
+    }
+    for (version, recording) in recordings {
+        let described: Value = serde_json::from_str(
+            &fs::read_to_string(&recording)
+                .unwrap_or_else(|why| panic!("{} does not read: {why}", recording.display())),
+        )
+        .unwrap_or_else(|why| panic!("{} is no JSON: {why}", recording.display()));
+        assert_eq!(described["version"], version, "the fixture of {version}");
+    }
+    let tally = read_hooks(HOOKS);
+    // The first session of release 2.1.332: one start and one end, four prompts, the slash command
+    // of a skill, seven calls of which two asked, two workers, and four ends of a turn. The two
+    // skills of the person's slash command ran forked: each stopped with an empty agent_type and
+    // never started, and gives nothing.
+    let expected = Tally::of(
+        &[
+            ("agent.finished", 2),
+            ("agent.started", 2),
+            ("permission.decided", 7),
+            ("permission.requested", 2),
+            ("session.ended", 1),
+            ("session.reported", 1),
+            ("session.started", 1),
+            ("skill.loaded", 1),
+            ("tool.called", 7),
+            ("tool.finished", 7),
+            ("tool.reported", 7),
+            ("turn.ended", 4),
+            ("turn.started", 4),
         ],
-        "the recorded hooks of the points that the adapter reads"
+        &[
+            ("a stop of a sub-agent of an empty type", 2),
+            ("not read: InstructionsLoaded", 1),
+            ("not read: MessageDisplay", 8),
+            ("not read: PostToolBatch", 5),
+        ],
     );
-    // The two skills of the person's slash command ran forked: each ended with an empty
-    // agent_type and never started, and each end is read as the end of the worker of its id.
+    assert_eq!(tally, expected, "what the hooks of the first session gave");
+
+    let tally = read_runs(&RELEASE_2_1_346);
+    // The runs of release 2.1.346: 14 starts, of which the resume of the base run is resumed and
+    // the start after the compaction of the interactive run gives nothing; 12 ends, each read, two
+    // of them at no prompt; 26 prompts, the slash command of a skill and a skill that the model
+    // loaded; 23 calls, of which 16 ended and one failed at their own points, three were refused
+    // and one interrupted at the points that ended their turns, and two stand open, of the run
+    // ended from outside and of the terminal closed under its run; 20 stops and 2 interrupts end
+    // their turns; 3 workers, and 11 stops of the harness's own agents give nothing.
+    let expected = Tally::of(
+        &[
+            ("agent.finished", 3),
+            ("agent.started", 3),
+            ("permission.decided", 20),
+            ("permission.requested", 9),
+            ("session.compacted", 1),
+            ("session.ended", 12),
+            ("session.reported", 12),
+            ("session.resumed", 1),
+            ("session.started", 12),
+            ("skill.loaded", 2),
+            ("tool.called", 23),
+            ("tool.finished", 21),
+            ("tool.reported", 17),
+            ("turn.ended", 22),
+            ("turn.started", 26),
+        ],
+        &[
+            ("a stop of a sub-agent of an empty type", 11),
+            ("not read: MessageDisplay", 21),
+            ("not read: Notification", 8),
+            ("not read: PostModelSwitch", 3),
+            ("not read: PostToolBatch", 19),
+            ("not read: PreCompact", 1),
+            ("not read: PreModelSwitch", 3),
+            ("not read: PreSkillShellCommand", 2),
+            ("not read: Setup", 2),
+        ],
+    );
     assert_eq!(
-        unstarted.len(),
-        2,
-        "the stops with an empty agent_type and no start, at the lines {unstarted:?}"
+        tally, expected,
+        "what the hooks of the runs of release 2.1.346 gave"
+    );
+
+    let tally = read_runs(&RELEASE_2_1_347);
+    // The runs of release 2.1.347, with the hooks as setup writes them, so that no point comes that
+    // the adapter does not read: 4 starts; 3 ends, one of them at no prompt, of the start that
+    // asked no model, and none of the run ended from outside; 15 prompts, of which the interactive
+    // run gives one turn twice, where the person typed while a command ran, and a turn to the
+    // notice of each of two tasks in the background; 14 calls, of which 9 ended at their own
+    // points, three were refused at the points that ended their turns, by a rule and a hook at
+    // `Stop` and by the person at `Interrupt`, one was interrupted where the person stopped it as
+    // it ran, and one stands open, of the run ended from outside; 6 requests, of which the request
+    // of the call interrupted stays undecided; 11 stops and 2 interrupts end their turns; one
+    // worker, and 10 stops of the harness's own agents give nothing.
+    let expected = Tally::of(
+        &[
+            ("agent.finished", 1),
+            ("agent.started", 1),
+            ("permission.decided", 12),
+            ("permission.requested", 6),
+            ("session.ended", 3),
+            ("session.reported", 4),
+            ("session.started", 4),
+            ("tool.called", 14),
+            ("tool.finished", 13),
+            ("tool.reported", 9),
+            ("turn.ended", 13),
+            ("turn.started", 15),
+        ],
+        &[("a stop of a sub-agent of an empty type", 10)],
+    );
+    assert_eq!(
+        tally, expected,
+        "what the hooks of the runs of release 2.1.347 gave"
     );
 }
 
+/// The hooks of the runs of a release, read in the order of the runs with what Hive took before,
+/// into a tally.
+fn read_runs(release: &Release) -> Tally {
+    let taken = Taken::default();
+    let mut tally = Tally::default();
+    for run in release.runs {
+        read_hooks_into(&format!("{}/{run}", release.folder), &taken, &mut tally);
+    }
+    tally
+}
+
+/// The calls of the runs of release 2.1.346 that no point of their own ends, by the run and the
+/// last four characters of the harness's id of each, with how they end: at the `Stop` of a turn
+/// whose question nobody could answer, refused; at the `Interrupt` with which the person refused
+/// a question, refused; at the `Interrupt` with which the person stopped a command that they had
+/// let run, interrupted; and open, where no point ends the turn, as in the run
+/// ended from outside and the terminal closed under its run, whose `SessionEnd` closes nothing.
+const UNENDED_2_1_346: &[Unended] = &[
+    ("h4-refused", "Aace", Some("refused")),
+    ("h5-refused-none", "aA3D", Some("refused")),
+    ("h7-killed", "0AeE", None),
+    ("h9-pty-closed", "A1AA", None),
+    ("i1-sitting", "01ee", Some("interrupted")),
+    ("i1-sitting", "AbEc", Some("refused")),
+];
+
+/// The calls of the runs of release 2.1.347 that no point of their own ends, as for
+/// [`UNENDED_2_1_346`]: open, in the run ended from outside while its command ran; and in the
+/// interactive run, refused at the `Interrupt` with which the person dismissed a question with
+/// Esc, whose reason is that of a refusal, refused at the `Stop` of a turn whose call a deny rule
+/// refused and of one whose call a hook of `PreToolUse` blocked, neither of which asked, and
+/// interrupted at the `Interrupt` with which the person stopped a command that they had let run.
+/// The request of that last call stands undecided: no point says that the person let it run.
+const UNENDED_2_1_347: &[Unended] = &[
+    ("h2-killed", "0ABB", None),
+    ("i1-sitting", "0A3a", Some("refused")),
+    ("i1-sitting", "AAce", Some("refused")),
+    ("i1-sitting", "a0c1", Some("refused")),
+    ("i1-sitting", "aAfD", Some("interrupted")),
+];
+
+/// Each call of the runs of each release that no point of its own ends closes as its recording
+/// says: refused where the harness refused it, interrupted where the person stopped it as it ran,
+/// and open where nothing ended its turn. A closing is keyed by its call, at the turn of the call,
+/// and a call refused gets the decision `deny` beside its end; a call interrupted gets none.
 #[test]
-fn each_recorded_hook_of_another_point_is_skipped_as_one_not_read_yet() {
-    let mut skipped = 0;
-    for (number, line) in lines_of(HOOKS, "hooks.jsonl") {
-        let point = point_of(&line);
-        if READ.contains(&point) {
+fn the_calls_that_no_point_ends_close_as_the_recordings_say() {
+    for release in RELEASES {
+        closings_hold(release);
+    }
+}
+
+/// The calls of the runs of a release that no point of their own ends are those of its list, each
+/// ended as the list says, by the rules of
+/// [`the_calls_that_no_point_ends_close_as_the_recordings_say`].
+fn closings_hold(release: &Release) {
+    let mut seen = Vec::new();
+    for run in release.runs {
+        let fixture = format!("{}/{run}", release.folder);
+        let taken = Taken::default();
+        let mut called = BTreeSet::new();
+        let mut ended_at_their_points = BTreeSet::new();
+        let mut closed: BTreeMap<String, (String, bool)> = BTreeMap::new();
+        for (number, line) in lines_of(&fixture, "hooks.jsonl") {
+            let point = point_of(&line).to_owned();
+            let input = &line["input"];
+            let observed = observed(input, &taken);
+            taken.take(&observed.events);
+            let short = |id: &ExternalId| {
+                let id = id.as_str();
+                id[id.len().saturating_sub(4)..].to_owned()
+            };
+            for event in &observed.events {
+                match &event.data {
+                    Data::ToolCalled(called_now) => {
+                        called.extend(called_now.harness_id.as_ref().map(short));
+                    }
+                    Data::ToolFinished(finished) => {
+                        let call = short(finished.harness_id.as_ref().unwrap_or_else(|| {
+                            panic!("{fixture} line {number}: an end names its call")
+                        }));
+                        if matches!(point.as_str(), "Stop" | "StopFailure" | "Interrupt") {
+                            let outcome = format!("{:?}", finished.outcome).to_lowercase();
+                            closed.entry(call).or_default().0 = outcome;
+                        } else {
+                            ended_at_their_points.insert(call);
+                        }
+                    }
+                    Data::PermissionDecided(decided)
+                        if decided.verdict == PermissionVerdict::Deny =>
+                    {
+                        assert!(
+                            matches!(point.as_str(), "Stop" | "StopFailure" | "Interrupt"),
+                            "{fixture} line {number}: a refusal outside a closing"
+                        );
+                        let call = short(decided.harness_id.as_ref().unwrap_or_else(|| {
+                            panic!("{fixture} line {number}: a decision names its call")
+                        }));
+                        closed.entry(call).or_default().1 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for call in &called {
+            if ended_at_their_points.contains(call) {
+                continue;
+            }
+            let how = closed.get(call).map(|(outcome, denied)| {
+                assert_eq!(
+                    *denied,
+                    outcome == "refused",
+                    "{run} {call}: a refused call is denied, and an interrupted one is not decided"
+                );
+                outcome.as_str()
+            });
+            let stands = taken
+                .open_calls()
+                .iter()
+                .any(|id| id.ends_with(call.as_str()));
+            assert_eq!(
+                how.is_none(),
+                stands,
+                "{run} {call}: open where nothing closed it"
+            );
+            seen.push((*run, call.clone(), how.map(str::to_owned)));
+        }
+    }
+    let expected: Vec<(&str, String, Option<String>)> = release
+        .unended
+        .iter()
+        .map(|(run, call, how)| (*run, (*call).to_owned(), how.map(str::to_owned)))
+        .collect();
+    assert_eq!(
+        seen, expected,
+        "the calls of release {} that no point ends",
+        release.version
+    );
+}
+
+/// The key of a profile that an envelope of Hive's own command names, invented.
+const PROFILE: &str = "9c41d07be2a6f358";
+
+/// What the adapter makes of the bytes of a recorded input of the status line, at the start of the
+/// tests and with entropy of the seed 7. The bytes are the line as it was recorded, so that each
+/// number reads as it is written.
+fn status_of(bytes: &[u8]) -> Observed {
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let known = Taken::default();
+    let cx = Cx::new(node(), &clock, &entropy, &known);
+    ClaudeCode::observing()
+        .observe(Input::new(&Source::StatusLine, bytes), &cx)
+        .unwrap_or_else(|error| panic!("the adapter reads no status line: {error:?}"))
+}
+
+/// Each recorded status of the first session of release 2.1.332 and of the interactive runs of
+/// releases 2.1.346 and 2.1.347 gives one reading of its session, bare as the harness hands it and
+/// in the envelope of Hive's own command: the version that it states, which is tested, a window of
+/// the limits for each that it holds, the context where its last request used any, the cache where
+/// it says one, and the model, the effort, the cost and the size of the window, which every
+/// reading of the recordings states from the first on. Nothing is skipped.
+#[test]
+fn each_recorded_status_gives_one_reading_of_its_session() {
+    let sitting = |release: &Release| format!("{}/i1-sitting", release.folder);
+    for (fixture, drawn) in [
+        (HOOKS.to_owned(), 15),
+        (sitting(&RELEASE_2_1_346), 49),
+        (sitting(&RELEASE_2_1_347), 24),
+    ] {
+        let fixture = fixture.as_str();
+        let readings = read_statuses(fixture);
+        assert_eq!(
+            readings, drawn,
+            "{fixture} drew its status line {drawn} times"
+        );
+    }
+}
+
+/// Reads each recorded status of a fixture by the rules of
+/// [`each_recorded_status_gives_one_reading_of_its_session`], and counts them.
+fn read_statuses(fixture: &str) -> usize {
+    let path = crate_folder().join(fixture).join("status-line.jsonl");
+    let recorded = fs::read_to_string(&path)
+        .unwrap_or_else(|why| panic!("{} does not read: {why}", path.display()));
+    let mut readings = 0;
+    for (number, line) in (1_usize..).zip(recorded.lines()) {
+        if line.trim().is_empty() {
             continue;
         }
-        let observed = observed(&line["input"]);
-        assert!(
-            observed.events.is_empty(),
-            "line {number}, {point}: {:?}",
-            observed.events
-        );
-        assert_eq!(
-            observed.skipped,
-            [not_read_yet(point)],
-            "line {number}, {point}: an input of the harness that reads, of a point that the adapter does not read yet"
-        );
-        assert_eq!(observed.warnings, [Warning::NoVersion], "line {number}");
-        skipped += 1;
+        let input: Value = serde_json::from_str(line)
+            .unwrap_or_else(|why| panic!("line {number} is no JSON: {why}"));
+        let wrapped = format!(r#"{{"profile":"{PROFILE}","status":{line}}}"#);
+        for (bytes, profile) in [(line, None), (wrapped.as_str(), Some(PROFILE))] {
+            let observed = status_of(bytes.as_bytes());
+            assert!(
+                observed.skipped.is_empty() && observed.warnings.is_empty(),
+                "line {number}: {:?} {:?}",
+                observed.skipped,
+                observed.warnings
+            );
+            assert!(
+                observed.tested.is_some(),
+                "line {number}: its version is tested"
+            );
+            assert_eq!(observed.seen.len(), 1, "line {number}");
+            let [event] = observed.events.as_slice() else {
+                panic!("line {number} gave {} events", observed.events.len());
+            };
+            assert_eq!(event.source, Source::StatusLine);
+            let Data::SessionStatusRead(read) = &event.data else {
+                panic!("line {number} gave {}", event.data.name());
+            };
+            assert_eq!(
+                read.harness_version.as_ref().map(ExternalId::as_str),
+                text(&input, "version"),
+                "line {number}"
+            );
+            let windows =
+                input
+                    .get("rate_limits")
+                    .and_then(Value::as_object)
+                    .map_or(0, |windows| {
+                        windows
+                            .values()
+                            .filter(|window| {
+                                window.get("used_percentage").is_some_and(Value::is_number)
+                            })
+                            .count()
+                    });
+            assert_eq!(read.limits.len(), windows, "line {number}");
+            let used = input
+                .pointer("/context_window/current_usage")
+                .and_then(Value::as_object)
+                .is_some_and(|usage| {
+                    [
+                        "input_tokens",
+                        "cache_creation_input_tokens",
+                        "cache_read_input_tokens",
+                    ]
+                    .iter()
+                    .any(|key| {
+                        usage
+                            .get(*key)
+                            .and_then(Value::as_u64)
+                            .is_some_and(|n| n > 0)
+                    })
+                });
+            assert_eq!(read.context.is_some(), used, "line {number}");
+            assert_eq!(
+                read.cache.is_some(),
+                input.get("prompt_cache").is_some_and(Value::is_object),
+                "line {number}"
+            );
+            assert!(
+                read.model.is_some()
+                    && read.effort.is_some()
+                    && read.harness_cost.is_some()
+                    && read.context_window.is_some(),
+                "line {number}: {read:?}"
+            );
+            assert_eq!(read.profile.as_ref().map(ProfileKey::as_str), profile);
+        }
+        readings += 1;
     }
-    assert_eq!(skipped, 39, "the recorded hooks of the other points");
+    readings
 }
 
 /// Every id of a sub-agent that the recorded hooks hold has the form that the doc of `HookInput`

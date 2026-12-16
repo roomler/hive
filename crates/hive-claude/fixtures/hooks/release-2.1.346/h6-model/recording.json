@@ -1,0 +1,8 @@
+{
+  "harness": "claude-code",
+  "surfaces": [
+    "hook_command"
+  ],
+  "system": "windows",
+  "version": "2.1.346"
+}

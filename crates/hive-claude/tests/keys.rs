@@ -23,14 +23,20 @@
 //!   end of a worker in the background as the note that the harness sends as a prompt of its own
 //!   (`origin.kind` `task-notification`), which holds no `agent_id`. A skill that runs forked
 //!   stops with no start, so the keys of the ends are not all keys of starts.
-//! - **`session.ended`** has its key in the hook `SessionEnd` alone, the `session_id`, which is
-//!   the key of the start of the session.
+//! - **`session.ended`** has its key in the hook `SessionEnd` alone, the `prompt_id` of the
+//!   prompt at which the session ended (`session::Ended::reported`). A session that is taken up
+//!   again and ends again ends at another prompt, under another key. An end at `/exit` names a
+//!   prompt of its own, which no `turn.started` names, so the row is about no other kind. An end
+//!   at no prompt, as of a session that took no input, has no key and a made id, which the daemon
+//!   draws from the stamp of the shim, so that a hook that comes again writes no second end.
 //! - **`permission.requested`** has its key on no surface. The hook `PermissionRequest` holds the
 //!   call that waits, but not the id of the call, and neither the status line nor the transcript
 //!   shows a request. So one source writes the kind with a made id (`writers.unidentified` of the
 //!   declaration), or a reader of the hooks pairs the request with the `PreToolUse` of its call.
-//! - **`permission.decided`** has its key in the transcript alone, on the line of the result of
-//!   the call, which also holds decisions that nobody was asked for, made by the settings.
+//! - **`permission.decided`** has its key in the hooks at the end of each call, `PostToolUse`,
+//!   the `tool_use_id` of the call that was let run, and in the transcript, on the line of the
+//!   result of the call, which also holds decisions that nobody was asked for, made by the
+//!   settings.
 //! - **`model_request.completed`** has its key in the transcript alone, and one request stands on
 //!   as many lines as its answer has blocks.
 //! - The other kinds of a request to the model did not occur in the recorded session.
@@ -220,15 +226,17 @@ const TABLE: &[Row] = &[
             key: "sessionId",
         }]),
     },
-    // SessionEnd names the session that ends, the key of its start. Neither the status line nor
-    // the transcript shows an end.
+    // SessionEnd names the prompt at which the session ended. The end at `/exit` names a prompt
+    // that no UserPromptSubmit names, so the end is about no other kind. An end at no prompt, of a
+    // session that took no input, names none and has a made id; the first recording holds no such
+    // end. Neither the status line nor the transcript shows an end.
     Row {
         kind: "session.ended",
-        of: Some("session.started"),
+        of: None,
         hooks: Key::In(&[Place {
             lines: Lines::Point("SessionEnd"),
             each: "input",
-            key: "session_id",
+            key: "prompt_id",
         }]),
         status_line: NONE,
         transcript: NONE,
@@ -310,15 +318,19 @@ const TABLE: &[Row] = &[
         status_line: NONE,
         transcript: NONE,
     },
-    // The transcript holds each decision on the line of the result of its call
-    // (`permissionDecision`): by the person where the harness asked, and by the settings where
-    // nobody was asked. No hook of the recording is a decision: the person allowed both requests,
-    // which shows only as the call going on, and PermissionDenied, which names the call, did not
-    // fire.
+    // A call that ran was let run: the hooks decide `allow` at the end of each call that ran,
+    // keyed by the call (PostToolUse), whoever let it run. The transcript holds each decision on
+    // the line of the result of its call (`permissionDecision`): by the person where the harness
+    // asked, and by the settings where nobody was asked. PermissionDenied, which names the call
+    // that auto mode refused, did not fire.
     Row {
         kind: "permission.decided",
         of: Some("tool.called"),
-        hooks: Key::Unseen(&[Lines::Point("PermissionDenied")]),
+        hooks: Key::In(&[Place {
+            lines: Lines::Point("PostToolUse"),
+            each: "input",
+            key: "tool_use_id",
+        }]),
         status_line: NONE,
         transcript: Key::In(&[Place {
             lines: Lines::Holding("permissionDecision"),
