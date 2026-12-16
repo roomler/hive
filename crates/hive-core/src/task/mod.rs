@@ -72,9 +72,12 @@ impl ChecklistItemId {
 checked_by! {
     /// A unit of work inside a run, with an owner and a status. The record, as the module says.
     ///
-    /// An item is listed once. Every other rule of a task spans two events, a status and the
-    /// owner or the checks, and is listed by [`Task::contradictions`]. Serialised as its fields,
-    /// `{"id":"<id>","run":"<id>","title":"sha256:...","description":null,"owner":"<id>","status":"in_review","checklist":[...],"ticket":"214"}`.
+    /// An item is listed once, and a task that Hive keeps has a title. A task mirrored from a
+    /// harness's own list names the harness's id of it, has no checklist of Hive's, and has a
+    /// title only where the store could keep it. Every other rule of a task spans two events, a
+    /// status and the owner or the checks, and is listed by [`Task::contradictions`]. Serialised
+    /// as its fields,
+    /// `{"id":"<id>","run":"<id>","title":"sha256:...","description":null,"owner":"<id>","status":"in_review","checklist":[...],"ticket":"214","harness_id":null}`.
     Task(TaskFields) = "TaskFields", TaskError
 }
 
@@ -86,8 +89,9 @@ pub struct TaskFields {
     pub id: TaskId,
     /// The run the task belongs to.
     pub run: RunId,
-    /// What to do, in a few words, as a body.
-    pub title: BodyRef,
+    /// What to do, in a few words, as a body, or `None` for a task of a harness's own list whose
+    /// title the store could not keep.
+    pub title: Option<BodyRef>,
     /// What to do, at length, as a body, or `None`.
     pub description: Option<BodyRef>,
     /// The agent working on it, or `None` while nobody is.
@@ -98,17 +102,22 @@ pub struct TaskFields {
     pub checklist: Vec<ChecklistItem>,
     /// The ticket the task mirrors, by its id in the tracker of the run's project.
     pub ticket: Option<ExternalId>,
+    /// The harness's id of the task in its own list, such as `"3"`, for a task mirrored from it,
+    /// or `None` for a task that Hive keeps.
+    pub harness_id: Option<ExternalId>,
 }
 
 impl TaskFields {
-    /// The rule of a task: each item listed once.
+    /// The rules of a task: each item listed once, and a title for a task that Hive keeps.
     fn check(&self) -> Result<(), TaskError> {
         let mut ids = BTreeSet::new();
-        if self.checklist.iter().all(|item| ids.insert(item.id)) {
-            Ok(())
-        } else {
-            Err(TaskError::DuplicateItem)
+        if !self.checklist.iter().all(|item| ids.insert(item.id)) {
+            return Err(TaskError::DuplicateItem);
         }
+        if self.harness_id.is_none() && self.title.is_none() {
+            return Err(TaskError::NoTitle);
+        }
+        Ok(())
     }
 }
 
@@ -293,6 +302,8 @@ pub enum TaskError {
     OpenItems,
     /// The agent's evidence that names a workspace and no commit, whose repository it would say.
     Workspace,
+    /// A task that Hive keeps, with no title. Only a task of a harness's own list may lack one.
+    NoTitle,
 }
 
 impl fmt::Display for TaskError {
@@ -307,6 +318,7 @@ impl fmt::Display for TaskError {
             Self::NoOwner => "a task that is doing has an owner",
             Self::OpenItems => "a task is done when every item is checked",
             Self::Workspace => "the agent's evidence names a workspace only with its commit",
+            Self::NoTitle => "a task that Hive keeps has a title",
         })
     }
 }
@@ -333,7 +345,7 @@ mod tests {
 
     fn task(owner: &str, status: &str, items: &[String]) -> String {
         format!(
-            r#"{{"id":"{RUN}","run":"{RUN}","title":"{BODY}0","description":null,"owner":{owner},"status":"{status}","checklist":[{}],"ticket":"214"}}"#,
+            r#"{{"id":"{RUN}","run":"{RUN}","title":"{BODY}0","description":null,"owner":{owner},"status":"{status}","checklist":[{}],"ticket":"214","harness_id":null}}"#,
             items.join(",")
         )
     }
@@ -400,6 +412,30 @@ mod tests {
             ..fields
         };
         assert_eq!(Task::new(twice), Err(TaskError::DuplicateItem));
+    }
+
+    /// A task that Hive keeps has a title. A task mirrored from a harness's own list names the
+    /// harness's id of it, and may lack a title while the store keeps none.
+    #[test]
+    fn a_task_of_hive_has_a_title_and_a_mirror_may_lack_one() {
+        let kept = task("null", "todo", &[]);
+        let untitled = kept.replace(&format!(r#""title":"{BODY}0""#), r#""title":null"#);
+        assert_ne!(untitled, kept);
+        let fields = read(&kept).unwrap().into_fields();
+        assert_eq!(
+            Task::new(TaskFields {
+                title: None,
+                ..fields.clone()
+            }),
+            Err(TaskError::NoTitle),
+            "a task that Hive keeps is made without a title: hold it in TaskFields::check"
+        );
+        assert!(read(&untitled).is_err());
+        let mirror = untitled.replace(r#""harness_id":null"#, r#""harness_id":"3""#);
+        let task = read(&mirror).unwrap();
+        assert_eq!(serde_json::to_string(&task).unwrap(), mirror);
+        assert_eq!(task.title, None);
+        assert_eq!(task.harness_id.as_ref().map(ExternalId::as_str), Some("3"));
     }
 
     #[test]

@@ -806,6 +806,9 @@ pub enum EventError {
     /// derived from the session that the harness reported it in and the harness's id of it. Only a
     /// writer holds it.
     Worker,
+    /// A task of a harness's own list under an id other than the one derived from the envelope's
+    /// session and the harness's id of the task. Only a writer holds it.
+    Mirror,
     /// A launch of a session with some but not all of a cause, a carry and the session it
     /// continues, or that continues itself.
     Launch,
@@ -922,6 +925,9 @@ impl fmt::Display for EventError {
             ),
             Self::Worker => f.write_str(
                 "a start or an end of a worker that the harness named is about the agent derived from the worker",
+            ),
+            Self::Mirror => f.write_str(
+                "a task of a harness's own list has the id derived from its session and the harness's id of the task",
             ),
             Self::Launch => f.write_str(
                 "a later generation names its cause, its carry and the session it continues, all three, and continues another session",

@@ -105,7 +105,8 @@ fn any_item() -> impl Strategy<Value = ChecklistItem> {
     )
 }
 
-/// The fields of a task, which may list an item twice.
+/// The fields of a task, which may list an item twice, and may lack a title whether a harness's
+/// list holds the task or not.
 pub fn any_task_fields() -> impl Strategy<Value = TaskFields> {
     let items = proptest::collection::vec(any_item(), 0..3).prop_flat_map(|items| {
         // Now and then an item appears twice.
@@ -117,18 +118,31 @@ pub fn any_task_fields() -> impl Strategy<Value = TaskFields> {
             },
         )
     });
-    let head = (id(TaskId::new), id(RunId::new), body_ref(), of(body_ref()));
-    let rest = (of(id(AgentId::new)), every(), of(external_id()));
+    let head = (
+        id(TaskId::new),
+        id(RunId::new),
+        of(body_ref()),
+        of(body_ref()),
+    );
+    let rest = (
+        of(id(AgentId::new)),
+        every(),
+        of(external_id()),
+        of(external_id()),
+    );
     (head, rest, items).prop_map(
-        |((id, run, title, description), (owner, status, ticket), checklist)| TaskFields {
-            id,
-            run,
-            title,
-            description,
-            owner,
-            status,
-            checklist,
-            ticket,
+        |((id, run, title, description), (owner, status, ticket, harness_id), checklist)| {
+            TaskFields {
+                id,
+                run,
+                title,
+                description,
+                owner,
+                status,
+                checklist,
+                ticket,
+                harness_id,
+            }
         },
     )
 }

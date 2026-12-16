@@ -11,13 +11,18 @@
 //!
 //! The kinds have no key. Hive writes what happens to a task that it keeps. What a harness reports
 //! of a task of its own, such as a list that an agent keeps inside the harness, is written by one
-//! source for each occurrence, the one that the adapter of the harness names.
+//! source for each occurrence, the one that the adapter of the harness names. Such a task is a
+//! mirror: it names the harness's id of the task in its own list, its id is derived from the
+//! envelope's session and that id ([`TaskId::derived`]), and its title may be missing, since a
+//! title is a body and the store keeps no body before the sanitizer's gate opens.
 
 use std::collections::BTreeSet;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::body::BodyRef;
 use crate::id::{AgentId, ExternalId};
@@ -30,15 +35,27 @@ use crate::time::Duration;
 /// `task.created`: a task was made, with its checklist.
 ///
 /// The actor is none, a person, an agent, a schedule or a rule: who made it, such as the
-/// coordinator or a person, and none where Hive mirrored the task from a ticket. Serialised as
-/// `{"id":"<id>","title":"sha256:...","description":null,"owner":null,"checklist":[...],"ticket":"214"}`.
+/// coordinator or a person, and none where Hive mirrored the task from a ticket or from a
+/// harness's own list. A task that Hive keeps has a title. A task mirrored from a harness's own
+/// list names the harness's id of the task, sits in the envelope's session, has the id derived from
+/// that session and that id, and has a title only where the store could keep it.
+///
+/// The second version adds the harness's id and lets the title be missing. A task is written in
+/// the lowest version that holds it: a task that Hive keeps in the first, byte for byte as before
+/// the second version, and a mirrored task in the second. The reader reads both, the first as a
+/// task that Hive keeps, and refuses a text of the second version that the first holds. Serialised
+/// as `{"id":"<id>","title":"sha256:...","description":null,"owner":null,"checklist":[...],"ticket":"214"}`,
+/// and in the second version as
+/// `{"id":"<id>","title":null,"description":null,"owner":"<id>","checklist":[],"ticket":null,"harness_id":"3"}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = harness_id_required)]
 pub struct Created {
     /// The task's id.
     pub id: TaskId,
-    /// What to do, in a few words, as a body.
-    pub title: BodyRef,
+    /// What to do, in a few words, as a body, or `None` for a task of a harness's own list whose
+    /// title the store could not keep. A task that Hive keeps has a title.
+    pub title: Option<BodyRef>,
     /// What to do, at length, as a body, or `None`.
     pub description: Option<BodyRef>,
     /// The agent that works on it, or `None` while nobody does.
@@ -47,18 +64,121 @@ pub struct Created {
     pub checklist: Vec<ChecklistItemSpec>,
     /// The ticket the task mirrors, by its id in the tracker of the run's project.
     pub ticket: Option<ExternalId>,
+    /// The harness's id of the task in its own list, such as `"3"`, for a task mirrored from it, or
+    /// `None` for a task that Hive keeps. It stands only in the second version, which this build
+    /// writes for a mirrored task alone, so the schema of that version asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ExternalId")]
+    pub harness_id: Option<ExternalId>,
 }
 
+/// The second version of `task.created`, which names the harness's id of a mirrored task and in
+/// which the title may be missing.
+const SECOND: Version = match Version::new(2) {
+    Some(version) => version,
+    None => Version::FIRST,
+};
+
 impl Kind for Created {
+    const NAME: &'static str = "task.created";
+    const VERSION: Version = SECOND;
+    const OLDEST: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Turn);
+    const WHO: Who = Who::Either;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// Each item of the checklist once. A mirrored task sits in a session, and a task that Hive
+    /// keeps has a title.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        once(&self.checklist)?;
+        match &self.harness_id {
+            Some(_) if event.session.is_none() => Err(EventError::TooShallow),
+            None if self.title.is_none() => Err(EventError::Task(TaskError::NoTitle)),
+            _ => Ok(()),
+        }
+    }
+
+    /// A mirrored task has the id derived from the envelope's session and the harness's id of the
+    /// task, so that the task that two hooks report is one task, and the lists of two sessions
+    /// never meet.
+    fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
+        match (&self.harness_id, event.session) {
+            (Some(harness_id), Some(session))
+                if self.id != TaskId::derived(session, harness_id) =>
+            {
+                Err(EventError::Mirror)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The first version for a task that Hive keeps, and the second for a mirrored task or one
+    /// without a title, which the first cannot hold.
+    fn version(&self) -> Version {
+        if self.harness_id.is_none() && self.title.is_some() {
+            Version::FIRST
+        } else {
+            SECOND
+        }
+    }
+
+    /// The first version, which this build writes for every task that Hive keeps.
+    fn older_schemas(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> Vec<(Version, schemars::Schema)> {
+        vec![(Version::FIRST, CreatedV1::json_schema(generator))]
+    }
+
+    /// The first version: a task that Hive keeps, with its title and no harness's id.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: CreatedV1 = read_kind(version, data)?;
+        Ok(Self {
+            id: old.id,
+            title: Some(old.title),
+            description: old.description,
+            owner: old.owner,
+            checklist: old.checklist,
+            ticket: old.ticket,
+            harness_id: None,
+        })
+    }
+}
+
+/// The schema of the second version asks for the harness's id, as this build writes that version
+/// for a mirrored task alone.
+fn harness_id_required(schema: &mut schemars::Schema) {
+    if let Some(required) = schema
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        required.push("harness_id".into());
+    }
+}
+
+/// The first version of `task.created`, which this build writes for a task that Hive keeps and
+/// reads through the upcast of the second: the task with its title, and no harness's id.
+/// Serialised as
+/// `{"id":"<id>","title":"sha256:...","description":null,"owner":null,"checklist":[...],"ticket":"214"}`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreatedV1 {
+    id: TaskId,
+    title: BodyRef,
+    description: Option<BodyRef>,
+    owner: Option<AgentId>,
+    checklist: Vec<ChecklistItemSpec>,
+    ticket: Option<ExternalId>,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for CreatedV1 {}
+
+impl Kind for CreatedV1 {
     const NAME: &'static str = "task.created";
     const VERSION: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Turn);
     const WHO: Who = Who::Either;
     const KEYING: Keying = Keying::Unkeyed;
-
-    fn check(&self, _: &EventFields) -> Result<(), EventError> {
-        once(&self.checklist)
-    }
 }
 
 /// `task.updated`: a task's status, owner or checklist changed.
@@ -189,7 +309,9 @@ fn once(checklist: &[ChecklistItemSpec]) -> Result<(), EventError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, read, round_trip, text};
+    use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, SESSION, made, read, round_trip, text};
+    use crate::event::{Data, Event};
+    use crate::id::SessionId;
 
     const BODY: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
     const ITEM: &str = "019af463-8f9b-7008-8203-040506070809";
@@ -218,6 +340,123 @@ mod tests {
         };
         round_trip(&serde_json::to_string(&updated("null").unwrap()).unwrap());
         assert_eq!(updated(&format!("[{twice}]")).unwrap_err(), duplicate);
+    }
+
+    /// The data of a task created, with this title, owner and harness's id, each a JSON value, and
+    /// the harness's id written only where it is given.
+    fn created(id: &str, title: &str, owner: &str, harness_id: Option<&str>) -> String {
+        let mirror = harness_id.map_or(String::new(), |harness_id| {
+            format!(r#","harness_id":{harness_id}"#)
+        });
+        format!(
+            r#"{{"id":"{id}","title":{title},"description":null,"owner":{owner},"checklist":[],"ticket":null{mirror}}}"#
+        )
+    }
+
+    /// The text of a task created at the depth of a session, in this version.
+    fn in_session(data: &str, version: u32) -> String {
+        text(EVENT, Created::NAME, data, "null", Depth::Session)
+            .replace(r#""version":1,"#, &format!(r#""version":{version},"#))
+    }
+
+    /// The id that a task of the harness's list "3" in the session of the tests has.
+    fn mirrored() -> TaskId {
+        let session: SessionId = SESSION.parse().unwrap();
+        TaskId::derived(session, &ExternalId::try_from("3".to_owned()).unwrap())
+    }
+
+    /// A task that Hive keeps is written in the first version, byte for byte as before the second
+    /// came, and a task mirrored from a harness's own list in the second, with the harness's id,
+    /// with a title or without one. Both read back, the first through the upcast as a task with
+    /// no harness's id. A text of the second version that the first holds, a text of the first
+    /// with a harness's id, a text of the first without a title and a harness's id written `null`
+    /// are refused, so that a task has one stored form.
+    #[test]
+    fn a_task_is_written_in_the_lowest_version_that_holds_it() {
+        let title = format!(r#""{BODY}""#);
+        let kept = created(OTHER, &title, "null", None);
+        let first = in_session(&kept, 1);
+        let event = round_trip(&first);
+        assert_eq!(event.data.version(), Version::FIRST);
+        let Data::TaskCreated(read_back) = &event.data else {
+            panic!("a task created: {event:?}");
+        };
+        assert_eq!(read_back.title.as_ref().map(BodyRef::as_str), Some(BODY));
+        assert_eq!(read_back.harness_id, None);
+        let id = mirrored().to_string();
+        let owner = format!(r#""{AGENT}""#);
+        for title in ["null", title.as_str()] {
+            let mirror = created(&id, title, &owner, Some(r#""3""#));
+            let event = round_trip(&in_session(&mirror, 2));
+            assert_eq!(event.data.version(), SECOND);
+            let Data::TaskCreated(read_back) = &event.data else {
+                panic!("a task created: {event:?}");
+            };
+            assert_eq!(read_back.id, mirrored());
+            assert_eq!(
+                read_back.harness_id.as_ref().map(ExternalId::as_str),
+                Some("3")
+            );
+            assert!(made(&in_session(&mirror, 2)).is_ok());
+        }
+        // Made by a node, a mirrored task that becomes one that Hive keeps is the first version
+        // again.
+        let titled = created(&id, &title, &owner, Some(r#""3""#));
+        let mut fields = round_trip(&in_session(&titled, 2)).into_fields();
+        if let Data::TaskCreated(task) = &mut fields.data {
+            task.harness_id = None;
+            task.owner = None;
+            task.id = OTHER.parse().unwrap();
+        }
+        let made_again = Event::new(fields).unwrap();
+        assert_eq!(serde_json::to_string(&made_again).unwrap(), first);
+        for refused in [
+            in_session(&kept, 2),
+            in_session(&created(&id, &title, &owner, Some(r#""3""#)), 1),
+            in_session(&created(&id, &title, &owner, Some("null")), 2),
+            in_session(&created(OTHER, "null", "null", None), 1),
+        ] {
+            assert!(
+                matches!(read(&refused), Err(EventError::Data { .. })),
+                "{refused} is read. A task is written in the lowest version that holds it, and read only there: Created::version and read_kind in src/event/kind.rs"
+            );
+        }
+        let third = in_session(&created(&id, "null", &owner, Some(r#""3""#)), 3);
+        assert!(matches!(read(&third), Err(EventError::LaterVersion)));
+    }
+
+    /// A task that Hive keeps has a title, a mirrored task sits in a session, and a node makes a
+    /// mirrored task only under the id derived from its session and the harness's id of it. A
+    /// reader derives no id again, so it reads a mirrored task under another id.
+    #[test]
+    fn a_mirror_sits_in_its_session_under_the_derived_id_and_a_task_of_hive_has_a_title() {
+        let untitled = in_session(&created(OTHER, "null", "null", None), 2);
+        assert_eq!(
+            read(&untitled).unwrap_err(),
+            EventError::Task(TaskError::NoTitle),
+            "a task that Hive keeps is read without a title: hold it in Created::check"
+        );
+        let id = mirrored().to_string();
+        let mirror = created(&id, "null", "null", Some(r#""3""#));
+        let at_the_run = text(EVENT, Created::NAME, &mirror, "null", Depth::Run)
+            .replace(r#""version":1,"#, r#""version":2,"#);
+        assert_eq!(
+            read(&at_the_run).unwrap_err(),
+            EventError::TooShallow,
+            "a mirrored task is read outside a session: hold it in Created::check"
+        );
+        let other = created(OTHER, "null", "null", Some(r#""3""#));
+        assert!(read(&in_session(&other, 2)).is_ok());
+        assert_eq!(
+            made(&in_session(&other, 2)).unwrap_err(),
+            EventError::Mirror,
+            "a mirrored task is made under an id that its session and the harness's id do not derive: hold it in Created::check_making"
+        );
+        let another_list = created(&id, "null", "null", Some(r#""4""#));
+        assert_eq!(
+            made(&in_session(&another_list, 2)).unwrap_err(),
+            EventError::Mirror
+        );
     }
 
     #[test]

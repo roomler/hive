@@ -195,6 +195,7 @@ task.created /checklist/#/by(verifier)/role RoleName definition of a role
 task.created /checklist/#/id ChecklistItemId
 task.created /checklist/#/text BodyRef label
 task.created /description BodyRef label
+task.created /harness_id ExternalId label
 task.created /id TaskId
 task.created /owner AgentId
 task.created /ticket ExternalId label
