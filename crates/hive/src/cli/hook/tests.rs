@@ -347,18 +347,23 @@ fn a_daemon_that_is_down_costs_one_bounded_connect_and_spools() {
     let port = gone.local_addr().expect("a bound port").port();
     drop(gone);
     api_file(nobody.folder(), port);
+    // The bound of time holds the ask alone, with a wait for the answer far past it, and not the
+    // keep in the spool that follows, whose syncs a loaded disk may stall for longer.
     let home = nobody.folder().to_owned();
     let (said, came) = mpsc::channel();
     thread::spawn(move || {
-        let _ = said.send(shim_of(&home, INPUT, &around(2)));
+        let body: Arc<[u8]> = INPUT.into();
+        let target = format!("{HOOKS}{CLAUDE_CODE}");
+        let _ = said.send(post(&home, &target, &[], &body, HEARD_WITHIN).map(|_| ()));
     });
-    let delivered = came.recv_timeout(GIVES_UP_WITHIN).unwrap_or_else(|_| {
+    let asked = came.recv_timeout(GIVES_UP_WITHIN).unwrap_or_else(|_| {
         panic!(
             "the shim still waits {GIVES_UP_WITHIN:?} after it asked a port where nothing listens: the connect has a bound of {CONNECT_MOST:?}"
         )
     });
+    assert!(asked.is_err(), "no daemon answers: {asked:?}");
     assert_eq!(
-        delivered,
+        shim_of(nobody.folder(), INPUT, &around(2)),
         (Delivered::Spooled(spooled(nobody.folder(), 2)), Vec::new()),
         "an api.json whose port no one listens on"
     );
