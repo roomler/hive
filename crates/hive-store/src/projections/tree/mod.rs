@@ -103,12 +103,14 @@
 //!   the outcome `closed`, which the ingest writes [`CLOSE_AFTER_MS`] after the last end of the
 //!   run's sessions: the last end over every session of every agent of the run that no template
 //!   started, joined ones among them, once each of them holds one that stands ([`Tree::to_close`]).
-//!   The close follows that end, and stands only while the end stands. Where a later event takes
-//!   an end back, as an event of the session that the importer brings does whatever its time, the
-//!   close is taken back with it, and the run closes again [`CLOSE_AFTER_MS`] after the next last
-//!   end that stands. So a run never reads closed while a session of it has no end that stands. An
-//!   end of any other outcome, and a close of a run that Hive did not open, stands as the end of a
-//!   run does above.
+//!   While each of them holds one, before the close and after it, the run is quiet: [`Tree::quiet`]
+//!   gives that last end and the time of the close, the one rule that the close of the ingest and
+//!   the times of the views both take. The close follows that end, and stands only while the end
+//!   stands. Where a later event takes an end back, as an event of the session that the importer
+//!   brings does whatever its time, the close is taken back with it, and the run closes again
+//!   [`CLOSE_AFTER_MS`] after the next last end that stands. So a run never reads closed while a
+//!   session of it has no end that stands. An end of any other outcome, and a close of a run that
+//!   Hive did not open, stands as the end of a run does above.
 //! - **The end of the root agent of a run that Hive opened around a session started by hand.** No
 //!   event ends that agent: it ends with its run. While the close of the run stands, the agent
 //!   ends `closed`, at the last end that stands of its own sessions, joined ones among them, unless
@@ -209,6 +211,16 @@ pub const KINDS: &[&str] = &[
 /// ([`Tree::to_close`]). A close follows that end by this time and stands only while that end
 /// stands, so the time is part of how the tree reads a close.
 pub const CLOSE_AFTER_MS: u64 = 60 * 60 * 1000;
+
+/// A run that Hive opened around a session started by hand, gone quiet: every session of every
+/// agent of it that no template started has an end that stands ([`Tree::quiet`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Quiet {
+    /// The last of those ends: the outcome of the run, which its duration reads to.
+    pub since: Timestamp,
+    /// The time at which the run closes, or closed: [`CLOSE_AFTER_MS`] after `since`.
+    pub closes_at: Timestamp,
+}
 
 /// A report on the start of a session, where it stands among the reports on one start: by the
 /// order of sources of the store, a source that this build does not name by its name, then by its
@@ -616,6 +628,36 @@ impl Tree {
                     .then_some((*run, closes))
             })
             .collect()
+    }
+
+    /// Whether a run that Hive opened around a session started by hand has gone quiet, by the ends
+    /// that stand now: where every session of every agent of the run that no template started,
+    /// joined ones among them, holds an end that stands, the last of those ends and the time
+    /// [`CLOSE_AFTER_MS`] after it, at which the run closes. The run is one whose root agent is the
+    /// agent that the session of the run's id (`RunId::derived`) stands under, where that agent is
+    /// a root of the run and the session is its first. `None` for every other run, a run that Hive
+    /// launched among them, and while a session of the run has no end that stands. Both times hold
+    /// after the close, which is written at `closes_at` ([`Tree::to_close`]); a session that goes
+    /// on takes back its end, and both times with it. This is the one rule of the close: the close
+    /// that the ingest writes and the times that a view shows come from it alike.
+    pub fn quiet(&self, run: RunId) -> Option<Quiet> {
+        self.opened_root(run)?;
+        let ends: Option<Vec<Timestamp>> = self
+            .of_run
+            .get(&run)?
+            .iter()
+            .filter_map(|agent| self.agents.get(agent))
+            .filter(|node| node.agent.template.is_none())
+            .flat_map(|node| self.of_agent.get(&node.agent.id).into_iter().flatten())
+            .inspect(|_| visited(1))
+            .map(|(_, session)| {
+                let record = self.sessions.get(session)?;
+                record.end.as_ref().map(|end| end.at)
+            })
+            .collect();
+        let since = ends?.into_iter().max()?;
+        let closes_at = since.checked_add(Duration::from_millis(CLOSE_AFTER_MS).ok()?)?;
+        Some(Quiet { since, closes_at })
     }
 
     /// The place of a workspace, where a record of it came.
@@ -1883,28 +1925,10 @@ impl Tree {
     }
 
     /// The time at which a run that Hive opened around a session started by hand closes, by the
-    /// ends that stand now: [`CLOSE_AFTER_MS`] after the last end over every session of every
-    /// agent of the run that no template started, joined ones among them, where each of them holds
-    /// a standing end. The run is one whose root agent is the agent that the session of the run's
-    /// id (`RunId::derived`) stands under, where that agent is a root of the run and the session is
-    /// its first. `None` for every other run, and while a session of the run has no standing end.
+    /// ends that stand now: the `closes_at` of [`Tree::quiet`], so that the close that the ingest
+    /// writes and the time that a view shows are one computation.
     fn closes_at(&self, run: RunId) -> Option<Timestamp> {
-        self.opened_root(run)?;
-        let ends: Option<Vec<Timestamp>> = self
-            .of_run
-            .get(&run)?
-            .iter()
-            .filter_map(|agent| self.agents.get(agent))
-            .filter(|node| node.agent.template.is_none())
-            .flat_map(|node| self.of_agent.get(&node.agent.id).into_iter().flatten())
-            .inspect(|_| visited(1))
-            .map(|(_, session)| {
-                let record = self.sessions.get(session)?;
-                record.end.as_ref().map(|end| end.at)
-            })
-            .collect();
-        let ended = ends?.into_iter().max()?;
-        ended.checked_add(Duration::from_millis(CLOSE_AFTER_MS).ok()?)
+        self.quiet(run).map(|quiet| quiet.closes_at)
     }
 
     /// The root agent of a run that Hive opened around a session started by hand: the agent that
@@ -3657,8 +3681,8 @@ mod tests {
         );
     }
 
-    /// Where the close of a run is decided: [`Tree::closes_at`].
-    const CLOSES: &str = "Tree::closes_at in crates/hive-store/src/projections/tree/mod.rs";
+    /// Where the close of a run is decided: [`Tree::quiet`].
+    const CLOSES: &str = "Tree::quiet in crates/hive-store/src/projections/tree/mod.rs";
 
     /// A run that Hive opened closes only where the session of its id stands under a root of the
     /// run. Here the start of that session names a worker of the run, so the run stays open
@@ -3811,7 +3835,9 @@ mod tests {
     /// with workers in sessions of their own that go on and end or not, the end of the root's
     /// session among them, taken in any order of arrival and in any batches, with the closes that
     /// the tree gives at any time of asking written after each batch, the run reads closed only
-    /// where every session of it has an end that stands.
+    /// where every session of it has an end that stands, and then at the `closes_at` of
+    /// [`Tree::quiet`]. Once every event has come, the times of `Tree::quiet` are those of the log
+    /// taken in its order with no close: neither the order of arrival nor a close changes them.
     #[test]
     fn a_run_reads_closed_only_where_every_session_of_it_has_an_end() {
         use proptest::collection::vec;
@@ -3887,7 +3913,13 @@ mod tests {
                         }
                     }
                     let closed = follower.tree.run(run).and_then(|run| run.end.clone());
-                    if closed.is_some() {
+                    if let Some(closed) = &closed {
+                        proptest::prop_assert_eq!(
+                            follower.tree.quiet(run).map(|quiet| quiet.closes_at),
+                            Some(closed.at),
+                            "the close stands only at the time of Tree::quiet: {}",
+                            CLOSES
+                        );
                         for node in follower.tree.agents(run) {
                             for session in follower.tree.sessions(node.agent.id) {
                                 proptest::prop_assert!(
@@ -3900,9 +3932,114 @@ mod tests {
                         }
                     }
                 }
+                let mut in_order = Follower::new();
+                in_order.take(&texts);
+                proptest::prop_assert_eq!(
+                    follower.tree.quiet(run),
+                    in_order.tree.quiet(run),
+                    "the order of arrival changes neither time of Tree::quiet: {}",
+                    CLOSES
+                );
                 Ok(())
             })
             .unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// A run that Hive opened is quiet from the last end that stands over every session of it,
+    /// until a session of it goes on: `since` is that end, and `closes_at` is [`CLOSE_AFTER_MS`]
+    /// after it, before the close and after it. A run with a session that has no end is not quiet,
+    /// nor is a run that Hive launched, and the close that `Tree::to_close` gives is at `closes_at`.
+    #[test]
+    fn an_opened_run_is_quiet_from_the_last_end_of_its_sessions() {
+        let hour = 3600;
+        let mut log = Log::new();
+        let (quiet, worker) = with_a_worker(&mut log, "quiet", 1);
+        log.end(250, worker, EndCause::Closed {}, Source::Hook);
+        let (open, _) = with_a_worker(&mut log, "open", 2);
+        let (launched, coordinator) = (run_id(5), agent_id(5));
+        log.run(0, launched, "launched");
+        log.agent(
+            0,
+            (launched, coordinator),
+            None,
+            "coordinator",
+            Hosting::OwnSession,
+        );
+        log.session(0, (launched, coordinator), session_id(5));
+        log.ended(10, (launched, coordinator), session_id(5));
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+
+        let mut follower = Follower::new();
+        follower.take(&log.texts);
+        let quiet_since = |second: u64| {
+            Some(Quiet {
+                since: time(second),
+                closes_at: time(second + hour),
+            })
+        };
+        assert_eq!(
+            follower.tree.quiet(quiet.0),
+            quiet_since(250),
+            "a run is quiet from the last end of its sessions, the worker's after the root's: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.quiet(open.0),
+            None,
+            "a run is not quiet while a session of it has no end: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.quiet(launched),
+            None,
+            "a run that Hive launched is never quiet: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [(quiet.0, time(250 + hour))],
+            "the close given is at closes_at: Tree::to_close in {ORDER}"
+        );
+
+        let taken = log.texts.len();
+        log.run_ended(250 + hour, quiet.0, RunOutcome::Closed);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            follower.tree.run(quiet.0).and_then(|run| run.end.clone()),
+            Some(RunEnd {
+                at: time(250 + hour),
+                outcome: RunOutcome::Closed,
+            })
+        );
+        assert_eq!(
+            follower.tree.quiet(quiet.0),
+            quiet_since(250),
+            "both times hold after the close: {CLOSES}"
+        );
+
+        let taken = log.texts.len();
+        log.turn(5000, worker);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            follower.tree.quiet(quiet.0),
+            None,
+            "a session that goes on takes both times back: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.run(quiet.0).and_then(|run| run.end.clone()),
+            None,
+            "and the close with them"
+        );
+
+        let taken = log.texts.len();
+        log.end(5100, worker, EndCause::Closed {}, Source::Hook);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            follower.tree.quiet(quiet.0),
+            quiet_since(5100),
+            "the next last end gives both again: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [(quiet.0, time(5100 + hour))]
+        );
     }
 
     /// The root agent of a run that Hive opened ends with the close of its run: `closed`, at the
