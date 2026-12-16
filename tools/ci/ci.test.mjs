@@ -11,7 +11,7 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
-import { affected, flagsOf, docFlagsOf, misplaced } from "./crates.mjs";
+import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS } from "./crates.mjs";
 import { commands, nothingToMeasure, cover } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
 import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf } from "./gate.mjs";
@@ -1140,6 +1140,21 @@ test("a crate is checked with every crate that depends on it, through any number
   // A crate from outside that bears the name of one of ours is no crate of the workspace.
   const twin = { packages: [pkg("hive-core"), pkg("hive-store", { name: "hive-core", source: "registry+https://github.com/rust-lang/crates.io-index" })] };
   assert.deepEqual(affected(twin, ["hive-core"]), ["hive-core"]);
+});
+
+test("a crate whose tests run a program of another crate is chosen with that crate, and not with what depends on it", () => {
+  // hive runs the program of hive-testkit, as the workspace has it. The kit is no dependency of
+  // hive-router, so a change to hive-router alone chose hive without the kit: the tests of hive
+  // found no program, and the skeleton built one in its test until nextest stopped it.
+  assert.deepEqual(PROGRAMS.get("hive"), ["hive-testkit"]);
+  const dev = (name) => ({ name, source: null, kind: "dev" });
+  const workspace = { packages: [pkg("hive-core"), pkg("hive-router", "hive-core"), pkg("hive", "hive-router", dev("hive-testkit")), pkg("hive-testkit", "hive-core"), pkg("hive-tui", dev("hive-testkit")), pkg("hive-store", "hive-core")] };
+  assert.deepEqual(affected(workspace, ["hive-router"]), ["hive", "hive-router", "hive-testkit"]);
+  assert.equal(flagsOf(affected(workspace, ["hive"])), "-p hive -p hive-testkit");
+  // The kit comes for its program alone: hive-tui, which depends on it, is not chosen with it.
+  assert.deepEqual(affected(workspace, ["hive-tui"]), ["hive-tui"]);
+  // A run that holds the kit already, by a change to it, is as it was.
+  assert.deepEqual(affected(workspace, ["hive-testkit"]), ["hive", "hive-testkit", "hive-tui"]);
 });
 
 test("the whole workspace is meant where every crate is touched, and where a crate is gone", () => {
