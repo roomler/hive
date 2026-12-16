@@ -1,0 +1,8 @@
+{
+  "harness": "claude-code",
+  "surfaces": [
+    "telemetry"
+  ],
+  "system": "linux",
+  "version": "0.2.0"
+}

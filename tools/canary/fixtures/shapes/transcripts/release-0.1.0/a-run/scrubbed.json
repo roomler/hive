@@ -1,0 +1,29 @@
+{
+  "scrubbed": 2,
+  "rules": [
+    ["type","keep"],
+    ["subtype","keep"],
+    ["uuid","id"],
+    ["parentUuid","id"],
+    ["sessionId","id"],
+    ["timestamp","time"],
+    ["permissionMode","keep"],
+    ["durationMs","keep"],
+    ["message.role","keep"],
+    ["message.model","model"],
+    ["message.content","text"],
+    ["message.content[].type","keep"],
+    ["message.content[].text","text"],
+    ["message.usage.input_tokens","keep"],
+    ["message.usage.output_tokens","keep"]
+  ],
+  "recording": [
+    ["harness","keep"],
+    ["version","keep"],
+    ["system","keep"],
+    ["surfaces[]","keep"]
+  ],
+  "replaced": {"id": 0},
+  "kept": 0,
+  "keys": 0
+}

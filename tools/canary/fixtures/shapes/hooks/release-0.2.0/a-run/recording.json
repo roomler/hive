@@ -1,0 +1,9 @@
+{
+  "harness": "claude-code",
+  "surfaces": [
+    "hook_command",
+    "status_line"
+  ],
+  "system": "linux",
+  "version": "0.2.0"
+}

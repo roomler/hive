@@ -1,0 +1,42 @@
+{
+  "scrubbed": 2,
+  "rules": [
+    ["point","keep"],
+    ["answer","text"],
+    ["input.hook_event_name","keep"],
+    ["input.session_id","id"],
+    ["input.cwd","path"],
+    ["input.source","keep"],
+    ["input.reason","keep"],
+    ["input.permission_mode","keep"],
+    ["input.prompt","text"],
+    ["input.tool_name","tool"],
+    ["input.tool_use_id","id"],
+    ["input.tool_input.command","text"],
+    ["input.tool_input.description","text"],
+    ["input.tool_response.stdout","text"],
+    ["input.tool_response.stderr","text"],
+    ["input.tool_response.interrupted","keep"],
+    ["input.stop_hook_active","keep"],
+    ["input.last_assistant_message","text"],
+    ["session_id","id"],
+    ["version","keep"],
+    ["model.id","model"],
+    ["model.display_name","text"],
+    ["workspace.current_dir","path"],
+    ["cost.total_cost_usd","keep"],
+    ["cost.total_duration_ms","keep"],
+    ["context_window.used_percentage","keep"],
+    ["rate_limits.seven_day.used_percentage","keep"],
+    ["rate_limits.seven_day.resets_at","time"]
+  ],
+  "recording": [
+    ["harness","keep"],
+    ["version","keep"],
+    ["system","keep"],
+    ["surfaces[]","keep"]
+  ],
+  "replaced": {"id": 0},
+  "kept": 0,
+  "keys": 0
+}

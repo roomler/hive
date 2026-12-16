@@ -1,0 +1,15 @@
+{
+  "cursor": "m1.c4a7.3",
+  "at": "2030-01-07T08:01:00.000Z",
+  "narrowed": null,
+  "zone": "UTC",
+  "by": ["project"],
+  "rows": [],
+  "total": {
+    "cost": { "money": 0, "unpriced": 0 },
+    "requests": 0,
+    "tokens": { "input": 0, "output": 0, "cache_read": 0, "cache_write": [] },
+    "cold_starts": 0,
+    "cold_start_cost": { "money": 0, "unpriced": 0 }
+  }
+}

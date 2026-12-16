@@ -1,0 +1,65 @@
+// A stand-in of the pseudo-terminal program of the test kit, `hive-pty`, for the tests of the
+// canary, with its usage:
+//
+//   node pty.mjs [--columns N] [--rows N] [--cwd DIR] -- <program> [args]
+//
+// It starts the program with pipes in place of a terminal, in the folder `--cwd`, passes its own
+// standard input on as keys, and copies what the program writes, on either stream, to its own
+// standard output, as a terminal shows both. At the end of its input it ends the program and every
+// process that the program started: their group of processes off Windows, and their tree through
+// `taskkill` on Windows, as `hive-pty` ends them through a job object. It ends with the program's
+// code, or 1 where the program was ended.
+//
+// With STAND_IN_PTY_DEAF=1 in its environment it ignores the end of its input, so that a test sees
+// the canary end a pseudo-terminal that does not end. Where STAND_IN_PTY_LEAVES names a code, it ends
+// at the end of its input with that code at once. Off Windows it leaves the program and what it
+// started running, as `hive-pty` there ends with 3 where its end did not come within its bound
+// (`LATE`) and its guard ends without ending the group. On Windows the job in which Node starts the
+// program ends them with the stand-in, as the job object of `hive-pty` ends them with it. Either way
+// a test sees the canary hold such an end as one that it did not see end the harness.
+import { spawn, spawnSync } from "node:child_process";
+
+const argv = process.argv.slice(2);
+const cut = argv.indexOf("--");
+if (cut < 0 || cut === argv.length - 1) {
+  process.stderr.write("usage: pty.mjs [--columns N] [--rows N] [--cwd DIR] -- <program> [args]\n");
+  process.exit(2);
+}
+/** @type {Record<string, string>} */
+const options = {};
+for (let i = 0; i < cut; i += 2) options[argv[i]] = argv[i + 1];
+const [program, ...args] = argv.slice(cut + 1);
+const windows = process.platform === "win32";
+const child = spawn(program, args, {
+  cwd: options["--cwd"],
+  env: { ...process.env, COLUMNS: options["--columns"] ?? "80", LINES: options["--rows"] ?? "24" },
+  stdio: ["pipe", "pipe", "pipe"],
+  detached: !windows,
+  windowsHide: true,
+});
+child.stdout.pipe(process.stdout);
+child.stderr.pipe(process.stdout);
+child.stdin.on("error", () => {});
+process.stdin.on("data", (keys) => child.stdin.write(keys));
+let ended = false;
+const endTree = () => {
+  if (ended || child.exitCode !== null || child.pid === undefined) return;
+  ended = true;
+  if (windows) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 60_000, killSignal: "SIGKILL" });
+  else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // The group has ended already.
+    }
+  }
+};
+process.stdin.on("end", () => {
+  if (process.env.STAND_IN_PTY_LEAVES) process.exit(Number(process.env.STAND_IN_PTY_LEAVES));
+  if (process.env.STAND_IN_PTY_DEAF !== "1") endTree();
+});
+child.on("error", () => process.exit(127));
+child.on("exit", (code) => {
+  process.exitCode = ended ? 1 : (code ?? 1);
+  process.stdin.destroy();
+});

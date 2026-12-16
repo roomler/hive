@@ -1,0 +1,26 @@
+{
+  "cursor": "m1.c4a7.12",
+  "at": "2030-01-07T08:14:02.250Z",
+  "narrowed": null,
+  "zone": "UTC",
+  "by": ["project"],
+  "rows": [
+    {
+      "key": [{ "by": "project", "project": "01938000-0000-7000-8000-0000000c4a77" }],
+      "amounts": {
+        "cost": { "money": 41250, "unpriced": 0 },
+        "requests": 7,
+        "tokens": { "input": 2150, "output": 1840, "cache_read": 61200, "cache_write": [{ "lifetime": 300000, "tokens": 9400 }, { "lifetime": 3600000, "tokens": 600 }] },
+        "cold_starts": 1,
+        "cold_start_cost": { "money": 11750, "unpriced": 0 }
+      }
+    }
+  ],
+  "total": {
+    "cost": { "money": 41250, "unpriced": 0 },
+    "requests": 7,
+    "tokens": { "input": 2150, "output": 1840, "cache_read": 61200, "cache_write": [{ "lifetime": 300000, "tokens": 9400 }, { "lifetime": 3600000, "tokens": 600 }] },
+    "cold_starts": 1,
+    "cold_start_cost": { "money": 11750, "unpriced": 0 }
+  }
+}
