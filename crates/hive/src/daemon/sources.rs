@@ -112,10 +112,11 @@ impl Future for Deadline {
 }
 
 /// Waits `wait` of real time on the thread that calls it: the one wait of real time outside the
-/// runtime. A start pauses between two reads of its `api.json` that the system did not let it read
-/// (the module doc of `listen.rs`, The start), and a command line between two looks at the daemon
-/// that it waits for (`command.rs`), each a bounded count of pauses, so no code reads a clock to
-/// know how long it waited.
+/// runtime. A start pauses between two reads of its `api.json` that the system did not let it read,
+/// and between two folds of the log into the projections that failed (the module doc of
+/// `listen.rs`, The start), and a command line between two looks at the daemon that it waits for
+/// (`command.rs`), each a bounded count of pauses, so no code reads a clock to know how long it
+/// waited.
 #[allow(
     clippy::disallowed_methods,
     reason = "the one wait of real time outside the runtime, which the start and the command line count"

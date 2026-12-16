@@ -26,8 +26,10 @@
 //! file aside as one that does not read. A take that says that the hook is handed now by another
 //! ([`flying`]) leaves its file to that one, and the pass goes on. Any other error of a take ends
 //! the pass with the file in place, as a keeper that is busy or stopping gives one: the next pass
-//! takes it. What a take holds beside what became of its hook, as the daemon holds its file in
-//! flight, is let go once the file is removed, moved aside or left ([`drain_holding`]).
+//! takes it. A pass that ends so gives what it did up to its end with its error ([`Cut`]), the
+//! files that it left among it. What a take holds beside what became of its hook, as the daemon
+//! holds its file in flight, is let go once the file is removed, moved aside or left
+//! ([`drain_holding`]).
 //!
 //! # Before a hook that ends a turn or a session
 //!
@@ -241,6 +243,45 @@ pub struct Drained {
     pub left: Vec<(PathBuf, io::ErrorKind)>,
 }
 
+/// A drain that ended before the last hook of the spool, as on a keeper that is busy (the module
+/// doc): why, and what it did up to its end, the files that the system did not let it read among
+/// it.
+#[derive(Debug)]
+pub struct Cut {
+    /// Why the drain ended.
+    pub error: io::Error,
+    /// What the drain did before it ended.
+    pub drained: Drained,
+}
+
+impl From<io::Error> for Cut {
+    /// A drain that ended before it did anything.
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            drained: Drained::default(),
+        }
+    }
+}
+
+impl From<Cut> for io::Error {
+    fn from(cut: Cut) -> Self {
+        cut.error
+    }
+}
+
+impl std::fmt::Display for Cut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for Cut {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// The error of a take that says that another hands the hook now, as the handing ahead of a hook
 /// that ends a turn does: the pass leaves its file to that one, and goes on (the module doc).
 #[must_use]
@@ -397,20 +438,28 @@ pub fn keep(
 /// Takes every hook of the spool with `take`, which returns once the batch of the hook is kept, and
 /// removes its file then. A file that does not read, or whose hook `take` refuses for what it
 /// holds, is moved aside (the module doc).
+///
+/// # Errors
+///
+/// The error that ended the drain before the last hook, with what it did up to there.
 pub fn drain(
     home: &Path,
     mut take: impl FnMut(&Spooled, &[u8]) -> io::Result<()>,
-) -> io::Result<Drained> {
+) -> Result<Drained, Cut> {
     drain_holding(home, |hook, body| (take(hook, body), ()))
 }
 
 /// Takes every hook of the spool as [`drain`] does, with `take` giving beside what became of each
 /// hook what it holds of it, which is let go once the file of the hook is removed, moved aside or
 /// left: the daemon holds the file in flight so until it is settled (the module doc).
+///
+/// # Errors
+///
+/// The error that ended the drain before the last hook, with what it did up to there.
 pub fn drain_holding<G>(
     home: &Path,
     mut take: impl FnMut(&Spooled, &[u8]) -> (io::Result<()>, G),
-) -> io::Result<Drained> {
+) -> Result<Drained, Cut> {
     let (hooks, unread) = scanned(home)?;
     let harnesses: Vec<String> = {
         let mut names: Vec<String> = hooks.iter().map(|hook| hook.harness.clone()).collect();
@@ -603,13 +652,27 @@ fn settled(
 }
 
 /// Takes the hooks of a drain, and moves the files that do not read aside. What `take` holds of a
-/// hook is let go once its file is removed, moved aside or left.
+/// hook is let go once its file is removed, moved aside or left. A drain that ends before the last
+/// hook gives what it did up to there with its error.
 fn taken<G>(
     hooks: Vec<Spooled>,
     unread: Vec<PathBuf>,
     take: &mut impl FnMut(&Spooled, &[u8]) -> (io::Result<()>, G),
-) -> io::Result<Drained> {
+) -> Result<Drained, Cut> {
     let mut drained = Drained::default();
+    match take_each(hooks, unread, take, &mut drained) {
+        Ok(()) => Ok(drained),
+        Err(error) => Err(Cut { error, drained }),
+    }
+}
+
+/// Takes the hooks of a drain into `drained` as [`taken`] does, and gives the error that ended it.
+fn take_each<G>(
+    hooks: Vec<Spooled>,
+    unread: Vec<PathBuf>,
+    take: &mut impl FnMut(&Spooled, &[u8]) -> (io::Result<()>, G),
+    drained: &mut Drained,
+) -> io::Result<()> {
     for file in unread {
         aside(&file)?;
         drained.unread += 1;
@@ -647,7 +710,7 @@ fn taken<G>(
         // Let go once the file is settled, and not before.
         drop(held);
     }
-    Ok(drained)
+    Ok(())
 }
 
 /// The seams of the spool, for the tests of the daemon: a test counts the reads of its thread and
@@ -1094,6 +1157,41 @@ mod tests {
         assert!(
             keep(home.folder(), "../out", &kept_stamp, b"{}", &BOUND).is_err(),
             "a harness names one folder of the spool"
+        );
+    }
+
+    /// A drain that a take ends, as on a keeper that is busy, gives with its error what it did up
+    /// to there: the file before it that the system did not let it read is among what it left,
+    /// and the file after it was not reached (the review of #365, N3).
+    #[test]
+    fn a_drain_that_a_take_ends_gives_what_it_left_with_its_error() {
+        let home = Home::new("spool-cut").expect("a home of the test");
+        let files: Vec<PathBuf> = (1..=3)
+            .map(|n| kept(home.folder(), "claude-code", &stamp(n), b"{}"))
+            .collect();
+        let mut takes = Vec::new();
+        // The first read of the drain, that of the first file, is refused now.
+        testing::refuse_reads(1, io::ErrorKind::WouldBlock);
+        let cut = drain(home.folder(), |hook, _| {
+            takes.push(hook.file.clone());
+            Err(io::Error::other("the hub answered 503"))
+        })
+        .expect_err("the take of the second file ends the drain");
+        assert_eq!(takes, files[1..2], "the drain ends at the second file");
+        assert_eq!(cut.error.to_string(), "the hub answered 503");
+        assert_eq!(
+            cut.drained,
+            Drained {
+                taken: 0,
+                unread: 0,
+                left: vec![(files[0].clone(), io::ErrorKind::WouldBlock)],
+            },
+            "the file that did not read is among what the drain left"
+        );
+        assert_eq!(
+            waiting(home.folder()).expect("the spool reads").len(),
+            3,
+            "every file stays for a pass"
         );
     }
 
