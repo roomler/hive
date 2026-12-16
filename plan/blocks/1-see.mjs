@@ -176,7 +176,7 @@ export default [
       [1, "The status line: `hive statusline` turns its input into events at no token cost, passes the input on to the status line the person already has, and prints that one's output unchanged."],
       [1.5, "`hive setup claude`: writes the hook and status-line entries for each profile the person names, after a backup. A dry run prints the diff. `--undo` restores the file byte for byte, also after the person edited it in between."],
       [1, "Failing open: with the daemon down the handler returns at once, work goes on, a bounded local spool keeps what could not be sent, and the transcript fills the rest."],
-      [1, "The latency budget: a hook round trip under 50 ms at the 99th percentile on a developer machine, measured in CI and, under endpoint protection, on real nodes (B25)."],
+      [1, "The latency budget, named by the form of the hook. The type `http` starts no process, and its round trip stays under 50 ms at the 99th percentile. The type `command` starts a process per hook, so its budget is Hive's share: the round trip less the start of an empty process, measured in the same run and in turn with it, under 50 ms at the 99th percentile. Both are measured on a developer machine, in CI and, under endpoint protection, on real nodes (B25)."],
       [1, "Versions: the supported range of harness versions, the capability declaration, and fixtures per version through the scrubber. An unknown version is observed with a warning and never steered."],
       [0.5, "Profiles: the configuration directory a session runs under is recorded as its profile."],
     ],
@@ -191,7 +191,7 @@ export default [
       ["script", "Each recorded payload of each supported version maps to its expected events."],
       ["script", "Setup, a scenario session and undo leave the settings file byte for byte as before, for a corpus of real-shaped settings files, on the three systems."],
       ["script", "With the daemon stopped in the middle of a scenario, the session finishes and the tree is complete after the import."],
-      ["node", "The hook round trip stays under its budget on a node with endpoint protection, over a hundred calls."],
+      ["node", "A hook stays under the budget of its form on a node with endpoint protection, over a hundred calls: the round trip of the type `http`, and Hive's share of the type `command` above the start of an empty process measured in turn with it."],
       ["person", "One day of the person's own sessions is observed with the existing status line still in place."],
     ],
     tests: [
