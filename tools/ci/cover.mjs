@@ -12,6 +12,15 @@
 // and the merge of the reports reads the crate as one with nothing to measure. Any other failure of
 // the report stays a failure.
 //
+// Every process of the shard that was built with coverage writes a profile as it ends, one file for
+// each process, and the report merges them all. A process that is killed while it writes its
+// profile, as a test that ends a process at its end can do, leaves a file that cannot be read: the
+// merge says "file header is corrupt". By default the merge then fails, and with it a shard whose
+// tests all passed. The report is therefore asked to merge with `--failure-mode all`: the merge
+// leaves out a profile that it cannot read, names it in a warning, and fails only where it can read
+// none. The warnings of a report that passed are shown in the log of the job, each as it was
+// written, and on GitHub as one annotation, so that no profile is left out unseen.
+//
 // Ends with the code of the step that failed, with 0 where both passed, and with 2 where it was
 // called wrongly or cargo could not be started.
 import fs from "node:fs";
@@ -26,24 +35,49 @@ export const REPORT = "target/lcov.info";
 export function commands(shard, of, packages) {
   return {
     tests: ["llvm-cov", "nextest", "--locked", "--no-tests=pass", "--partition", `slice:${shard}/${of}`, "--no-report", ...packages],
-    report: ["llvm-cov", "report", "--lcov", "--output-path", REPORT, ...packages.filter((word) => word !== "--workspace")],
+    report: ["llvm-cov", "report", "--lcov", "--output-path", REPORT, "--failure-mode", "all", ...packages.filter((word) => word !== "--workspace")],
   };
 }
 
 // Did the report fail for the one reason that is no failure? The words are those of llvm-cov.
 export const nothingToMeasure = (stderr) => /\bno coverage data found\b/.test(stderr);
 
+// The warnings in what the report wrote to its standard error, each line as it was written: those
+// of the merge of the profiles name the profile that it left out, and why.
+export const warnings = (stderr) => stderr.split(/\r?\n/).filter((line) => line.startsWith("warning: "));
+
 // Runs the two steps. `run(argv, quiet)` starts cargo and returns its `status`, and with `quiet`
 // also what it wrote to `stderr`, which is then not shown. Returns the code to end with, `empty`
-// where the report is to be written empty, and `stderr` where the report failed for good.
+// where the report is to be written empty, `stderr` where the report failed for good, and
+// `warned` where a report that passed warned.
 export function cover(shard, of, packages, run) {
   const { tests, report } = commands(shard, of, packages);
   const ran = run(tests, false);
   if (ran.status !== 0) return { code: ran.status ?? 1 };
   const wrote = run(report, true);
-  if (wrote.status === 0) return { code: 0 };
+  if (wrote.status === 0) {
+    const warned = warnings(wrote.stderr || "");
+    return warned.length ? { code: 0, warned } : { code: 0 };
+  }
   if (nothingToMeasure(wrote.stderr || "")) return { code: 0, empty: true };
   return { code: wrote.status ?? 1, stderr: wrote.stderr || "" };
+}
+
+// What the log of the job says of the warnings of a report that passed. Each warning is written
+// as a JSON string, so that the runner reads none of them as a command.
+export function told(warned) {
+  return [
+    `The report warned ${warned.length === 1 ? "once" : `${warned.length} times`}. The merge of the profiles left out each profile that it could not read, as one whose process was killed while it wrote it, and measured the rest:`,
+    ...warned.map((line) => `  ${JSON.stringify(line)}`),
+  ];
+}
+
+// The one annotation of GitHub for those warnings, with the first of them. The runner reads a
+// command on one line, so `%`, the carriage return and the line feed are escaped as it asks.
+export function annotation(warned) {
+  const escape = (text) => text.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+  const more = warned.length > 1 ? ` The log of the job names the other ${warned.length - 1}.` : "";
+  return `::warning title=The report of coverage warned::${escape(`The report of coverage warned ${warned.length === 1 ? "once" : `${warned.length} times`}, first: ${warned[0]}.${more}`)}`;
 }
 
 if (isMain(import.meta.url)) {
@@ -61,8 +95,12 @@ if (isMain(import.meta.url)) {
     }
     return done;
   };
-  const { code, empty, stderr } = cover(shard, of, packages, run);
+  const { code, empty, stderr, warned } = cover(shard, of, packages, run);
   if (stderr) process.stderr.write(stderr);
+  if (warned) {
+    for (const line of told(warned)) console.log(line);
+    if (process.env.GITHUB_ACTIONS === "true") console.log(annotation(warned));
+  }
   if (empty) {
     fs.mkdirSync(path.dirname(REPORT), { recursive: true });
     fs.writeFileSync(REPORT, "");

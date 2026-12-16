@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS } from "./crates.mjs";
-import { commands, nothingToMeasure, cover } from "./cover.mjs";
+import { commands, nothingToMeasure, warnings, cover, told, annotation } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
 import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf } from "./gate.mjs";
 import { LEDGER, GOLDEN, SCHEMA, DOCUMENT, FORMATS } from "./frozen.mjs";
@@ -1170,10 +1170,10 @@ test("the whole workspace is meant where every crate is touched, and where a cra
 test("the tests and the report are two commands of cargo, each for the chosen crates", () => {
   assert.deepEqual(commands("2", "2", ["-p", "hive-core", "-p", "hive-store"]), {
     tests: ["llvm-cov", "nextest", "--locked", "--no-tests=pass", "--partition", "slice:2/2", "--no-report", "-p", "hive-core", "-p", "hive-store"],
-    report: ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info", "-p", "hive-core", "-p", "hive-store"],
+    report: ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info", "--failure-mode", "all", "-p", "hive-core", "-p", "hive-store"],
   });
   assert.deepEqual(commands("1", "1", ["--workspace"]).tests.slice(-2), ["--no-report", "--workspace"]);
-  assert.deepEqual(commands("1", "1", ["--workspace"]).report, ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info"]);
+  assert.deepEqual(commands("1", "1", ["--workspace"]).report, ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info", "--failure-mode", "all"]);
   // A wrong call is refused before cargo is started.
   for (const argv of [[], ["0", "2", "--workspace"], ["3", "2", "--workspace"], ["1", "2"], ["1", "2", "--workspace", "--no-fail-fast"], ["1", "2", "-p"], ["1", "2", "-p", "a b"]]) {
     const called = spawnSync(process.execPath, [path.join(here, "cover.mjs"), ...argv], { encoding: "utf8" });
@@ -1205,6 +1205,36 @@ test("a failing test fails the run, and a report with nothing to measure does no
   // A step that a signal ended has no code, and that is a failure too.
   assert.deepEqual(cover("1", "2", ["--workspace"], cargo({ status: null }).run), { code: 1 });
   assert.equal(cover("1", "2", ["--workspace"], cargo({ status: 0 }, { status: null, stderr: "" }).run).code, 1);
+});
+
+test("a profile that cannot be read is left out of the report and named, and a shard with none to read fails", () => {
+  // What the merge of the profiles writes of a profile whose process was killed while it wrote
+  // it, as a run of the merge queue on macOS wrote it, on an invented path.
+  const CORRUPT = "warning: /work/target/llvm-cov-target/hive-4021-1234_1.profraw: invalid instrumentation profile data (file header is corrupt)";
+  const OTHER = "warning: /work/target/llvm-cov-target/hive-4022-1234_2.profraw: invalid instrumentation profile data (file header is corrupt)";
+  assert.deepEqual(warnings(`${CORRUPT}\r\n  Finished report\n${OTHER}\n`), [CORRUPT, OTHER]);
+  assert.deepEqual(warnings("error: no profile can be merged\n"), []);
+  assert.deepEqual(warnings(""), []);
+  const cargo = (...steps) => ({ run: () => steps.shift() });
+  // The merge left out the unreadable ones and measured the rest: the report passed, and says what
+  // it left out.
+  assert.deepEqual(cover("1", "2", ["--workspace"], cargo({ status: 0 }, { status: 0, stderr: `${CORRUPT}\n${OTHER}\n` }).run), { code: 0, warned: [CORRUPT, OTHER] });
+  // Every profile was unreadable: the merge fails, and the shard with it.
+  const none = `${CORRUPT}\nerror: no profile can be merged\nerror: failed to merge profile data: process didn't exit successfully (exit status: 1)\n`;
+  assert.deepEqual(cover("1", "2", ["--workspace"], cargo({ status: 0 }, { status: 1, stderr: none }).run), { code: 1, stderr: none });
+  // The log names every one, each as a JSON string, so that the runner reads no line as a command.
+  assert.deepEqual(told([CORRUPT]), [
+    "The report warned once. The merge of the profiles left out each profile that it could not read, as one whose process was killed while it wrote it, and measured the rest:",
+    `  ${JSON.stringify(CORRUPT)}`,
+  ]);
+  const loud = "warning: ::error::x.profraw: 100% corrupt";
+  assert.deepEqual(told([CORRUPT, loud]).slice(1), [`  ${JSON.stringify(CORRUPT)}`, '  "warning: ::error::x.profraw: 100% corrupt"']);
+  assert.match(told([CORRUPT, OTHER])[0], /^The report warned 2 times\. /);
+  // One annotation, on one line, with the first and the count of the others.
+  assert.equal(annotation([CORRUPT]), `::warning title=The report of coverage warned::The report of coverage warned once, first: ${CORRUPT}.`);
+  assert.equal(annotation([loud, CORRUPT, OTHER]), "::warning title=The report of coverage warned::The report of coverage warned 3 times, first: warning: ::error::x.profraw: 100%25 corrupt. The log of the job names the other 2.");
+  assert.equal(annotation(["warning: a\r\n::error::b"]).split("\n").length, 1);
+  assert.match(annotation(["warning: a\r\n::error::b"]), /a%0D%0A::error::b\.$/);
 });
 
 // ---- coverage
