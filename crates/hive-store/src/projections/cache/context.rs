@@ -11,6 +11,11 @@
 //!
 //! The window of a model is no event: the reading is given the windows it knows, from the
 //! registry of models where it has one (B11) and from the harness where it reports one.
+//!
+//! A session that has no requests of its own has the context of the latest reading of its status
+//! that states one ([`crate::projections::cost::status`]), against the window that the latest
+//! reading that states one reports, else the window that the reading knows of the model of the
+//! latest reading that states one.
 
 use core::ops::Bound;
 use std::collections::BTreeMap;
@@ -129,8 +134,24 @@ pub(crate) fn context_after(chain: &Chain, point: Point, request: &Request) -> u
 }
 
 impl Cost {
-    /// The context of a session, `None` before its first request.
+    /// The context of a session, `None` before its first request; for a session with no requests
+    /// of its own, that of its readings, `None` where none states it.
     pub fn context(&self, session: SessionId, windows: Windows<'_>) -> Option<ContextState> {
+        if !self.has_requests(session) {
+            let (_, context) = self.latest_stated(session, |read| read.context)?;
+            let window = self
+                .latest_stated(session, |read| read.context_window)
+                .and_then(|(_, window)| Count::new(window.get()).ok())
+                .or_else(|| {
+                    self.latest_stated(session, |read| read.model.as_ref())
+                        .and_then(|(_, model)| windows(model))
+                });
+            return Some(ContextState {
+                tokens: context,
+                window,
+                share: window.and_then(|window| share(context, window)),
+            });
+        }
         let (request, context) = last_context(self.chain(session)?)?;
         let context = tokens(context);
         let window = request.model.as_ref().and_then(windows);

@@ -3,9 +3,10 @@
 //!
 //! A call counts under the agent of its envelope where that agent's run started, and under the
 //! agent of its session otherwise, as a request does. A failure is a call that ended `failed`; a
-//! call that was refused or interrupted is no failure. A call that has not ended adds its time up
-//! to the end of its session or the reading, whichever is earlier. The tools are given by their
-//! class, a tool of no class last, and then by the tool.
+//! call that was refused or interrupted is no failure. A call that was refused takes no time,
+//! since it never ran. A call that has not ended adds its time up to the end of its session or the
+//! reading, whichever is earlier. The tools are given by their class, a tool of no class last, and
+//! then by the tool.
 
 use std::collections::BTreeMap;
 
@@ -212,31 +213,34 @@ mod tests {
         );
     }
 
+    /// A refused call is no failure and takes no time: it never ran, and its end, which a harness
+    /// writes at the end of the turn, comes after a wait that is no time of the call, even where a
+    /// source reports a duration of that end. An interrupted call is no failure and keeps the time
+    /// to its end, since it ran until it was cut off.
     #[test]
     fn a_refused_or_interrupted_call_is_no_failure() {
         let (mut log, agent, place) = one_agent();
-        let outcomes = [
-            ToolOutcome::Ok,
-            ToolOutcome::Failed,
-            ToolOutcome::Refused,
-            ToolOutcome::Interrupted,
-        ];
-        for (second, outcome) in (1..).step_by(2).zip(outcomes) {
-            log.called(second, place, (None, "Bash"), Some(ToolClass::Execute));
-            log.call_ended(second + 1, place, (None, "Bash"), outcome);
-        }
+        log.called(1, place, (None, "Bash"), Some(ToolClass::Execute));
+        log.call_ended(2, place, (None, "Bash"), ToolOutcome::Ok);
+        log.called(3, place, (None, "Bash"), Some(ToolClass::Execute));
+        log.call_ended(4, place, (None, "Bash"), ToolOutcome::Failed);
+        log.called(5, place, (None, "Bash"), Some(ToolClass::Execute));
+        let refused = log.call_ended(9, place, (None, "Bash"), ToolOutcome::Refused);
+        log.call_took(9, place, refused, 2);
+        log.called(10, place, (None, "Bash"), Some(ToolClass::Execute));
+        log.call_ended(11, place, (None, "Bash"), ToolOutcome::Interrupted);
         let (projection, tree) = rebuilt(&log.texts);
         let spine = Spine::of(&tree);
         assert_eq!(
-            projection.uses(&spine, agent, time(10)),
+            projection.uses(&spine, agent, time(12)),
             [ToolUsed {
                 tool: external("Bash"),
                 class: Some(ToolClass::Execute),
                 calls: 4,
                 failures: 1,
-                time: seconds(4),
+                time: seconds(3),
             }],
-            "only the call that ended failed is a failure: Track::count_pair in crates/hive-store/src/projections/time/mod.rs"
+            "only the call that ended failed is a failure, and the refused call takes none of the four seconds that it waited nor the two that a source reported: Track::count_pair and Track::call_time in crates/hive-store/src/projections/time/mod.rs"
         );
         assert_eq!(
             projection.calls(&spine, agent),

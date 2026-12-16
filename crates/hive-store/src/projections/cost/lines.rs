@@ -23,8 +23,16 @@
 //!   states one; any other chosen placement that names no account makes a line of no account, as
 //!   the reading of the test kit does.
 //!
+//! A session that has no requests of its own and a reading of its status that states the
+//! harness's figure of its cost makes one line of that figure ([`super::status`]), with no
+//! request: under the agent of the envelope of that reading, as a request counts, on the day of
+//! that reading, by the model of the latest reading that states one, and under the placement in
+//! force at that reading's point. Where its session does not count yet, or ran with no placement,
+//! the figure waits, as a request does.
+//!
 //! Every request of a session is in one line or in what waits, and none in both: the lines and
-//! what waits add up to the requests that the projection holds, and so does their money.
+//! what waits add up to the requests that the projection holds, and so does their money, with the
+//! figure of each session that has no requests of its own beside them.
 
 use std::collections::BTreeMap;
 
@@ -67,7 +75,8 @@ pub struct Line {
     pub effort: Option<DialSetting>,
     /// The day, in the zone of the projection.
     pub day: Day,
-    /// The time of the last request of the line.
+    /// The time of the last request of the line, or of the reading of a line of a figure of the
+    /// status.
     pub last_at: Timestamp,
     /// What the requests consumed.
     pub amounts: Amounts,
@@ -129,6 +138,68 @@ pub(crate) fn in_force<T>(list: &[(Option<Point>, T)], point: Point) -> Option<&
         .map(|(_, value)| value)
 }
 
+/// What a line is of, beside its placement and its amounts: the session, the agent it counts
+/// under, the model, the day and the time of the last of what it holds.
+struct Made {
+    session: SessionId,
+    agent: AgentId,
+    model: Option<DialSetting>,
+    day: Day,
+    last_at: Timestamp,
+}
+
+impl Lines {
+    /// Adds a line under a placement, or the amounts to what waits where the run of its agent has
+    /// not started.
+    fn push(
+        &mut self,
+        spine: &Spine<'_>,
+        accounts: &[Account],
+        made: Made,
+        placement: &Placement,
+        (amounts, beside): (Amounts, Beside),
+    ) {
+        let Some((record, run)) = spine.agent(made.agent) else {
+            self.waiting.add(&amounts);
+            return;
+        };
+        let (tier, effort, account) = match &**placement {
+            PlacementFields::Chosen {
+                tier,
+                effort,
+                account,
+                ..
+            } => (Some(*tier), effort, account),
+            PlacementFields::Observed {
+                effort, account, ..
+            } => (None, effort, account),
+        };
+        let role = match &record.role {
+            Some(AgentRole::Role { role }) => Some(role.clone()),
+            _ => None,
+        };
+        self.lines.push(Line {
+            project: run.project,
+            run: run.id,
+            agent: made.agent,
+            session: made.session,
+            tier,
+            role,
+            account: account
+                .as_ref()
+                .map(|reference| listed(accounts, reference)),
+            node: placement.node(),
+            harness: placement.harness().clone(),
+            model: made.model,
+            effort: effort.clone(),
+            day: made.day,
+            last_at: made.last_at,
+            amounts,
+            beside,
+        });
+    }
+}
+
 /// Adds to a group.
 fn add_to(groups: &mut BTreeMap<LineKey, Group>, key: LineKey, group: &Group) {
     let sum = groups
@@ -173,56 +244,65 @@ impl Cost {
                     .iter()
                     .find(|(known, _)| *known == text)
                     .map(|(_, placement)| *placement);
-                let (Some((record, run)), Some(placement), Ok(model)) = (
-                    spine.agent(agent),
-                    placement,
-                    model.map(DialSetting::try_from).transpose(),
-                ) else {
+                let (Some(placement), Ok(model)) =
+                    (placement, model.map(DialSetting::try_from).transpose())
+                else {
                     lines.waiting.add(&amounts);
                     continue;
                 };
-                let (tier, effort, account) = match &**placement {
-                    PlacementFields::Chosen {
-                        tier,
-                        effort,
-                        account,
-                        ..
-                    } => (Some(*tier), effort, account),
-                    PlacementFields::Observed {
-                        effort, account, ..
-                    } => (None, effort, account),
-                };
-                let role = match &record.role {
-                    Some(AgentRole::Role { role }) => Some(role.clone()),
-                    _ => None,
-                };
-                lines.lines.push(Line {
-                    project: run.project,
-                    run: run.id,
-                    agent,
+                let made = Made {
                     session: *session,
-                    tier,
-                    role,
-                    account: account
-                        .as_ref()
-                        .map(|reference| listed(accounts, reference)),
-                    node: placement.node(),
-                    harness: placement.harness().clone(),
+                    agent,
                     model,
-                    effort: effort.clone(),
                     day,
                     last_at,
-                    amounts,
-                    beside,
-                });
+                };
+                lines.push(spine, accounts, made, placement, (amounts, beside));
             }
+        }
+        for session in self.sessions_by_status() {
+            let Some(figure) = self.status_cost(session) else {
+                continue;
+            };
+            let amounts = Amounts {
+                money: u128::from(figure.money.micros()),
+                ..Amounts::default()
+            };
+            let placements = placements(session);
+            let (Some(agent), Some(placement)) = (
+                spine.counts_under(figure.agent, session),
+                in_force(&placements, figure.point),
+            ) else {
+                lines.waiting.add(&amounts);
+                continue;
+            };
+            let made = Made {
+                session,
+                agent,
+                model: figure.model.cloned(),
+                day: self.zone().day(figure.point.0),
+                last_at: figure.point.0,
+            };
+            lines.push(
+                spine,
+                accounts,
+                made,
+                placement,
+                (amounts, Beside::default()),
+            );
         }
         lines
     }
 
-    /// What every request of a session consumed, whether or not the session counts yet.
+    /// What every request of a session consumed, whether or not the session counts yet; for a
+    /// session with no requests of its own, the harness's figure of the latest reading of its
+    /// status that states one, with no request ([`super::status`]).
     pub fn session_amounts(&self, session: SessionId) -> Amounts {
         let mut amounts = Amounts::default();
+        if let Some(figure) = self.status_cost(session) {
+            amounts.money = u128::from(figure.money.micros());
+            return amounts;
+        }
         for sums in self
             .chain(session)
             .into_iter()

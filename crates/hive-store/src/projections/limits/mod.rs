@@ -1,11 +1,23 @@
 //! The projection of limits: each account's windows, the used share, the burn rate and the reset
 //! time (`docs/concepts/account.md`).
 //!
-//! A limit is observed, never computed. Every reading is an `account.limit_observed`, a sample of
-//! one source, whether the status line, a hook or the telemetry read it, and two sources that read
-//! one window give two samples. The projection keeps every reading, by the account as the event
-//! names it, the window, and the point of the reading, so that it depends on the set of readings
-//! and not on the order in which they came.
+//! A limit is observed, never computed. A reading is an `account.limit_observed`, a sample of one
+//! source, whether a hook or the telemetry read it, and two sources that read one window give two
+//! samples. The projection keeps every reading, by the account as the event names it, the window,
+//! and the point of the reading, so that it depends on the set of readings and not on the order in
+//! which they came.
+//!
+//! A reading of the status of a session (`session.status_read`) is a reading of each window that
+//! it names, at its point and of its source, of the account of its session, which it does not name
+//! itself: the account of the first report on the start of the session that states one
+//! (`session.reported`), by the order of sources of the store, then by time, then by id, as the
+//! tree takes it. The readings of a session whose account no report states wait until one does,
+//! and a report that comes later moves them to the account it states. A session waits for nothing
+//! else: a reading after its end reads the account as well as one before it. A harness learns the
+//! limits from the answers that its session got, so a session that waits may report an old share
+//! at a new time; until its window resets a share only grows, so of the readings of statuses of
+//! one window of an account with one reset time, each is read with the largest share of those at
+//! or before its point (`Limits::grown`).
 //!
 //! A reading of the projection names an account as the list of accounts names it: a fingerprint
 //! that a listed account carries is that account. Of the readings of one window of an account,
@@ -21,8 +33,10 @@ pub mod share;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hive_core::account::{Account, Limit, LimitWindow, Share};
+use hive_core::account::{Account, Limit, LimitReading, LimitWindow, Share};
+use hive_core::event::session::ReportOn;
 use hive_core::event::{Data, ReadEvent};
+use hive_core::id::SessionId;
 use hive_core::placement::AccountRef;
 use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
@@ -31,10 +45,14 @@ use self::burn::Sample;
 use crate::contract::{Projection, Reads, Stored};
 use crate::projections::cost::Point;
 use crate::projections::cost::lines::listed;
-use crate::projections::cost::report::rank;
+use crate::projections::cost::report::{Precedence, precedence, rank};
 
 /// The kinds that the projection reads.
-pub const KINDS: &[&str] = &["account.limit_observed"];
+pub const KINDS: &[&str] = &[
+    "account.limit_observed",
+    "session.status_read",
+    "session.reported",
+];
 
 /// The milliseconds of the five-hour window.
 const FIVE_HOURS_MS: u64 = 18_000_000;
@@ -70,13 +88,34 @@ pub struct LimitState {
     pub used_up_at: Option<Timestamp>,
 }
 
+/// The readings of the limits of one reading of a status, as the projection keeps them until it
+/// knows the account of their session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct StatusLimits {
+    /// The readings, each window once.
+    limits: Vec<LimitReading>,
+    /// The source of the reading of the status, by its place in the order of sources and its
+    /// name.
+    source: (u8, String),
+}
+
 /// The projection of limits.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Limits {
-    /// Every reading, by its window and its point.
+    /// Every reading of a window of an account, by its window and its point.
     readings: BTreeMap<WindowKey, BTreeMap<Point, Reading>>,
-    /// The window and the point of each reading, by its id, to find it when it comes again.
-    homes: BTreeMap<Uuid, (WindowKey, Point)>,
+    /// The windows and the point of each event that gave readings, by its id, to find them when it
+    /// comes again or its account moves.
+    homes: BTreeMap<Uuid, Vec<(WindowKey, Point)>>,
+    /// The limits of each reading of a status, by its session and its point.
+    statuses: BTreeMap<SessionId, BTreeMap<Point, StatusLimits>>,
+    /// The session and the point of each reading of a status, by its id.
+    status_homes: BTreeMap<Uuid, (SessionId, Point)>,
+    /// The account that each report on the start of a session states, by the session and where
+    /// the report stands among the reports of the session.
+    reports: BTreeMap<SessionId, BTreeMap<Precedence, AccountRef>>,
+    /// The session and the place of each report that states an account, by its id.
+    report_homes: BTreeMap<Uuid, (SessionId, Precedence)>,
 }
 
 impl Limits {
@@ -155,8 +194,9 @@ impl Limits {
         window: &LimitWindow,
         at: Timestamp,
     ) -> Option<LimitState> {
-        let readings = self.readings(account, accounts, window);
-        let &(point, latest) = readings.last()?;
+        let readings = self.grown(self.readings(account, accounts, window));
+        let (point, latest) = readings.last()?;
+        let (point, latest) = (*point, latest);
         let samples: Vec<Sample> = readings
             .iter()
             .filter(|(_, reading)| reading.source == latest.source)
@@ -170,6 +210,127 @@ impl Limits {
             burn_per_hour,
             used_up_at: burn::used_up_at(&samples, burn_per_hour, at),
         })
+    }
+}
+
+impl Limits {
+    /// The readings of one window of an account in the order of their points, each reading of a
+    /// status with the largest share of the readings of statuses of its reset time at or before its
+    /// point: until its window resets a share only grows, and a session that waits may report an
+    /// old share at a new time.
+    fn grown(&self, readings: Vec<(Point, &Reading)>) -> Vec<(Point, Reading)> {
+        let mut largest: BTreeMap<Option<hive_core::time::Timestamp>, Share> = BTreeMap::new();
+        readings
+            .into_iter()
+            .map(|(point, reading)| {
+                let mut reading = reading.clone();
+                if self.status_homes.contains_key(&point.1) {
+                    let most = largest
+                        .entry(reading.limit.resets_at)
+                        .or_insert(reading.limit.used);
+                    *most = (*most).max(reading.limit.used);
+                    reading.limit.used = *most;
+                }
+                (point, reading)
+            })
+            .collect()
+    }
+
+    /// The account of a session: that of the first report on its start that states one.
+    fn account_of(&self, session: SessionId) -> Option<&AccountRef> {
+        self.reports
+            .get(&session)
+            .and_then(|reports| reports.values().next())
+    }
+
+    /// Files the readings of the limits of a reading of a status under the account of its
+    /// session, where the projection knows that account.
+    fn file_status(&mut self, session: SessionId, point: Point) {
+        let Some(account) = self.account_of(session).cloned() else {
+            return;
+        };
+        let Some(status) = self
+            .statuses
+            .get(&session)
+            .and_then(|statuses| statuses.get(&point))
+        else {
+            return;
+        };
+        let filed: Vec<(WindowKey, Reading)> = status
+            .limits
+            .iter()
+            .map(|read| {
+                (
+                    (text(&account), read.window.clone()),
+                    Reading {
+                        limit: read.of(account.clone()),
+                        source: status.source.clone(),
+                    },
+                )
+            })
+            .collect();
+        for (key, reading) in filed {
+            self.file(point, key, reading);
+        }
+    }
+
+    /// Files one reading of a window at a point.
+    fn file(&mut self, point: Point, key: WindowKey, reading: Reading) {
+        self.readings
+            .entry(key.clone())
+            .or_default()
+            .insert(point, reading);
+        self.homes.entry(point.1).or_default().push((key, point));
+    }
+
+    /// Takes the readings that the event of an id gave out of the readings of the windows.
+    fn unfile(&mut self, id: Uuid) {
+        for (key, point) in self.homes.remove(&id).unwrap_or_default() {
+            if let Some(readings) = self.readings.get_mut(&key) {
+                readings.remove(&point);
+                if readings.is_empty() {
+                    self.readings.remove(&key);
+                }
+            }
+        }
+    }
+
+    /// Files the readings of the statuses of a session again, under the account that it has now.
+    fn refile(&mut self, session: SessionId) {
+        let points: Vec<Point> = self
+            .statuses
+            .get(&session)
+            .map(|statuses| statuses.keys().copied().collect())
+            .unwrap_or_default();
+        for point in points {
+            self.unfile(point.1);
+            self.file_status(session, point);
+        }
+    }
+
+    /// Takes back what the event of an id gave, where the projection holds it.
+    fn take_back(&mut self, id: Uuid) {
+        self.unfile(id);
+        if let Some((session, point)) = self.status_homes.remove(&id)
+            && let Some(statuses) = self.statuses.get_mut(&session)
+        {
+            statuses.remove(&point);
+            if statuses.is_empty() {
+                self.statuses.remove(&session);
+            }
+        }
+        if let Some((session, place)) = self.report_homes.remove(&id) {
+            let before = self.account_of(session).cloned();
+            if let Some(reports) = self.reports.get_mut(&session) {
+                reports.remove(&place);
+                if reports.is_empty() {
+                    self.reports.remove(&session);
+                }
+            }
+            if self.account_of(session) != before.as_ref() {
+                self.refile(session);
+            }
+        }
     }
 }
 
@@ -215,7 +376,7 @@ impl Projection for Limits {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
@@ -226,31 +387,62 @@ impl Projection for Limits {
         let ReadEvent::Read(event) = &stored.event else {
             return;
         };
-        let Data::AccountLimitObserved(limit) = &event.data else {
-            return;
-        };
-        let point = (event.at, stored.event.id());
-        let key = (text(&limit.account), limit.window.clone());
-        let reading = Reading {
-            limit: limit.clone(),
-            source: rank(&event.source),
-        };
-        self.readings
-            .entry(key.clone())
-            .or_default()
-            .insert(point, reading);
-        self.homes.insert(point.1, (key, point));
+        let id = stored.event.id();
+        let point = (event.at, id);
+        match &event.data {
+            Data::AccountLimitObserved(limit) => {
+                let key = (text(&limit.account), limit.window.clone());
+                let reading = Reading {
+                    limit: limit.clone(),
+                    source: rank(&event.source),
+                };
+                self.file(point, key, reading);
+            }
+            Data::SessionStatusRead(status) => {
+                let Some(session) = event.session else {
+                    return;
+                };
+                if status.limits.is_empty() {
+                    return;
+                }
+                self.statuses.entry(session).or_default().insert(
+                    point,
+                    StatusLimits {
+                        limits: status.limits.clone(),
+                        source: rank(&event.source),
+                    },
+                );
+                self.status_homes.insert(id, (session, point));
+                self.file_status(session, point);
+            }
+            Data::SessionReported(report) => {
+                let (
+                    Some(session),
+                    ReportOn::Started {
+                        account: Some(account),
+                        ..
+                    },
+                ) = (event.session, &report.on)
+                else {
+                    return;
+                };
+                let before = self.account_of(session).cloned();
+                let place = precedence(&event.source, event.at, id);
+                self.reports
+                    .entry(session)
+                    .or_default()
+                    .insert(place.clone(), account.clone());
+                self.report_homes.insert(id, (session, place));
+                if self.account_of(session) != before.as_ref() {
+                    self.refile(session);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn replace(&mut self, stored: &Stored) -> bool {
-        if let Some((key, point)) = self.homes.remove(&stored.event.id())
-            && let Some(readings) = self.readings.get_mut(&key)
-        {
-            readings.remove(&point);
-            if readings.is_empty() {
-                self.readings.remove(&key);
-            }
-        }
+        self.take_back(stored.event.id());
         if self.reads().takes(stored) {
             self.apply(stored);
         }
@@ -260,6 +452,10 @@ impl Projection for Limits {
     fn reset(&mut self) {
         self.readings.clear();
         self.homes.clear();
+        self.statuses.clear();
+        self.status_homes.clear();
+        self.reports.clear();
+        self.report_homes.clear();
     }
 }
 
@@ -835,5 +1031,218 @@ pub(crate) mod tests {
         let mut fresh = Limits::default();
         assert!(fresh.replace(&stored));
         assert_eq!(fresh, again.limits());
+    }
+
+    /// The id of the start of a session of the tests of statuses, by the number of the session.
+    fn start_of(number: u8) -> EventId {
+        EventId::new(at(0), random(6, number))
+    }
+
+    /// A session of the tests of statuses, by its number.
+    fn session(number: u8) -> SessionId {
+        SessionId::new(at(0), random(5, number))
+    }
+
+    impl Log {
+        /// An event of a session at a time, from a source, with a made id or the id given.
+        fn of_session(
+            &mut self,
+            millis: u64,
+            number: u8,
+            source: Source,
+            id: Option<EventId>,
+            data: Data,
+        ) -> Uuid {
+            self.made += 1;
+            let when = at(millis);
+            let event = Event::new(EventFields {
+                id: id.unwrap_or_else(|| EventId::new(when, random(7, self.made))),
+                at: when,
+                node: NodeId::new(when, random(4, 1)),
+                source,
+                run: Some(hive_core::id::RunId::new(at(0), random(2, 1))),
+                agent: Some(hive_core::id::AgentId::new(at(0), random(3, 1))),
+                session: Some(session(number)),
+                turn: None,
+                actor: None,
+                data,
+            })
+            .expect("an event of a session keeps the rules of its kind");
+            self.texts
+                .push(serde_json::to_string(&event).expect("an event is written as JSON"));
+            Uuid::from_bytes(*event.id.as_bytes())
+        }
+
+        /// A reading of the status of a session from its status line, of some windows, in the
+        /// shape that the adapter of the status line writes, with invented values.
+        fn status(
+            &mut self,
+            millis: u64,
+            number: u8,
+            windows: &[(&LimitWindow, u32, Option<u64>)],
+        ) -> Uuid {
+            let read = hive_core::event::session::StatusRead {
+                harness_version: None,
+                model: None,
+                effort: None,
+                harness_cost: None,
+                context: None,
+                context_window: None,
+                limits: windows
+                    .iter()
+                    .map(|(window, used, reset)| LimitReading {
+                        window: (*window).clone(),
+                        used: share(*used),
+                        resets_at: reset.map(at),
+                    })
+                    .collect(),
+                cache: None,
+                profile: None,
+            };
+            self.of_session(
+                millis,
+                number,
+                Source::StatusLine,
+                None,
+                Data::SessionStatusRead(read),
+            )
+        }
+
+        /// A report by a source on the start of a session that states an account, or none.
+        fn report(
+            &mut self,
+            millis: u64,
+            number: u8,
+            source: Source,
+            account: Option<AccountRef>,
+        ) -> Uuid {
+            let about = start_of(number);
+            let id = EventId::reported(&hive_core::event::ReportKey {
+                about,
+                kind: hive_core::event::KindName::of::<hive_core::event::session::Reported>(),
+                source: source.clone(),
+            });
+            let data = hive_core::event::session::Reported {
+                about,
+                on: ReportOn::Started {
+                    model: None,
+                    effort: None,
+                    account,
+                    derived_from: None,
+                },
+            };
+            self.of_session(millis, number, source, Some(id), data.into())
+        }
+    }
+
+    #[test]
+    fn a_reading_of_a_status_is_a_reading_of_the_account_of_its_session() {
+        let (five, week) = (LimitWindow::FiveHour {}, LimitWindow::Weekly {});
+        let (a, b) = (by_print('a'), by_print('b'));
+        let mut log = Log::default();
+        log.status(
+            0,
+            1,
+            &[(&five, 100_000, Some(5 * HOUR)), (&week, 300_000, None)],
+        );
+        assert!(
+            log.limits().accounts(&[]).is_empty(),
+            "a reading of a session whose account no report states waits"
+        );
+        // A report of the launch stream that states no account, then one of the telemetry and one
+        // of a hook, which stands before it by the order of sources whatever their times. A source
+        // reports once on one start.
+        log.report(MINUTE, 1, Source::LaunchStream, None);
+        log.report(2 * MINUTE, 1, Source::Telemetry, Some(b.clone()));
+        log.report(3 * MINUTE, 1, Source::Hook, Some(a.clone()));
+        let limits = log.limits();
+        assert_eq!(
+            limits.accounts(&[]),
+            core::slice::from_ref(&a),
+            "the account of the first report on the start that states one: Limits::account_of in crates/hive-store/src/projections/limits/mod.rs"
+        );
+        let mut status_line = limit(&a, &five, 100_000, Some(5 * HOUR));
+        assert_eq!(
+            limits.of(&a, &[], at(10 * MINUTE)),
+            [
+                standing(status_line.clone(), 0, 100_000),
+                standing(limit(&a, &week, 300_000, None), 0, 300_000),
+            ],
+            "each window that the status names, as read at its time"
+        );
+        // A reading of a second session of the account: the readings of the two, of one source,
+        // give a rate, 50,000 parts in twenty minutes.
+        log.report(0, 2, Source::Hook, Some(a.clone()));
+        log.status(20 * MINUTE, 2, &[(&five, 150_000, Some(5 * HOUR))]);
+        status_line.used = share(150_000);
+        assert_eq!(
+            log.limits().of(&a, &[], at(20 * MINUTE))[0],
+            LimitState {
+                burn_per_hour: Some(share(150_000)),
+                ..standing(status_line, 20 * MINUTE, 150_000)
+            }
+        );
+        check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
+    }
+
+    #[test]
+    fn a_share_of_a_status_only_grows_until_its_reset() {
+        let five = LimitWindow::FiveHour {};
+        let a = by_print('a');
+        let mut log = Log::default();
+        log.report(0, 1, Source::Hook, Some(a.clone()));
+        log.report(0, 2, Source::Hook, Some(a.clone()));
+        log.status(10 * MINUTE, 1, &[(&five, 300_000, Some(5 * HOUR))]);
+        // The second session waited, and reports the share of its last answer at a later time.
+        log.status(20 * MINUTE, 2, &[(&five, 200_000, Some(5 * HOUR))]);
+        let state = log.limits().of(&a, &[], at(20 * MINUTE))[0].clone();
+        assert_eq!(
+            (state.read_at, state.used_now, state.limit.used),
+            (at(20 * MINUTE), share(300_000), share(300_000)),
+            "of two readings of one reset time the larger share is the later state: Limits::grown in crates/hive-store/src/projections/limits/mod.rs"
+        );
+        // After the reset the window starts again from what is read.
+        log.status(5 * HOUR + MINUTE, 2, &[(&five, 20_000, Some(10 * HOUR))]);
+        let state = log.limits().of(&a, &[], at(5 * HOUR + MINUTE))[0].clone();
+        assert_eq!(state.used_now, share(20_000));
+        // An observed limit of the account is no reading of a status, and keeps its share.
+        log.reading(
+            5 * HOUR + 2 * MINUTE,
+            "telemetry",
+            limit(&a, &five, 10_000, Some(10 * HOUR)),
+        );
+        let state = log.limits().of(&a, &[], at(5 * HOUR + 2 * MINUTE))[0].clone();
+        assert_eq!(state.used_now, share(10_000));
+        check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
+    }
+
+    #[test]
+    fn a_report_that_comes_again_moves_the_readings_of_its_session() {
+        let five = LimitWindow::FiveHour {};
+        let (a, b) = (by_print('a'), by_print('b'));
+        let mut log = Log::default();
+        log.status(0, 1, &[(&five, 100_000, Some(5 * HOUR))]);
+        let id = log.report(MINUTE, 1, Source::Hook, Some(a.clone()));
+        let mut limits = log.limits();
+        assert_eq!(limits.accounts(&[]), core::slice::from_ref(&a));
+        // The same report again, of another account.
+        let mut again = Log::default();
+        again.report(MINUTE, 1, Source::Hook, Some(b.clone()));
+        let mut store = store();
+        store
+            .append(again.texts.clone())
+            .expect("the store in memory appends");
+        let stored = store
+            .reader()
+            .get(id)
+            .expect("the store in memory reads")
+            .expect("the report");
+        assert!(limits.replace(&stored));
+        assert_eq!(
+            limits.accounts(&[]),
+            [b],
+            "the readings of the session move to the account that the report states now"
+        );
+        assert!(limits.of(&a, &[], at(MINUTE)).is_empty());
     }
 }

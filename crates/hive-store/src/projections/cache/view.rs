@@ -15,15 +15,27 @@
 //! left, with the clock's lifetime, under that request's conditions and without its uses, such as
 //! a web search, which were its own; and at the time of the reading, since that is when the next
 //! message would come. A context of no tokens writes nothing and costs nothing.
+//!
+//! A session that has no requests of its own shows the cache as the latest reading of its status
+//! that states one says it ([`crate::projections::cost::status`]): a warm cache that names when it
+//! goes cold and its lifetime counts down to that time, and a cold one shows cold, with the
+//! lifetime of the latest warm reading before it, gone cold at the earlier of that reading's
+//! expiry and the time of the cold reading. A reading without what the card needs, a warm one
+//! that does not name its expiry or its lifetime, or a cold one with no such warm reading before
+//! it, gives no card. The next message on a cold cache writes the context of the latest reading
+//! that states one, by the model of the latest reading that states one, under no condition; where
+//! either is unknown, so is its cost.
 
 use hive_core::cost::{
-    Billing, BillingFields, CacheLifetime, CacheWrite, CostError, Count, Money, TokenCountFields,
-    TokenCounts,
+    Billing, BillingFields, CacheLifetime, CacheWrite, Condition, CostError, Count, Money,
+    TokenClass, TokenCountFields, TokenCounts,
 };
+use hive_core::event::session::CacheReading;
 use hive_core::id::SessionId;
 use hive_core::placement::DialSetting;
 use hive_core::time::{Duration, Timestamp};
 
+use super::clock::Clock;
 use super::context::{context_after, read_requests};
 use crate::projections::cost::{Cost, Request};
 
@@ -49,7 +61,12 @@ impl Cost {
     /// The cache of a session at `at`: the clock that a request of the session moved last, as the
     /// last request of its model left it, or `None` where no request of the session wrote to a
     /// cache.
+    ///
+    /// A session with no requests of its own shows the cache of its readings, as the module says.
     pub fn cache(&self, session: SessionId, at: Timestamp) -> Option<CacheState> {
+        if !self.has_requests(session) {
+            return self.status_cache(session, at);
+        }
         let chain = self.chain(session)?;
         let (_, moved) = read_requests(chain)
             .rev()
@@ -65,15 +82,68 @@ impl Cost {
             lifetime: clock.lifetime,
             cold_at: clock.cold_at,
             left: clock.left_at(at),
-            cold_start: self.written_again(request, model, context, clock.lifetime, at),
+            cold_start: self.written_again(
+                &request.billing.conditions,
+                model,
+                context,
+                clock.lifetime,
+                at,
+            ),
         })
     }
 
-    /// The price at `at` of writing a context of some tokens to the cache with a lifetime, as the
-    /// last request ran.
+    /// The cache of a session with no requests of its own at `at`, as the latest reading of its
+    /// status that states one says it, or `None` where that reading gives no card.
+    fn status_cache(&self, session: SessionId, at: Timestamp) -> Option<CacheState> {
+        let readings = self.status_readings(session)?;
+        let (point, cache) = self.latest_stated(session, |read| read.cache.as_ref())?;
+        let warm_clock = |cache: &CacheReading| match cache {
+            CacheReading::Warm {
+                expires_at: Some(cold_at),
+                lifetime: Some(lifetime),
+            } => Some(Clock {
+                lifetime: *lifetime,
+                cold_at: *cold_at,
+            }),
+            _ => None,
+        };
+        let clock = match cache {
+            CacheReading::Warm { .. } => warm_clock(cache)?,
+            CacheReading::Cold {} => {
+                let before = readings
+                    .range(..point)
+                    .rev()
+                    .find_map(|(_, status)| status.read.cache.as_ref().and_then(warm_clock))?;
+                Clock {
+                    lifetime: before.lifetime,
+                    cold_at: before.cold_at.min(point.0),
+                }
+            }
+        };
+        let context = self.latest_stated(session, |read| read.context);
+        let model = self.latest_stated(session, |read| read.model.as_ref());
+        let cold_start = match (model, context) {
+            (Some((_, model)), Some((_, context))) => {
+                self.written_again(&[], model, u128::from(context.get()), clock.lifetime, at)
+            }
+            _ => Err(CostError::NoPrice(TokenClass::CacheWrite {
+                lifetime: clock.lifetime,
+            })),
+        };
+        Some(CacheState {
+            warm: clock.warm_at(at),
+            lifetime: clock.lifetime,
+            cold_at: clock.cold_at,
+            left: clock.left_at(at),
+            cold_start,
+        })
+    }
+
+    /// The price at `at` of writing a context of some tokens to the cache with a lifetime, under
+    /// the conditions of the last request, without its uses.
     fn written_again(
         &self,
-        last: &Request,
+        conditions: &[Condition],
         model: &DialSetting,
         context: u128,
         lifetime: CacheLifetime,
@@ -88,7 +158,7 @@ impl Cost {
             ..TokenCountFields::default()
         })?;
         let billing = Billing::new(BillingFields {
-            conditions: last.billing.conditions.clone(),
+            conditions: conditions.to_vec(),
             uses: Vec::new(),
         })?;
         self.prices().cost(model, at, &written, &billing)

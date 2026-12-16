@@ -115,7 +115,7 @@ Every card has a duration, and every surface shows it: the graph, the cockpit's 
 | gate, wait | the time it waited |
 | a tool call, a script run | each one is timed, and a card sums them by tool. A checklist script and the script of a loop's condition record how long they took |
 
-An agent's time has three parts. Model is the time its requests took. Tools is the time inside its tool calls, with the scripts those calls set off. Waiting is the rest: the agent stood still for a worker, for the person or for a limit. A call that waits for a worker or for the person counts as waiting.
+An agent's time has three parts. Model is the time its requests took. Tools is the time inside its tool calls, with the scripts those calls set off. Waiting is the rest: the agent stood still for a worker, for the person or for a limit. A call that waits for a worker or for the person counts as waiting. A call that was refused never ran, so it takes no time of tools: the time until its refusal, which a harness may write at the end of the turn, is waiting.
 
 Cost adds up along the tree. Time does not. Four workers that ran side by side for an hour each took one hour of the run and four hours of agent time. A parent's duration is its own. The run shows both numbers: the time it took, and its agent time, which is the sum of its agents' durations.
 

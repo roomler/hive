@@ -28,6 +28,12 @@
 //! its event is counted as a difference. A `refused` is a marker beside its `completed`, and counts
 //! nothing.
 //!
+//! It keeps besides every reading of the status of a session (`session.status_read`), by session
+//! and point ([`status`]). A session that has requests of its own takes its cost, its cache and its
+//! context from them alone. A session that has none, as one started by hand that no source reports
+//! a request of, takes them from its readings: its cost is the harness's own figure of the latest
+//! reading that states one, an estimate as every cost is, in one line beside no request.
+//!
 //! # The cache clock
 //!
 //! Each request moves the clock of the prompt cache of its model in its session ([`crate::
@@ -58,6 +64,7 @@ pub mod lines;
 pub mod measures;
 pub mod report;
 pub mod spine;
+pub mod status;
 
 use core::ops::Bound;
 use std::collections::BTreeMap;
@@ -88,6 +95,7 @@ pub const KINDS: &[&str] = &[
     "model_request.fell_back",
     "model_request.reported",
     "session.compacted",
+    "session.status_read",
 ];
 
 /// Why the cost of a request is unknown.
@@ -330,6 +338,8 @@ enum Held {
     Request(SessionId, Point),
     /// A `session.compacted`, in its session at its point.
     Compaction(SessionId, Point),
+    /// A `session.status_read`, in its session at its point.
+    Status(SessionId, Point),
     /// A `failed`, a `retried` or a `refused`, of which the projection keeps the kind alone.
     Kind(Family),
     /// A `fell_back` at its point, with its session and the harness's id of the request where it
@@ -351,7 +361,7 @@ impl Held {
             Self::Request(..) => Some(Family::Completed),
             Self::Kind(family) => Some(*family),
             Self::FellBack(..) => Some(Family::FellBack),
-            Self::Compaction(..) | Self::Report { .. } => None,
+            Self::Compaction(..) | Self::Status(..) | Self::Report { .. } => None,
         }
     }
 }
@@ -380,6 +390,8 @@ pub struct Cost {
     zone: Zone,
     /// Each session that a request or a compaction names.
     sessions: BTreeMap<SessionId, Chain>,
+    /// The readings of the status of each session that one names, by their point.
+    readings: BTreeMap<SessionId, BTreeMap<Point, status::Status>>,
     /// What each event that it took gave, by the id of the event.
     held: BTreeMap<Uuid, Held>,
     /// The harness's figure of the cost of each request, by the id of the request's event, from
@@ -400,6 +412,7 @@ impl Cost {
             prices,
             zone,
             sessions: BTreeMap::new(),
+            readings: BTreeMap::new(),
             held: BTreeMap::new(),
             figures: BTreeMap::new(),
             asked: BTreeMap::new(),
@@ -575,7 +588,8 @@ impl Cost {
     }
 
     /// Takes back what the event of an id gave, where the projection holds it: a request, a
-    /// compaction, a report, a fallback or the kind of an event. Says whether it held it.
+    /// compaction, a reading of a status, a report, a fallback or the kind of an event. Says
+    /// whether it held it.
     fn take_back(&mut self, id: Uuid) -> bool {
         let Some(held) = self.held.remove(&id) else {
             return false;
@@ -593,6 +607,14 @@ impl Cost {
                     chain.compactions.remove(&point);
                 }
                 self.leave_if_empty(session);
+            }
+            Held::Status(session, point) => {
+                if let Some(readings) = self.readings.get_mut(&session) {
+                    readings.remove(&point);
+                    if readings.is_empty() {
+                        self.readings.remove(&session);
+                    }
+                }
             }
             Held::Kind(_) => {}
             Held::FellBack(key, point) => {
@@ -624,7 +646,7 @@ impl Projection for Cost {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
@@ -720,6 +742,19 @@ impl Projection for Cost {
                     .insert(point, data.clone());
                 Held::Compaction(session, point)
             }
+            Data::SessionStatusRead(data) => {
+                let Some(session) = event.session else {
+                    return;
+                };
+                self.readings.entry(session).or_default().insert(
+                    point,
+                    status::Status {
+                        agent: event.agent,
+                        read: data.clone(),
+                    },
+                );
+                Held::Status(session, point)
+            }
             _ => return,
         };
         self.held.insert(id, held);
@@ -736,6 +771,7 @@ impl Projection for Cost {
 
     fn reset(&mut self) {
         self.sessions.clear();
+        self.readings.clear();
         self.held.clear();
         self.figures.clear();
         self.asked.clear();
