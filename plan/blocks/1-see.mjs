@@ -98,7 +98,7 @@ export default [
       [1.5, "Cost per model request, from its tokens by class and what it was billed under, priced at the time of the request by the one function of `hive-core` that does it from the dated price table, in API-equivalent money, with the harness's own cost figure kept beside it. Summed along turn, session, agent, run, project, account, node, day and week."],
       [1, "Limit share: the share of each account window a request used, where the harness reports its limits."],
       [1.5, "The cache clock, one per session: warm or cold, the time left, the lifetime the harness wrote with, and what the next message costs on a cold cache."],
-      [1.5, "Limits: each account's windows, the used share, the burn rate and the reset time, from the status line and from limit events."],
+      [1.5, "Limits: each account's windows, the used share, the burn rate and the reset time, from the status line and from limit events. The account of a reading of a status is the one that a report on the start of its session names, else the account of the session's placement, else the account of the profile whose key the reading names, by the map that the daemon gives from the accounts file (B11, B14)."],
       [1.5, "Time: a duration for every card. An agent's time split into model, tools and waiting. Run time and agent time kept apart."],
       [1, "Context: its size over time, each compaction, and the distribution per role."],
       [1, "The measures of the cost page: cache hit ratio, cold starts and what each cost, effort and tier mix, the coordinator's share of a run, generations per agent, idle time waiting for the person."],
@@ -114,6 +114,7 @@ export default [
       ["script", "The `ep-7` sample log gives the totals of its docs page to the cent: workers, stages, the coordinator's share."],
       ["script", "The recorded request lists of three harness versions are priced to the totals a reference usage tool gives, within rounding."],
       ["script", "A cache clock driven by the simulated clock goes cold at the second the lifetime ends, for both lifetimes."],
+      ["script", "A reading of the status of a session that hooks alone report reaches the account whose profile has its key, and a reading of a session whose placement names an account reaches that account."],
       ["verifier", "A reviewer checks every number on the sample cards of the cockpit page against a hand calculation."],
     ],
     tests: [
@@ -136,13 +137,14 @@ export default [
     tasks: [
       [1.5, "The loader: a definition kind declares its file pattern, its schema and its checks. Files are read from `.hive/` in a repository and from `~/.hive/`. An error names the file, the line and what was expected."],
       [1, "The kinds phase 1 needs: project (name, parent, tags, tracker, workspaces, defaults, limits), routes, roles and the price table."],
+      [1, "The accounts file, as far as phase 1 reads it: each account with its id, name, provider, kind and tags, and its profiles by harness and configuration directory on the node of the home. The key of each profile, derived by the one function of `hive-core` from the folder as the node resolves it, so that the daemon maps the key of a status reading to its account. B31 grows the kind."],
       [1, "Versions: a content hash per definition, recorded on the events that used it. Files are watched and a change is picked up. Whatever is in progress keeps the version it started with."],
       [1, "`hive check`: unknown keys, a role that names an unknown tier, a route that can never match, a value where a handle belongs. With `--json`."],
       [1, "JSON Schemas for editors, generated from the kinds and shipped with a release."],
       [1, "The docs check: every definition sketch in `docs/` is cut out and loaded. A sketch that no longer loads fails CI."],
-      [0.5, "The interface later blocks use to add a kind: accounts, sanitizer, swarm, workflow, template, schedule, loop, connector, landscape."],
+      [0.5, "The interface later blocks use to add a kind: sanitizer, swarm, workflow, template, schedule, loop, connector, landscape."],
     ],
-    out: ["The project tree: inheritance, limits and seals (B27).", "What a definition does once loaded."],
+    out: ["The project tree: inheritance, limits and seals (B27).", "What a definition does once loaded.", "The rest of the accounts file: profiles on other nodes, API keys named by handle, budgets and the order (B31)."],
     constraints: [
       "TOML for configuration, YAML for swarms and workflows, Markdown with front matter for roles (decision D4).",
       "The registry is a crate of its own, `hive-registry`, below the router and the orchestrator.",
@@ -153,6 +155,7 @@ export default [
       ["script", "Every sketch on the concept pages and in the two examples loads, or is listed with the reason it is not built yet."],
       ["script", "`hive check` reports each of twenty seeded mistakes with its file and line."],
       ["script", "A file that changes while a run is in progress leaves that run on its old version, shown by its hash on the events."],
+      ["script", "The key derived for a profile of the accounts file equals the key that `hive setup claude` writes into its status line, for a folder reached through a link on the three systems, and for one spelled in another case on Windows and macOS."],
       ["person", "The four formats are approved as built, and the words \"syntax not final\" come off the sketches of phase 1."],
     ],
     tests: [
@@ -162,7 +165,7 @@ export default [
       ["integration", "A daemon picks up a changed file on the three systems, including an editor that saves by rename."],
     ],
     needs: ["B03. Gate: the contract freeze (B07)."],
-    refs: ["docs/concepts/storage.md (the split)", "docs/concepts/project.md", "docs/concepts/router.md (rules)", "docs/concepts/agent.md (sketch)", "docs/architecture.md, decision D4"],
+    refs: ["docs/concepts/storage.md (the split)", "docs/concepts/project.md", "docs/concepts/router.md (rules)", "docs/concepts/agent.md (sketch)", "docs/concepts/account.md (sketch)", "docs/architecture.md, decision D4"],
   },
   {
     id: "B12",
@@ -260,7 +263,7 @@ export default [
     goal: "The home: one process that takes in events, answers the API and serves the web UI, on the loopback address, behind a token.",
     tasks: [
       [1.5, "`hive daemon`: start and stop, one instance per home behind a lock, a clean shutdown that flushes, data and logs under `~/.hive/`, logs that rotate."],
-      [1.5, "The API server on the contract of B05: the routes of phase 1, the project filter on every list, paging."],
+      [1.5, "The API server on the contract of B05: the routes of phase 1, the project filter on every list, paging. The world of the views from the registry: the projects, the prices, and the accounts with the keys of their profiles, picked up again when a file changes."],
       [1, "The live stream with a cursor, for many clients, with back-pressure."],
       [1, "The token: made at first start, kept in a file only its owner can read, asked for on every request. The loopback address only. The host and the origin of a request are checked, so a page in a browser cannot call the API."],
       [1, "The endpoints for hooks and telemetry: many small requests, kept-alive connections, answers inside the latency budget of B12."],
