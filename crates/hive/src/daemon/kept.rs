@@ -5,14 +5,34 @@
 //!
 //! A surface finds the daemon again after a restart only where the address it knew still serves:
 //! the origin of a page of the web UI holds the port, and so does the endpoint of telemetry that a
-//! harness read when its session started. So a start binds the port of the start before it where
-//! the system lets it ([`bind`]), and else a port drawn from [`DRAWN`], and else one that the
-//! system picks. The port that it bound is kept for the next start. The token and the proof key of
-//! `api.json` are drawn anew at every start, as the door of the contract says.
+//! harness read when its session started. So a start binds, in turn and where the system lets it
+//! ([`bind`]): the port that the hooks of the type `http` name, where the home holds their key
+//! (`hook_key.rs`); the port of the start before it; a port drawn from [`DRAWN`]; and else one that
+//! the system picks. Where another program holds the port of the hooks, the daemon so stays on the
+//! port of the start before, start after start. The port that it bound is kept for the next start.
+//! The token and the proof key of `api.json` are drawn anew at every start, as the door of the
+//! contract says.
 //!
 //! Windows can hold ranges of ports for itself, and a program can take a free port in the
 //! meantime, so a bind of the kept port may fail on any start: the next choice follows without a
 //! wait, and the daemon says which port it took and why.
+//!
+//! On Windows a socket bound with `SO_REUSEADDR` may bind an address that another socket of the
+//! same account listens on, and take its connections. The daemon binds with `SO_EXCLUSIVEADDRUSE`
+//! ([`listen_on`]), which keeps every other socket off its own address, `127.0.0.1` and its port,
+//! while it listens; the release of Windows on which this was measured refused such a bind without
+//! the option as well. Neither keeps a socket off the wildcard address of the port. On Windows a
+//! socket of the same account binds `0.0.0.0` and that port beside the daemon: it takes no
+//! connection while the daemon listens, and every connection to the port, each hook of the type
+//! `http` (`hook_key.rs`) among them, whenever the daemon's listener is closed, at a stop, a
+//! restart or a crash. Nothing of the daemon's closes that: a hook of the type `http` trusts
+//! whatever listens on its port while the daemon is down, and a reading of the process at the other
+//! end of a connection (ticket #343) can at most name such a listener at the next start, as
+//! `hook_key.rs` names a port of the hooks that it could not bind. Linux refuses a bind of the
+//! wildcard address of
+//! a port on which the daemon listens, also with `SO_REUSEADDR`, and shares a port by
+//! `SO_REUSEPORT` only among sockets that each ask for it, which the daemon does not. macOS was not
+//! measured.
 //!
 //! # The process
 //!
@@ -57,9 +77,10 @@ pub struct Kept {
 /// Which port a start took, and why: what the daemon says at its start.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Took {
-    /// The kept port.
+    /// A port that the start wanted: that the hooks of the type `http` name, or that of the start
+    /// before.
     Kept(u16),
-    /// A drawn port, where there was no kept port or the system refused it.
+    /// A drawn port, where the start wanted none or the system refused each.
     Drawn(u16),
     /// A port that the system picked, where every drawn port was refused.
     Picked(u16),
@@ -74,16 +95,16 @@ impl Took {
     }
 }
 
-/// Binds `127.0.0.1` for a start: the kept port first, then up to [`DRAWS`] ports drawn from
-/// [`DRAWN`] with `entropy`, then a port that the system picks. Never any address but the
-/// loopback. No step waits.
-pub fn bind(kept: Option<u16>, entropy: &dyn Entropy) -> io::Result<(TcpListener, Took)> {
-    let on = |port: u16| TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-    // A port of 0 is no port of a start before: the system picks one for it.
-    if let Some(port) = kept.filter(|port| *port != 0)
-        && let Ok(listener) = on(port)
-    {
-        return Ok((listener, Took::Kept(port)));
+/// Binds `127.0.0.1` for a start: the ports of `wanted` in turn (the module doc, The port), then
+/// up to [`DRAWS`] ports drawn from [`DRAWN`] with `entropy`, then a port that the system picks.
+/// Never any address but the loopback. No step waits.
+pub fn bind(wanted: &[Option<u16>], entropy: &dyn Entropy) -> io::Result<(TcpListener, Took)> {
+    let on = |port: u16| listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    // A port of 0 is no port that a start wants: the system would pick one for it.
+    for port in wanted.iter().flatten().filter(|port| **port != 0) {
+        if let Ok(listener) = on(*port) {
+            return Ok((listener, Took::Kept(*port)));
+        }
     }
     for _ in 0..DRAWS {
         // A source that gives no bytes leaves the choice to the system.
@@ -98,6 +119,62 @@ pub fn bind(kept: Option<u16>, entropy: &dyn Entropy) -> io::Result<(TcpListener
     let listener = on(0)?;
     let port = listener.local_addr()?.port();
     Ok((listener, Took::Picked(port)))
+}
+
+/// A listener on `address`, as `TcpListener::bind` makes it, and on Windows bound with
+/// `SO_EXCLUSIVEADDRUSE` (the module doc, The port).
+#[cfg(not(windows))]
+pub fn listen_on(address: SocketAddr) -> io::Result<TcpListener> {
+    TcpListener::bind(address)
+}
+
+/// A listener on `address`, as `TcpListener::bind` makes it, and on Windows bound with
+/// `SO_EXCLUSIVEADDRUSE` (the module doc, The port): the option is set before the bind, as
+/// Windows asks. The backlog is that of the standard library.
+#[cfg(windows)]
+pub fn listen_on(address: SocketAddr) -> io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
+    exclusive(&socket)?;
+    socket.bind(&address.into())?;
+    socket.listen(128)?;
+    Ok(socket.into())
+}
+
+/// Sets `SO_EXCLUSIVEADDRUSE` on a socket that is not bound yet.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "the call of Windows that sets SO_EXCLUSIVEADDRUSE, which neither the standard library nor the version of socket2 of the workspace gives"
+)]
+fn exclusive(socket: &socket2::Socket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket as _;
+    use windows_sys::Win32::Networking::WinSock::{
+        SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, WSAGetLastError, setsockopt,
+    };
+    let on: i32 = 1;
+    let raw = SOCKET::try_from(socket.as_raw_socket()).map_err(io::Error::other)?;
+    // SAFETY: `raw` is the socket that `socket` owns for the whole call, and the value is an
+    // `i32` on the stack whose size is passed with it, as the option asks.
+    let set = unsafe {
+        setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&raw const on).cast::<u8>(),
+            4,
+        )
+    };
+    if set == 0 {
+        Ok(())
+    } else {
+        // SAFETY: reads the error of the call before, on the same thread.
+        Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+    }
 }
 
 /// The port of [`DRAWN`] that two drawn bytes name.
@@ -181,6 +258,66 @@ mod tests {
 
     use super::*;
 
+    /// No socket binds the address of the daemon beside it while it listens, not even one that
+    /// asks to share it with `SO_REUSEADDR`, and on Linux none binds the wildcard address of its
+    /// port either (the module doc, The port). On Windows a socket binds the wildcard address beside
+    /// the daemon, which this test does not try.
+    #[test]
+    fn no_socket_binds_the_address_of_the_daemon_beside_it() {
+        let (listener, _) = bind(&[], &SeededEntropy::new(11)).expect("a port");
+        let address = listener.local_addr().expect("its address");
+        let wildcard = SocketAddr::from((Ipv4Addr::UNSPECIFIED, address.port()));
+        let tried: Vec<SocketAddr> = [Some(address), cfg!(target_os = "linux").then_some(wildcard)]
+            .into_iter()
+            .flatten()
+            .collect();
+        for at in tried {
+            let beside = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("a socket");
+            beside
+                .set_reuse_address(true)
+                .expect("the socket asks to share its address");
+            assert!(
+                beside.bind(&at.into()).is_err(),
+                "a socket bound {at} beside the daemon on {address}: look at listen_on in crates/hive/src/daemon/kept.rs"
+            );
+        }
+    }
+
+    /// On Windows the listener of a start is bound with `SO_EXCLUSIVEADDRUSE` (the module doc, The
+    /// port): the option reads back as set.
+    #[cfg(windows)]
+    #[test]
+    #[allow(
+        unsafe_code,
+        reason = "the call of Windows that reads SO_EXCLUSIVEADDRUSE back, which neither the standard library nor the version of socket2 of the workspace gives"
+    )]
+    fn the_listener_of_a_start_is_bound_with_exclusiveaddruse() {
+        use std::os::windows::io::AsRawSocket as _;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOCKET, SOL_SOCKET, getsockopt,
+        };
+        let (listener, _) = bind(&[], &SeededEntropy::new(12)).expect("a port");
+        let raw = SOCKET::try_from(listener.as_raw_socket()).expect("a socket of Windows");
+        let (mut on, mut size): (i32, i32) = (0, 4);
+        // SAFETY: `raw` is the socket that `listener` owns for the whole call, and the value is an
+        // `i32` on the stack whose size is passed with it, as the option asks.
+        let read = unsafe {
+            getsockopt(
+                raw,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&raw mut on).cast::<u8>(),
+                &raw mut size,
+            )
+        };
+        assert_eq!(read, 0, "the option reads");
+        assert_eq!(
+            on, 1,
+            "the listener is bound with SO_EXCLUSIVEADDRUSE: look at listen_on in crates/hive/src/daemon/kept.rs"
+        );
+    }
+
     /// A source that draws the same bytes each time: the first two name one port of [`DRAWN`].
     struct Always(u16);
 
@@ -211,7 +348,7 @@ mod tests {
             read_kept(home.folder()).expect("a home without the file reads"),
             None
         );
-        let (first, took) = bind(None, &SeededEntropy::new(3)).expect("the first start binds");
+        let (first, took) = bind(&[], &SeededEntropy::new(3)).expect("the first start binds");
         assert!(
             matches!(took, Took::Drawn(port) if DRAWN.contains(&port)),
             "a start without a kept port draws one of the drawn range: {took:?}"
@@ -227,7 +364,7 @@ mod tests {
         let port = read_kept(home.folder())
             .expect("it reads")
             .map(|kept| kept.port);
-        let (_second, took) = bind(port, &SeededEntropy::new(4)).expect("the next start binds");
+        let (_second, took) = bind(&[port], &SeededEntropy::new(4)).expect("the next start binds");
         assert_eq!(
             took,
             Took::Kept(kept.port),
@@ -249,10 +386,33 @@ mod tests {
         );
     }
 
+    /// The ports that a start wants are bound in turn: where another program holds the first, the
+    /// start binds the second, and a drawn port only where both are held.
+    #[test]
+    fn a_start_binds_the_ports_that_it_wants_in_turn() {
+        let (_holding, held_port) = held();
+        let (free, _) = bind(&[], &SeededEntropy::new(9)).expect("a drawn bind");
+        let free_port = free.local_addr().expect("an address").port();
+        drop(free);
+        let (_second, took) = bind(&[Some(held_port), Some(free_port)], &SeededEntropy::new(10))
+            .expect("a start binds");
+        assert_eq!(
+            took,
+            Took::Kept(free_port),
+            "a start binds the second port it wants where the first is held"
+        );
+        let (_drawn, took) = bind(&[Some(held_port), Some(free_port)], &SeededEntropy::new(10))
+            .expect("a start binds");
+        assert!(
+            matches!(took, Took::Drawn(drawn) if drawn != held_port && drawn != free_port),
+            "a start draws a port where both that it wants are held: {took:?}"
+        );
+    }
+
     #[test]
     fn a_kept_port_that_is_taken_gives_a_drawn_port_without_a_wait() {
         let (_holding, port) = held();
-        let (listener, took) = bind(Some(port), &SeededEntropy::new(5)).expect("a start binds");
+        let (listener, took) = bind(&[Some(port)], &SeededEntropy::new(5)).expect("a start binds");
         assert!(
             matches!(took, Took::Drawn(drawn) if drawn != port && DRAWN.contains(&drawn)),
             "a kept port that is taken gives a drawn one: {took:?}"
@@ -261,12 +421,12 @@ mod tests {
             listener.local_addr().expect("an address").port(),
             took.port()
         );
-        let (_listener, took) = bind(Some(port), &Always(port)).expect("a start binds");
+        let (_listener, took) = bind(&[Some(port)], &Always(port)).expect("a start binds");
         assert!(
             matches!(took, Took::Picked(picked) if picked != port && picked != 0),
             "where every drawn port is taken the system picks one: {took:?}"
         );
-        let (_listener, took) = bind(Some(0), &Always(port)).expect("a start binds");
+        let (_listener, took) = bind(&[Some(0)], &Always(port)).expect("a start binds");
         assert!(
             matches!(took, Took::Picked(_)),
             "a kept port of 0 is no kept port: {took:?}"
@@ -276,13 +436,13 @@ mod tests {
     #[test]
     fn every_bind_is_on_the_loopback_address() {
         let (_holding, port) = held();
-        let (kept, _) = bind(None, &SeededEntropy::new(6)).expect("a drawn bind");
+        let (kept, _) = bind(&[], &SeededEntropy::new(6)).expect("a drawn bind");
         let kept_port = kept.local_addr().expect("an address").port();
         drop(kept);
         let binds = [
-            bind(Some(kept_port), &SeededEntropy::new(7)).expect("a kept bind"),
-            bind(None, &SeededEntropy::new(8)).expect("a drawn bind"),
-            bind(Some(port), &Always(port)).expect("a picked bind"),
+            bind(&[Some(kept_port)], &SeededEntropy::new(7)).expect("a kept bind"),
+            bind(&[], &SeededEntropy::new(8)).expect("a drawn bind"),
+            bind(&[Some(port)], &Always(port)).expect("a picked bind"),
         ];
         let kinds: Vec<&str> = binds
             .iter()

@@ -2064,6 +2064,28 @@ mod tests {
         is_owners_alone(&written);
     }
 
+    /// The key of the hooks of the type `http` is a credential: its file is its owner's alone on
+    /// the three systems, when it is drawn and after each turn (`hook_key.rs`).
+    #[test]
+    fn the_key_of_the_hooks_is_kept_for_its_owner_alone() {
+        use super::super::hook_key::{Ask, FILE, Keys};
+        use hive_core::time::Timestamp;
+        let test = Home::new("hook-key").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        let (keys, _) = Keys::load(&home);
+        let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        keys.give(Ask::Give, at, 4317, || Some([1; 32]))
+            .expect("the key is drawn and kept");
+        is_owners_alone(&home.join(FILE));
+        keys.give(Ask::Turn, at, 4317, || Some([2; 32]))
+            .expect("the key is turned and kept");
+        is_owners_alone(&home.join(FILE));
+        assert!(
+            !home.join(format!("{FILE}.new")).exists(),
+            "the file written beside its place is moved onto it"
+        );
+    }
+
     #[test]
     fn a_file_of_the_home_that_was_open_to_others_is_not_after_the_write() {
         let test = Home::new("reopen").expect("a folder of the test");

@@ -13,7 +13,9 @@
 //! - [`defined`]: what the definition files of the person define (block B11), loaded at the start
 //!   and scanned on the clock of the daemon.
 //! - [`paths`]: the paths of the daemon's own beside the routes of the API: the hooks, telemetry,
-//!   the stop and the pages of the web UI.
+//!   the stop, the key of the hooks and the pages of the web UI.
+//! - [`hook_key`]: the key that admits the path of a hook alone, for the hooks of the type `http`,
+//!   kept across starts.
 //! - [`keep`]: the one writer of the store, which takes jobs from a queue of a bound.
 //! - [`stamp`]: the stamp of a hook, from which the ids of what it makes are drawn, and which
 //!   names its input.
@@ -56,6 +58,7 @@ pub mod defined;
 pub mod diagnostics;
 pub mod ends;
 pub mod home;
+pub mod hook_key;
 pub mod hub;
 pub mod ids;
 pub mod install;

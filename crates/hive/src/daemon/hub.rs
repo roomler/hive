@@ -140,15 +140,17 @@ use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, KeptEnd};
+use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::keep::{Busy, Keeper};
 use super::live::{Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::paths::{Own, installation_only};
-use super::stamp::{Sources, Stamp, StampClock, StampEntropy};
+use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
 use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
-use super::watch::{Watched, harness_process};
+use super::watch::{HARNESS_PROCESS, Watched, harness_process};
 use super::{parts, ui};
+use crate::cli::hook::Dropped;
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
 /// before the error (the module doc, A fold that fails).
@@ -256,6 +258,8 @@ pub struct Hub<S: Store> {
     /// The inputs of the hooks that ended a turn, kept while their sessions stand (`ends.rs`), which
     /// the jobs of the hooks read and keep on the thread of the keeper.
     ends: Arc<Mutex<Ends>>,
+    /// The key of the hooks of the type `http` (`hook_key.rs`).
+    hook_keys: Arc<Keys>,
 }
 
 /// What the daemon gives its hub beside the parts of the walking skeleton, which a test of block
@@ -282,6 +286,10 @@ pub struct Given {
     /// the examples before the joins with blocks B09 and B10 (`tests/daemon/examples.rs`). The
     /// events still come from the store.
     pub stand_in: Option<Arc<dyn Views + Send + Sync>>,
+    /// The key of the hooks of the type `http` (`hook_key.rs`), which admits the path of a hook
+    /// alone after the door, and which the daemon shares with its socket. A hub given none holds
+    /// no key until `POST /daemon/hook-key` draws one, and keeps no file of it.
+    pub hook_keys: Option<Arc<Keys>>,
 }
 
 /// Where the hub writes (the module doc).
@@ -437,23 +445,25 @@ struct Read {
 /// The job of a request that the writer of the store runs, as the hub handed it over. The socket
 /// waits for it outside the lock of the hub ([`Waiting::kept`]), so that the requests in flight
 /// share one commit, and hands what it gave back to the hub ([`Hub::answer_kept`]).
+/// The job of a hook that the key of the hooks admitted names its harness, whose answer the hub
+/// turns as `hook_key.rs` says (A hook that the key admitted).
 #[derive(Debug)]
-pub struct Waiting(oneshot::Receiver<Result<Took, StoreError>>);
+pub struct Waiting(oneshot::Receiver<Result<Took, StoreError>>, Option<String>);
 
 /// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
-/// not.
-pub struct Kept(Result<Took, NotWritten>);
+/// not, with the harness of a hook that the key of the hooks admitted.
+pub struct Kept(Result<Took, NotWritten>, Option<String>);
 
 impl Waiting {
     /// Waits for the answer of the job, on the runtime of the socket.
     pub async fn kept(self) -> Kept {
-        Kept(given(self.0.await))
+        Kept(given(self.0.await), self.1)
     }
 
     /// Waits for the answer of the job on a thread that may block, outside the runtime: the drain
     /// of the spool, and a test without a socket.
     pub fn kept_now(self) -> Kept {
-        Kept(given(self.0.blocking_recv()))
+        Kept(given(self.0.blocking_recv()), self.1)
     }
 }
 
@@ -815,6 +825,7 @@ where
             watch: Arc::new(Mutex::new(Watched::default())),
             taken,
             ends: Arc::new(Mutex::new(Ends::in_memory())),
+            hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -1080,7 +1091,7 @@ where
             }
             Writes::Gone => return Err(NotWritten::Lost),
         }
-        Ok(Waiting(answered))
+        Ok(Waiting(answered, None))
     }
 
     /// Serves the files `assets` as the files of the web UI, in place of those of the build.
@@ -1421,6 +1432,14 @@ where
         }
         let passed = match admitted {
             Ok(passed) => passed,
+            // The door refused an unknown token: the key of the hooks admits the path of a hook
+            // after it (`hook_key.rs`, What it admits).
+            Err(ErrorCode::TokenRefused) => {
+                return match self.by_the_hook_key(request.method, request.path, request.headers) {
+                    Some(harness) => self.hook_by_key(harness, request),
+                    None => Served::Whole(server::refuse(ErrorCode::TokenRefused)),
+                };
+            }
             Err(code) => return Served::Whole(server::refuse(code)),
         };
         if let Some(own) = Own::of(passed.path()) {
@@ -1429,15 +1448,16 @@ where
             }
             return match own {
                 Own::Hook { harness } => {
-                    self.hook(passed.method(), harness, &Source::Hook, request)
+                    self.hook(passed.method(), harness, &Source::Hook, request, None)
                 }
                 Own::StatusLine { harness } => {
-                    self.hook(passed.method(), harness, &Source::StatusLine, request)
+                    self.hook(passed.method(), harness, &Source::StatusLine, request, None)
                 }
                 Own::Telemetry { harness, signal } => {
                     self.telemetry(passed.method(), harness, signal, request)
                 }
                 Own::Stop => stop(passed.method(), request.query),
+                Own::HookKey => self.give_hook_key(passed.method(), request.query, request.body),
                 Own::Page { .. } => unreachable!("a page is served before the door's answer"),
             };
         }
@@ -1509,6 +1529,150 @@ where
         }
     }
 
+    /// Whether the key of the hooks admits a request that the door refused for an unknown token,
+    /// and the harness of its path where it does: a `POST` to the path of a hook, with the key or
+    /// the previous key within its grace (`hook_key.rs`, What it admits). It counts nothing: the
+    /// socket asks it of the head of a request, before its body, for whether the connection is
+    /// kept.
+    pub fn admits_by_key<'p>(
+        &self,
+        method: &str,
+        path: &'p str,
+        headers: &[(&str, &str)],
+    ) -> Option<&'p str> {
+        let Some(Own::Hook { harness }) = Own::of(path).filter(|_| method == "POST") else {
+            return None;
+        };
+        let judged = self.hook_keys.judge(headers, self.clock.now(), |turned| {
+            self.stands_before(turned)
+        });
+        matches!(judged, Judged::Key | Judged::Previous).then_some(harness)
+    }
+
+    /// [`Hub::admits_by_key`], which counts a previous key that came after its grace and says the
+    /// first.
+    fn by_the_hook_key<'p>(
+        &self,
+        method: &str,
+        path: &'p str,
+        headers: &[(&str, &str)],
+    ) -> Option<&'p str> {
+        let admitted = self.admits_by_key(method, path, headers);
+        if admitted.is_none()
+            && Own::of(path).is_some_and(|own| matches!(own, Own::Hook { .. }))
+            && method == "POST"
+            && self.hook_keys.judge(headers, self.clock.now(), |turned| {
+                self.stands_before(turned)
+            }) == Judged::PreviousAfterGrace
+            && let Some(line) = self.hook_keys.refuse_previous()
+        {
+            self.diagnostics.say(line);
+        }
+        admitted
+    }
+
+    /// Whether a session that started before `turned`, or at its moment, stands, neither ended nor
+    /// lost: the grace of the previous key of the hooks (`hook_key.rs`, The previous key).
+    fn stands_before(&self, turned: Timestamp) -> bool {
+        let followers = self.projections();
+        let tree = tree_of(&followers);
+        tree.runs().iter().any(|run| {
+            tree.agents(run.id).iter().any(|node| {
+                tree.sessions(node.agent.id)
+                    .iter()
+                    .any(|session| session.started_at <= turned && session.end.is_none())
+            })
+        })
+    }
+
+    /// A hook that the key of the hooks admitted (`hook_key.rs`, A hook that the key admitted):
+    /// it names no stamp and no process of its harness, its stamp is drawn as it comes, and an
+    /// input that does not read, one over the bound and one that the ingest refuses are answered
+    /// `200` with an empty body and counted.
+    fn hook_by_key(&mut self, harness: &str, request: &Request<'_>) -> Served {
+        let named = request.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case(STAMP) || name.eq_ignore_ascii_case(HARNESS_PROCESS)
+        });
+        if named {
+            return Served::Whole(refused(
+                ErrorCode::BadParameter,
+                "A hook that the key of the hooks admitted names no stamp and no process of its harness: the daemon draws its stamp as it comes, and the start of the session names its process.",
+            ));
+        }
+        let object = matches!(
+            serde_json::from_slice::<serde_json::Value>(request.body),
+            Ok(serde_json::Value::Object(_))
+        );
+        if !object && request.body.len() <= HOOK_MOST {
+            self.hook_keys.count(harness, Dropped::Unread);
+            return Served::Whole(gone_on());
+        }
+        let stamp = draw_32(self.entropy.as_ref()).and_then(|bytes| {
+            Some(Stamp {
+                at: self.clock.now(),
+                seed: bytes[..SEED_BYTES].try_into().ok()?,
+            })
+        });
+        let drawn = Some(stamp);
+        match self.hook("POST", harness, &Source::Hook, request, drawn) {
+            Served::Waits(Waiting(answered, _)) => {
+                Served::Waits(Waiting(answered, Some(harness.to_owned())))
+            }
+            Served::Whole(answer) => Served::Whole(self.hook_keys.answered(answer, harness)),
+            served => served,
+        }
+    }
+
+    /// `POST /daemon/hook-key`, which passed the door with the token of `api.json` (`hook_key.rs`,
+    /// The path that gives it).
+    fn give_hook_key(&self, method: &str, query: &str, body: &[u8]) -> Served {
+        if method != "POST" {
+            return Served::Whole(server::problem(
+                &Problem::new(
+                    ErrorCode::MethodNotAllowed,
+                    "The key of the hooks is posted.",
+                ),
+                &[Method::Post],
+            ));
+        }
+        if !query.is_empty() {
+            return Served::Whole(refused(
+                ErrorCode::BadParameter,
+                "The key of the hooks takes no query.",
+            ));
+        }
+        let Some(ask) = KeyAsk::of(body) else {
+            return Served::Whole(refused(
+                ErrorCode::BadBody,
+                "The key of the hooks is asked with {}, turned with {\"turn\":true} and forgotten with {\"forget\":true}.",
+            ));
+        };
+        let entropy = Arc::clone(&self.entropy);
+        match self
+            .hook_keys
+            .give(ask, self.clock.now(), self.door.port, || {
+                draw_32(entropy.as_ref())
+            }) {
+            Ok(key) => {
+                let mut headers = headers(200, &[]);
+                headers.push(("Content-Type", "application/json".to_owned()));
+                Served::Whole(Answer {
+                    status: 200,
+                    headers,
+                    body: hook_key::answer_body(key.as_ref(), self.door.port),
+                })
+            }
+            Err(NotGiven::NoRandomness) => Served::Whole(refused(
+                ErrorCode::Internal,
+                "The system gave no randomness for a key of the hooks.",
+            )),
+            Err(NotGiven::File(_)) => Served::Whole(refused(
+                ErrorCode::Internal,
+                "The file of the key of the hooks could not be written, and the key that stood stands.",
+            )),
+        }
+    }
+
     /// A page of the web UI: served where the door passed it, or refused it only for the credential
     /// that a page does not carry, which proves that the rules of the host and the origin passed
     /// (the module doc of `paths.rs`).
@@ -1552,6 +1716,7 @@ where
         harness: &str,
         source: &Source,
         request: &Request<'_>,
+        drawn: Option<Option<Stamp>>,
     ) -> Served {
         let adapter = self
             .adapters
@@ -1573,16 +1738,23 @@ where
         if !request.query.is_empty() {
             return Served::Whole(refused(ErrorCode::BadParameter, "A hook takes no query."));
         }
-        let stamp = match Stamp::read(request.headers) {
-            Ok(stamp) => stamp,
-            Err(why) => {
-                return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
-            }
-        };
-        let process = match harness_process(request.headers) {
-            Ok(process) => process,
-            Err(why) => {
-                return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
+        // A hook that the key of the hooks admitted has the stamp that the daemon drew as it came,
+        // and no process of its harness (`hook_key.rs`).
+        let (stamp, process) = match drawn {
+            Some(stamp) => (stamp, None),
+            None => {
+                let stamp = match Stamp::read(request.headers) {
+                    Ok(stamp) => stamp,
+                    Err(why) => {
+                        return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
+                    }
+                };
+                match harness_process(request.headers) {
+                    Ok(process) => (stamp, process),
+                    Err(why) => {
+                        return Served::Whole(refused(ErrorCode::BadParameter, &format!("{why}.")));
+                    }
+                }
             }
         };
         if request.body.len() > HOOK_MOST {
@@ -1976,7 +2148,17 @@ where
     /// the body of telemetry as an exporter reads one. A reading that the adapter skipped is said
     /// here (the module doc).
     pub fn answer_kept(&mut self, kept: Kept) -> Answer {
-        let took = match kept.0 {
+        let Kept(kept, by_key) = kept;
+        let answer = self.answer_took(kept);
+        match by_key {
+            Some(harness) => self.hook_keys.answered(answer, &harness),
+            None => answer,
+        }
+    }
+
+    /// The answer of what a job gave, or of why it was not kept.
+    fn answer_took(&mut self, kept: Result<Took, NotWritten>) -> Answer {
+        let took = match kept {
             Ok(took) => took,
             Err(not) => return not_written(&not),
         };

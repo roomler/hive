@@ -16,6 +16,11 @@
 //! - `hive daemon uninstall` stops it and removes every entry that `install` made. It ends with 0,
 //!   also where nothing was installed.
 //!
+//! Where the home holds a key of the hooks of the type `http` (`hook_key.rs`), a profile of the
+//! home may send its hooks to the daemon in that form, and each such hook is lost while the daemon
+//! is down: `stop` says so before it stops the daemon, and `uninstall` says so and ends with 1
+//! before it removes anything, so that `hive setup claude --undo` takes such hooks out first.
+//!
 //! `--detached` writes what the daemon says to the logs of the home (`logs.rs`) and, on Windows,
 //! lets go of the console that the system gave it. It is what `start` and the entries of `install`
 //! run. A daemon that runs detached and finds the home held by another ends with 0: the home is
@@ -42,6 +47,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::background::{program, spawn_detached};
+use super::hook_key;
 use super::install::{self, Done, Entry, Warning};
 use super::kept::read_kept;
 use super::listen::{self, Config, HomeHeld};
@@ -179,7 +185,12 @@ pub fn run(
             }
         }
         Command::Start => start(home, output, errors),
-        Command::Stop => stop(home, output, errors),
+        Command::Stop => {
+            if hook_key::in_home(home) {
+                let _ = writeln!(errors, "hive daemon stop: {}", hook_key::DOWN_LINE);
+            }
+            stop(home, output, errors)
+        }
         Command::Restart => match stop(home, output, errors) {
             stopped if stopped == ExitCode::SUCCESS => start(home, output, errors),
             failed => failed,
@@ -277,6 +288,15 @@ fn uninstalled(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> E
     let Some(entry) = entry_of(home, "uninstall", errors) else {
         return ExitCode::FAILURE;
     };
+    if hook_key::in_home(&entry.home) {
+        let _ = writeln!(
+            errors,
+            "hive daemon uninstall: {}. Run `hive setup claude --undo` for those profiles first, or remove {} where no profile sends its hooks so; nothing is uninstalled",
+            hook_key::DOWN_LINE,
+            entry.home.join(hook_key::FILE).display()
+        );
+        return ExitCode::FAILURE;
+    }
     let done = match install::uninstall(&entry) {
         Ok(done) => done,
         Err(error) => {
@@ -520,7 +540,46 @@ fn log_end(home: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use hive_core::time::Timestamp;
+    use hive_testkit::runner::home::Home;
+
+    use super::super::hook_key::{Ask, Keys};
     use super::*;
+
+    /// A stop says that the hooks of the form http are lost while the daemon is down, and an
+    /// uninstall refuses before it removes anything, where the home holds a key of the hooks.
+    #[test]
+    fn stop_and_uninstall_say_that_the_hooks_of_the_form_http_are_lost() {
+        let home = Home::new("down").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        let (keys, _) = Keys::load(home.folder());
+        let ran = |words: &[&str]| {
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let code = run(home.folder(), words, &mut output, &mut errors);
+            (code, String::from_utf8_lossy(&errors).into_owned())
+        };
+        let (_, said) = ran(&["stop"]);
+        assert!(
+            !said.contains(hook_key::DOWN_LINE),
+            "no key, no warning: {said}"
+        );
+        keys.give(Ask::Give, at, 4317, || Some([1; 32]))
+            .expect("a key is kept");
+        let (_, said) = ran(&["stop"]);
+        assert!(
+            said.contains(hook_key::DOWN_LINE),
+            "{said}: look at crates/hive/src/daemon/command.rs"
+        );
+        let (code, said) = ran(&["uninstall"]);
+        assert_eq!(code, ExitCode::FAILURE, "{said}");
+        assert!(
+            said.contains(hook_key::DOWN_LINE)
+                && said.contains("hive setup claude --undo")
+                && said.contains("nothing is uninstalled"),
+            "{said}: look at crates/hive/src/daemon/command.rs"
+        );
+        assert!(hook_key::in_home(home.folder()), "the key stays");
+    }
 
     #[test]
     fn the_words_of_the_walking_skeleton_still_run_in_the_foreground() {
