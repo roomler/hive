@@ -1,0 +1,166 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "AccountsFile",
+  "description": "The accounts file as it is written.",
+  "type": "object",
+  "properties": {
+    "account": {
+      "description": "The accounts, in the person's order.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/AccountEntry"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AccountEntry": {
+      "description": "An account as the file writes it.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "The account's id. Read as text, so that an account without one, or with another text, is\ntold what to write.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccountId"
+            }
+          ]
+        },
+        "kind": {
+          "description": "A subscription or an API account.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccountKind"
+            }
+          ]
+        },
+        "name": {
+          "description": "The person's name for it.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccountName"
+            }
+          ]
+        },
+        "profile": {
+          "description": "The profiles in which it is signed in.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ProfileEntry"
+          }
+        },
+        "provider": {
+          "description": "The provider it is an account at.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/ProviderName"
+            }
+          ]
+        },
+        "tags": {
+          "description": "The tags by which a project may use it.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Tag"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "provider",
+        "kind"
+      ]
+    },
+    "AccountId": {
+      "description": "The id of an account in the person's own list of accounts. The name the person gives the\naccount is a label beside it, so an account keeps its id when it is renamed.",
+      "type": "string",
+      "format": "uuid",
+      "maxLength": 36,
+      "minLength": 36,
+      "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "AccountKind": {
+      "description": "How an account is metered.\n\nSerialised as `\"subscription\"` or `\"api\"`.",
+      "oneOf": [
+        {
+          "description": "A subscription with limits: usage windows that the provider enforces.",
+          "type": "string",
+          "const": "subscription"
+        },
+        {
+          "description": "An API key with a price per token, and no window. A budget is its ceiling.",
+          "type": "string",
+          "const": "api"
+        }
+      ]
+    },
+    "AccountName": {
+      "description": "The name the person gives an account in their list, such as `personal-max`. It is a label:\nthe account keeps its id when it is renamed.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "HarnessName": {
+      "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "ProfileEntry": {
+      "description": "A profile as the file writes it.",
+      "type": "object",
+      "properties": {
+        "config_dir": {
+          "description": "Its configuration directory: a folder written whole, or `~/<names>` below the person's\nfolder.",
+          "type": "string"
+        },
+        "harness": {
+          "description": "The harness it is signed in for.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "config_dir"
+      ]
+    },
+    "ProviderName": {
+      "description": "The name of a model provider, such as `anthropic`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Tag": {
+      "description": "A free label on a Hive object, such as `work` on an account. A project narrows the accounts\nit may use by tag, so that a file in a repository names a tag and never an account.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    }
+  }
+}

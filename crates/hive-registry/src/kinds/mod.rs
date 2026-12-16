@@ -34,16 +34,8 @@ pub fn every() -> Kinds {
         .with(role::RoleKind)
         // B11
         .with(prices::PricesKind)
-        // B31
-        .later(Later {
-            kind: "accounts",
-            block: "B31",
-            patterns: &[Pattern {
-                scope: Installation,
-                glob: "accounts.toml",
-            }],
-            personal: true,
-        })
+        // B11, then B31
+        .with(accounts::AccountsKind)
         // B55
         .later(Later {
             kind: "connector",

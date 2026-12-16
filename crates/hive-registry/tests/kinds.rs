@@ -301,8 +301,8 @@ fn account_and_landscape_files_are_refused_in_a_repository() {
             (
                 "home/accounts.toml".to_owned(),
                 1,
-                Code::NotBuilt,
-                Severity::Warning
+                Code::UnknownKey,
+                Severity::Error
             ),
             (
                 "landscapes/lab.toml".to_owned(),
@@ -324,9 +324,10 @@ fn account_and_landscape_files_are_refused_in_a_repository() {
             ),
         ]
     );
-    // No personal file is read, in the home or in the repository: the snapshot holds the shipped
-    // files alone.
-    assert_eq!(snapshot.files(), shipped_files());
+    // No personal file of the repository is read. Of the home's, the accounts file is read, and
+    // its text gives no definition, and the landscape waits for its block: the snapshot holds the
+    // shipped files and the home's accounts file.
+    assert_eq!(snapshot.files(), shipped_files() + 1);
 }
 
 #[test]

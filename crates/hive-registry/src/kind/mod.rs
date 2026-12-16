@@ -115,6 +115,9 @@ pub trait Kind: Send + Sync + 'static {
     /// The name of the kind, as `hive check` and the files of the schemas name it: `project`,
     /// `router`, `role`, `prices`.
     const NAME: &'static str;
+    /// Whether its files are personal, as the accounts file is: the loader refuses such a file
+    /// inside a repository, as it refuses the personal file of a later kind. Not by default.
+    const PERSONAL: bool = false;
 
     /// Where the kind's files stand, and in which format.
     fn layout(&self) -> Layout;
@@ -306,6 +309,8 @@ pub(crate) trait Erased: Send + Sync {
     fn name(&self) -> &'static str;
     /// Its files.
     fn layout(&self) -> Layout;
+    /// Whether its files are personal.
+    fn personal(&self) -> bool;
     /// The type of what [`Erased::load`] gives: `Loaded<K::Definition>`.
     #[cfg_attr(
         not(test),
@@ -337,6 +342,10 @@ impl<K: Kind> Erased for Wrapped<K> {
 
     fn layout(&self) -> Layout {
         self.0.layout()
+    }
+
+    fn personal(&self) -> bool {
+        K::PERSONAL
     }
 
     fn loaded_type(&self) -> TypeId {
@@ -410,23 +419,25 @@ fn unknown_key<K: Kind>(format: Format, text: &str, at: crate::place::Place) -> 
         .map(|above| known_keys(schema.as_value(), &above))
         .unwrap_or_default();
     let named: Vec<String> = known.iter().map(|key| format!("`{key}`")).collect();
+    let file = format!("{} {} file", article(K::NAME), K::NAME);
     match named.as_slice() {
-        [] => format!(
-            "{}: a {} file knows no key there",
-            crate::format::UNKNOWN_KEY,
-            K::NAME
-        ),
-        [one] => format!(
-            "{}: a {} file knows {one} there",
-            crate::format::UNKNOWN_KEY,
-            K::NAME
-        ),
+        [] => format!("{}: {file} knows no key there", crate::format::UNKNOWN_KEY),
+        [one] => format!("{}: {file} knows {one} there", crate::format::UNKNOWN_KEY),
         [before @ .., last] => format!(
-            "{}: a {} file knows {} and {last} there",
+            "{}: {file} knows {} and {last} there",
             crate::format::UNKNOWN_KEY,
-            K::NAME,
             before.join(", ")
         ),
+    }
+}
+
+/// The article before the name of a kind: `an` before a vowel, as in an accounts file, and `a`
+/// before any other letter, as in a project file.
+fn article(name: &str) -> &'static str {
+    if name.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
     }
 }
 

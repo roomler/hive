@@ -59,14 +59,17 @@ pub enum Code {
     NotAHandle,
     /// A name written in the file differs from the name that its place gives it.
     NameDiffers,
-    /// Two definitions of one kind share a name where it has to be unique.
+    /// Two definitions of one kind share a name where it has to be unique, or a value stands twice
+    /// where it stands once: a tag of an account, or the folder of a profile of a harness in the
+    /// accounts file.
     DuplicateName,
-    /// A project file names no id.
+    /// A project file, or an account of the accounts file, names no id.
     NoId,
     /// Two project files name one id where they are not one project: two folders of the home, a
     /// repository and a folder of the home, or two repositories that name the project with
     /// another name or parent. The checkouts of one repository that agree on its name and its
-    /// parent are one project, and are no duplicate.
+    /// parent are one project, and are no duplicate. Two accounts of the accounts file name one
+    /// id.
     DuplicateId,
     /// A project names a parent that no project file declares.
     UnknownParent,
@@ -86,7 +89,8 @@ pub enum Code {
     PersonalFile,
     /// A repository file names an account by its name, where it may name a tag alone.
     AccountByName,
-    /// A file of a kind that a later block builds. It is not read yet.
+    /// A file of a kind that a later block builds, or a key of a file that a later block reads,
+    /// as a profile on another node in the accounts file. It is not read yet.
     NotBuilt,
     /// A file under a root that no kind reads.
     UnknownFile,
