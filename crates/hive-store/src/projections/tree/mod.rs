@@ -82,21 +82,23 @@
 //! - **The end of a run**, `run.ended`, and what takes an end back (`docs/concepts/session.md`,
 //!   states). A session goes on after an end where a `session.resumed` of it, from any source, or
 //!   an event of it that this build reads, from a source other than `hive`, that is no report, no
-//!   start and no end, comes at a later time than the end. An event at the time of the end takes
-//!   nothing back, since a harness reports the last events of a session at the time of its end. A
-//!   resume at the time of the session's own end comes after the end, as in the order of the
-//!   states ([`activity::rank`]), and takes it back. An event of a kind that this build does not
-//!   read takes nothing back. Such a session takes back its own end, of every kind, the end `lost`
-//!   among them, the end of its agent, and the end of its run where the run is one that Hive
+//!   start, no end and no reading of its status, comes at a later time than the end. A reading of
+//!   the status, `session.status_read`, says how the session stood and nothing that it did, and a
+//!   harness may send one a moment after the end, so it takes nothing back. An event at the time of
+//!   the end takes nothing back, since a harness reports the last events of a session at the time
+//!   of its end. A resume at the time of the session's own end comes after the end, as in the order
+//!   of the states ([`activity::rank`]), and takes it back. An event of a kind that this build does
+//!   not read takes nothing back. Such a session takes back its own end, of every kind, the end
+//!   `lost` among them, the end of its agent, and the end of its run where the run is one that Hive
 //!   opened around a session started by hand and no template started its agent. A session of an
 //!   agent that starts after the end of the agent, or of such a run, takes those back as well. So
 //!   an end stands only where nothing of a later time goes on beside it, whatever came first. The
 //!   end of a run that Hive made stands: a session of it that goes on by hand, or a session by hand
 //!   that joins one of it through its lineage, runs again under a run that has ended, and its own
-//!   state says so. The tree reads every kind for this, and
-//!   keeps of the others only the time of the last event of each session that went on. The start
-//!   of a session takes back no end of its own: an end that Hive presumed comes from another clock
-//!   and may come before it (`Session::ends_before_start`).
+//!   state says so. The tree reads every kind for this, and keeps of the others only the time of
+//!   the last event of each session that went on. The start of a session takes back no end of its
+//!   own: an end that Hive presumed comes from another clock and may come before it
+//!   (`Session::ends_before_start`).
 //! - **The close of a run that Hive opened around a session started by hand**, a `run.ended` with
 //!   the outcome `closed`, which the ingest writes [`CLOSE_AFTER_MS`] after the last end of the
 //!   run's sessions: the last end over every session of every agent of the run that no template
@@ -2025,12 +2027,14 @@ fn numbered(name: &AgentName, n: usize) -> Option<AgentName> {
 
 /// Whether an event says that its session went on: a resume of it, from any source, or an event
 /// of it of a kind that this build reads, from a source other than `hive`, that is no report, no
-/// start and no end.
+/// start, no end and no reading of its status. A reading says how the session stood and nothing
+/// that it did, and a harness may send one a moment after the end (`docs/concepts/session.md`).
 fn goes_on(event: &Event) -> bool {
     match &event.data {
         Data::SessionResumed(_) => true,
         Data::SessionStarted(_)
         | Data::SessionEnded(_)
+        | Data::SessionStatusRead(_)
         | Data::AgentFinished(_)
         | Data::RunEnded(_) => false,
         data => event.source != Source::Hive && data.keying() != Keying::Report,
@@ -2493,6 +2497,23 @@ mod tests {
             };
             let tree = (run, Some(agent), Some(session));
             self.push_from(Source::Hook, second, tree, None, data.into());
+        }
+
+        /// A reading of the status of a session from the status line, which says nothing of it.
+        fn read(&mut self, second: u64, (run, agent, session): Ids) {
+            let data = session::StatusRead {
+                harness_version: None,
+                model: None,
+                effort: None,
+                harness_cost: None,
+                context: None,
+                context_window: None,
+                limits: Vec::new(),
+                cache: None,
+                profile: None,
+            };
+            let tree = (run, Some(agent), Some(session));
+            self.push_from(Source::StatusLine, second, tree, None, data.into());
         }
 
         /// A resume of a session from the hook, with the placement that it runs with from then on,
@@ -3350,6 +3371,67 @@ mod tests {
                 "the state is the last of the states"
             );
         }
+    }
+
+    /// A reading of the status of a session after its end says how the session stood and nothing
+    /// that it did (`docs/concepts/session.md`): it takes back no end of the session, of its agent
+    /// or of its run, it moves no state, and the run that Hive opened around the session closes an
+    /// hour after the end all the same, whatever order the events came in.
+    #[test]
+    fn a_reading_of_the_status_after_an_end_takes_nothing_back() {
+        /// Where a reading is told from an event that says the session went on.
+        const GOES_ON: &str = "goes_on in crates/hive-store/src/projections/tree/mod.rs";
+        /// Where the runs to close are given.
+        const TO_CLOSE: &str = "Tree::to_close in crates/hive-store/src/projections/tree/mod.rs";
+
+        let close = CLOSE_AFTER_MS / 1000;
+        let mut log = Log::new();
+        let read = log.by_hand(0, "read");
+        log.turn(1, read);
+        log.end(10, read, EndCause::Closed {}, Source::Hook);
+        log.read(12, read);
+        log.read(10 + close + 5, read);
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+        let (tree, activity) = both(&log.texts);
+
+        assert_eq!(
+            tree.states(read.2, &activity),
+            [
+                since(0, State::Starting),
+                since(1, State::Running),
+                since(10, State::Ended)
+            ],
+            "a reading after the end takes it back: {GOES_ON}"
+        );
+        assert_eq!(
+            tree.to_close(time(99_999)),
+            [(read.0, time(10 + close))],
+            "a reading after the end holds off the close: {TO_CLOSE}"
+        );
+
+        log.run_ended(10 + close, read.0, RunOutcome::Closed);
+        log.read(10 + close + 9, read);
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+        let (tree, activity) = both(&log.texts);
+        assert_eq!(
+            tree.run(read.0).and_then(|run| run.end.clone()),
+            Some(RunEnd {
+                at: time(10 + close),
+                outcome: RunOutcome::Closed
+            }),
+            "a reading after the close takes it back: {GOES_ON}"
+        );
+        assert_eq!(
+            tree.agent(read.1)
+                .and_then(|node| node.agent.end.as_ref())
+                .map(|end| (end.at, end.outcome)),
+            Some((time(10), AgentOutcome::Closed)),
+            "the root agent ends with its run"
+        );
+        assert_eq!(
+            tree.state(read.2, &activity, time(10 + close + 9), hour()),
+            Some(since(10, State::Ended))
+        );
     }
 
     /// The tree and the activity each follow the store on their own, so the activity may not have
