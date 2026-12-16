@@ -108,6 +108,10 @@ pub fn own_ids(log: &GoldenLog) -> Ids {
 pub fn world_of(name: &str, log: &GoldenLog, checkpoint: &Checkpoint) -> (World, PriceTable) {
     if name == "seed" {
         let stated = seed_world();
+        #[allow(
+            clippy::needless_update,
+            reason = "the world grows, and the fields that a later block adds take their defaults here"
+        )]
         let world = World {
             projects: vec![(None, stated.projects.clone())],
             accounts: stated.accounts.clone(),
@@ -118,10 +122,15 @@ pub fn world_of(name: &str, log: &GoldenLog, checkpoint: &Checkpoint) -> (World,
                 .collect(),
             online_after: stated.online_for,
             windows: stated.windows.clone(),
+            ..World::default()
         };
         return (world, stated.prices);
     }
     let first = &log.views.checkpoints[0];
+    #[allow(
+        clippy::needless_update,
+        reason = "the world grows, and the fields that a later block adds take their defaults here"
+    )]
     let world = World {
         projects: vec![(
             None,
@@ -154,6 +163,7 @@ pub fn world_of(name: &str, log: &GoldenLog, checkpoint: &Checkpoint) -> (World,
                 )
             })
             .collect(),
+        ..World::default()
     };
     (world, bench::prices(Timestamp::MIN))
 }
