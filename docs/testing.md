@@ -311,7 +311,7 @@ A cell is a kind of node against a check. Each acceptance block names the cells 
 | Kind of node | 1 · See | 2 · Steer | 3 · Launch | 4 · Spread | 5 · Know |
 |---|---|---|---|---|---|
 | **a laptop or desktop of each system**, not managed | install for one user, `hive doctor`, a scenario observed, hook timings, undo | a session launched, steered and stopped | a swarm of scenario sessions. A schedule set for the night fires after the lid is opened | joins the home over its own network path, runs a launched session and forwards it | a search and a brokered connection from the node |
-| **a locked-down corporate laptop**: no admin rights, endpoint protection, a proxy that inspects TLS | observe mode. The hook round trip stays under its budget over a hundred calls | a rotation | | the installer for one user installs without admin rights. The node agent dials out through the proxy | |
+| **a locked-down corporate laptop**: no admin rights, endpoint protection, a proxy that inspects TLS | observe mode. A hook stays under the budget of its form over a hundred calls | a rotation | | the installer for one user installs without admin rights. The node agent dials out through the proxy | |
 | **a node behind a VPN that carries all traffic** | | | | the node agent stays connected to the home. A route to a target behind the VPN is checked and used | |
 | **a node nobody is logged into** | `hive doctor` on a server with no desktop | | | the service mode of its system runs a launched session after a restart | |
 | **a throwaway virtual machine** | install, upgrade and undo leave nothing behind | | a schedule catches up after sleep and wake | an update of home and node in the middle of a run ends no session | |
@@ -323,7 +323,7 @@ What the blocks ask a real node to tick:
 <!-- generated:nodeChecks -->
 | Phase | Block | Ticked by a script on a real node |
 |---|---|---|
-| 1 | [B12](https://github.com/roomler/hive/issues/12) · Claude Code adapter: hooks and status line | The hook round trip stays under its budget on a node with endpoint protection, over a hundred calls. |
+| 1 | [B12](https://github.com/roomler/hive/issues/12) · Claude Code adapter: hooks and status line | A hook stays under the budget of its form on a node with endpoint protection, over a hundred calls: the round trip of the type `http`, and Hive's share of the type `command` above the start of an empty process measured in turn with it. |
 | 1 | [B22](https://github.com/roomler/hive/issues/22) · Release v0: builds, per-user install, `hive doctor` | `hive doctor` is green on a node of each system in the test landscape, behind that node's own proxy. |
 | 1 | [B25](https://github.com/roomler/hive/issues/25) · Test landscape and `hive-selftest` on real nodes | `just nodes-check` is green on at least one node of each system, and on one node that is locked down. |
 | 1 | [B26](https://github.com/roomler/hive/issues/26) · Accept phase 1 · See | The cells of phase 1 are green: an unmanaged node of each system, and one locked-down node in observe mode. |
