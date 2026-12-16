@@ -27,7 +27,7 @@ use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
 use crate::draw::layout::NEEDS_MOST;
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::load::Stale;
-use crate::page::{Page, RunBlock, RunState};
+use crate::page::{Page, RunBlock};
 use keys::{Command, Key};
 
 /// How many rows a key of a page moves the selection.
@@ -190,8 +190,7 @@ impl View {
             return *open;
         }
         match row {
-            Selected::Run(run) => block(page, *run)
-                .is_some_and(|block| !matches!(block.row.state, RunState::Ended(_))),
+            Selected::Run(run) => block(page, *run).is_some_and(|block| !block.row.state.ended()),
             Selected::Card(..) => true,
             Selected::NeedsYou(_) => false,
         }

@@ -9,7 +9,7 @@ use ratatui::buffer::Buffer;
 
 use crate::page::words::{self, LimitMark};
 use crate::page::{
-    CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunState, TodayRow, WindowCell,
+    CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunRow, RunState, TodayRow, WindowCell,
 };
 use crate::view::keys::{BINDINGS, Binding, EVERY, GIVE_WAY};
 use crate::view::{Overlay, Picker, Scroll, Selected, View};
@@ -415,7 +415,7 @@ fn lines<'a>(page: &'a Page, view: &View) -> Vec<(Selected, Line<'a>)> {
     for block in &page.runs {
         let row = Selected::Run(block.run);
         lines.push((row, Line::Run(block)));
-        let live = !matches!(block.row.state, RunState::Ended(_));
+        let live = !block.row.state.ended();
         if !open(view, row, live) {
             continue;
         }
@@ -443,16 +443,17 @@ pub fn run_rows(page: &Page, view: &View) -> Vec<Selected> {
     lines(page, view).into_iter().map(|(row, _)| row).collect()
 }
 
-/// What a run's state reads as ([`words::run_state`]), in its ink.
-fn run_state(state: RunState) -> (String, Ink) {
-    let ink = match state {
+/// What a run's state reads as, with its times in the zone of the page ([`RunRow::words`]), in
+/// its ink: a quiet run and a closed one are dim.
+fn run_state(row: &RunRow) -> (String, Ink) {
+    let ink = match row.state {
         RunState::Running => Ink::Text,
         RunState::NeedsYou(_) => Ink::Alarm,
         RunState::Ended(RunOutcome::Met) => Ink::Good,
         RunState::Ended(RunOutcome::Failed) => Ink::Warn,
-        RunState::Ended(_) => Ink::Dim,
+        RunState::Quiet { .. } | RunState::Closed(_) | RunState::Ended(_) => Ink::Dim,
     };
-    (words::run_state(state), ink)
+    (row.words.clone(), ink)
 }
 
 /// What a card's state reads as ([`words::card_state`]), in its ink.
@@ -587,10 +588,10 @@ impl RunNames {
 /// The cell of a run's row in one of the first four columns.
 fn run_cell(block: &RunBlock, column: Column) -> Option<(String, Ink)> {
     let row = &block.row;
-    let live = !matches!(row.state, RunState::Ended(_));
+    let live = !row.state.ended();
     match column {
         Column::Tree => Some((row.name.clone(), if live { Ink::Strong } else { Ink::Dim })),
-        Column::State => Some(run_state(row.state)),
+        Column::State => Some(run_state(row)),
         Column::Duration => Some((row.duration.clone(), Ink::Text)),
         Column::Cost => Some((row.cost.clone(), Ink::Text)),
         _ => None,
@@ -689,20 +690,21 @@ fn left_out(count: usize, room: usize) -> (usize, usize) {
     }
 }
 
+/// The title of RUNS: how many runs are active, and how many are quiet where any is.
+fn runs_title(page: &Page) -> String {
+    let more = if page.more.live { "+" } else { "" };
+    if page.quiet == 0 {
+        format!("RUNS ({}{more} active)", page.live)
+    } else {
+        format!("RUNS ({}{more} active, {} quiet)", page.live, page.quiet)
+    }
+}
+
 /// RUNS: each run and its open subtrees, scrolled so that the selected row stands on the screen.
 /// Where its rows do not all fit, the last row says how many are left out.
 fn runs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     let width = area.width;
-    pen.border(
-        0,
-        area.y,
-        width,
-        Some(&format!(
-            "RUNS ({}{} active)",
-            page.live,
-            if page.more.live { "+" } else { "" }
-        )),
-    );
+    pen.border(0, area.y, width, Some(&runs_title(page)));
     // Where the page of the runs that ended today was cut, its last row says that more runs ended
     // today than it shows.
     let rows_inside = area.height - 1;
@@ -2800,7 +2802,7 @@ mod tests {
                             prop_assert!(tasks.as_ref().is_none_or(|tasks| !line.contains(tasks)), "{screen} columns: the tasks give way before the agents' time: {line:?}");
                         }
                         vec![
-                            run_state(block.row.state).0,
+                            run_state(&block.row).0,
                             block.row.duration.clone(),
                             block.row.cost.clone(),
                         ]
