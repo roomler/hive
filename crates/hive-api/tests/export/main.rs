@@ -33,19 +33,37 @@ use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store, StoreId, Writer};
 use hive_store::projections::cost::day::Zone;
-use hive_testkit::golden::format::GoldenLog;
+use hive_testkit::golden::format::{EVENTS, GoldenLog};
+use hive_testkit::golden::samples::Sample;
 use sha2::{Digest as _, Sha256};
 
-/// The golden logs of the kit whose runs the export sends.
-const SAMPLES: &[&str] = &[
-    "ep-7",
-    "export-214",
-    "nightly-import",
-    "ep-8-plan",
-    "cache",
-    "permission",
-    "project-moved",
-];
+/// The golden logs of the kit whose runs the export sends: every folder of the kit's folder of
+/// golden logs that holds a log, by name and in order, so that a log that the kit adds is read
+/// here with no change to this file. Every sample run of the kit is among them.
+fn samples() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(hive_testkit::golden::logs())
+        .expect("the folder of the golden logs of the kit reads")
+        .map(|entry| entry.expect("an entry of the folder of the logs").path())
+        .filter(|path| path.join(EVENTS).is_file())
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    for sample in Sample::ALL {
+        assert!(
+            names.iter().any(|name| name == sample.name()),
+            "the sample {} has a golden log",
+            sample.name()
+        );
+    }
+    names
+}
+
+/// The samples whose runs send no step, each for a reason of its own: `ep-8-plan` is the plan of
+/// a run that waits for the answer to one question, with no session, so its tree holds no step.
+const NO_STEP: &[&str] = &["ep-8-plan"];
 
 /// The longest wait of a test for the export or the collector, which only an export or a
 /// collector that never answers reaches.
@@ -317,7 +335,7 @@ fn step_parent(
 /// What one sample gave: the spans that the collector took, the pairs of the tree, and what the
 /// collector refused.
 struct Exported {
-    name: &'static str,
+    name: String,
     spans: Vec<Collected>,
     tree: BTreeSet<(Is, Option<Is>)>,
     faults: Vec<String>,
@@ -328,13 +346,13 @@ struct Exported {
 fn exported() -> &'static [Exported] {
     static EXPORTED: OnceLock<Vec<Exported>> = OnceLock::new();
     EXPORTED.get_or_init(|| {
-        SAMPLES
-            .iter()
+        samples()
+            .into_iter()
             .map(|name| {
                 let clock = SimulatedClock::new(at(SWITCH_ON));
                 let mut store = store(&clock);
                 store
-                    .append(sample(name))
+                    .append(sample(&name))
                     .expect("the store in memory appends");
                 let collector = Collector::start();
                 let heard = Heard::default();
@@ -375,7 +393,8 @@ fn the_span_tree_in_the_collector_equals_the_run_tree_for_every_sample_run() {
             exported.name
         );
         assert!(
-            taken.iter().any(|(is, _)| matches!(is, Is::Step(_))) || exported.name == "ep-8-plan",
+            taken.iter().any(|(is, _)| matches!(is, Is::Step(_)))
+                || NO_STEP.contains(&exported.name.as_str()),
             "{}: no step went out",
             exported.name
         );
@@ -510,12 +529,12 @@ fn no_planted_value_and_no_header_value_reaches_the_collector() {
     let mut planted_folders = 0;
     let digest = brief_digest();
     let markers = [digest.as_str(), IN_FOLDER, IN_HEADER];
-    for name in SAMPLES {
+    for name in samples() {
         // Switched on before the sample, and started after it, so its runs go out and its
         // requests count in the metrics.
         let clock = SimulatedClock::new(at("2031-01-01T00:00:00.000Z"));
         let mut store = store(&clock);
-        let (texts, briefs, folders) = planted(name);
+        let (texts, briefs, folders) = planted(&name);
         planted_briefs += briefs;
         planted_folders += folders;
         // A sample with no request has no metric to send.
