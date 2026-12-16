@@ -268,7 +268,9 @@ fn replayed() -> (Vec<RouterSessionView>, ProjectId) {
             view_of(
                 &ledger,
                 session,
-                shadow.refused().get(&session),
+                ledger
+                    .start(session)
+                    .and_then(|start| shadow.refused().get(&(session, start.agent))),
                 &cost,
                 &spellings,
             )
