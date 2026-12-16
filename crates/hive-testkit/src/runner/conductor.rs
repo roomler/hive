@@ -13,7 +13,8 @@
 //! Each wait of the conductor is one timeout, and reads no clock. It waits on a condition for what
 //! the sessions say, as the mock server does, and writes a grant within the timeout of its socket,
 //! each within its caller's wait. The end of the play writes the end to each session, wakes the
-//! listener and waits for its close, each within a bound of its own, `END_WAIT`.
+//! listener and waits for its close, within [`END_WAIT`] in all: each of those steps has its share
+//! of it, as a timeout of its own.
 //!
 //! # What a place sends
 //!
@@ -88,10 +89,18 @@ pub enum Grant {
 /// The most bytes of one line that the conductor reads from a session: an ask is a few dozen.
 const LINE_MOST: u64 = 64 * 1024;
 
-/// How long the conductor waits to write the end of the play to a session, to wake its own
-/// listener, and for that listener to close: a few bytes and a close on the loopback, so far past
-/// what they take.
-const END_WAIT: Duration = Duration::from_secs(10);
+/// The most that the end of the play takes ([`Conductor::end`]): its writes of the end to each
+/// session, the wake of its own listener and the wait for that listener to close, each within an
+/// equal share of it. They are a few bytes and a close on the loopback, so the share is far past
+/// what each takes, and the end of a play with any number of sessions has the one bound that a
+/// caller counts. The thread that reads a session that asks after the end writes the end to it
+/// within this bound as well, on its own.
+pub const END_WAIT: Duration = Duration::from_secs(10);
+
+/// The least share of [`END_WAIT`] that a step of the end has: a timeout of a socket is more than
+/// nothing. Only a play of more than ten thousand sessions comes to it, and its end takes a
+/// millisecond for each step.
+const END_SHARE_LEAST: Duration = Duration::from_millis(1);
 
 /// What a place of a plan is to the conductor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -517,7 +526,7 @@ impl Conductor {
 
     /// Ends the play: tells each session that is connected that the play is over, and takes no
     /// connection after. A session that comes later finds no conductor and ends. It waits for the
-    /// writes and for the close of its listener, each within a bound.
+    /// writes and for the close of its listener within [`END_WAIT`] in all, each within its share.
     pub fn end(&self) {
         let streams: Vec<Arc<TcpStream>> = {
             let mut state = self.shared.state();
@@ -532,8 +541,11 @@ impl Conductor {
                 .map(|led| Arc::clone(&led.stream))
                 .collect()
         };
+        // A share for each write, one for the wake and one for the close: the end reads no clock.
+        let steps = u32::try_from(streams.len().saturating_add(2)).unwrap_or(u32::MAX);
+        let share = (END_WAIT / steps).max(END_SHARE_LEAST);
         for stream in streams {
-            let _ = say(&stream, &Grant::End, END_WAIT);
+            let _ = say(&stream, &Grant::End, share);
             let _ = stream.shutdown(Shutdown::Write);
         }
         // The listener sees that the play is over at the next connection, this one. It shuts
@@ -542,8 +554,8 @@ impl Conductor {
         // reset before the listener took it is an error of `accept` on macOS, and is lost on Linux
         // where the reset comes before the last acknowledgement of its handshake (`catch::wake`).
         // Windows hands it out.
-        if let Ok(wake) = TcpStream::connect_timeout(&self.address, END_WAIT) {
-            let _ = wake.set_read_timeout(Some(END_WAIT));
+        if let Ok(wake) = TcpStream::connect_timeout(&self.address, share) {
+            let _ = wake.set_read_timeout(Some(share));
             let _ = (&wake).read(&mut [0; 1]);
         }
     }
