@@ -151,7 +151,11 @@ impl Limits {
         accounts: &[Account],
         placements: impl Fn(SessionId) -> Vec<(Option<Point>, Placement)>,
     ) -> Shares {
-        let readings = self.readings(account, accounts, window);
+        let owned = self.readings(account, accounts, window);
+        let readings: Vec<(Point, &Reading)> = owned
+            .iter()
+            .map(|(point, reading)| (*point, reading))
+            .collect();
         let account = listed(accounts, account);
         let mut requests = Vec::new();
         for (session, chain) in cost.chains() {

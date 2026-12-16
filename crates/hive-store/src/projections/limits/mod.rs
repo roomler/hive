@@ -9,11 +9,23 @@
 //!
 //! A reading of the status of a session (`session.status_read`) is a reading of each window that
 //! it names, at its point and of its source, of the account of its session, which it does not name
-//! itself: the account of the first report on the start of the session that states one
-//! (`session.reported`), by the order of sources of the store, then by time, then by id, as the
-//! tree takes it. The readings of a session whose account no report states wait until one does,
-//! and a report that comes later moves them to the account it states. A session waits for nothing
-//! else: a reading after its end reads the account as well as one before it. A harness learns the
+//! itself. That account is, in this order:
+//!
+//! 1. the account of the first report on the start of the session that states one
+//!    (`session.reported`), by the order of sources of the store, then by time, then by id, as the
+//!    tree takes it;
+//! 2. else the account of the session's placement: the last placement that Hive decided for the
+//!    session at the level `enforce` and that names an account (`placement.decided`), by time and
+//!    then by id, as for a session that Hive launched, whose reports name no account;
+//! 3. else the account of the profile whose key the reading names (`StatusRead::profile`), by the
+//!    map from the key of a profile to its account that the reader gives ([`Known`]): the daemon
+//!    derives it from the person's accounts file (B11, B14). The map is applied when the projection
+//!    is read, as the list of accounts is, so a reading taken before the file named its profile
+//!    reads as that account's once the file does.
+//!
+//! The readings of a session that has none of the three wait, and a report or a placement that
+//! comes later moves them to the account it gives. A session waits for nothing else: a reading
+//! after its end reads the account as well as one before it. A harness learns the
 //! limits from the answers that its session got, so a session that waits may report an old share
 //! at a new time; until its window resets a share only grows, so of the readings of statuses of
 //! one window of an account with one reset time, each is read with the largest share of those at
@@ -34,9 +46,10 @@ pub mod share;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::account::{Account, Limit, LimitReading, LimitWindow, Share};
+use hive_core::event::placement::Level;
 use hive_core::event::session::ReportOn;
 use hive_core::event::{Data, ReadEvent};
-use hive_core::id::SessionId;
+use hive_core::id::{ProfileKey, SessionId};
 use hive_core::placement::AccountRef;
 use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
@@ -52,6 +65,7 @@ pub const KINDS: &[&str] = &[
     "account.limit_observed",
     "session.status_read",
     "session.reported",
+    "placement.decided",
 ];
 
 /// The milliseconds of the five-hour window.
@@ -88,6 +102,36 @@ pub struct LimitState {
     pub used_up_at: Option<Timestamp>,
 }
 
+/// What the person's files say of the accounts, which a reading of the projection names its accounts
+/// by: the list of accounts, by which a fingerprint that a listed account carries is that account,
+/// and the account of each profile by its key, by which the reading of a status of a session that
+/// neither a report nor a placement gives an account is that profile's account (the module doc).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Known<'a> {
+    /// The accounts of the person's list, in the person's order.
+    pub accounts: &'a [Account],
+    /// The account of each profile, by its key: the first of a key stands.
+    pub profiles: &'a [(ProfileKey, AccountRef)],
+}
+
+impl<'a> Known<'a> {
+    /// The list of accounts alone, with no profile known.
+    pub fn listed(accounts: &'a [Account]) -> Self {
+        Self {
+            accounts,
+            profiles: &[],
+        }
+    }
+
+    /// The account of a profile, by its key.
+    fn profile(&self, key: &ProfileKey) -> Option<&'a AccountRef> {
+        self.profiles
+            .iter()
+            .find(|(known, _)| known == key)
+            .map(|(_, account)| account)
+    }
+}
+
 /// The readings of the limits of one reading of a status, as the projection keeps them until it
 /// knows the account of their session.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -97,6 +141,8 @@ struct StatusLimits {
     /// The source of the reading of the status, by its place in the order of sources and its
     /// name.
     source: (u8, String),
+    /// The profile that the reading names, by its key.
+    profile: Option<ProfileKey>,
 }
 
 /// The projection of limits.
@@ -116,47 +162,77 @@ pub struct Limits {
     reports: BTreeMap<SessionId, BTreeMap<Precedence, AccountRef>>,
     /// The session and the place of each report that states an account, by its id.
     report_homes: BTreeMap<Uuid, (SessionId, Precedence)>,
+    /// The account that each placement decided at the level `enforce` names, by the session and
+    /// the point of the decision.
+    placements: BTreeMap<SessionId, BTreeMap<Point, AccountRef>>,
+    /// The session and the point of each such placement, by its id.
+    placement_homes: BTreeMap<Uuid, (SessionId, Point)>,
 }
 
 impl Limits {
-    /// The windows of an account at `at`, by window, the account as listed.
+    /// The windows of an account at `at`, by window, the account as listed, with no profile
+    /// known: [`Limits::of_known`] with the list alone.
     pub fn of(&self, account: &AccountRef, accounts: &[Account], at: Timestamp) -> Vec<LimitState> {
-        let windows: BTreeSet<&LimitWindow> = self
-            .of_account(account, accounts)
+        self.of_known(account, Known::listed(accounts), at)
+    }
+
+    /// The windows of an account at `at`, by window, the account as `known` names it.
+    pub fn of_known(
+        &self,
+        account: &AccountRef,
+        known: Known<'_>,
+        at: Timestamp,
+    ) -> Vec<LimitState> {
+        let mapped = self.mapped(known);
+        let windows: BTreeSet<&LimitWindow> = Self::of_account_in(&mapped, account, known.accounts)
             .into_iter()
             .map(|((_, window), _)| window)
             .collect();
         windows
             .into_iter()
-            .filter_map(|window| self.state(account, accounts, window, at))
+            .filter_map(|window| self.state(&mapped, account, known.accounts, window, at))
             .collect()
     }
 
-    /// The readings of one window of an account as listed, by their point.
+    /// The readings of one window of an account as listed, by their point, with no profile known.
     pub fn readings(
         &self,
         account: &AccountRef,
         accounts: &[Account],
         window: &LimitWindow,
-    ) -> Vec<(Point, &Reading)> {
-        let mut readings: Vec<(Point, &Reading)> = self
-            .of_account(account, accounts)
-            .into_iter()
-            .filter(|((_, of), _)| of == window)
-            .flat_map(|(_, readings)| readings.iter().map(|(point, reading)| (*point, reading)))
-            .collect();
-        readings.sort_by_key(|(point, _)| *point);
-        readings
+    ) -> Vec<(Point, Reading)> {
+        self.readings_known(account, Known::listed(accounts), window)
     }
 
-    /// The accounts that a reading names, as listed: those of the list in its order, then the
-    /// others by their text.
+    /// The readings of one window of an account as `known` names it, by their point.
+    pub fn readings_known(
+        &self,
+        account: &AccountRef,
+        known: Known<'_>,
+        window: &LimitWindow,
+    ) -> Vec<(Point, Reading)> {
+        let mapped = self.mapped(known);
+        Self::readings_in(&mapped, account, known.accounts, window)
+            .into_iter()
+            .map(|(point, reading)| (point, reading.clone()))
+            .collect()
+    }
+
+    /// The accounts that a reading names, as listed, with no profile known: those of the list in
+    /// its order, then the others by their text.
     pub fn accounts(&self, accounts: &[Account]) -> Vec<AccountRef> {
+        self.accounts_known(Known::listed(accounts))
+    }
+
+    /// The accounts that a reading names, as `known` names them: those of the list in its order,
+    /// then the others by their text.
+    pub fn accounts_known(&self, known: Known<'_>) -> Vec<AccountRef> {
+        let accounts = known.accounts;
         let mut found: Vec<AccountRef> = Vec::new();
         for reading in self
-            .readings
-            .values()
-            .filter_map(|readings| readings.values().next())
+            .mapped(known)
+            .all()
+            .filter_map(|(_, readings)| readings.values().next())
         {
             let reference = listed(accounts, &reading.limit.account);
             if !found.contains(&reference) {
@@ -167,15 +243,58 @@ impl Limits {
         found
     }
 
-    /// The readings of each window whose account lists as the account.
-    fn of_account(
-        &self,
+    /// The readings of the windows as `known` gives them: those filed under an account, and the
+    /// readings of the statuses that wait for an account, each under the account of the profile
+    /// that it names where `known` maps that profile.
+    fn mapped(&self, known: Known<'_>) -> Mapped<'_> {
+        let mut waiting: BTreeMap<WindowKey, BTreeMap<Point, Reading>> = BTreeMap::new();
+        if !known.profiles.is_empty() {
+            for (session, statuses) in &self.statuses {
+                if self.account_of(*session).is_some() {
+                    continue;
+                }
+                for (point, status) in statuses {
+                    let Some(account) = status.profile.as_ref().and_then(|key| known.profile(key))
+                    else {
+                        continue;
+                    };
+                    for (key, reading) in status.filed(account) {
+                        waiting.entry(key).or_default().insert(*point, reading);
+                    }
+                }
+            }
+        }
+        Mapped {
+            filed: &self.readings,
+            waiting,
+        }
+    }
+
+    /// The readings of one window of an account as listed, by their point.
+    fn readings_in<'m>(
+        mapped: &'m Mapped<'_>,
         account: &AccountRef,
         accounts: &[Account],
-    ) -> Vec<(&WindowKey, &BTreeMap<Point, Reading>)> {
+        window: &LimitWindow,
+    ) -> Vec<(Point, &'m Reading)> {
+        let mut readings: Vec<(Point, &Reading)> = Self::of_account_in(mapped, account, accounts)
+            .into_iter()
+            .filter(|((_, of), _)| of == window)
+            .flat_map(|(_, readings)| readings.iter().map(|(point, reading)| (*point, reading)))
+            .collect();
+        readings.sort_by_key(|(point, _)| *point);
+        readings
+    }
+
+    /// The readings of each window whose account lists as the account.
+    fn of_account_in<'m>(
+        mapped: &'m Mapped<'_>,
+        account: &AccountRef,
+        accounts: &[Account],
+    ) -> Vec<(&'m WindowKey, &'m BTreeMap<Point, Reading>)> {
         let account = listed(accounts, account);
-        self.readings
-            .iter()
+        mapped
+            .all()
             .filter(|(_, readings)| {
                 readings
                     .values()
@@ -189,12 +308,13 @@ impl Limits {
     /// reading's source.
     fn state(
         &self,
+        mapped: &Mapped<'_>,
         account: &AccountRef,
         accounts: &[Account],
         window: &LimitWindow,
         at: Timestamp,
     ) -> Option<LimitState> {
-        let readings = self.grown(self.readings(account, accounts, window));
+        let readings = self.grown(Self::readings_in(mapped, account, accounts, window));
         let (point, latest) = readings.last()?;
         let (point, latest) = (*point, latest);
         let samples: Vec<Sample> = readings
@@ -236,11 +356,18 @@ impl Limits {
             .collect()
     }
 
-    /// The account of a session: that of the first report on its start that states one.
+    /// The account of a session as the events give it: that of the first report on its start that
+    /// states one, else that of the last placement decided for it at the level `enforce` that
+    /// names one (the module doc). The profile is the reader's, and is not looked at here.
     fn account_of(&self, session: SessionId) -> Option<&AccountRef> {
         self.reports
             .get(&session)
             .and_then(|reports| reports.values().next())
+            .or_else(|| {
+                self.placements
+                    .get(&session)
+                    .and_then(|placements| placements.values().next_back())
+            })
     }
 
     /// Files the readings of the limits of a reading of a status under the account of its
@@ -256,20 +383,7 @@ impl Limits {
         else {
             return;
         };
-        let filed: Vec<(WindowKey, Reading)> = status
-            .limits
-            .iter()
-            .map(|read| {
-                (
-                    (text(&account), read.window.clone()),
-                    Reading {
-                        limit: read.of(account.clone()),
-                        source: status.source.clone(),
-                    },
-                )
-            })
-            .collect();
-        for (key, reading) in filed {
+        for (key, reading) in status.filed(&account) {
             self.file(point, key, reading);
         }
     }
@@ -319,6 +433,18 @@ impl Limits {
                 self.statuses.remove(&session);
             }
         }
+        if let Some((session, point)) = self.placement_homes.remove(&id) {
+            let before = self.account_of(session).cloned();
+            if let Some(placements) = self.placements.get_mut(&session) {
+                placements.remove(&point);
+                if placements.is_empty() {
+                    self.placements.remove(&session);
+                }
+            }
+            if self.account_of(session) != before.as_ref() {
+                self.refile(session);
+            }
+        }
         if let Some((session, place)) = self.report_homes.remove(&id) {
             let before = self.account_of(session).cloned();
             if let Some(reports) = self.reports.get_mut(&session) {
@@ -331,6 +457,43 @@ impl Limits {
                 self.refile(session);
             }
         }
+    }
+}
+
+impl StatusLimits {
+    /// The readings of the windows of the status, as readings of the account `account`, each by
+    /// the key of its window.
+    fn filed(&self, account: &AccountRef) -> Vec<(WindowKey, Reading)> {
+        self.limits
+            .iter()
+            .map(|read| {
+                (
+                    (text(account), read.window.clone()),
+                    Reading {
+                        limit: read.of(account.clone()),
+                        source: self.source.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+/// The readings of the windows as a reader with its [`Known`] sees them: the readings filed under
+/// an account, and the readings of statuses that wait for one and that the map of profiles names.
+/// A reading of a status is in one of the two: a session that waits has none filed.
+struct Mapped<'a> {
+    /// The readings filed under an account, by window.
+    filed: &'a BTreeMap<WindowKey, BTreeMap<Point, Reading>>,
+    /// The readings of statuses that the map of profiles names, by window.
+    waiting: BTreeMap<WindowKey, BTreeMap<Point, Reading>>,
+}
+
+impl Mapped<'_> {
+    /// Every window with its readings, the readings of one window together, those of the two
+    /// parts in the order of their points.
+    fn all(&self) -> impl Iterator<Item = (&WindowKey, &BTreeMap<Point, Reading>)> {
+        self.filed.iter().chain(self.waiting.iter())
     }
 }
 
@@ -376,7 +539,7 @@ impl Projection for Limits {
     }
 
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     fn reads(&self) -> Reads {
@@ -410,6 +573,7 @@ impl Projection for Limits {
                     StatusLimits {
                         limits: status.limits.clone(),
                         source: rank(&event.source),
+                        profile: status.profile.clone(),
                     },
                 );
                 self.status_homes.insert(id, (session, point));
@@ -437,6 +601,22 @@ impl Projection for Limits {
                     self.refile(session);
                 }
             }
+            Data::PlacementDecided(decided) => {
+                let (Some(session), Level::Enforce, Some(account)) =
+                    (event.session, decided.level, &decided.placement.account)
+                else {
+                    return;
+                };
+                let before = self.account_of(session).cloned();
+                self.placements
+                    .entry(session)
+                    .or_default()
+                    .insert(point, account.clone());
+                self.placement_homes.insert(id, (session, point));
+                if self.account_of(session) != before.as_ref() {
+                    self.refile(session);
+                }
+            }
             _ => {}
         }
     }
@@ -456,6 +636,8 @@ impl Projection for Limits {
         self.status_homes.clear();
         self.reports.clear();
         self.report_homes.clear();
+        self.placements.clear();
+        self.placement_homes.clear();
     }
 }
 
@@ -1081,6 +1263,18 @@ pub(crate) mod tests {
             number: u8,
             windows: &[(&LimitWindow, u32, Option<u64>)],
         ) -> Uuid {
+            self.status_of(millis, number, windows, None)
+        }
+
+        /// A reading of the status of a session, as [`Log::status`], that names the profile
+        /// `profile`.
+        fn status_of(
+            &mut self,
+            millis: u64,
+            number: u8,
+            windows: &[(&LimitWindow, u32, Option<u64>)],
+            profile: Option<ProfileKey>,
+        ) -> Uuid {
             let read = hive_core::event::session::StatusRead {
                 harness_version: None,
                 model: None,
@@ -1097,7 +1291,7 @@ pub(crate) mod tests {
                     })
                     .collect(),
                 cache: None,
-                profile: None,
+                profile,
             };
             self.of_session(
                 millis,
@@ -1133,6 +1327,227 @@ pub(crate) mod tests {
             };
             self.of_session(millis, number, source, Some(id), data.into())
         }
+    }
+
+    impl Log {
+        /// A placement that Hive decided for a session at the level `level`, naming the account
+        /// `account` or none, with invented values for the rest of the choice.
+        fn placed(
+            &mut self,
+            millis: u64,
+            number: u8,
+            level: Level,
+            account: Option<AccountRef>,
+        ) -> Uuid {
+            self.placed_as(None, millis, number, level, account)
+        }
+
+        /// A placement, as [`Log::placed`], under the id `id` where it is given.
+        fn placed_as(
+            &mut self,
+            id: Option<EventId>,
+            millis: u64,
+            number: u8,
+            level: Level,
+            account: Option<AccountRef>,
+        ) -> Uuid {
+            use hive_core::event::placement::{Chosen, Decided};
+            use hive_core::placement::{AccountSource, DialSetting, Reason, Tier, TierSource};
+            let source = account.as_ref().map(|_| AccountSource::Kept {});
+            let placement = Chosen {
+                harness: "claude-code".parse().expect("a name"),
+                node: NodeId::new(at(0), random(4, 1)),
+                workspace: hive_core::id::WorkspaceId::new(at(0), random(8, 1)),
+                tier: Tier::Deep,
+                model: DialSetting::from_reported("model-of-the-tests").expect("a model"),
+                effort: None,
+                account,
+                reason: Reason {
+                    harness: None,
+                    tier: TierSource::Rule {
+                        rule: "reviewers".parse().expect("a name"),
+                        project: None,
+                    },
+                    downgraded_from: None,
+                    account: source,
+                    node: None,
+                    workspace: None,
+                },
+            };
+            self.of_session(
+                millis,
+                number,
+                Source::Hive,
+                id,
+                Data::PlacementDecided(Decided { placement, level }),
+            )
+        }
+    }
+
+    /// The key of a profile of the tests, by its number.
+    fn profile(number: u8) -> ProfileKey {
+        ProfileKey::try_from(format!("{number:02x}").repeat(8)).expect("a key")
+    }
+
+    /// The account of a reading of a status, in its order: the first report on the start of the
+    /// session that states one; else the last placement decided at the level `enforce` that names
+    /// one; else the profile that the reading names, by the map that the reader gives.
+    #[test]
+    fn the_account_of_a_status_is_the_report_s_else_the_placement_s_else_the_profile_s() {
+        let five = LimitWindow::FiveHour {};
+        let (a, b, c, d) = (by_print('a'), by_print('b'), by_print('c'), by_print('d'));
+        let map = [(profile(1), c.clone()), (profile(2), d.clone())];
+        let known = Known {
+            accounts: &[],
+            profiles: &map,
+        };
+        let mut log = Log::default();
+        // Session 1 names profile 1 alone; session 2 has a placement and names profile 2; session
+        // 3 has a report, a placement and profile 2; session 4 names a profile that the map does
+        // not hold.
+        log.status_of(0, 1, &[(&five, 100_000, Some(5 * HOUR))], Some(profile(1)));
+        log.status_of(
+            MINUTE,
+            2,
+            &[(&five, 200_000, Some(5 * HOUR))],
+            Some(profile(2)),
+        );
+        log.placed(0, 2, Level::Enforce, Some(b.clone()));
+        log.status_of(
+            2 * MINUTE,
+            3,
+            &[(&five, 300_000, Some(5 * HOUR))],
+            Some(profile(2)),
+        );
+        log.placed(0, 3, Level::Enforce, Some(b.clone()));
+        log.report(0, 3, Source::Hook, Some(a.clone()));
+        log.status_of(
+            3 * MINUTE,
+            4,
+            &[(&five, 400_000, Some(5 * HOUR))],
+            Some(profile(9)),
+        );
+        let limits = log.limits();
+        assert_eq!(
+            limits.accounts_known(known),
+            [a.clone(), b.clone(), c.clone()],
+            "the report's, the placement's and the profile's: Limits::account_of and Limits::mapped in crates/hive-store/src/projections/limits/mod.rs"
+        );
+        let used = |account: &AccountRef| -> Vec<Share> {
+            limits
+                .of_known(account, known, at(10 * MINUTE))
+                .iter()
+                .map(|state| state.limit.used)
+                .collect()
+        };
+        assert_eq!(
+            used(&a),
+            [share(300_000)],
+            "the report stands over the placement and the profile"
+        );
+        assert_eq!(
+            used(&b),
+            [share(200_000)],
+            "the placement stands over the profile"
+        );
+        assert_eq!(
+            used(&c),
+            [share(100_000)],
+            "the profile, where nothing else names the account"
+        );
+        assert!(
+            used(&d).is_empty(),
+            "the profile of a session with an account counts nothing"
+        );
+        assert_eq!(
+            limits.accounts(&[]),
+            [a.clone(), b.clone()],
+            "without the map the reading of a profile waits"
+        );
+        let readings = limits.readings_known(&c, known, &five);
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].1.limit.account, c);
+        check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
+    }
+
+    /// A placement at another level than `enforce`, or one that names no account, gives the
+    /// session no account; of two placements at `enforce` the later stands.
+    #[test]
+    fn only_a_placement_that_hive_enforced_and_that_names_an_account_gives_one() {
+        let five = LimitWindow::FiveHour {};
+        let (a, b) = (by_print('a'), by_print('b'));
+        let mut log = Log::default();
+        log.status(0, 1, &[(&five, 100_000, Some(5 * HOUR))]);
+        log.placed(0, 1, Level::Shadow, Some(a.clone()));
+        log.placed(0, 1, Level::Advise, Some(a.clone()));
+        log.placed(MINUTE, 1, Level::Enforce, None);
+        assert!(log.limits().accounts(&[]).is_empty(), "the reading waits");
+        log.placed(2 * MINUTE, 1, Level::Enforce, Some(a.clone()));
+        log.placed(3 * MINUTE, 1, Level::Enforce, Some(b.clone()));
+        assert_eq!(
+            log.limits().accounts(&[]),
+            [b],
+            "the last placement at enforce that names an account"
+        );
+        check_order_of_arrival(store, Limits::default, Limits::clone, &log.texts);
+    }
+
+    /// A reading of a session that nothing gives an account waits; it reads as the account of its
+    /// profile once the map names the profile, and it moves to the account of a placement or a
+    /// report that comes later, and back where that event is taken back.
+    #[test]
+    fn a_reading_that_waits_moves_when_the_map_or_an_event_names_its_account() {
+        let five = LimitWindow::FiveHour {};
+        let (a, b, c) = (by_print('a'), by_print('b'), by_print('c'));
+        let mut log = Log::default();
+        log.status_of(0, 1, &[(&five, 100_000, Some(5 * HOUR))], Some(profile(1)));
+        let limits = log.limits();
+        assert!(
+            limits.accounts_known(Known::default()).is_empty(),
+            "no map: it waits"
+        );
+        let map = [(profile(1), c.clone())];
+        let known = Known {
+            accounts: &[],
+            profiles: &map,
+        };
+        assert_eq!(
+            limits.accounts_known(known),
+            core::slice::from_ref(&c),
+            "the map names the profile: the same projection reads it as that account"
+        );
+        let placed = log.placed(MINUTE, 1, Level::Enforce, Some(b.clone()));
+        let mut limits = log.limits();
+        assert_eq!(limits.accounts_known(known), core::slice::from_ref(&b));
+        assert!(limits.of_known(&c, known, at(MINUTE)).is_empty());
+        // The placement again, at another level: the reading reads as the profile's again.
+        let mut again = Log::default();
+        let id = EventId::try_from(placed.to_string()).expect("the id of an event");
+        again.placed_as(Some(id), MINUTE, 1, Level::Shadow, Some(b.clone()));
+        let mut store = store();
+        store
+            .append(again.texts.clone())
+            .expect("the store in memory appends");
+        let stored = store
+            .reader()
+            .get(placed)
+            .expect("the store in memory reads")
+            .expect("the placement");
+        assert!(limits.replace(&stored));
+        assert_eq!(limits.accounts_known(known), core::slice::from_ref(&c));
+        log.report(2 * MINUTE, 1, Source::Hook, Some(a.clone()));
+        assert_eq!(log.limits().accounts_known(known), [a]);
+        check_order_of_arrival(
+            store_of_the_tests,
+            Limits::default,
+            Limits::clone,
+            &log.texts,
+        );
+    }
+
+    /// The store of the tests, as the suite of the order of arrival takes it.
+    fn store_of_the_tests() -> MemoryStore {
+        store()
     }
 
     #[test]
