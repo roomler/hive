@@ -159,7 +159,7 @@ export default [
     goal: "New sessions go to the first account in the person's order that has headroom. Hive selects among profiles the person signed in, and does nothing else with a login.",
     tasks: [
       [0.5, "The vendors' terms are read again. The date goes onto the account page, and the person confirms the defaults."],
-      [1, "`~/.hive/accounts.toml`: accounts with provider, kind and tags, profiles per node and harness as a configuration directory, an API key named by handle, a budget per day."],
+      [1, "`~/.hive/accounts.toml`, grown from what B11 reads in phase 1: profiles on other nodes, an API key named by handle, a budget per day."],
       [1.5, "The order: the first account with a profile on the node and every window under `new_sessions_until` gets new sessions. Running sessions stay. A reset sends new sessions back. A weekly window that is used up is skipped. When the whole order is used up, Hive waits or asks."],
       [1.5, "Between subscriptions: a move from one subscription account to another of the same provider raises a needs-you item first. `ask` is the default. `auto` and `never` are the other values. The item is raised once per window, and the answer holds for every agent until that window resets."],
       [1, "Limits: each account's windows are asked for at an interval and read from every status line. Burn rate and reset time."],
@@ -185,7 +185,7 @@ export default [
       ["mutation", "The order and the between-subscriptions rule are in the nightly mutation lane, with a floor."],
       ["integration", "A daemon with three fake accounts and a simulated week of limits."],
     ],
-    needs: ["B11. Joins with B10 for observed limits and with B12 for profiles.", "The person's accounts file, and the terms read again."],
+    needs: ["B11, which reads the accounts and their profiles first. Joins with B10 for observed limits and with B12 for profiles.", "The person's accounts file, and the terms read again."],
     open: [
       ["Where do the two thresholds start?", "At 90 % and 96 %, and they are set from the limits phase 1 observed."],
       ["Who writes what this block adds to `hive accounts`?", "B38. The command is B15's, and the plan does not put B15 before this block, so the two cannot hold its folder in turn. This block merges the order, the limits and the actions to reorder and to skip behind the API. B38 lists the same actions for the three surfaces and joins this block."],
