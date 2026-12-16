@@ -33,6 +33,8 @@ Most work today starts with a person typing into a harness in a terminal. Hive d
 
 An adopted run has no planner pass and no event of the plan family, because it is already running when Hive first sees it. What the harness reports as its plan, such as a plan-mode result or a task list, the importer records as tasks or as an event of a kind that the block of the importer adds.
 
+A person rarely says "done", so an adopted run closes when every session of it has been ended for a set time: one hour, `CLOSE_AFTER_MS` of the projection of the tree. The hour runs from the last end over every session of every agent of the run that no template started, workers with a session of their own among them, once each of those sessions has an end that stands. The hour is counted in the times of the events, which the projections keep, and not by when Hive looks: the daemon writes the close, `run.ended` with the outcome `closed`, at the time that the rule names, on the first tick of its clock after it. The root agent then ends `closed` at the last end of its own sessions ([Agent](agent.md)), and every view shows the run as closed. A session of the run that goes on after that end, before the close or after it, takes back its own end, the end of its agent and the close, so the run is open again, and it closes an hour after the next last end that stands. A reading of the status of a session says how it stood and nothing that it did, so it takes back no end ([Session](session.md#states)). A run that Hive launched does not close so: it ends with its goal, or when a person or a rule stops it.
+
 ## The execution graph
 
 The graph is the run drawn as a tree of cards. Most cards are agents. The rest are the other things that took time or money in the run: its plan, a script, a gate, the analysis at its end.
@@ -151,7 +153,6 @@ developer-2 · g3 · 2h31m: model 1h12m · tools 22m · waiting 57m
 
 ## Open questions
 
-- When does an adopted run end? A person rarely says "done". The proposal: it closes when its root agent has been ended for a set time, and reopens if that agent comes back.
 - Should a follow-up prompt on a finished run reopen it or start a linked run? The proposal is to reopen within a day and link after that.
 - How much of a tool call is kept for the preview? Arguments and results can be large. The proposal: the last calls of each tool, after the sanitizer, up to a size limit, on the node.
 - A harness that does not report which worker made a tool call cannot fill the "uses" of an in-session worker. The card then shows the session's list and says so. See the capabilities in [Harness](harness.md).
