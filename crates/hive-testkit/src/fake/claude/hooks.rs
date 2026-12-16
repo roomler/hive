@@ -56,7 +56,7 @@
 //! blocks a prompt or a call where the harness reads it.
 //!
 //! - **Side by side.** The hooks of one point start together, and the harness waits for all of
-//!   them, each within its own wait.
+//!   them, each within its own wait. A hook of the type `http` (below) is one of them.
 //! - **The wait of a hook.** A hook runs at most the `timeout` that it names, in seconds, and else
 //!   600 seconds, 30 at `UserPromptSubmit`, `Interrupt`, `PreModelSwitch` and `PostModelSwitch`,
 //!   and 10 at `MessageDisplay`. Past it the hook is killed, and the harness goes on. The hooks of
@@ -84,6 +84,42 @@
 //! process makes it arrive on a real node, whichever was fired first. The wait of a hook counts
 //! from the moment that it got its input.
 //!
+//! # A hook of the type `http`
+//!
+//! A handler of the type `http` (`settings.rs`) posts the input of its point as the body of a
+//! request of HTTP/1.1 to its `url`, with `Content-Type: application/json`, as the section "HTTP
+//! hook fields" of the page "Hooks reference" says. It starts no process. The request names the
+//! host and the port of the URL in its `Host`, and then carries the `headers` of the handler, a
+//! header of the handler taking the place of `Host` or `Content-Type` where it has the same name
+//! in any case. In the value of each header, `$NAME` and `${NAME}` stand for the variable of that
+//! name where `allowedEnvVars` lists the name, and for an empty string where it does not; a `$`
+//! that names no variable so stays as it is. The variables are those that a command of the hook
+//! gets (above): those of the system that the fake has, `CLAUDE_CONFIG_DIR`, `env` of the settings
+//! file, and the four that the harness gives a hook, each in the place of one of the same name
+//! before it, and a name that none of them holds is an empty string as well. A header whose name is
+//! empty or whose name or value then holds a line break or the character 0 is sent by no client:
+//! the hook fails to start, as one whose URL the fake refuses.
+//!
+//! The fake posts to a URL of `http` on loopback alone: `http://`, a host of `127.0.0.0/8`,
+//! `[::1]` or `localhost`, a port where the URL names one and 80 where it does not, and a path,
+//! `/` where it names none. It refuses any other URL, `https` among them, so that no test sends
+//! anything off its machine.
+//!
+//! The harness waits for every hook of this type, as `async` is a field of a command alone. It
+//! waits for the answer within the wait of the hook, which counts as that of a command does, and
+//! cancels the request once the wait ran out: the fake goes on once the connection of such a
+//! request is closed. It reads the answer as the section "HTTP response handling" says:
+//!
+//! - a status of 2xx with an empty body is success, and so is one with an object of JSON, which
+//!   the harness reads as the output of a command, and which the fake writes in its debug file;
+//! - a status of 2xx with any other body, any other status, a request that failed, as a connection
+//!   that was refused, and a wait that ran out are a non-blocking error, after which the action
+//!   goes on, unless the handler's `onFailure` is `"block"`, whose failure blocks the action.
+//!
+//! What the answer says does not change what a case plays, as what a command prints does not: a
+//! failure that blocks the action is written in the debug file, and the case goes on. The fake
+//! does not hold an object of JSON to the schema of the output of a hook.
+//!
 //! # What the harness writes of its hooks
 //!
 //! The harness writes how each hook ended in its debug file, and the fake does as well, in
@@ -93,7 +129,13 @@
 //! `timed out after <ms>ms`, `cancelled`, `moved to the background`, `failed to start: <why>`,
 //! where the command could not start, is one that the fake refuses, or needs a shell that the
 //! node does not have (`settings.rs`), or `failed to end: <why>`, where the fake could not end
-//! what the shell of the hook started. The harness adds the time that a run took, and the fake,
+//! what the shell of the hook started. A hook of the type `http` names its URL in the place of the
+//! command, and its outcome is `answered with status <code>; body: <text>` where it succeeded,
+//! `failed with a non-blocking error: <why>` or `failed, which blocks the action: <why>` where it
+//! failed, the `<why>` a status with its body, `the request failed: <error>` or `timed out after
+//! <ms>ms`, or `failed to start: <why>` where the fake refuses its URL or a header. The page names
+//! no line of the debug file for this type, and the fake writes these. The harness adds the time
+//! that a run took, and the fake,
 //! which reads no clock for what it writes, leaves it out. A hook in the background has the line
 //! `moved to the background` as it starts, and a second as it ends. A process that still runs as
 //! the session ends, which the fake ends then, has a line
@@ -119,15 +161,17 @@
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::case::{Fired, Then};
-use super::settings::{CONFIG_DIR, Command as Registered, Launch, Settings, Shells};
+use super::settings::{CONFIG_DIR, Command as Registered, Http, Launch, Settings, Shells};
+use crate::mock_api::{client, http};
 use crate::runner::process::{Deadline, TICK, pause, until};
 
 /// The variable with which the harness tells a process that it runs it.
@@ -531,16 +575,230 @@ impl Log {
 
 /// One hook that runs.
 struct Hook {
-    id: u64,
-    /// The point, its matched value and its command, as the debug file names them.
+    /// The point, its matched value and its command or its URL, as the debug file names them.
     named: String,
     background: bool,
     wait: Duration,
     /// When its wait runs out, counted from the moment that it got its input: a hook that the
     /// fake started before and held for the order of arrival has its whole wait after that.
     by: Deadline,
-    stdin: Option<ChildStdin>,
-    printed: Printed,
+    way: Way,
+}
+
+/// How a hook runs.
+enum Way {
+    /// As a process of the session: its number among the processes, its standard input until it
+    /// gets its input, and what it prints.
+    Process {
+        id: u64,
+        stdin: Option<ChildStdin>,
+        printed: Printed,
+    },
+    /// As a request of the type `http` (the module doc): the request until the hook gets its
+    /// input, and then where the thread that sends it tells its outcome.
+    Http {
+        request: Option<Request>,
+        outcome: Option<Receiver<String>>,
+        blocks: bool,
+    },
+}
+
+impl Hook {
+    /// The number of its process, where it runs as one.
+    fn process(&self) -> Option<u64> {
+        match self.way {
+            Way::Process { id, .. } => Some(id),
+            Way::Http { .. } => None,
+        }
+    }
+}
+
+/// A request of a hook of the type `http`, as it is sent (the module doc).
+struct Request {
+    /// The host and the port, as a connection takes them.
+    address: String,
+    /// The path of the URL, with its query.
+    target: String,
+    /// Every header, `Host` and `Content-Type` among them, each value with its variables in place.
+    headers: Vec<(String, String)>,
+}
+
+impl Request {
+    /// The request of a handler of a hook, its variables taken from `variable`, or why the fake
+    /// does not send it.
+    fn of(http: &Http, variable: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let (address, host, target) = on_loopback(&http.url)?;
+        let mut headers = vec![
+            ("Host".to_owned(), host),
+            ("Content-Type".to_owned(), http::JSON.to_owned()),
+        ];
+        for (name, value) in &http.headers {
+            let value = interpolated(value, &http.allowed, &variable);
+            if name.is_empty()
+                || [name, &value]
+                    .iter()
+                    .any(|one| one.contains(['\r', '\n', '\0']))
+            {
+                return Err(format!(
+                    "the header `{name}` holds a line break or the character 0, or has no name"
+                ));
+            }
+            headers.retain(|(given, _)| !given.eq_ignore_ascii_case(name));
+            headers.push((name.clone(), value));
+        }
+        Ok(Self {
+            address,
+            target,
+            headers,
+        })
+    }
+
+    /// Posts `body`, and gives the outcome of the hook as the debug file writes it, within `wait`
+    /// (the module doc).
+    fn send(&self, body: &[u8], wait: Duration, blocks: bool) -> String {
+        let headers: Vec<(&str, String)> = self
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.clone()))
+            .collect();
+        match client::ask_within(&self.address, "POST", &self.target, &headers, body, wait) {
+            Ok(answer) => {
+                let shown =
+                    String::from_utf8_lossy(&answer.body[..answer.body.len().min(PRINTED_MOST)]);
+                let shown = serde_json::Value::String(shown.into_owned()).to_string();
+                let object = answer.body.is_empty()
+                    || matches!(
+                        serde_json::from_slice::<serde_json::Value>(&answer.body),
+                        Ok(serde_json::Value::Object(_))
+                    );
+                match answer.status {
+                    200..=299 if object => {
+                        format!("answered with status {}; body: {shown}", answer.status)
+                    }
+                    200..=299 => failure(
+                        blocks,
+                        &format!(
+                            "status {} with a body that is neither empty nor an object of JSON; body: {shown}",
+                            answer.status
+                        ),
+                    ),
+                    status => failure(blocks, &format!("status {status}; body: {shown}")),
+                }
+            }
+            Err(error) if client::ran_out(&error) => timed_out(wait, blocks),
+            Err(error) => failure(blocks, &format!("the request failed: {error}")),
+        }
+    }
+}
+
+/// The outcome of a hook of the type `http` that failed, as the debug file writes it.
+fn failure(blocks: bool, why: &str) -> String {
+    if blocks {
+        format!("failed, which blocks the action: {why}")
+    } else {
+        format!("failed with a non-blocking error: {why}")
+    }
+}
+
+/// The outcome of a hook of the type `http` whose wait ran out.
+fn timed_out(wait: Duration, blocks: bool) -> String {
+    failure(blocks, &format!("timed out after {}ms", wait.as_millis()))
+}
+
+/// The address to connect to, the `Host` and the target of a URL of `http` on loopback, or why
+/// the fake posts nothing to it (the module doc).
+fn on_loopback(url: &str) -> Result<(String, String, String), String> {
+    let refused = |why: &str| {
+        format!("the fake posts to a URL of `http` on loopback alone, and `{url}` is none: {why}")
+    };
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| refused("it does not start with `http://`"))?;
+    let rest = rest.split('#').next().unwrap_or_default();
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, target) = rest.split_at(end);
+    let target = if target.starts_with('?') {
+        format!("/{target}")
+    } else if target.is_empty() {
+        "/".to_owned()
+    } else {
+        target.to_owned()
+    };
+    if authority.contains('@') {
+        return Err(refused("it names a user"));
+    }
+    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (inner, after) = inner
+            .split_once(']')
+            .ok_or_else(|| refused("its address of IPv6 has no `]`"))?;
+        let loopback = inner.parse::<Ipv6Addr>().is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return Err(refused("its host is not on loopback"));
+        }
+        (format!("[{inner}]"), after.strip_prefix(':'))
+    } else {
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        let loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if !loopback {
+            return Err(refused("its host is not on loopback"));
+        }
+        (host.to_owned(), port)
+    };
+    let number = match port {
+        None => 80,
+        Some(port) => port
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| refused("its port is no number from 1 to 65535"))?,
+    };
+    Ok((format!("{host}:{number}"), authority.to_owned(), target))
+}
+
+/// A value of a header with each `$NAME` and `${NAME}` in the place of the variable of that
+/// name where `allowed` lists it and `variable` gives it, and of an empty string where not. A
+/// name is a letter or `_`, then letters, digits and `_`; a `$` that names none stays as it is.
+fn interpolated(
+    value: &str,
+    allowed: &[String],
+    variable: impl Fn(&str) -> Option<String>,
+) -> String {
+    let named = |name: &str| {
+        if allowed.iter().any(|one| one == name) {
+            variable(name).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    let starts = |c: char| c.is_ascii_alphabetic() || c == '_';
+    let goes_on = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if let Some(inner) = after.strip_prefix('{')
+            && let Some(close) = inner.find('}')
+            && inner[..close].starts_with(starts)
+            && inner[..close].chars().all(goes_on)
+        {
+            out.push_str(&named(&inner[..close]));
+            rest = &inner[close + 1..];
+        } else if after.starts_with(starts) {
+            let end = after.find(|c: char| !goes_on(c)).unwrap_or(after.len());
+            out.push_str(&named(&after[..end]));
+            rest = &after[end..];
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// What a process prints, read as it prints it by a thread for each of its outputs, which keeps
@@ -739,9 +997,12 @@ impl Hooks {
             return;
         }
         for hook in std::mem::take(&mut self.background) {
-            match self.procs.stands(hook.id) {
+            let Some(id) = hook.process() else {
+                continue;
+            };
+            match self.procs.stands(id) {
                 Stands::Runs => {
-                    let killed = self.procs.kill(hook.id);
+                    let killed = self.procs.kill(id);
                     let outcome = ended(&killed, "cancelled".to_owned());
                     self.log.line(&format!("Hooks: {} {outcome}", hook.named));
                 }
@@ -785,11 +1046,32 @@ impl Hooks {
         let session = session_of(&fired.input);
         let mut hooks = Vec::new();
         for handler in self.settings.handlers(point, fired.matched.as_deref()) {
+            let wait = self.wait_of(point, handler.timeout_ms);
+            if let Some(http) = &handler.http {
+                let named = format!("{at} [{}]", http.url);
+                match Request::of(http, |name| self.variable(name, &session)) {
+                    // The harness waits for every hook of this type: `async` is no field of it.
+                    Ok(request) => hooks.push(Hook {
+                        named,
+                        background: false,
+                        wait,
+                        by: Deadline::after(wait),
+                        way: Way::Http {
+                            request: Some(request),
+                            outcome: None,
+                            blocks: http.blocks,
+                        },
+                    }),
+                    Err(why) => self
+                        .log
+                        .line(&format!("Hooks: {named} failed to start: {why}")),
+                }
+                continue;
+            }
             let Some(command) = &handler.command else {
                 continue;
             };
             let named = format!("{at} [{}]", command.shown());
-            let wait = self.wait_of(point, handler.timeout_ms);
             let started = command
                 .launch(&self.project, &self.shells)
                 .map_err(io::Error::other)
@@ -801,14 +1083,16 @@ impl Hooks {
                 Ok(Some((id, stdin))) => {
                     let (out, err) = self.procs.outputs(id);
                     hooks.push(Hook {
-                        id,
                         named,
                         // The harness ignores `async` at `Interrupt`.
                         background: handler.background && point != "Interrupt",
                         wait,
                         by: Deadline::after(wait),
-                        stdin,
-                        printed: Printed::read(out, err),
+                        way: Way::Process {
+                            id,
+                            stdin,
+                            printed: Printed::read(out, err),
+                        },
                     });
                 }
                 Ok(None) => {}
@@ -836,6 +1120,26 @@ impl Hooks {
         command
     }
 
+    /// The variable `name` as a hook of the session `session` gets it (the module doc): one of the
+    /// four that the harness gives a hook, else one of `env` of the settings file, else one of the
+    /// system that the fake has, or `CLAUDE_CONFIG_DIR`.
+    fn variable(&self, name: &str, session: &str) -> Option<String> {
+        match name {
+            CLAUDECODE => Some("1".to_owned()),
+            SESSION_ID => Some(session.to_owned()),
+            PID => Some(std::process::id().to_string()),
+            PROJECT_DIR => Some(self.project.clone()),
+            _ => self.settings.env.get(name).cloned().or_else(|| {
+                SYSTEM
+                    .iter()
+                    .chain([&CONFIG_DIR])
+                    .any(|one| *one == name)
+                    .then(|| std::env::var(name).ok())
+                    .flatten()
+            }),
+        }
+    }
+
     /// Waits for the hooks that the harness waits for, and leaves those in the background
     /// running.
     fn settle(&mut self, hooks: Vec<Hook>) {
@@ -853,22 +1157,31 @@ impl Hooks {
     /// runs past it.
     fn wait_out(&self, mut hooks: Vec<Hook>) {
         while !hooks.is_empty() {
-            hooks.retain(|hook| match self.procs.stands(hook.id) {
-                Stands::Runs if hook.by.passed() => {
-                    let killed = self.procs.kill(hook.id);
-                    if killed != Ok(false) {
-                        let timed_out = format!("timed out after {}ms", hook.wait.as_millis());
-                        let outcome = ended(&killed, timed_out);
-                        self.log.line(&format!("Hooks: {} {outcome}", hook.named));
+            hooks.retain(|hook| match &hook.way {
+                Way::Process { id, .. } => self.look(hook, *id),
+                Way::Http {
+                    outcome: Some(outcome),
+                    blocks,
+                    ..
+                } => match outcome.try_recv() {
+                    Ok(said) => {
+                        self.log.line(&format!("Hooks: {} {said}", hook.named));
+                        false
                     }
-                    false
-                }
-                Stands::Runs => true,
-                Stands::Ended(status) => {
-                    self.log.line(&finished(hook, status));
-                    false
-                }
-                Stands::Gone => false,
+                    // The harness cancels the request once its wait ran out. The thread that sends
+                    // it ends within the same wait, and the fake waits for its end, so that its
+                    // connection is closed before the session goes on, and lets go of what it
+                    // tells.
+                    Err(TryRecvError::Empty) if hook.by.passed() => {
+                        let _ = outcome.recv_timeout(OUTPUT_WAIT);
+                        let outcome = timed_out(hook.wait, *blocks);
+                        self.log.line(&format!("Hooks: {} {outcome}", hook.named));
+                        false
+                    }
+                    Err(TryRecvError::Empty) => true,
+                    Err(TryRecvError::Disconnected) => false,
+                },
+                Way::Http { outcome: None, .. } => false,
             });
             if !hooks.is_empty() {
                 pause(TICK);
@@ -876,17 +1189,44 @@ impl Hooks {
         }
     }
 
+    /// Looks whether the process `id` of a hook that the harness waits for ended, kills it where
+    /// it runs past its wait, and gives whether it still runs.
+    fn look(&self, hook: &Hook, id: u64) -> bool {
+        match self.procs.stands(id) {
+            Stands::Runs if hook.by.passed() => {
+                let killed = self.procs.kill(id);
+                if killed != Ok(false) {
+                    let timed_out = format!("timed out after {}ms", hook.wait.as_millis());
+                    let outcome = ended(&killed, timed_out);
+                    self.log.line(&format!("Hooks: {} {outcome}", hook.named));
+                }
+                false
+            }
+            Stands::Runs => true,
+            Stands::Ended(status) => {
+                self.log.line(&finished(hook, status));
+                false
+            }
+            Stands::Gone => false,
+        }
+    }
+
     /// Writes the end of hooks in the background that ended, and forgets them.
     fn reap(&mut self) {
         let procs = self.procs.clone();
         let log = self.log.clone();
-        self.background.retain(|hook| match procs.stands(hook.id) {
-            Stands::Runs => true,
-            Stands::Ended(status) => {
-                log.line(&finished(hook, status));
-                false
+        self.background.retain(|hook| {
+            let Some(id) = hook.process() else {
+                return false;
+            };
+            match procs.stands(id) {
+                Stands::Runs => true,
+                Stands::Ended(status) => {
+                    log.line(&finished(hook, status));
+                    false
+                }
+                Stands::Gone => false,
             }
-            Stands::Gone => false,
         });
     }
 }
@@ -901,30 +1241,49 @@ impl Drop for Hooks {
     }
 }
 
-/// Gives each hook its input on its standard input and closes it, each from a thread of its own,
-/// so that a hook that reads nothing holds nothing up.
+/// Gives each hook its input, each from a thread of its own, so that a hook that reads nothing
+/// holds nothing up: a process on its standard input, which is then closed, and a hook of the type
+/// `http` as the body of its request, whose outcome its thread tells.
 fn feed(hooks: &mut [Hook], input: &str) {
     for hook in hooks {
         hook.by = Deadline::after(hook.wait);
-        if let Some(mut stdin) = hook.stdin.take() {
-            let bytes = input.as_bytes().to_vec();
-            thread::spawn(move || {
-                let _ = stdin.write_all(&bytes);
-            });
+        let bytes = input.as_bytes().to_vec();
+        match &mut hook.way {
+            Way::Process { stdin, .. } => {
+                if let Some(mut stdin) = stdin.take() {
+                    thread::spawn(move || {
+                        let _ = stdin.write_all(&bytes);
+                    });
+                }
+            }
+            Way::Http {
+                request,
+                outcome,
+                blocks,
+            } => {
+                if let Some(request) = request.take() {
+                    let (tells, told) = mpsc::channel();
+                    let (wait, blocks) = (hook.wait, *blocks);
+                    thread::spawn(move || {
+                        let _ = tells.send(request.send(&bytes, wait, blocks));
+                    });
+                    *outcome = Some(told);
+                }
+            }
         }
     }
 }
 
-/// The line of a hook that ended: its exit code, and what it printed.
+/// The line of a hook whose process ended: its exit code, and what it printed.
 fn finished(hook: &Hook, status: ExitStatus) -> String {
     let code = status
         .code()
         .map_or_else(|| "no status".to_owned(), |code| format!("status {code}"));
-    format!(
-        "Hooks: {} finished with {code}; {}",
-        hook.named,
-        hook.printed.said()
-    )
+    let said = match &hook.way {
+        Way::Process { printed, .. } => printed.said(),
+        Way::Http { .. } => String::new(),
+    };
+    format!("Hooks: {} finished with {code}; {said}", hook.named)
 }
 
 /// One update of the status line, with where the thread of the status line tells how it went.
@@ -1176,11 +1535,125 @@ impl Shows {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A header names a variable as `$NAME` or `${NAME}`, which stands for its value where
+    /// `allowedEnvVars` lists it and for an empty string where not, and a `$` that names no
+    /// variable stays as it is.
+    #[test]
+    fn a_header_names_the_variables_that_its_handler_allows() {
+        let allowed = ["KEY".to_owned(), "SET_NOT".to_owned(), "_A1".to_owned()];
+        let variable = |name: &str| match name {
+            "KEY" => Some("k1".to_owned()),
+            "OTHER" => Some("o".to_owned()),
+            "_A1" => Some("a".to_owned()),
+            _ => None,
+        };
+        let look = "look at interpolated in crates/hive-testkit/src/fake/claude/hooks.rs";
+        for (value, given) in [
+            ("Bearer $KEY", "Bearer k1"),
+            ("${KEY}${KEY}", "k1k1"),
+            ("$KEY.$_A1/$OTHER", "k1.a/"),
+            ("$SET_NOT|${OTHER}|", "||"),
+            ("$KEYS", ""),
+            ("${KEY", "${KEY"),
+            ("${}", "${}"),
+            ("${1A}", "${1A}"),
+            ("$1 $ $-", "$1 $ $-"),
+            ("a$", "a$"),
+            ("no variable", "no variable"),
+        ] {
+            assert_eq!(
+                interpolated(value, &allowed, variable),
+                given,
+                "{value}: {look}"
+            );
+        }
+    }
+
+    /// The fake posts to a URL of `http` on loopback alone, its port 80 where it names none.
+    #[test]
+    fn a_hook_posts_to_a_url_of_http_on_loopback_alone() {
+        let look = "look at on_loopback in crates/hive-testkit/src/fake/claude/hooks.rs";
+        let owned = |(address, host, target): (&str, &str, &str)| {
+            Ok((address.to_owned(), host.to_owned(), target.to_owned()))
+        };
+        for (url, taken) in [
+            (
+                "http://127.0.0.1:4100/hooks/claude-code",
+                ("127.0.0.1:4100", "127.0.0.1:4100", "/hooks/claude-code"),
+            ),
+            ("http://localhost", ("localhost:80", "localhost", "/")),
+            (
+                "http://LOCALHOST:9?a=1#here",
+                ("LOCALHOST:9", "LOCALHOST:9", "/?a=1"),
+            ),
+            (
+                "http://127.1.2.3:9/x#y",
+                ("127.1.2.3:9", "127.1.2.3:9", "/x"),
+            ),
+            ("http://[::1]:9/x", ("[::1]:9", "[::1]:9", "/x")),
+        ] {
+            assert_eq!(on_loopback(url), owned(taken), "{url}: {look}");
+        }
+        for (url, why) in [
+            ("https://127.0.0.1:9/", "does not start with `http://`"),
+            ("http://192.0.2.1:9/", "not on loopback"),
+            ("http://hooks.invalid/", "not on loopback"),
+            ("http://[2001:db8::1]:9/", "not on loopback"),
+            ("http://[::1/", "has no `]`"),
+            ("http://user@127.0.0.1:9/", "names a user"),
+            ("http://127.0.0.1:0/", "no number from 1 to 65535"),
+            ("http://127.0.0.1:x/", "no number from 1 to 65535"),
+        ] {
+            let refused = on_loopback(url);
+            assert!(
+                refused.as_ref().is_err_and(|said| said.ends_with(why)),
+                "{url} gave {refused:?}: {look}"
+            );
+        }
+    }
+
+    /// A header that a client would not send fails the hook at its start.
+    #[test]
+    fn a_header_with_a_line_break_fails_the_hook() {
+        let http = |headers: Vec<(String, String)>| Http {
+            url: "http://127.0.0.1:9/".into(),
+            headers,
+            allowed: vec!["KEY".into()],
+            blocks: false,
+        };
+        let broken = |name: &str| (name == "KEY").then(|| "a\r\nX-Other: b".to_owned());
+        for headers in [
+            vec![("X".to_owned(), "$KEY".to_owned())],
+            vec![("X\n".to_owned(), "v".to_owned())],
+            vec![(String::new(), "v".to_owned())],
+        ] {
+            let request = Request::of(&http(headers.clone()), broken);
+            assert!(
+                request.is_err(),
+                "{headers:?} was taken: look at Request::of in crates/hive-testkit/src/fake/claude/hooks.rs"
+            );
+        }
+        let request = Request::of(
+            &http(vec![("content-type".to_owned(), "text/plain".to_owned())]),
+            broken,
+        )
+        .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(
+            request.headers,
+            [
+                ("Host".to_owned(), "127.0.0.1:9".to_owned()),
+                ("content-type".to_owned(), "text/plain".to_owned()),
+            ],
+            "a header of the handler takes the place of one of the fake of the same name"
+        );
+    }
+
     /// `cat` with its input piped from the test: it runs until the test ends it.
+    #[cfg(unix)]
     fn cat() -> Child {
         Command::new("cat")
             .stdin(Stdio::piped())
@@ -1190,6 +1663,7 @@ mod tests {
             .expect("`cat` starts")
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_that_was_killed_and_not_reaped_is_gone() {
         let mut shell = cat();
@@ -1213,6 +1687,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_process_that_still_runs_fails_the_end_with_its_id() {
         let mut shell = cat();
