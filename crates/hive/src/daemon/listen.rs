@@ -5412,13 +5412,17 @@ mod tests {
     /// the end of another session reads and hands none of them and is answered at once, and the
     /// end of the spooled session waits for room within its budget. That one is answered `503` once
     /// its budget ran out and a pass takes it after the hooks ahead of it, or is answered once they
-    /// are kept: its events come after theirs either way.
+    /// are kept: its events come after theirs either way. The keeper takes eight jobs into its
+    /// queue, and the spool holds four times as many hooks: each hook that the spool keeps is two
+    /// writes synced to the disk, which for more than the queue of the daemon took most of two
+    /// minutes on a runner of Windows.
     #[test]
     fn an_end_hands_the_spool_of_its_own_session_alone_and_keeps_its_order() {
         let home = TestHome::new("big-spool").expect("a home of the test");
         let (held, release, beginning) = HeldFor::of("spooled");
-        let started = started_reading(&home, Arc::new(held));
-        let n: u32 = 1400;
+        let queue = NonZeroUsize::new(8).expect("a queue");
+        let started = started_reading_queued(&home, Arc::new(held), queue);
+        let n = u32::try_from(4 * queue.get()).expect("a count of hooks");
         spooled_at(&home, &stamp_at(1), &session_start("spooled"));
         for i in 2..=n {
             let worker = format!("w{i}");
