@@ -31,7 +31,7 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
     <p v-if="page.nothing" class="nothing">Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.</p>
     <div v-else class="panels">
       <NeedsYou :rows="page.needs" :more="page.more.needs" :parts="of('needs')" />
-      <Runs :runs="page.runs" :live="page.live" :more="page.more" :parts="of('runs')" @open="(run) => emit('open', run)" />
+      <Runs :runs="page.runs" :live="page.live" :quiet="page.quiet" :more="page.more" :parts="of('runs')" @open="(run) => emit('open', run)" />
       <Limits :accounts="page.limits" :parts="of('limits')" />
       <Spend :spend="page.spend" :parts="of('spend')" />
       <Cache :rows="page.cache" :today="page.today" :parts="of('cache')" />
@@ -55,7 +55,7 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
 .cockpit dd.near .level { color: var(--warn-text); font-weight: 600; }
 .cockpit .run.needs .state { color: var(--alarm-text); font-weight: 600; }
 .cockpit .cache .warm .state { font-weight: 600; }
-.cockpit .dim .state { color: var(--muted); }
+.cockpit .dim .state, .cockpit .run.quiet .state { color: var(--muted); }
 .cockpit table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .cockpit th, .cockpit td { text-align: left; padding: 0.1em 0.75em 0.1em 0; white-space: nowrap; }
 .cockpit .spend th[scope="row"] { white-space: normal; }

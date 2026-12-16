@@ -1,8 +1,10 @@
 <!-- Runs: each run with its tree of agents, the card numbers and the durations: the live runs,
-newest first, then those that ended today. A run that ended shows its row, and its tree once the
+newest first, the quiet ones after those that run, then those that ended today. A run that ended shows its row, and its tree once the
 person opens it with its button. Where a run stands is said in words, and its style marks it
 beside them. Where the API cut a list of runs, the foot says that there are more live runs, or
-that more runs ended today than are shown, and the count of live runs says `+`. Where the list of
+that more runs ended today than are shown, and the count of live runs says `+`. A quiet run, every
+session of which ended, is counted apart and says when it went quiet, when it closes and the time
+left to its close. Where the list of
 the runs that ended today was cut, a panel with no run says only that none is live. -->
 <script setup lang="ts">
 import { computed } from "vue";
@@ -11,7 +13,7 @@ import type { CockpitPart } from "../parts.ts";
 import { endedSaid } from "../model/page.ts";
 import { MORE_LIVE, type More, type RunBlock } from "../model/rows.ts";
 
-const props = defineProps<{ runs: RunBlock[]; live: number; more: More; parts: CockpitPart[] }>();
+const props = defineProps<{ runs: RunBlock[]; live: number; quiet: number; more: More; parts: CockpitPart[] }>();
 const emit = defineEmits<{ open: [run: string] }>();
 
 /** What the panel says of the runs that ended today beside its rows. */
@@ -20,7 +22,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
 
 <template>
   <section aria-labelledby="runs-title" class="panel runs">
-    <h2 id="runs-title">Runs ({{ live }}{{ more.live ? "+" : "" }} live)</h2>
+    <h2 id="runs-title">Runs ({{ live }}{{ more.live ? "+" : "" }} live{{ quiet > 0 ? `, ${quiet} quiet` : "" }})</h2>
     <p v-if="ended.empty !== null" class="empty">{{ ended.empty }}</p>
     <article v-for="run in runs" :key="run.id" :data-id="run.id" :class="['run', run.tone]">
       <h3>
@@ -29,7 +31,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
       </h3>
       <p class="figures">
         <span>{{ run.project }}</span> <span>{{ run.duration }}</span> <span>agent time {{ run.agentTime }}</span> <span>{{ run.cost }}</span>
-        <template v-if="run.tasks !== null">{{ " " }}<span>tasks {{ run.tasks }}</span></template> <span class="state">{{ run.state }}</span>
+        <template v-if="run.tasks !== null">{{ " " }}<span>tasks {{ run.tasks }}</span></template> <span class="state">{{ run.state }}<template v-if="run.closesIn !== null">, in {{ run.closesIn }}</template></span>
         <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'row'" :id="run.id" /></template>
       </p>
       <table v-if="run.agents !== null && run.agents.length > 0">

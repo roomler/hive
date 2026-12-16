@@ -105,7 +105,12 @@
     { "input": { "end": "abandoned", "needs_you": 0 }, "words": "abandoned", "why": "an outcome of a later revision of the API, written as it is" },
     { "input": { "end": null, "needs_you": 0 }, "words": "running" },
     { "input": { "end": null, "needs_you": 1 }, "words": "needs you" },
-    { "input": { "end": null, "needs_you": 2 }, "words": "needs you (2)", "why": "two of its sessions wait for the person" }
+    { "input": { "end": null, "needs_you": 2 }, "words": "needs you (2)", "why": "two of its sessions wait for the person" },
+    { "input": { "end": null, "needs_you": 0, "quiet_since": "2030-01-04T14:02:00.000Z", "closes_at": "2030-01-04T15:02:00.000Z" }, "words": "quiet since 14:02, closes 15:02", "why": "every session of a run started by hand ended, and it closes an hour after the last end" },
+    { "input": { "end": null, "needs_you": 0, "quiet_since": "2030-01-04T14:02:00.000Z", "closes_at": "2030-01-04T15:02:00.000Z", "zone": "Asia/Kolkata" }, "words": "quiet since 19:32, closes 20:32", "why": "its times in the zone of the installation" },
+    { "input": { "end": null, "needs_you": 1, "quiet_since": "2030-01-04T14:02:00.000Z", "closes_at": "2030-01-04T15:02:00.000Z" }, "words": "needs you", "why": "what the person is asked for stands before the wait for the close" },
+    { "input": { "end": "closed", "needs_you": 0, "at": "2030-01-04T15:02:00.000Z", "quiet_since": "2030-01-04T14:02:00.000Z", "closes_at": "2030-01-04T15:02:00.000Z" }, "words": "closed 15:02", "why": "a run started by hand says when it closed" },
+    { "input": { "end": "met", "needs_you": 0, "at": "2030-01-04T15:02:00.000Z" }, "words": "met", "why": "a run that Hive launched has no time of a close" }
   ],
   "cache": [
     { "input": { "warm": true, "cold_at": "2030-01-04T22:23:00.000Z", "now": "2030-01-04T22:14:00.000Z", "before": "" }, "words": "9m", "why": "the time left, as Needs you and Cache write it" },
