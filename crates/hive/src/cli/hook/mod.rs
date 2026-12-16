@@ -83,8 +83,8 @@ mod orders;
 pub(crate) mod tests;
 
 /// The most that the shim waits for the daemon's answer, the connect included, before it keeps the
-/// input in the spool, at an `async` point: so that a hook costs no more than the budget of 50 ms
-/// at the 99th percentile with the start of the process (`tests/hook_budget.rs`).
+/// input in the spool, at an `async` point: so that Hive's share of a hook, above the start of its
+/// process, stays within the budget of 50 ms at the 99th percentile (`tests/hook_budget.rs`).
 pub const ANSWER_WAIT: Duration = Duration::from_millis(30);
 
 /// The most that the shim waits for the daemon's answer, the connect included, before it keeps the
