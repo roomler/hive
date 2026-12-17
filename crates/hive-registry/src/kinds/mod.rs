@@ -9,6 +9,7 @@
 
 pub mod accounts;
 pub mod connector;
+pub mod inbox;
 pub mod landscape;
 pub mod prices;
 pub mod project;
