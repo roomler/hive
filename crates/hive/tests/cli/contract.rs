@@ -3,8 +3,9 @@
 //! nothing that the contract does not hold.
 //!
 //! The JSON is read from the stored output of the snapshots (`snapshot.rs`), so the check covers
-//! every golden log with no server of its own, with the revision of this build in the place of the
-//! placeholder that the stored output holds for the revision of the API (`snapshot::filled`).
+//! every golden log with no server of its own, with the revision of this build, and what the
+//! example of the mock serves and reserves and its build, in the places of the placeholders that
+//! the stored output holds for them (`snapshot::filled`).
 //! `hive status --json` holds one member for each route that its loader asked
 //! ([`hive::cli::status::MEMBERS`]), and `trees` as a list of trees.
 
@@ -115,7 +116,11 @@ fn the_json_of_every_command_reads_as_its_routes() {
         let file = folder.join(format!("{log}.json"));
         let text = std::fs::read_to_string(&file)
             .unwrap_or_else(|why| panic!("the stored JSON {} reads: {why}", file.display()));
-        let text = crate::snapshot::filled(&text, u64::from(hive_api::contract::REVISION));
+        let text = crate::snapshot::filled(
+            &text,
+            u64::from(hive_api::contract::REVISION),
+            &crate::snapshot::example(),
+        );
         let mut command = None;
         for line in text.lines() {
             if let Some(head) = line.strip_prefix("-- hive ") {

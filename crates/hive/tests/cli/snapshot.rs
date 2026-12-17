@@ -25,6 +25,15 @@
 //! holds the rest of what every command printed as it printed it ([`as_stored`]). A test that
 //! reads the stored JSON as the types of the API puts back the revision of this build
 //! ([`filled`]). The text of a command shows no revision.
+//!
+//! The stored output holds, in the same answer, what the installation serves, what it reserves and
+//! the version of its build as the placeholders `$serves`, `$reserved` and `$build` ([`SERVES`],
+//! [`RESERVED`], [`BUILD`]), as the recorded answers of the Cockpit hold them: so a resource that a
+//! change adds to what the mock serves, a resource of a later phase that a change builds and a raise
+//! of the version change no stored output, as a raise of the revision changes none. A test that
+//! reads the stored JSON as the types of the API puts back the three from one source, the example
+//! of the mock for that route ([`example`]), which the check of the mock holds to what the mock
+//! answers. The text of a command shows none of them.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -68,19 +77,103 @@ pub const REVISION: &str = "$revision";
 /// `installation` is the answer of `GET /v1/installation`.
 const REVISION_AT: &str = "/installation/api/revision";
 
-/// A line with `by` in the place of the revision of the API, where the line is JSON that
-/// `serde_json` writes back as it is and holds a revision there that `is` takes, and the line as it
-/// is otherwise.
-fn replaced(line: &str, is: impl Fn(&Value) -> bool, by: &Value) -> String {
+/// What the stored output holds in the place of what the installation serves.
+pub const SERVES: &str = "$serves";
+
+/// What the stored output holds in the place of what the installation reserves.
+pub const RESERVED: &str = "$reserved";
+
+/// What the stored output holds in the place of the version of the build of the installation, as
+/// the examples of the mock hold it.
+pub const BUILD: &str = "$build";
+
+/// The place of the answer of `GET /v1/installation` in what `hive status --json` prints.
+const INSTALLATION_AT: &str = "/installation";
+
+/// Whether a value is of the form that a placeholder stands for.
+type Form = fn(&Value) -> bool;
+
+/// The members of the answer of `GET /v1/installation` that the stored output holds as
+/// placeholders: each by its name, with its placeholder and whether a value printed there is of the
+/// form that the placeholder stands for.
+const MEMBERS: [(&str, &str, Form); 3] = [
+    ("serves", SERVES, names),
+    ("reserved", RESERVED, names),
+    ("build", BUILD, built),
+];
+
+/// The answer of `GET /v1/installation` in the example of the mock, `installation.get.json`, which
+/// the check of the mock holds to what the mock answers: what a test puts back in the places of the
+/// placeholders of [`MEMBERS`]. It holds the build as the placeholder `$build` itself.
+pub fn example() -> Value {
+    let file = hive_testkit::mock_api::check::examples().join("installation.get.json");
+    let text = std::fs::read_to_string(&file)
+        .unwrap_or_else(|why| panic!("the example {} reads: {why}", file.display()));
+    let example: Value = serde_json::from_str(&text)
+        .unwrap_or_else(|why| panic!("the example {} is JSON: {why}", file.display()));
+    let body = example
+        .pointer("/answer/body")
+        .cloned()
+        .unwrap_or_else(|| panic!("the example {} holds no body of an answer", file.display()));
+    for (name, _, is) in MEMBERS {
+        assert!(
+            body.get(name).is_some_and(is),
+            "the example {} names {:?} as {name}, which is not of its form",
+            file.display(),
+            body.get(name)
+        );
+    }
+    body
+}
+
+/// Whether `value` is a list of names, as the installation names what it serves and reserves.
+fn names(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|list| list.iter().all(Value::is_string))
+}
+
+/// Whether `value` is a build as the installation names it: text that is not empty.
+fn built(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.is_empty())
+}
+
+/// A line with the revision of the API and each member of [`MEMBERS`] of the installation put back
+/// by `revision` and `member`, where the line is JSON that `serde_json` writes back as it is and
+/// holds there a value that they take, and the line as it is otherwise.
+fn replaced(
+    line: &str,
+    revision: impl Fn(&Value) -> Option<Value>,
+    member: impl Fn(&str, &Value) -> Option<Value>,
+) -> String {
     let Ok(mut value) = serde_json::from_str::<Value>(line) else {
         return line.to_owned();
     };
     if serde_json::to_string(&value).ok().as_deref() != Some(line) {
         return line.to_owned();
     }
-    match value.pointer_mut(REVISION_AT) {
-        Some(revision) if is(revision) => revision.clone_from(by),
-        _ => return line.to_owned(),
+    let mut changed = false;
+    if let Some(held) = value.pointer_mut(REVISION_AT)
+        && let Some(by) = revision(held)
+    {
+        *held = by;
+        changed = true;
+    }
+    if let Some(installation) = value
+        .pointer_mut(INSTALLATION_AT)
+        .and_then(Value::as_object_mut)
+    {
+        for (name, ..) in MEMBERS {
+            if let Some(held) = installation.get_mut(name)
+                && let Some(by) = member(name, held)
+            {
+                *held = by;
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return line.to_owned();
     }
     serde_json::to_string(&value).unwrap_or_else(|_| line.to_owned())
 }
@@ -97,22 +190,46 @@ fn by_line(text: &str, line: impl Fn(&str) -> String) -> String {
         .collect()
 }
 
+/// The placeholder of the member `name` of [`MEMBERS`], and whether a value is of its form.
+fn member_of(name: &str) -> Option<(&'static str, Form)> {
+    MEMBERS
+        .into_iter()
+        .find(|(one, ..)| *one == name)
+        .map(|(_, placeholder, is)| (placeholder, is))
+}
+
 /// What commands printed, as the stored output holds it: a revision of the API that is a whole
-/// number becomes the placeholder [`REVISION`], and anything else stays as the command printed
-/// it, so that the snapshot finds it.
+/// number becomes the placeholder [`REVISION`], a list of names that the installation serves or
+/// reserves and a build that is text become the placeholders of [`MEMBERS`], and anything else
+/// stays as the command printed it, so that the snapshot finds it.
 pub fn as_stored(printed: &str) -> String {
-    let placeholder = Value::from(REVISION);
     by_line(printed, |line| {
-        replaced(line, |revision| revision.as_u64().is_some(), &placeholder)
+        replaced(
+            line,
+            |revision| revision.as_u64().map(|_| Value::from(REVISION)),
+            |name, held| {
+                member_of(name)
+                    .filter(|(_, is)| is(held))
+                    .map(|(placeholder, _)| Value::from(placeholder))
+            },
+        )
     })
 }
 
-/// The stored output with the revision `revision` in the place of the placeholder: what a daemon
-/// of that revision printed.
-pub fn filled(stored: &str, revision: u64) -> String {
-    let number = Value::from(revision);
+/// The stored output with the revision `revision`, and the members of the installation that
+/// `given` names, in the places of the placeholders: what a daemon of that revision that serves,
+/// reserves and is built as `given` says printed. A test gives it [`example`].
+pub fn filled(stored: &str, revision: u64, given: &Value) -> String {
     by_line(stored, |line| {
-        replaced(line, |held| held.as_str() == Some(REVISION), &number)
+        replaced(
+            line,
+            |held| (held.as_str() == Some(REVISION)).then(|| Value::from(revision)),
+            |name, held| {
+                member_of(name)
+                    .filter(|(placeholder, _)| held.as_str() == Some(*placeholder))
+                    .and_then(|_| given.get(name).cloned())
+            },
+        )
     })
 }
 
@@ -401,7 +518,7 @@ fn the_stored_output_holds_the_revision_as_the_placeholder_and_a_daemon_of_any_r
             "{log}.json holds the revision of the API once, as the placeholder"
         );
         for given in [0, 3, 4, build, build + 1, 1_000, u64::from(u32::MAX)] {
-            let printed = filled(&json, given);
+            let printed = filled(&json, given, &example());
             assert_eq!(revisions_in(&printed), [Value::from(given)], "{log}");
             assert_eq!(
                 as_stored(&printed),
@@ -416,6 +533,104 @@ fn the_stored_output_holds_the_revision_as_the_placeholder_and_a_daemon_of_any_r
             "{log}.txt shows no revision of the API"
         );
     }
+}
+
+/// The values in the place of what the installation serves in the lines of `text`.
+fn members_in(text: &str, name: &str) -> Vec<Value> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|value| value.pointer(&format!("{INSTALLATION_AT}/{name}")).cloned())
+        .collect()
+}
+
+#[test]
+fn the_stored_output_holds_what_is_served_and_reserved_and_the_build_as_placeholders_and_a_daemon_of_any_of_them_gives_the_same()
+ {
+    let build = u64::from(hive_api::contract::REVISION);
+    let example = example();
+    let list = |name: &str| -> Vec<Value> {
+        example
+            .get(name)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| panic!("the example names {name} as a list"))
+    };
+    let (serves, reserved) = (list("serves"), list("reserved"));
+    assert!(
+        serves.contains(&Value::from("installation")),
+        "the example of the mock serves the installation"
+    );
+    assert!(
+        !reserved.is_empty(),
+        "the example of the mock reserves resources of a later phase"
+    );
+    let with = |changes: &[(&str, Value)]| {
+        let mut one = example.clone();
+        for (name, value) in changes {
+            one[*name] = value.clone();
+        }
+        one
+    };
+    let more = [
+        serves.clone(),
+        vec![Value::from("a-resource-of-a-later-revision")],
+    ]
+    .concat();
+    let one_built = [serves.clone(), reserved[..1].to_vec()].concat();
+    let later = [
+        reserved.clone(),
+        vec![Value::from("a-resource-of-a-later-phase")],
+    ]
+    .concat();
+    let given = [
+        example.clone(),
+        with(&[("serves", Value::from(more))]),
+        with(&[("serves", Value::from(serves[1..].to_vec()))]),
+        with(&[("serves", serde_json::json!(["installation"]))]),
+        with(&[("serves", serde_json::json!([]))]),
+        with(&[
+            ("serves", Value::from(one_built)),
+            ("reserved", Value::from(reserved[1..].to_vec())),
+        ]),
+        with(&[("reserved", Value::from(later))]),
+        with(&[("reserved", serde_json::json!([]))]),
+        with(&[("build", Value::from("0.0.0"))]),
+        with(&[("build", Value::from("0.1.0"))]),
+        with(&[("build", Value::from("1.2.3-rc.1"))]),
+    ];
+    for (log, _) in logs() {
+        let json = stored(&log, "json");
+        for (name, placeholder, _) in MEMBERS {
+            assert_eq!(
+                members_in(&json, name),
+                [Value::from(placeholder)],
+                "{log}.json holds {name} of the installation once, as the placeholder"
+            );
+        }
+        for one in &given {
+            let printed = filled(&json, build, one);
+            for (name, ..) in MEMBERS {
+                assert_eq!(members_in(&printed, name), [one[name].clone()], "{log}");
+            }
+            assert_eq!(
+                as_stored(&printed),
+                json,
+                "{log}.json is what a daemon of {one} printed"
+            );
+        }
+    }
+}
+
+/// `printed` with the member `name` of the installation taken out of its line of `hive status
+/// --json`.
+fn without(printed: &str, name: &str) -> String {
+    with_status(printed, |value| {
+        value
+            .pointer_mut(INSTALLATION_AT)
+            .and_then(Value::as_object_mut)
+            .expect("the installation is an object")
+            .remove(name);
+    })
 }
 
 /// `printed` with `change` made to the JSON of its line of `hive status --json`.
@@ -434,7 +649,7 @@ fn any_other_difference_from_what_the_commands_printed_fails_the_snapshot_a_revi
  {
     let build = u64::from(hive_api::contract::REVISION);
     let json = stored("cache", "json");
-    let printed = filled(&json, build);
+    let printed = filled(&json, build, &example());
     assert_eq!(as_stored(&printed), json);
     let set = |at: &'static str, to: Value| {
         move |value: &mut Value| *value.pointer_mut(at).expect("the place is there") = to.clone()
@@ -485,9 +700,41 @@ fn any_other_difference_from_what_the_commands_printed_fails_the_snapshot_a_revi
             }),
         ),
         (
-            "another build",
-            with_status(&printed, set("/installation/build", Value::from("0.0.1"))),
+            "a list served that is text",
+            with_status(&printed, set("/installation/serves", Value::from("runs"))),
         ),
+        (
+            "a list served with a name that is no text",
+            with_status(
+                &printed,
+                set("/installation/serves", serde_json::json!(["runs", 7])),
+            ),
+        ),
+        ("nothing served named", without(&printed, "serves")),
+        (
+            "a list reserved that is text",
+            with_status(
+                &printed,
+                set("/installation/reserved", Value::from("inbox")),
+            ),
+        ),
+        (
+            "a list reserved with a name that is no text",
+            with_status(
+                &printed,
+                set("/installation/reserved", serde_json::json!(["inbox", 7])),
+            ),
+        ),
+        ("nothing reserved named", without(&printed, "reserved")),
+        (
+            "a build that is empty",
+            with_status(&printed, set("/installation/build", Value::from(""))),
+        ),
+        (
+            "a build that is no text",
+            with_status(&printed, set("/installation/build", Value::from(1))),
+        ),
+        ("no build", without(&printed, "build")),
         (
             "another zone",
             with_status(
