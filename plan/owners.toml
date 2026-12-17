@@ -388,7 +388,14 @@ B26 = ["tools/recount/**"]
 
 B27 = ["crates/hive-registry/src/tree/**", "crates/hive/src/cli/project/**"]
 
-B28 = ["crates/hive-rules/src/list/**", "crates/hive-rules/src/points/**", "crates/hive-rules/src/guard/**", "crates/hive/src/cli/rules/**"]
+B28 = [
+  "crates/hive-rules/src/list/**",
+  "crates/hive-rules/src/points/**",
+  "crates/hive-rules/src/guard/**",
+  "crates/hive/src/cli/rules/**",
+  "crates/hive-registry/src/kinds/rules/**",
+  "crates/hive-claude/src/reply/**",
+]
 
 B29 = [
   "crates/hive-vault/src/handles/**",
