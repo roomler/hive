@@ -1,7 +1,8 @@
 // The rule by which the recorder of the fixtures and the servers of the flows find the program of the
 // mock, so that both run the mock that one build made. Cargo is stood in by the test, so the tests
 // run where no cargo is. And the check of the fixtures, held against what a mock of any revision of
-// the API answers, from the fixtures themselves, so the tests run where no mock is.
+// the API that serves any list of resources answers, from the fixtures themselves, so the tests run
+// where no mock is.
 
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -24,6 +25,11 @@ import {
   revision,
   type Run,
   SAMPLES,
+  BUILD,
+  type Installed,
+  installed,
+  RESERVED,
+  SERVES,
 } from "./record.ts";
 
 const NAME = process.platform === "win32" ? "hive-mock-api.exe" : "hive-mock-api";
@@ -83,10 +89,11 @@ function every(): string[] {
   return SAMPLES.flatMap(({ log }) => checkpoints(log).flatMap((after) => [false, true].map((narrowed) => path(log, after, narrowed))));
 }
 
-/** What a mock of the revision `number` answered, where it answered what the fixture at `file` holds. */
-function answered(file: string, number: number): File {
+/** What a mock of the revision `number` that serves, reserves and is built as `given` says
+ * answered, where it answered what the fixture at `file` holds. */
+function answered(file: string, number: number, given: Installed = installed()): File {
   const held = JSON.parse(readFileSync(file, "utf8")) as File;
-  return { ...held, answers: held.answers.map(({ asked, answer }) => ({ asked, answer: filled(asked, answer, number) })) };
+  return { ...held, answers: held.answers.map(({ asked, answer }) => ({ asked, answer: filled(asked, answer, number, given) })) };
 }
 
 /** The answer of `GET /v1/installation` in what a mock answered. */
@@ -112,6 +119,37 @@ test("every fixture holds the revision of the API as the placeholder, and a mock
   }
 });
 
+test("every fixture holds what the installation serves and reserves and its build as placeholders, and a mock of any of them gives the same fixture", () => {
+  const files = every();
+  const example = installed();
+  assert.ok(example.serves.includes("installation"), "the example of the mock serves the installation");
+  assert.ok(example.reserved.length > 0, "the example of the mock reserves resources of a later phase");
+  const given: Installed[] = [
+    example,
+    { ...example, serves: [...example.serves, "a-resource-of-a-later-revision"] },
+    { ...example, serves: example.serves.slice(1) },
+    { ...example, serves: ["installation"] },
+    { ...example, serves: [] },
+    { ...example, reserved: example.reserved.slice(1), serves: [...example.serves, example.reserved[0] as string] },
+    { ...example, reserved: [...example.reserved, "a-resource-of-a-later-phase"] },
+    { ...example, reserved: [] },
+    { ...example, build: "0.0.0" },
+    { ...example, build: "0.1.0" },
+    { ...example, build: "1.2.3-rc.1" },
+  ];
+  for (const file of files) {
+    const held = JSON.parse(readFileSync(file, "utf8")) as File;
+    const answer = installation(held);
+    assert.deepEqual([answer.serves, answer.reserved, answer.build], [SERVES, RESERVED, BUILD], file);
+    for (const one of given) {
+      const mock = answered(file, 4, one);
+      const replayed = installation(mock);
+      assert.deepEqual({ serves: replayed.serves, reserved: replayed.reserved, build: replayed.build }, one);
+      assert.ok(holds(file, mock), `${file} is what a mock of ${JSON.stringify(one)} answers`);
+    }
+  }
+});
+
 test("any other difference from what the mock answers fails the check, the revision of another form among them", () => {
   const file = path("export-214", 4332, false);
   const changes: [string, (mock: File) => void][] = [
@@ -119,7 +157,15 @@ test("any other difference from what the mock answers fails the check, the revis
     ["a revision that is text", (mock) => (installation(mock).api.revision = "4")],
     ["a revision that is no whole number", (mock) => (installation(mock).api.revision = 4.5)],
     ["no revision", (mock) => delete installation(mock).api.revision],
-    ["another build", (mock) => (installation(mock).build = "0.0.1")],
+    ["a list served that is text", (mock) => (installation(mock).serves = "runs")],
+    ["a list served with a name that is no text", (mock) => (installation(mock).serves = ["runs", 7])],
+    ["nothing served named", (mock) => delete installation(mock).serves],
+    ["a list reserved that is text", (mock) => (installation(mock).reserved = "inbox")],
+    ["a list reserved with a name that is no text", (mock) => (installation(mock).reserved = ["inbox", 7])],
+    ["nothing reserved named", (mock) => delete installation(mock).reserved],
+    ["a build that is empty", (mock) => (installation(mock).build = "")],
+    ["a build that is no text", (mock) => (installation(mock).build = 1)],
+    ["no build", (mock) => delete installation(mock).build],
     ["another zone", (mock) => (installation(mock).zone = "Europe/Lisbon")],
     ["one answer fewer", (mock) => mock.answers.pop()],
     ["another target", (mock) => (mock.answers[1]!.asked = "/v1/nodes?limit=1")],
@@ -135,10 +181,13 @@ test("any other difference from what the mock answers fails the check, the revis
   assert.equal(holds(join(tmpdir(), "a-fixture-that-is-not-there.json"), answered(file, 4)), false, "a fixture that is missing");
 });
 
-test("a test that replays a fixture reads the revision from the document of the API", () => {
-  const { api } = installation({ log: "cache", after: 0, chosen: null, answers: fixtures("cache", 0).filter((one) => !one.narrowed) });
+test("a test that replays a fixture reads the revision from the document of the API, and what is served and reserved and the build from the example of the mock", () => {
+  const replayed = installation({ log: "cache", after: 0, chosen: null, answers: fixtures("cache", 0).filter((one) => !one.narrowed) });
+  const { api } = replayed;
   assert.equal(api.revision, revision());
   assert.equal(typeof api.revision, "number");
+  const example = installed();
+  assert.deepEqual([replayed.serves, replayed.reserved, replayed.build], [example.serves, example.reserved, example.build]);
   const folder = mkdtempSync(join(tmpdir(), "hive-record-test-"));
   try {
     const document = join(folder, "openapi.json");
@@ -147,6 +196,23 @@ test("a test that replays a fixture reads the revision from the document of the 
     for (const version of ["1.12", "1.12.1", "v1.12.0", 12, null]) {
       writeFileSync(document, JSON.stringify({ info: { version } }));
       assert.throws(() => revision(document), /which is no <major>\.<revision>\.0/, String(version));
+    }
+    const example = join(folder, "installation.get.json");
+    const body = { serves: ["installation", "runs"], reserved: ["inbox"], build: "$build" };
+    writeFileSync(example, JSON.stringify({ answer: { status: 200, body } }));
+    assert.deepEqual(installed(example), body);
+    for (const [name, bad, said] of [
+      ["serves", "runs", /as what the mock serves, which is no list of names/],
+      ["serves", ["runs", 7], /as what the mock serves, which is no list of names/],
+      ["serves", undefined, /null as what the mock serves, which is no list of names/],
+      ["reserved", "inbox", /as what the mock reserves, which is no list of names/],
+      ["reserved", undefined, /null as what the mock reserves, which is no list of names/],
+      ["build", "", /as the build of the mock, which is no text/],
+      ["build", 7, /as the build of the mock, which is no text/],
+      ["build", undefined, /null as the build of the mock, which is no text/],
+    ] as const) {
+      writeFileSync(example, JSON.stringify({ answer: { status: 200, body: { ...body, [name]: bad } } }));
+      assert.throws(() => installed(example), said, `${name} ${JSON.stringify(bad ?? null)}`);
     }
   } finally {
     rmSync(folder, { recursive: true, force: true });

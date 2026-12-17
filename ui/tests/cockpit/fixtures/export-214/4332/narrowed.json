@@ -12,34 +12,12 @@
      "major": 1,
      "revision": "$revision"
     },
-    "build": "0.0.0",
+    "build": "$build",
     "node": "01b8ee4e-5040-78e7-84b2-e028a22906d6",
     "person": "01b8ee4e-5040-7d52-9188-d251f3cf0188",
     "zone": "UTC",
-    "serves": [
-     "installation",
-     "actor",
-     "projects",
-     "runs",
-     "agents",
-     "sessions",
-     "events",
-     "placements",
-     "accounts",
-     "nodes",
-     "cost",
-     "codes",
-     "open",
-     "router",
-     "findings"
-    ],
-    "reserved": [
-     "inbox",
-     "schedules",
-     "proposals",
-     "secrets",
-     "search"
-    ]
+    "serves": "$serves",
+    "reserved": "$reserved"
    }
   },
   {
