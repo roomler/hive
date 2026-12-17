@@ -1182,15 +1182,15 @@ mod load {
     /// each hook.
     ///
     /// The test holds the hooks with the daemon up, and prints the cost of a hook with the daemon
-    /// down without holding it. With no daemon the shim keeps the hook in the spool, which writes
-    /// it durably: `spool::keep` syncs the file and its folder to the disk, about 12 ms on the
-    /// machine on which the budget was first measured, so that a spooled hook cost 40 to 67 ms at
-    /// the 99th percentile there on Windows and 75 ms on Linux. A hook that is spooled is one that
-    /// the daemon could not take. Its cost is that of a node whose daemon is down, which `hive
-    /// doctor` (block B22) reports, and the harness waits for it at four points alone, those that
-    /// setup writes without `async`. A cheaper spool is the daemon's to weigh (block B14), and the
-    /// nightly budgets (block B23) measure both. The node of the person's line runs the test again
-    /// on a machine with endpoint protection.
+    /// down without holding it. With no daemon the shim keeps the hook in the spool
+    /// (`spool::keep`). When the budget was first measured, the spool wrote a file for each hook
+    /// and synced it and its folder to the disk, about 12 ms on the machine of the measure, so that
+    /// a spooled hook cost 40 to 67 ms at the 99th percentile there on Windows and 75 ms on Linux.
+    /// A hook that is spooled is one that the daemon could not take. Its cost is that of a node
+    /// whose daemon is down, which `hive doctor` (block B22) reports, and the harness waits for it
+    /// at four points alone, those that setup writes without `async`. A cheaper spool is the
+    /// daemon's to weigh (block B14), and the nightly budgets (block B23) measure both. The node of
+    /// the person's line runs the test again on a machine with endpoint protection.
     #[test]
     fn the_share_of_hive_in_a_hook_stays_within_fifty_ms_at_p99_over_100_calls() {
         let _turn = turn();
@@ -1262,9 +1262,7 @@ mod load {
         // The first hook with no daemon makes the folders of the spool.
         let _ = call(&settings, 0);
         let down = in_turn(CALLS, |n| call(&settings, n), floor);
-        let spooled = std::fs::read_dir(nobody.folder().join("spool").join("claude-code"))
-            .map(|files| files.count())
-            .unwrap_or(0);
+        let spooled = spool::waiting(nobody.folder()).map_or(0, |hooks| hooks.len());
         assert_eq!(spooled, CALLS + 1, "each hook with no daemon is spooled");
         let here = Holds::here();
         if here == Holds::Bound {
