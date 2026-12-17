@@ -1122,6 +1122,62 @@ test("just is installed at one version in every workflow, and on Windows by the 
   assert.ok(onWindows.length > 0, "no job of the workflows installs just on Windows: the reading of the jobs or the steps misses them");
 });
 
+test("the deny config leaves out RUSTSEC-2026-0620 only while the build runs on a stable toolchain and sets no flag of the backend of curve25519-dalek", () => {
+  // RUSTSEC-2026-0620 lies in the AVX-512 backend of curve25519-dalek. From 4.0.0 to 4.1.3 the crate
+  // picks that backend at run time, with no flag, only where a nightly compiler built it, and a later
+  // 4.x builds it only under the flag `curve25519_dalek_backend` on a nightly compiler. The reason in
+  // .config/deny.toml holds while rust-toolchain.toml names a stable release, while no RUSTFLAGS, cargo
+  // config, workflow, recipe or script of the repository names a nightly toolchain, and while none of
+  // them sets that flag or RUSTC_BOOTSTRAP, and while Cargo.lock keeps curve25519-dalek on 4.x. A Markdown
+  // page describes and builds nothing.
+  const LEFT_OUT = ["RUSTSEC-2026-0620"];
+  const FLAG = ["curve25519", "dalek", "backend"].join("_");
+  const NIGHTLY = /\+nightly\b|@nightly\b|\bnightly-\d{4}-\d{2}-\d{2}\b|\btoolchain:\s*["']?nightly\b|\bchannel\s*=\s*["']nightly|\bRUSTUP_TOOLCHAIN\b\s*(?::=|[:=])\s*["']?nightly|\brustup\s+(?:default|override\s+set|toolchain\s+install|install|run)\s+nightly\b|\bRUSTC_BOOTSTRAP\b|--cfg[\s=]+["']?nightly\b|toolchains[\\/]+nightly\b/;
+  // In a workflow or an action, nightly also enters as a value of a matrix or a list: there a bare word
+  // nightly is refused, but for the name and the group of the nightly workflow, a comment, and a part of
+  // a path or a name such as tools/nightly/ or nightly-in.
+  const NIGHTLY_IN_A_WORKFLOW = /^(?!\s*#)(?!\s*(?:name|group):\s*nightly\s*$).*(?<![\w./-])nightly(?![\w./-])/m;
+  const deny = fs.readFileSync(path.join(root, ".config", "deny.toml"), "utf8").replace(/\r\n/g, "\n");
+  const keys = [...deny.matchAll(/^\s*ignore\s*=/gm)];
+  assert.equal(keys.length, 1, ".config/deny.toml holds one key ignore, under [advisories]");
+  const list = deny.slice(keys[0].index).match(/^\s*ignore\s*=\s*\[\n([\s\S]*?)^\]/m);
+  assert.ok(list, ".config/deny.toml writes its list ignore over lines, closed by a ] alone on its line");
+  const ignored = [];
+  for (const line of list[1].split("\n")) {
+    if (/^\s*(#.*)?$/.test(line)) continue;
+    const entry = line.match(/^\s*\{\s*id\s*=\s*"([^"]+)",\s*reason\s*=\s*"[^"]+"\s*\},?\s*$/);
+    assert.ok(entry, `.config/deny.toml leaves out an advisory in a form that this test does not read: ${line.trim()}. Each entry is { id = "...", reason = "..." } on a line of its own`);
+    ignored.push(entry[1]);
+  }
+  assert.deepEqual(ignored, LEFT_OUT, ".config/deny.toml leaves out an advisory that this test does not hold to its reason: add the check that keeps its reason true here, with its id");
+  const toolchain = fs.readFileSync(path.join(root, "rust-toolchain.toml"), "utf8");
+  assert.match(toolchain, /^channel = "(stable|\d+\.\d+(\.\d+)?)"\r?$/m, "rust-toolchain.toml names a stable release, as the reason of RUSTSEC-2026-0620 in .config/deny.toml says");
+  const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0").filter(Boolean);
+  assert.deepEqual(tracked.filter((f) => /(^|\/)rust-toolchain(\.toml)?$/.test(f)), ["rust-toolchain.toml"], "the toolchain is named in rust-toolchain.toml at the root and in no other file of the toolchain, which rustup would read before it");
+  // 5.0.0 has the flaw on a stable compiler as well, under the target features of AVX-512, so the entry
+  // holds only while the lock keeps curve25519-dalek on 4.x.
+  const lock = fs.readFileSync(path.join(root, "Cargo.lock"), "utf8").replace(/\r\n/g, "\n");
+  for (const [, version] of lock.matchAll(/^name = "curve25519-dalek"\nversion = "([^"]+)"/gm)) {
+    assert.ok(version.startsWith("4."), `Cargo.lock takes curve25519-dalek ${version}. .config/deny.toml leaves RUSTSEC-2026-0620 out only while the lock keeps it on 4.x`);
+  }
+  const own = new Set([".config/deny.toml", "tools/ci/ci.test.mjs"]);
+  let read = 0;
+  for (const file of tracked) {
+    if (own.has(file) || file.endsWith(".md")) continue;
+    let text;
+    try {
+      text = fs.readFileSync(path.join(root, file), "utf8");
+    } catch {
+      continue; // a file that git tracks and the checkout lacks, as a link that leads nowhere
+    }
+    read += 1;
+    assert.ok(!text.includes(FLAG), `${file} names the flag \`${FLAG}\`, which builds the backend of curve25519-dalek that RUSTSEC-2026-0620 names. .config/deny.toml leaves that advisory out only while no file sets the flag`);
+    if (/^\.github\/(workflows|actions)\//.test(file)) assert.ok(!NIGHTLY_IN_A_WORKFLOW.test(text.replace(/\r\n/g, "\n")), `${file} names nightly as a value, as a matrix or a list does, under which curve25519-dalek 4 can build the backend that RUSTSEC-2026-0620 names. .config/deny.toml leaves that advisory out only while the build runs on stable`);
+    assert.ok(!NIGHTLY.test(text), `${file} names a nightly toolchain, under which curve25519-dalek 4 can build the backend that RUSTSEC-2026-0620 names. .config/deny.toml leaves that advisory out only while the build runs on stable`);
+  }
+  assert.ok(read > 100, `the test read ${read} files that git tracks: the reading of the checkout misses them`);
+});
+
 // ---- crates
 
 const pkg = (name, ...deps) => ({ name, targets: [{ kind: [name === "hive-cli" ? "bin" : "lib"], doctest: name !== "hive-cli" }], dependencies: deps.map((d) => (typeof d === "string" ? { name: d, source: null } : d)) });

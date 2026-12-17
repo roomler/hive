@@ -16,6 +16,21 @@ all-features = true
 version = 2
 # A version that its author took back is refused like a known flaw.
 yanked = "deny"
+# A flaw that the build of Hive cannot reach, each with its reason. A test of the scripts of CI,
+# tools/ci/ci.test.mjs, keeps each reason true.
+# RUSTSEC-2026-0620 lies in the AVX-512 backend of curve25519-dalek 4.1.3, which age brings through
+# x25519-dalek 2. From 4.0.0 to 4.1.3 that backend is picked at run time, with no flag, only where a
+# nightly compiler built the crate and the processor has avx512ifma and avx512vl, and a later 4.x
+# builds it only under the flag curve25519_dalek_backend on a nightly compiler. Hive builds on the
+# stable release that rust-toolchain.toml pins and sets no such flag. The advisory also says that the
+# x-only multiplication of x25519-dalek, the only use that age makes of the crate without its feature
+# `ssh`, is unaffected. The first version that mends it, 5.1.0, is one that x25519-dalek 2 does not
+# take. The entry holds only while Cargo.lock keeps curve25519-dalek on 4.x, because 5.0.0 has the
+# flaw on a stable compiler as well, under the target features of AVX-512. The entry is looked at again
+# when a patched curve25519-dalek 4.x, or an x25519-dalek on a patched line, comes out.
+ignore = [
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.0.0 to 4.1.3 picks the AVX-512 backend only when a nightly compiler built it, and Hive builds on the stable release that rust-toolchain.toml pins; the advisory also says the x-only multiplication of x25519-dalek, the only use age makes, is unaffected" },
+]
 
 [licenses]
 version = 2
