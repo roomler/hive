@@ -596,7 +596,7 @@ mod tests {
     use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, TurnId, WorkspaceId};
     use hive_core::name::HarnessName;
     use hive_core::placement::DialSetting;
-    use hive_core::spine::{AgentOutcome, EndCause, Hosting, Shape, Trigger};
+    use hive_core::spine::{AgentOutcome, EndCause, Hosting, RunOutcome, Shape, Trigger};
 
     use super::*;
     use crate::contract::suite::check_order_of_arrival;
@@ -710,7 +710,13 @@ mod tests {
             let at = time(second);
             let in_turn = data.name().starts_with("tool.") || data.name().starts_with("turn.");
             let turn = (in_turn && tree.2.is_some()).then(|| TurnId::new(time(0), random(7, 1)));
-            let actor = matches!(data, Data::RunStarted(_)).then_some(Actor::Person {
+            // A run starts by a person, and a person stops one: only the close has no actor.
+            let by_person = match &data {
+                Data::RunStarted(_) => true,
+                Data::RunEnded(ended) => ended.outcome != RunOutcome::Closed,
+                _ => false,
+            };
+            let actor = by_person.then_some(Actor::Person {
                 person: self.person,
             });
             let mut fields = EventFields {
@@ -902,6 +908,13 @@ mod tests {
             };
             let tree = (place.run, Some(place.agent), Some(place.session));
             self.push(second, tree, Source::Telemetry, data.into())
+        }
+
+        /// The end of a run with `outcome`: `closed` as the ingest writes it for a run that it
+        /// opened.
+        pub(super) fn run_ended(&mut self, second: u64, run: RunId, outcome: RunOutcome) {
+            let data = run::Ended { outcome };
+            self.push(second, (run, None, None), Source::Hive, data.into());
         }
     }
 

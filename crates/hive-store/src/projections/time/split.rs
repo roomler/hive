@@ -89,10 +89,16 @@ impl Time {
         })
     }
 
-    /// The time of a run at `at`, where it started.
+    /// The time of a run at `at`, where it started. Its duration reads to its outcome, or to `at`:
+    /// the outcome of a run that Hive opened around a session started by hand is the last end of
+    /// its sessions (`Spine::quiet_since`), so its duration stops there once each of its sessions
+    /// has ended, whether the close an hour later has been written or not. Its agent time is the
+    /// sum of the totals of its agents, each to its own end.
     pub fn run(&self, spine: &Spine<'_>, run: RunId, at: Timestamp) -> Option<RunTime> {
         let run = spine.runs().into_iter().find(|known| known.id == run)?;
-        let until = run.end.as_ref().map_or(at, |end| end.at);
+        let until = spine
+            .quiet_since(run.id)
+            .unwrap_or_else(|| run.end.as_ref().map_or(at, |end| end.at));
         let agent_time = spine
             .agents_of(run.id)
             .iter()
@@ -130,7 +136,7 @@ fn total(spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Option<Duration> {
 mod tests {
     use hive_core::event::Source;
     use hive_core::event::tool::{ToolClass, ToolOutcome};
-    use hive_core::spine::Hosting;
+    use hive_core::spine::{Hosting, RunOutcome};
 
     use super::*;
     use crate::projections::time::tests::{
@@ -291,6 +297,105 @@ mod tests {
             )),
             [Some(seconds(3600)), Some(seconds(7200))],
             "a session that ended counts to its end, and one that goes on to the reading"
+        );
+    }
+
+    /// The duration of a run that Hive opened around a session started by hand stops at the last
+    /// end of its sessions, before the close an hour later and after it, while a run that Hive
+    /// launched runs to its outcome. The agent time is the sum of the totals of its agents as
+    /// before: the root agent runs on until the close, and then ends at that last end.
+    #[test]
+    fn a_quiet_runs_duration_stops_at_the_last_end_of_its_sessions() {
+        let hour = 3600;
+        let mut log = Log::new();
+        let session = session_id(1);
+        let (opened, root) = (RunId::derived(session), agent_id(1));
+        let of_root = Place {
+            run: opened,
+            agent: root,
+            session,
+        };
+        log.run(0, opened);
+        log.agent(0, (opened, root), None, "session-one", Hosting::OwnSession);
+        log.session(0, of_root);
+        log.request(5, of_root);
+        let (launched, coordinator) = (run_id(2), agent_id(2));
+        let of_coordinator = Place {
+            run: launched,
+            agent: coordinator,
+            session: session_id(2),
+        };
+        log.run(0, launched);
+        log.agent(
+            0,
+            (launched, coordinator),
+            None,
+            "coordinator",
+            Hosting::OwnSession,
+        );
+        log.session(0, of_coordinator);
+        let times = |texts: &[String], second: u64| {
+            let (projection, tree) = rebuilt(texts);
+            let spine = Spine::of(&tree);
+            [opened, launched].map(|run| projection.run(&spine, run, time(second)))
+        };
+        let run_time = |duration: u64, agent_time: u64| {
+            Some(RunTime {
+                duration: seconds(duration),
+                agent_time: seconds(agent_time),
+            })
+        };
+        assert_eq!(
+            times(&log.texts, 50),
+            [run_time(50, 50), run_time(50, 50)],
+            "a run whose session goes on runs to the reading"
+        );
+        log.ended(100, of_root);
+        log.ended(100, of_coordinator);
+        assert_eq!(
+            times(&log.texts, 200),
+            [run_time(100, 200), run_time(200, 200)],
+            "a quiet run's duration stops at the last end before the close: time::split::Time::run in crates/hive-store/src/projections/time/split.rs"
+        );
+        log.run_ended(100 + hour, opened, RunOutcome::Closed);
+        assert_eq!(
+            times(&log.texts, 2 * hour),
+            [run_time(100, 100), run_time(2 * hour, 2 * hour)],
+            "and after it, where the root agent ends at that end as well"
+        );
+    }
+
+    /// A run that Hive opened and that holds an end of another outcome than the close, as a stop,
+    /// is not quiet by the tree: no close of the hour comes to it, and its duration reads to that
+    /// end.
+    #[test]
+    fn an_opened_run_that_ended_otherwise_reads_to_its_end() {
+        let mut log = Log::new();
+        let session = session_id(1);
+        let (opened, root) = (RunId::derived(session), agent_id(1));
+        let of_root = Place {
+            run: opened,
+            agent: root,
+            session,
+        };
+        log.run(0, opened);
+        log.agent(0, (opened, root), None, "session-one", Hosting::OwnSession);
+        log.session(0, of_root);
+        log.ended(100, of_root);
+        log.run_ended(300, opened, RunOutcome::Stopped);
+        let (projection, tree) = rebuilt(&log.texts);
+        let spine = Spine::of(&tree);
+        assert_eq!(
+            (tree.quiet(opened), spine.quiet_since(opened)),
+            (None, None),
+            "the run is not quiet by the tree, and Spine::quiet_since reads the tree: Tree::quiet in crates/hive-store/src/projections/tree/mod.rs"
+        );
+        assert_eq!(
+            projection
+                .run(&spine, opened, time(400))
+                .map(|run| run.duration),
+            Some(seconds(300)),
+            "its duration reads to the stop"
         );
     }
 }
