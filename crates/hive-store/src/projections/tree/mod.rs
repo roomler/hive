@@ -110,7 +110,10 @@
 //!   brings does whatever its time, the close is taken back with it, and the run closes again
 //!   [`CLOSE_AFTER_MS`] after the next last end that stands. So a run never reads closed while a
 //!   session of it has no end that stands. An end of any other outcome, and a close of a run that
-//!   Hive did not open, stands as the end of a run does above.
+//!   Hive did not open, stands as the end of a run does above. A run that Hive opened and that
+//!   holds an end that stands of another outcome than the close, such as a stop, is not quiet: no
+//!   close of the hour comes to it, its end is its outcome, and a close of it gives way to that
+//!   end.
 //! - **The end of the root agent of a run that Hive opened around a session started by hand.** No
 //!   event ends that agent: it ends with its run. While the close of the run stands, the agent
 //!   ends `closed`, at the last end that stands of its own sessions, joined ones among them, unless
@@ -607,12 +610,12 @@ impl Tree {
 
     /// The runs to close at a time, each with the time of its close, in the order of their ids:
     /// each run that Hive opened around a session started by hand, that holds no standing end, and
-    /// whose close by the ends that stand is at `at` or before it. The close is [`CLOSE_AFTER_MS`]
-    /// after the last end of the run's sessions: the last end over every session of every agent of
-    /// the run that no template started, joined ones among them, once each of them holds one that
-    /// stands. A close that a session of the run would take back at once, since the session went
-    /// on after the time of the close, is not given: so each close given stands once written, and
-    /// the ingest writes it once.
+    /// whose close by the ends that stand ([`Tree::quiet`]) is at `at` or before it. The close is
+    /// [`CLOSE_AFTER_MS`] after the last end of the run's sessions: the last end over every session
+    /// of every agent of the run that no template started, joined ones among them, once each of
+    /// them holds one that stands. A close that a session of the run would take back at once,
+    /// since the session went on after the time of the close, is not given: so each close given
+    /// stands once written, and the ingest writes it once.
     pub fn to_close(&self, at: Timestamp) -> Vec<(RunId, Timestamp)> {
         self.opened
             .keys()
@@ -636,12 +639,17 @@ impl Tree {
     /// [`CLOSE_AFTER_MS`] after it, at which the run closes. The run is one whose root agent is the
     /// agent that the session of the run's id (`RunId::derived`) stands under, where that agent is
     /// a root of the run and the session is its first. `None` for every other run, a run that Hive
-    /// launched among them, and while a session of the run has no end that stands. Both times hold
-    /// after the close, which is written at `closes_at` ([`Tree::to_close`]); a session that goes
-    /// on takes back its end, and both times with it. This is the one rule of the close: the close
-    /// that the ingest writes and the times that a view shows come from it alike.
+    /// launched among them, while a session of the run has no end that stands, and while the run
+    /// holds an end that stands of another outcome than the close, such as a stop: no close of the
+    /// hour comes to such a run, and that end is its outcome. Both times hold after the close,
+    /// which is written at `closes_at` ([`Tree::to_close`]); a session that goes on takes back its
+    /// end, and both times with it. This is the one rule of the close: the close that the ingest
+    /// writes and the times that a view shows come from it alike.
     pub fn quiet(&self, run: RunId) -> Option<Quiet> {
         self.opened_root(run)?;
+        if self.ended_otherwise(run) {
+            return None;
+        }
         let ends: Option<Vec<Timestamp>> = self
             .of_run
             .get(&run)?
@@ -1906,22 +1914,39 @@ impl Tree {
     /// close of a run that Hive opened around a session started by hand stands only where it also
     /// follows the last end of the run's sessions that stands now: at the time of
     /// [`Tree::closes_at`]. So such a close gives way where a later event takes back the end that
-    /// it followed, whatever the time of that event, and where another end stands in place of that
-    /// end.
+    /// it followed, whatever the time of that event, where another end stands in place of that
+    /// end, and where an end of another outcome stands, such as a stop ([`Tree::quiet`]).
     fn run_end(&self, run: RunId) -> Option<RunEnd> {
+        self.ends_that_stand(run, self.closes_at(run))
+            .max_by_key(|(said, _)| **said)
+            .map(|(_, end)| end.clone())
+    }
+
+    /// The ends of a run and of the runs absorbed into it that stand, as [`Tree::run_end`] reads
+    /// them, a close of a run that Hive opened standing only at `closes`.
+    fn ends_that_stand(
+        &self,
+        run: RunId,
+        closes: Option<Timestamp>,
+    ) -> impl Iterator<Item = (&Said, &RunEnd)> + '_ {
         let live = self.live_in(run);
-        let closes = self.closes_at(run);
         self.through(run)
             .into_iter()
             .filter_map(|named| self.run_ends.get(&named).map(|ends| (named, ends)))
             .flat_map(|(named, ends)| ends.iter().map(move |(said, end)| (named, said, end)))
-            .filter(|(named, (at, _), end)| {
+            .filter(move |(named, (at, _), end)| {
                 let opened = self.opened.contains_key(named);
                 let follows = end.outcome != RunOutcome::Closed || !opened || closes == Some(*at);
                 follows && (!opened || live.is_none_or(|live| live <= *at))
             })
-            .max_by_key(|(_, said, _)| **said)
-            .map(|(_, _, end)| end.clone())
+            .map(|(_, said, end)| (said, end))
+    }
+
+    /// Whether a run holds an end that stands of another outcome than the close, such as a stop.
+    /// It reads no close, so [`Tree::quiet`] can read it and the close can read that.
+    fn ended_otherwise(&self, run: RunId) -> bool {
+        self.ends_that_stand(run, None)
+            .any(|(_, end)| end.outcome != RunOutcome::Closed)
     }
 
     /// The time at which a run that Hive opened around a session started by hand closes, by the
@@ -2559,6 +2584,17 @@ mod tests {
         fn run_ended(&mut self, second: u64, run: RunId, outcome: RunOutcome) {
             let data = run::Ended { outcome };
             self.push(second, (run, None, None), None, data.into());
+        }
+
+        /// The stop of a run by the person.
+        fn stopped(&mut self, second: u64, run: RunId) {
+            let data = run::Ended {
+                outcome: RunOutcome::Stopped,
+            };
+            let person = Actor::Person {
+                person: self.person,
+            };
+            self.push(second, (run, None, None), Some(person), data.into());
         }
 
         fn decided(
@@ -3833,10 +3869,11 @@ mod tests {
 
     /// A property, from `hive_core::strategy::config()`: for any log of one run that Hive opened,
     /// with workers in sessions of their own that go on and end or not, the end of the root's
-    /// session among them, taken in any order of arrival and in any batches, with the closes that
-    /// the tree gives at any time of asking written after each batch, the run reads closed only
-    /// where every session of it has an end that stands, and then at the `closes_at` of
-    /// [`Tree::quiet`]. Once every event has come, the times of `Tree::quiet` are those of the log
+    /// session among them, and a stop of the run by the person or none, taken in any order of
+    /// arrival and in any batches, with the closes that the tree gives at any time of asking
+    /// written after each batch, the run reads closed only where every session of it has an end
+    /// that stands, and then at the `closes_at` of [`Tree::quiet`], and a run whose end is the stop
+    /// is not quiet. Once every event has come, the times of `Tree::quiet` are those of the log
     /// taken in its order with no close: neither the order of arrival nor a close changes them.
     #[test]
     fn a_run_reads_closed_only_where_every_session_of_it_has_an_end() {
@@ -3852,19 +3889,26 @@ mod tests {
                 proptest::option::of((1..8_000_u64, any::<bool>())),
             )
         };
-        let drawn = (session(), vec(session(), 0..3)).prop_flat_map(|(root, workers)| {
-            let mut log = Log::new();
-            let texts = texts_of(&mut log, &root, &workers).len();
-            let order: Vec<usize> = (0..texts).collect();
-            (
-                Just((root, workers)),
-                Just(order).prop_shuffle(),
-                vec(proptest::option::of(0..12_000_u64), texts),
-            )
-        });
+        let stop = proptest::option::of(1..8_000_u64);
+        let drawn =
+            (session(), vec(session(), 0..3), stop).prop_flat_map(|(root, workers, stop)| {
+                let mut log = Log::new();
+                let texts = texts_of(&mut log, &root, &workers, stop).len();
+                let order: Vec<usize> = (0..texts).collect();
+                (
+                    Just((root, workers, stop)),
+                    Just(order).prop_shuffle(),
+                    vec(proptest::option::of(0..12_000_u64), texts),
+                )
+            });
 
         /// The texts of the log, and the run and the sessions of it.
-        fn texts_of(log: &mut Log, root: &Drawn, workers: &[Drawn]) -> Vec<String> {
+        fn texts_of(
+            log: &mut Log,
+            root: &Drawn,
+            workers: &[Drawn],
+            stop: Option<u64>,
+        ) -> Vec<String> {
             let ids = log.by_hand(0, "drawn");
             let mut all = vec![(ids, root)];
             for (number, worker) in (1..).zip(workers) {
@@ -3887,13 +3931,16 @@ mod tests {
                     log.end(*at, ids, cause, source);
                 }
             }
+            if let Some(stop) = stop {
+                log.stopped(stop, ids.0);
+            }
             log.texts.clone()
         }
 
         TestRunner::new(hive_core::strategy::config())
-            .run(&drawn, |((root, workers), order, asks)| {
+            .run(&drawn, |((root, workers, stop), order, asks)| {
                 let mut log = Log::new();
-                let texts = texts_of(&mut log, &root, &workers);
+                let texts = texts_of(&mut log, &root, &workers, stop);
                 let run = RunId::derived(SessionId::derived(
                     &log.harness,
                     None,
@@ -3912,7 +3959,19 @@ mod tests {
                             follower.take(&log.texts[taken..]);
                         }
                     }
-                    let closed = follower.tree.run(run).and_then(|run| run.end.clone());
+                    let end = follower.tree.run(run).and_then(|run| run.end.clone());
+                    if let Some(stopped) =
+                        end.as_ref().filter(|end| end.outcome != RunOutcome::Closed)
+                    {
+                        proptest::prop_assert_eq!(
+                            follower.tree.quiet(run),
+                            None,
+                            "a run whose end is the stop at {} is not quiet: {}",
+                            stopped.at,
+                            CLOSES
+                        );
+                    }
+                    let closed = end.filter(|end| end.outcome == RunOutcome::Closed);
                     if let Some(closed) = &closed {
                         proptest::prop_assert_eq!(
                             follower.tree.quiet(run).map(|quiet| quiet.closes_at),
@@ -4039,6 +4098,75 @@ mod tests {
         assert_eq!(
             follower.tree.to_close(time(100_000)),
             [(quiet.0, time(5100 + hour))]
+        );
+    }
+
+    /// A run that Hive opened and that a person stopped is not quiet while the stop stands: no
+    /// close of the hour comes to it, so `Tree::quiet` gives nothing, `Tree::to_close` gives no
+    /// close of it, and its end is the stop, whatever the order of arrival. A close of it that came
+    /// all the same gives way to the stop. A session that goes on after the stop takes the stop
+    /// back, as it takes back any end of such a run, and the run is quiet again from the next last
+    /// end of its sessions.
+    #[test]
+    fn an_opened_run_that_was_stopped_is_not_quiet() {
+        /// Where the end of a run is read.
+        const RUN_END: &str = "Tree::run_end in crates/hive-store/src/projections/tree/mod.rs";
+
+        let hour = 3600;
+        let mut log = Log::new();
+        let (stopped, worker) = with_a_worker(&mut log, "stopped", 1);
+        log.end(250, worker, EndCause::Closed {}, Source::Hook);
+        log.stopped(300, stopped.0);
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+        let stop = Some(RunEnd {
+            at: time(300),
+            outcome: RunOutcome::Stopped,
+        });
+
+        let mut follower = Follower::new();
+        follower.take(&log.texts);
+        assert_eq!(
+            follower.tree.quiet(stopped.0),
+            None,
+            "a run that was stopped is not quiet: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [],
+            "and no close of the hour comes to it: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.run(stopped.0).and_then(|run| run.end.clone()),
+            stop,
+            "its end is the stop"
+        );
+
+        let taken = log.texts.len();
+        log.run_ended(250 + hour, stopped.0, RunOutcome::Closed);
+        follower.take(&log.texts[taken..]);
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+        assert_eq!(
+            follower.tree.run(stopped.0).and_then(|run| run.end.clone()),
+            stop,
+            "a close that came all the same gives way to the stop: {RUN_END}"
+        );
+        assert_eq!(follower.tree.quiet(stopped.0), None);
+
+        let taken = log.texts.len();
+        log.turn(5000, worker);
+        log.end(5100, worker, EndCause::Closed {}, Source::Hook);
+        follower.take(&log.texts[taken..]);
+        assert_eq!(
+            follower.tree.quiet(stopped.0),
+            Some(Quiet {
+                since: time(5100),
+                closes_at: time(5100 + hour),
+            }),
+            "a session that goes on after the stop takes it back, and the run is quiet from the next last end: {CLOSES}"
+        );
+        assert_eq!(
+            follower.tree.to_close(time(100_000)),
+            [(stopped.0, time(5100 + hour))]
         );
     }
 
