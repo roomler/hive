@@ -67,6 +67,7 @@ pub mod placement;
 pub mod plan;
 mod read;
 pub mod route;
+pub mod rule;
 pub mod run;
 pub mod schedule;
 pub mod secret;
@@ -347,6 +348,8 @@ kinds! {
     SecretCaught(secret::Caught),
     /// `secret.exposed`
     SecretExposed(secret::Exposed),
+    /// `rule.decided`
+    RuleDecided(rule::Decided),
     /// `needs_you.raised`
     NeedsYouRaised(crate::needs::RaisedItem),
     /// `needs_you.answered`

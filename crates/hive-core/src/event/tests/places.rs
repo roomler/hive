@@ -422,6 +422,10 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("secret.exposed", "/secret(handle)/handle", SECRET),
     ("secret.exposed", "/secret(pattern)/pattern", PATTERN),
     ("secret.exposed", "/tool", CALL_TOOL),
+    ("rule.decided", "/call/harness_id", CALL),
+    ("rule.decided", "/call/tool", CALL_TOOL),
+    ("rule.decided", "/point", POINT),
+    ("rule.decided", "/rule", RULE),
     ("needs_you.raised", "/kind(gate)/step/step", STEP),
     (
         "needs_you.raised",

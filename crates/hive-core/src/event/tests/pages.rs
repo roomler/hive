@@ -504,6 +504,36 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of rule, column Carries",
+        form: Form::Text(
+            "what the rule `asked`: `allow`, `deny`, `hold`, `rewrite`, `raise`, `add_context` or `template`",
+        ),
+        words: &[
+            ("`allow`", "allow"),
+            ("`deny`", "deny"),
+            ("`hold`", "hold"),
+            ("`rewrite`", "rewrite"),
+            ("`raise`", "raise"),
+            ("`add_context`", "add_context"),
+            ("`template`", "template"),
+        ],
+        of: "Asked",
+        values: values::<crate::event::rule::Asked>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of rule, column Carries",
+        form: Form::Text("what was `done`: `applied`, `unable` or `unreached`"),
+        words: &[
+            ("`applied`", "applied"),
+            ("`unable`", "unable"),
+            ("`unreached`", "unreached"),
+        ],
+        of: "Done",
+        values: values::<crate::event::rule::Done>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of secret, column Carries",
         form: Form::Text("and the `action` taken there: `replaced`, `masked`, `held` or `refused`"),
         words: &[
@@ -1208,16 +1238,6 @@ const NOT_YET_SAID: &[NotYetSaid] = &[
         thing: "The bodies that an event names",
         page: EVENT_PAGE,
         words: "Prompt text, model output and the input and output of a tool are bodies",
-    },
-    NotYetSaid {
-        thing: "A call that a rule refuses without a match of the sanitizer",
-        page: "docs/concepts/sanitizer.md",
-        words: "A call that a rule on paths or commands refuses is no match",
-    },
-    NotYetSaid {
-        thing: "A call that a rule refuses without a match of the sanitizer",
-        page: "docs/concepts/interceptor.md",
-        words: "for any other rule, as one on paths or commands or one that enforces a limit, an event of the kind",
     },
     NotYetSaid {
         thing: "What a session was given",
