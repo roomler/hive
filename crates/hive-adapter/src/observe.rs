@@ -9,6 +9,7 @@ use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ReportedName, RunId, SessionId, TurnId, WorkspaceId,
 };
 use hive_core::name::HarnessName;
+use hive_core::placement::AccountRef;
 use hive_core::spine::{EndCause, TurnEnd};
 use hive_rules::contract::{Answer, Ask, Point};
 
@@ -242,6 +243,17 @@ pub trait Known: Send + Sync {
     /// adapter told so closes nothing at an input that opens.
     fn turn_ends(&self, _session: SessionId, _turn: TurnId) -> Vec<EndedTurn> {
         Vec::new()
+    }
+
+    /// The account under which a session that Hive launched runs, as Hive placed it, or `None`
+    /// for a session that Hive did not launch. A harness that reads the limits of its account
+    /// into its own stream names no account there, and Hive alone knows which one it gave the
+    /// session, so an adapter names the account of such a reading from here.
+    ///
+    /// The default answers `None`, so that every implementor builds unchanged, and an adapter
+    /// told so writes no reading of limits that it cannot name an account for.
+    fn account(&self, _session: SessionId) -> Option<AccountRef> {
+        None
     }
 }
 
@@ -741,6 +753,11 @@ mod tests {
             cx.known.turn_ends(session, turn),
             Vec::new(),
             "the default of Known::turn_ends answers that no turn ended: look at it in crates/hive-adapter/src/observe.rs"
+        );
+        assert_eq!(
+            cx.known.account(session),
+            None,
+            "the default of Known::account names no account: look at it in crates/hive-adapter/src/observe.rs"
         );
     }
 
