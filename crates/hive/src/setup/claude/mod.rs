@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! hive setup claude [--config-dir <folder>]... [--dry-run] [--undo] [--http]
+//! hive setup claude [--http] --turn-key
 //! ```
 //!
 //! A profile is a folder of Claude Code's own configuration. Each `--config-dir` names one. With
@@ -26,15 +27,19 @@
 //! and opens no other file of the profile: not `.credentials.json`, not `.claude.json`, and nothing
 //! else that lies beside the settings. It resolves the folder of the profile through its links,
 //! which opens the folder and lists nothing. Every other file that it writes is in Hive's home,
-//! under `setup/claude/<key>/`: the record that undo reads ([`record`]). All of it goes through
-//! [`Files`], which a test replaces with one that writes down each path opened.
+//! under `setup/claude/<key>/`: the record that undo reads ([`record`]), whose folder it lists in
+//! the form `http` alone. All of it goes through [`Files`], which a test replaces with one that
+//! writes down each path opened.
 //!
 //! **A file that changes meanwhile.** Setup and undo read the settings file again before they
 //! rename their file over it, and leave it where it is no longer what they read: the harness or the
 //! person wrote it in between. The command says so, and a second run reads the file anew.
 //!
 //! **The dry run** writes nothing, the record included: it prints, for each profile, the path of
-//! the settings file and a unified diff of the file before and after.
+//! the settings file and a unified diff of the file before and after. No diff shows the value of a
+//! header `Authorization`, Hive's or the person's, whatever its scheme: after the scheme it reads
+//! `<key>` ([`DRY_KEY`]), as `Bearer <key>` or `Basic <key>`, and so does the token after any other
+//! `Bearer` in the file, in the dry run of undo as in that of setup.
 //!
 //! **Undo** reads the record of each profile, writes the file that
 //! [`hive_claude::setup::undo`] gives, and removes the record. Where undo finds Hive's entries
@@ -44,8 +49,49 @@
 //! where it stands: the person's command was in the record alone. It says so, and what the person
 //! can do, with the code 1.
 //!
-//! **The form `http`** (`--http`) is refused until the daemon gives a key that admits the path of
-//! the hooks alone, which the daemon of block B14 does not give yet.
+//! **The form `http`** (`--http`): Hive's hooks but the start of a session are of the type `http`,
+//! which the harness posts itself to the daemon with the key of the daemon that admits the path of a
+//! hook alone ([`hive_claude::setup::Form::Http`]); the start and the status line stay commands.
+//! It is chosen profile by profile. Such a hook that finds no daemon is lost, so setup refuses the
+//! form where the daemon of the home does not start at logon (`hive daemon install`), and on Linux
+//! where lingering is off, since a user unit ends at logout while a session in a terminal
+//! multiplexer goes on. It refuses it where `settings.json` is a link, since the file that the link
+//! names may lie in a folder that is shared or published, and the file holds the key. The guards of
+//! the profiles, the link and a file that holds Hive's entries already, come before setup asks the
+//! daemon for the key, so that a setup that every profile refuses leaves no key drawn. A home that
+//! holds a profile in the form holds a key already, and there setup asks for it all the same, so
+//! that a profile it refuses as set up is still written again where the port moved (below). Setup
+//! asks the daemon for the key (`POST /daemon/hook-key`, with the token of `api.json`), which draws
+//! it once and keeps it across starts, and writes the settings file readable by its owner alone
+//! ([`Files::create_own`]): `0600` on a system of modes, and on Windows the protected DACL of the
+//! owner and SYSTEM that the home of Hive gives its secrets, so that the file takes none of the
+//! rights of its folder. The record keeps the folder of the profile and the rights of the file
+//! before ([`record::Http`]), and undo puts them back: the mode, or on Windows the owner and the
+//! DACL, protected or not as it was found, so that a DACL that was not protected takes what its
+//! folder hands down at the undo, and not what it handed down at setup. Undo writes the file
+//! readable by its owner alone first, as setup does, and gives it those rights then, so that it is
+//! at no moment wider than either. Where the system refuses them, undo writes the file all the
+//! same, and says which it did not put back: the file keeps the rights of its owner alone, or on
+//! Windows the DACL found where the owner alone is refused. On a system of modes setup and undo
+//! keep no owner and no group of the file: the file that setup writes belongs to the account that
+//! ran it, as in the command form, and undo leaves it so. Once undo took out the last profile of
+//! the home in the form `http`, it asks the daemon to forget the key, or removes its file where no
+//! daemon runs. Setup prints what the form trusts. A dry run asks the daemon nothing, and its diff
+//! names the key as `<key>`.
+//!
+//! The file of the key keeps the port of the last answer alone. So where the daemon gives another
+//! port or another key than Hive's hooks of a profile of the form set up before name, setup writes
+//! that profile's entries again as a turn does, and says so, also where `--http` names that profile
+//! itself and is refused for it as set up, with the code 1; where it names both, setup writes
+//! nothing, whatever else differs in the file. Where the port moved, the hooks went meanwhile to
+//! whatever held the port before, which could read them and the key, so setup says, as the start
+//! of the daemon does, that a turn of the key is due.
+//!
+//! **A turn of the key** (`--turn-key`) asks the daemon for a new key, and writes Hive's entries
+//! again, with it, in each profile whose record in the home is in the form `http`: undo of the
+//! record on the file as it is, and setup on what undo gives, each record written anew. The daemon
+//! takes the key before the turn while a session that started before it stands, for seven days at
+//! most.
 //!
 //! **macOS.** A binary that the system holds in quarantine fails each hook that the harness runs.
 //! Setup says so where the attribute `com.apple.quarantine` is set on the binary, and still writes.
@@ -58,6 +104,7 @@
 pub mod files;
 pub mod record;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -81,8 +128,10 @@ pub struct Options {
     pub dry_run: bool,
     /// Take Hive's entries out.
     pub undo: bool,
-    /// How the hook reaches the daemon.
-    pub form: Form,
+    /// Write the hooks in the form `http`.
+    pub http: bool,
+    /// Turn the key of the hooks, and write the entries of each profile in the form `http` again.
+    pub turn_key: bool,
 }
 
 /// Reads the words after `setup claude`. `env` reads a variable of the environment, and `user`
@@ -96,7 +145,8 @@ pub fn options(
         profiles: Vec::new(),
         dry_run: false,
         undo: false,
-        form: Form::Command,
+        http: false,
+        turn_key: false,
     };
     let mut words = words.iter();
     while let Some(word) = words.next() {
@@ -107,10 +157,23 @@ pub fn options(
             },
             "--dry-run" => options.dry_run = true,
             "--undo" => options.undo = true,
-            // The address is the daemon's, from its file of the API, when the entries are written.
-            "--http" => options.form = Form::Http { url: String::new() },
+            "--http" => options.http = true,
+            "--turn-key" => options.turn_key = true,
             other => return Err(format!("unknown word: {other}")),
         }
+    }
+    if options.undo && (options.http || options.turn_key) {
+        return Err("--undo takes neither --http nor --turn-key: it takes out what setup wrote, in either form".into());
+    }
+    if options.turn_key {
+        if !options.profiles.is_empty() {
+            return Err("--turn-key names no profile: it writes again each profile that the home holds a record of in the form http".into());
+        }
+        if options.dry_run {
+            return Err("--turn-key takes no --dry-run: a turn asks the daemon for a new key, which a dry run does not".into());
+        }
+        // The profiles are those of the records of the home in the form `http`.
+        return Ok(options);
     }
     if options.profiles.is_empty() {
         let folder = env("CLAUDE_CONFIG_DIR")
@@ -208,6 +271,88 @@ pub struct Context<'a> {
     pub node: Option<NodeId>,
     /// The system of this node.
     pub system: System,
+    /// The daemon of the home and what the system says of it, for the form `http`.
+    pub daemon: &'a dyn Daemon,
+}
+
+/// What setup asks of the daemon of the home, and of the system, for the form `http`: behind one
+/// trait, so that a test answers it.
+pub trait Daemon {
+    /// Whether the daemon of the home starts at logon, as `hive daemon install` registers it.
+    fn at_logon(&self) -> Result<bool, String>;
+    /// Whether lingering is on for the user on Linux, `None` where the system cannot say, and
+    /// `Some(true)` on other systems.
+    fn lingering(&self) -> Option<bool>;
+    /// The port of the daemon that `api.json` names, for a dry run, which asks the daemon nothing.
+    fn port(&self) -> Option<u16>;
+    /// Asks `POST /daemon/hook-key` with the body `ask`: the key that stands then, or `None`, and
+    /// the port of the daemon.
+    fn hook_key(&self, ask: &str) -> Result<(Option<String>, u16), String>;
+}
+
+/// The daemon of a home on this system.
+pub struct OsDaemon<'a> {
+    /// The home.
+    pub home: &'a Path,
+    /// The binary that the entry at logon runs.
+    pub binary: &'a Path,
+}
+
+impl Daemon for OsDaemon<'_> {
+    fn at_logon(&self) -> Result<bool, String> {
+        use crate::daemon::install::{self, Entry, Installed};
+        let entry = Entry::of(self.binary, self.home).map_err(|error| error.to_string())?;
+        install::installed(&entry)
+            .map(|installed| matches!(installed, Installed::Yes { .. }))
+            .map_err(|error| error.to_string())
+    }
+
+    fn lingering(&self) -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        return crate::daemon::install::linux::lingering();
+        #[cfg(not(target_os = "linux"))]
+        return Some(true);
+    }
+
+    fn port(&self) -> Option<u16> {
+        crate::daemon::home::read_api_file(self.home)
+            .ok()
+            .map(|file| file.port)
+    }
+
+    fn hook_key(&self, ask: &str) -> Result<(Option<String>, u16), String> {
+        use crate::cli::client::{Client, WAIT};
+        let client = match Client::find(self.home) {
+            Ok(client) => client,
+            // With no daemon, the key is forgotten by removing its file, of which the daemon is
+            // the one writer while it runs.
+            Err(_) if ask.contains("forget") => {
+                return crate::daemon::hook_key::forget(self.home)
+                    .map(|()| (None, 0))
+                    .map_err(|error| error.to_string());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "no daemon of the home {} answers ({error}): start it with hive daemon install",
+                    self.home.display()
+                ));
+            }
+        };
+        let answered = client
+            .ask("POST", "/daemon/hook-key", ask.as_bytes(), WAIT)
+            .map_err(|error| format!("the daemon did not give the key of the hooks: {error}"))?;
+        let body: serde_json::Value = serde_json::from_slice(&answered.body).unwrap_or_default();
+        let port = body["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok());
+        match (answered.status, port) {
+            (200, Some(port)) => Ok((body["key"].as_str().map(str::to_owned), port)),
+            // The body is not said: an answer of 200 holds the key.
+            (status, _) => Err(format!(
+                "the daemon gave no key of the hooks and its port, with the status {status}"
+            )),
+        }
+    }
 }
 
 /// `hive setup` in the table of the commands (`crate::cli::COMMANDS`): a group, whose one command
@@ -258,10 +403,22 @@ const CLAUDE: Command = Command {
             value: Value::Flag,
             many: false,
             required: false,
-            about: "Writes entries of the form http, which setup refuses for now.",
+            about: "Writes the form http at each point but the start, with the key of the daemon.",
+        },
+        Word {
+            name: "--turn-key",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Turns the key of the daemon, and writes each profile in the form http again.",
         },
     ],
-    clashes: &[],
+    clashes: &[
+        ("--undo", "--http"),
+        ("--undo", "--turn-key"),
+        ("--turn-key", "--config-dir"),
+        ("--turn-key", "--dry-run"),
+    ],
     subcommands: &[],
     run: Run::Passed(passed),
 };
@@ -316,6 +473,10 @@ pub fn main(
             binary: &binary,
             node,
             system: System::here(),
+            daemon: &OsDaemon {
+                home: &home,
+                binary: &binary,
+            },
         },
         output,
         errors,
@@ -355,18 +516,11 @@ pub fn run(
         Err(why) => {
             let _ = writeln!(
                 errors,
-                "hive setup claude: {why}\nusage: hive setup claude [--config-dir <folder>]... [--dry-run] [--undo]"
+                "hive setup claude: {why}\nusage: hive setup claude [--config-dir <folder>]... [--dry-run] [--undo] [--http]\n       hive setup claude [--http] --turn-key"
             );
             return ExitCode::from(2);
         }
     };
-    if matches!(options.form, Form::Http { .. }) {
-        let _ = writeln!(
-            errors,
-            "hive setup claude: the form http needs a key of the daemon that admits the hooks alone, which the daemon does not give yet: leave out --http"
-        );
-        return ExitCode::from(2);
-    }
     let Some(node) = cx.node else {
         let _ = writeln!(
             errors,
@@ -396,31 +550,102 @@ pub fn run(
         }
     };
     let shell = shell(cx.files, cx.env, cx.system);
+    let entries_with = |key: &ProfileKey, form: &Form| Entries {
+        binary: binary.to_owned(),
+        status_line: entries::status_line_command(binary, key, home, cx.system, shell),
+        home: home.map(str::to_owned),
+        form: form.clone(),
+    };
+    // Whether a profile is left that the guards of the profiles do not refuse, before the key is
+    // drawn (the module doc, The form `http`): what each refuses where every one does. A home that
+    // holds a profile in the form holds a key already, so the ask draws none, and the pass that
+    // writes again a profile whose port or key moved needs its answer.
+    let open = || -> Result<(), String> {
+        if record::in_http(cx.files, cx.home).is_ok_and(|found| !found.is_empty()) {
+            return Ok(());
+        }
+        let before_the_key = Form::Http {
+            url: entries::hook_url(0),
+            key: DRY_KEY.to_owned(),
+        };
+        let mut refused = Vec::new();
+        for profile in &options.profiles {
+            let file = settings(profile);
+            let open = match profile_key(cx.files, node, profile) {
+                None => Err(format!("{} is no folder of a profile", profile.display())),
+                Some(key) => {
+                    refused_before_the_key(cx.files, &file, &entries_with(&key, &before_the_key))
+                }
+            };
+            match open {
+                Ok(()) => return Ok(()),
+                Err(why) => refused.push(format!("{}: {why}", file.display())),
+            }
+        }
+        Err(refused.join("\nhive setup claude: "))
+    };
+    let form = if options.turn_key {
+        match turned_key(cx.daemon) {
+            Ok(form) => form,
+            Err(why) => {
+                let _ = writeln!(errors, "hive setup claude: {why}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else if options.http && !options.undo {
+        match http_form(cx, options.dry_run, &open) {
+            Ok(form) => form,
+            Err(why) => {
+                let _ = writeln!(errors, "hive setup claude: {why}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        Form::Command
+    };
+    let profiles = if options.turn_key {
+        match record::in_http(cx.files, cx.home) {
+            Ok(found) => found.into_iter().map(|(_, http)| http.profile).collect(),
+            Err(error) => {
+                let _ = writeln!(
+                    errors,
+                    "hive setup claude: the records of the home do not read: {error}"
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        options.profiles.clone()
+    };
+    let entries_of = |key: &ProfileKey| entries_with(key, &form);
     let mut left = false;
-    for profile in &options.profiles {
+    let mut undid_http = false;
+    for profile in &profiles {
         let file = settings(profile);
         let done = match profile_key(cx.files, node, profile) {
             None => Err(format!("{} is no folder of a profile", profile.display())),
             Some(key) => {
-                let entries = Entries {
-                    binary: binary.to_owned(),
-                    status_line: entries::status_line_command(binary, &key, home, cx.system, shell),
-                    home: home.map(str::to_owned),
-                    form: options.form.clone(),
+                let entries = entries_of(&key);
+                let at = Profile {
+                    folder: profile,
+                    file: &file,
+                    record: record_folder(cx.home, &key),
+                    key: &key,
                 };
-                let folder = record_folder(cx.home, &key);
                 if options.undo {
-                    undo(cx.files, &file, &folder, cx.home, options.dry_run, output)
+                    undo(cx.files, &at, cx.home, options.dry_run, output).map(|http| {
+                        undid_http |= http;
+                    })
+                } else if options.turn_key {
+                    rewrite(cx.files, &at, &entries).map(|_| {
+                        let _ = writeln!(
+                            output,
+                            "{}: Hive's hooks of the form http name the turned key",
+                            file.display()
+                        );
+                    })
                 } else {
-                    set_up(
-                        cx.files,
-                        &file,
-                        &folder,
-                        &entries,
-                        &key,
-                        options.dry_run,
-                        output,
-                    )
+                    set_up(cx.files, &at, &entries, options.dry_run, output)
                 }
             }
         };
@@ -429,6 +654,71 @@ pub fn run(
             left = true;
         }
     }
+    // A profile of the form set up before that names another port or key than the daemon gives
+    // now is written again (the module doc, The form `http`).
+    if !options.turn_key && !options.dry_run && matches!(form, Form::Http { .. }) {
+        match record::in_http(cx.files, cx.home) {
+            Ok(found) => {
+                for (_, http) in found {
+                    let file = settings(&http.profile);
+                    let done = match profile_key(cx.files, node, &http.profile) {
+                        None => Err(format!(
+                            "{} is no folder of a profile",
+                            http.profile.display()
+                        )),
+                        Some(key) => {
+                            let at = Profile {
+                                folder: &http.profile,
+                                file: &file,
+                                record: record_folder(cx.home, &key),
+                                key: &key,
+                            };
+                            rewrite(cx.files, &at, &entries_of(&key))
+                        }
+                    };
+                    match done {
+                        Ok(Rewritten::Not) => {}
+                        Ok(Rewritten::Key) => {
+                            let _ = writeln!(
+                                output,
+                                "{}: Hive's hooks of the form http are written again with the key that the daemon gives now",
+                                file.display()
+                            );
+                        }
+                        Ok(Rewritten::Port { from, to }) => {
+                            let _ = writeln!(
+                                output,
+                                "{}: Hive's hooks of the form http went to the port {from}, where the daemon no longer listens, and are written again with the port {to}. Another program may have held that port meanwhile, and then it read the input of every such hook and the key: turn the key, `hive setup claude --http --turn-key`",
+                                file.display()
+                            );
+                        }
+                        Err(why) => {
+                            let _ =
+                                writeln!(errors, "hive setup claude: {}: {why}", file.display());
+                            left = true;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = writeln!(
+                    errors,
+                    "hive setup claude: the records of the home do not read: {error}"
+                );
+                left = true;
+            }
+        }
+    }
+    if undid_http && let Err(why) = forget_where_none_is_left(cx) {
+        let _ = writeln!(errors, "hive setup claude: {why}");
+        left = true;
+    }
+    if options.turn_key && profiles.is_empty() {
+        let _ = writeln!(
+            output,
+            "hive setup claude: the key of the hooks is turned; the home holds no record of a profile in the form http"
+        );
+    }
     if left {
         ExitCode::FAILURE
     } else {
@@ -436,16 +726,219 @@ pub fn run(
     }
 }
 
+/// The key that a dry run names in the form `http`, which asks the daemon nothing.
+pub const DRY_KEY: &str = "<key>";
+
+/// The form `http` for setup, after its guards (the module doc, The form `http`): the key and
+/// the port of the daemon, or for a dry run the port of `api.json` and [`DRY_KEY`]. The key is
+/// asked for once `open` finds a profile that the guards of the profiles do not refuse.
+fn http_form(
+    cx: &Context<'_>,
+    dry_run: bool,
+    open: &dyn Fn() -> Result<(), String>,
+) -> Result<Form, String> {
+    match cx.daemon.at_logon() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "the form http needs the daemon of the home {} to start at logon, since each hook of that form is lost while it is down: run hive daemon install first",
+                cx.home.display()
+            ));
+        }
+        Err(why) => {
+            return Err(format!(
+                "whether the daemon starts at logon is not known ({why}), and the form http needs it"
+            ));
+        }
+    }
+    match cx.daemon.lingering() {
+        Some(true) => {}
+        Some(false) => {
+            return Err("lingering is off, so the daemon ends at logout while a session in a terminal multiplexer goes on, and loses each hook of the form http: turn it on with loginctl enable-linger, or leave out --http".into());
+        }
+        None => {
+            return Err("the system cannot say whether lingering is on, and the form http needs the daemon to outlive a logout: leave out --http".into());
+        }
+    }
+    if dry_run {
+        let port = cx.daemon.port().ok_or_else(|| {
+            format!(
+                "no daemon of the home {} names its port: start it with hive daemon install",
+                cx.home.display()
+            )
+        })?;
+        return Ok(Form::Http {
+            url: entries::hook_url(port),
+            key: DRY_KEY.to_owned(),
+        });
+    }
+    open()?;
+    match cx.daemon.hook_key("{}")? {
+        (Some(key), port) => Ok(Form::Http {
+            url: entries::hook_url(port),
+            key,
+        }),
+        (None, _) => Err("the daemon gave no key of the hooks".into()),
+    }
+}
+
+/// The form `http` with a key that the daemon turned (the module doc, A turn of the key).
+fn turned_key(daemon: &dyn Daemon) -> Result<Form, String> {
+    match daemon.hook_key(r#"{"turn":true}"#)? {
+        (Some(key), port) => Ok(Form::Http {
+            url: entries::hook_url(port),
+            key,
+        }),
+        (None, _) => Err("the daemon turned no key of the hooks".into()),
+    }
+}
+
+/// Asks the daemon to forget the key of the hooks where the home holds no record of a profile in
+/// the form `http` any more, after an undo that took one out.
+fn forget_where_none_is_left(cx: &Context<'_>) -> Result<(), String> {
+    let left = record::in_http(cx.files, cx.home)
+        .map_err(|error| format!("the records of the home do not read: {error}"))?;
+    if left.is_empty() {
+        cx.daemon.hook_key(r#"{"forget":true}"#).map(|_| ())?;
+    }
+    Ok(())
+}
+
+/// One profile that the command works on.
+struct Profile<'a> {
+    /// Its folder, as given.
+    folder: &'a Path,
+    /// Its settings file.
+    file: &'a Path,
+    /// The folder of its record in the home.
+    record: PathBuf,
+    /// Its key.
+    key: &'a ProfileKey,
+}
+
+/// What a profile in the form `http` says to the person once it is set up: what the form trusts.
+fn trusted(port: &str) -> String {
+    format!(
+        "a hook of the form http goes to whatever listens on 127.0.0.1:{port}. While the daemon's listener is closed, at a stop, a restart or a crash, a program of this node can listen there, read the input of every hook and the key, and answer it; with none there, each hook is lost"
+    )
+}
+
+/// Refuses the form `http` where the settings file is a link (the module doc, The form `http`).
+fn not_a_link(files: &dyn Files, file: &Path) -> Result<(), String> {
+    if files
+        .link(file)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("settings.json is a link, and the form http writes the key of the daemon into it: the file that the link names may lie in a folder that is shared or published. Leave out --http, or put the file in place of the link".into());
+    }
+    Ok(())
+}
+
+/// What setup of a profile in the form `http` refuses whatever the key: a link, and a file that
+/// does not take the entries, such as one that holds Hive's entries already. It writes nothing.
+fn refused_before_the_key(files: &dyn Files, file: &Path, entries: &Entries) -> Result<(), String> {
+    not_a_link(files, file)?;
+    let before = files.read(file).map_err(|error| error.to_string())?;
+    entries::plan(before.as_deref(), entries)
+        .map(|_| ())
+        .map_err(|why| why.to_string())
+}
+
+/// A unified diff of a settings file for a dry run, with the value of each header `Authorization`
+/// and the token of each `Bearer` named [`DRY_KEY`] on both sides (the module doc, The dry run).
+fn shown_diff(file: &Path, before: &[u8], after: &[u8]) -> String {
+    entries::diff(&file.display().to_string(), &masked(before), &masked(after))
+}
+
+/// The text with the value of each header `Authorization` named [`DRY_KEY`] after its scheme, as
+/// `Bearer <key>` or `Basic <key>`, or whole where it names no scheme, and the token after each
+/// other `Bearer` named so: a token is the run of the characters that a bearer token takes after
+/// the word. A header is a name `"Authorization"` in any case, then a colon and a string of JSON.
+fn masked(text: &[u8]) -> Vec<u8> {
+    const HEADER: &[u8] = b"\"authorization\"";
+    const WORD: &[u8] = b"Bearer ";
+    let token = |byte: u8| byte.is_ascii_alphanumeric() || b"-._~+/=".contains(&byte);
+    let space = |at: &mut usize| {
+        while *at < text.len() && text[*at].is_ascii_whitespace() {
+            *at += 1;
+        }
+    };
+    // Where a header starts at `at`: where its value starts, and where its closing quote is.
+    let header = |at: usize| -> Option<(usize, usize)> {
+        let name = text.get(at..at + HEADER.len())?;
+        if !name.eq_ignore_ascii_case(HEADER) {
+            return None;
+        }
+        let mut after = at + HEADER.len();
+        space(&mut after);
+        if text.get(after) != Some(&b':') {
+            return None;
+        }
+        after += 1;
+        space(&mut after);
+        if text.get(after) != Some(&b'"') {
+            return None;
+        }
+        let start = after + 1;
+        let mut end = start;
+        while end < text.len() && text[end] != b'"' {
+            end += if text[end] == b'\\' { 2 } else { 1 };
+        }
+        Some((start, end.min(text.len())))
+    };
+    let mut out = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        if let Some((start, end)) = header(at) {
+            let value = &text[start..end];
+            let scheme = value
+                .iter()
+                .position(|byte| *byte == b' ')
+                .map_or(0, |space| space + 1);
+            out.extend_from_slice(&text[at..start + scheme]);
+            if end > start + scheme {
+                out.extend_from_slice(DRY_KEY.as_bytes());
+            }
+            at = end;
+        } else if text[at..].starts_with(WORD) {
+            out.extend_from_slice(WORD);
+            at += WORD.len();
+            let start = at;
+            while at < text.len() && token(text[at]) {
+                at += 1;
+            }
+            if at > start {
+                out.extend_from_slice(DRY_KEY.as_bytes());
+            }
+        } else {
+            out.push(text[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
 /// Sets up one profile: the record first, then the settings file.
 fn set_up(
     files: &dyn Files,
-    file: &Path,
-    folder: &Path,
+    at: &Profile<'_>,
     entries: &Entries,
-    key: &ProfileKey,
     dry_run: bool,
     output: &mut dyn Write,
 ) -> Result<(), String> {
+    let (file, folder, key) = (at.file, at.record.as_path(), at.key);
+    let http = match &entries.form {
+        Form::Http { .. } => {
+            not_a_link(files, file)?;
+            Some(record::Http {
+                // A later run, from another folder, finds the profile by it.
+                profile: std::path::absolute(at.folder).map_err(|error| error.to_string())?,
+                rights: files.rights(file).map_err(|error| error.to_string())?,
+            })
+        }
+        Form::Command => None,
+    };
     let before = files.read(file).map_err(|error| error.to_string())?;
     let planned =
         entries::plan(before.as_deref(), entries).map_err(|why: SetupError| why.to_string())?;
@@ -453,21 +946,23 @@ fn set_up(
         let _ = write!(
             output,
             "{}",
-            entries::diff(
-                &file.display().to_string(),
-                before.as_deref().unwrap_or_default(),
-                &planned.after
-            )
+            shown_diff(file, before.as_deref().unwrap_or_default(), &planned.after)
         );
         return Ok(());
     }
-    record::write(files, folder, &planned.record).map_err(|why| {
+    record::write_with(files, folder, &planned.record, http.as_ref()).map_err(|why| {
         format!(
             "the record of setup in {} is not written: {why}",
             folder.display()
         )
     })?;
-    if let Err(why) = files::write_whole(files, file, &planned.after, Some(before.as_deref())) {
+    let rights = match http {
+        Some(_) => files::As::Own,
+        None => files::As::Like,
+    };
+    if let Err(why) =
+        files::write_whole_as(files, file, &planned.after, Some(before.as_deref()), rights)
+    {
         let _ = record::remove(files, folder);
         return Err(why.to_string());
     }
@@ -477,6 +972,9 @@ fn set_up(
         file.display(),
         key.as_str()
     );
+    if let Form::Http { url, .. } = &entries.form {
+        let _ = writeln!(output, "{}: {}", file.display(), trusted(port_of(url)));
+    }
     if let Some(command) = entries::chained_command(&planned.record) {
         let _ = writeln!(
             output,
@@ -487,45 +985,136 @@ fn set_up(
     Ok(())
 }
 
+/// What [`rewrite`] did.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Rewritten {
+    /// Hive's hooks named the address and the key of `entries` already: nothing is written.
+    Not,
+    /// Hive's hooks named another key on the same port, and are written again.
+    Key,
+    /// Hive's hooks named another port, and are written again with the port `to`.
+    Port {
+        /// The port that they named.
+        from: String,
+        /// The port that they name now.
+        to: String,
+    },
+}
+
+/// The port of the address of a hook of the form `http`.
+fn port_of(url: &str) -> &str {
+    url.trim_start_matches("http://127.0.0.1:")
+        .split('/')
+        .next()
+        .unwrap_or_default()
+}
+
+/// Writes Hive's entries of one profile in the form `http` again with `entries`, as a turn of the
+/// key does (the module doc, A turn of the key): undo of its record on the file as it is, setup on
+/// what undo gives, the record written anew, then the file. It writes nothing where Hive's hooks
+/// name the address and the key of `entries` already, whatever else differs in the file, and says
+/// what it wrote.
+fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rewritten, String> {
+    let folder = at.record.as_path();
+    let record = record::read(files, folder)
+        .map_err(|error| error.to_string())?
+        .ok_or("the record of setup is gone")?;
+    let http = record::read_http(files, folder)
+        .map_err(|error| error.to_string())?
+        .ok_or("the record of setup is not in the form http")?;
+    let now = files
+        .read(at.file)
+        .map_err(|error| error.to_string())?
+        .ok_or("the settings file is gone")?;
+    let undone = entries::undo(&now, &record).map_err(|why| why.to_string())?;
+    let planned = entries::plan(undone.as_deref(), entries).map_err(|why| why.to_string())?;
+    let (named, wanted) = (
+        entries::http_named(&now).unwrap_or_default(),
+        entries::http_named(&planned.after).unwrap_or_default(),
+    );
+    if named == wanted {
+        return Ok(Rewritten::Not);
+    }
+    let ports = |named: &BTreeSet<(String, String)>| {
+        named
+            .iter()
+            .map(|(url, _)| port_of(url).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    let (from, to) = (ports(&named), ports(&wanted));
+    let done = if from == to {
+        Rewritten::Key
+    } else {
+        let join = |ports: BTreeSet<String>| ports.into_iter().collect::<Vec<_>>().join(", ");
+        Rewritten::Port {
+            from: join(from),
+            to: join(to),
+        }
+    };
+    record::write_with(files, folder, &planned.record, Some(&http))
+        .map_err(|why| format!("the record of setup is not written: {why}"))?;
+    files::write_whole_as(
+        files,
+        at.file,
+        &planned.after,
+        Some(Some(&now)),
+        files::As::Own,
+    )
+    .map_err(|why| why.to_string())?;
+    Ok(done)
+}
+
 /// Undoes setup of one profile: the settings file first, then the record. Without a record, as
-/// [`unrecorded`] does.
+/// [`unrecorded`] does. It gives whether the record was in the form `http`.
 fn undo(
     files: &dyn Files,
-    file: &Path,
-    folder: &Path,
+    at: &Profile<'_>,
     home: &Path,
     dry_run: bool,
     output: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let (file, folder) = (at.file, at.record.as_path());
     let Some(record) = record::read(files, folder).map_err(|error| error.to_string())? else {
-        return unrecorded(files, file, home, dry_run, output);
+        return unrecorded(files, file, home, dry_run, output).map(|()| false);
     };
+    let http = record::read_http(files, folder).map_err(|error| error.to_string())?;
     let now = files.read(file).map_err(|error| error.to_string())?;
     let Some(now) = now else {
         if record.before.is_some() {
             return Err("the settings file is gone, and undo writes no file in its place".into());
         }
-        if !dry_run {
-            record::remove(files, folder).map_err(|error| error.to_string())?;
+        if dry_run {
+            return Ok(false);
         }
-        return Ok(());
+        record::remove(files, folder).map_err(|error| error.to_string())?;
+        return Ok(http.is_some());
     };
     let undone = entries::undo(&now, &record).map_err(|why| why.to_string())?;
     if dry_run {
         let _ = write!(
             output,
             "{}",
-            entries::diff(
-                &file.display().to_string(),
-                &now,
-                undone.as_deref().unwrap_or_default()
-            )
+            shown_diff(file, &now, undone.as_deref().unwrap_or_default())
         );
-        return Ok(());
+        return Ok(false);
     }
+    // The rights of the file before setup come back, where the form `http` changed them.
+    let rights = match http.as_ref().and_then(|http| http.rights.as_ref()) {
+        Some(rights) => files::As::Back(rights),
+        None => files::As::Like,
+    };
     match &undone {
-        Some(bytes) => files::write_whole(files, file, bytes, Some(Some(&now)))
-            .map_err(|why| why.to_string())?,
+        Some(bytes) => {
+            let refused = files::write_whole_as(files, file, bytes, Some(Some(&now)), rights)
+                .map_err(|why| why.to_string())?;
+            if let Some(why) = refused {
+                let _ = writeln!(
+                    output,
+                    "{}: the rights that the file had before setup are not put back ({why})",
+                    file.display()
+                );
+            }
+        }
         None => {
             // There was no file before setup, and the file is as setup left it.
             if files
@@ -545,7 +1134,7 @@ fn undo(
         "{}: Hive's hook and status line are taken out",
         file.display()
     );
-    Ok(())
+    Ok(http.is_some())
 }
 
 /// Undoes setup of one profile of which the home holds no record (the module doc, Undo): Hive's
@@ -573,11 +1162,7 @@ fn unrecorded(
     })?;
     if let Some(after) = &undone.after {
         if dry_run {
-            let _ = write!(
-                output,
-                "{}",
-                entries::diff(&file.display().to_string(), &now, after)
-            );
+            let _ = write!(output, "{}", shown_diff(file, &now, after));
         } else {
             files::write_whole(files, file, after, Some(Some(&now)))
                 .map_err(|why| why.to_string())?;

@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::setup::json::{self, Shape, Spanned};
 use hive_claude::setup::{
-    Entries, Form, Planned, Record, STATUS_WORDS, SetupError, group, is_hive_handler, plan, undo,
+    Entries, Form, Planned, Record, STATUS_WORDS, SetupError, group, hook_url, is_hive_handler,
+    plan, undo,
 };
 use proptest::prelude::*;
 use serde_json::Value;
@@ -28,6 +29,22 @@ fn entries() -> Entries {
         home: None,
         form: Form::Command,
     }
+}
+
+/// The entries of the form `http`, with an invented key.
+fn http() -> Entries {
+    Entries {
+        form: Form::Http {
+            url: hook_url(4317),
+            key: "an-invented-key-of-forty-three-characters-1".to_owned(),
+        },
+        ..entries()
+    }
+}
+
+/// The entries of the command and of the form `http`, which each property holds.
+fn each_form() -> [(&'static str, Entries); 2] {
+    [("command", entries()), ("http", http())]
 }
 
 fn corpus() -> Vec<(PathBuf, Vec<u8>)> {
@@ -113,10 +130,16 @@ fn by_the_spans(record: &Record) -> Record {
 
 #[test]
 fn the_corpus_round_trips_byte_for_byte() {
+    for (form, entries) in each_form() {
+        round_trips(form, &entries);
+    }
+}
+
+fn round_trips(form: &str, entries: &Entries) {
     for (path, text) in corpus() {
         for (layout, before) in layouts(&text) {
-            let named = format!("{} ({layout})", path.display());
-            let Planned { after, record } = plan(Some(&before), &entries())
+            let named = format!("{} ({layout}, the form {form})", path.display());
+            let Planned { after, record } = plan(Some(&before), entries)
                 .unwrap_or_else(|why| panic!("{named}: setup plans: {why}"));
             json::read(&after)
                 .unwrap_or_else(|why| panic!("{named}: the file after reads: {why:?}"));
@@ -134,18 +157,18 @@ fn the_corpus_round_trips_byte_for_byte() {
                     .collect();
                 assert_eq!(
                     ours,
-                    [&group(*point, &entries()).value()],
+                    [&group(*point, entries).value()],
                     "{named}: one group of Hive's at {}",
                     point.name()
                 );
             }
             assert_eq!(
                 set["statusLine"]["command"],
-                entries().status_line.as_str(),
+                entries.status_line.as_str(),
                 "{named}"
             );
             assert_eq!(
-                plan(Some(&after), &entries()),
+                plan(Some(&after), entries),
                 Err(SetupError::AlreadySet),
                 "{named}: setup does not set up twice"
             );
@@ -584,9 +607,11 @@ proptest! {
         doc in settings(),
         layout in layout(),
         pick in any::<prop::sample::Index>(),
+        form in any::<prop::sample::Index>(),
     ) {
         let before = render(&doc, &layout);
-        let Planned { after, record } = plan(Some(&before), &entries())
+        let (_, entries) = &each_form()[form.index(2)];
+        let Planned { after, record } = plan(Some(&before), entries)
             .unwrap_or_else(|why| panic!("{:?}: {why}", String::from_utf8_lossy(&before)));
         prop_assert_eq!(undo(&after, &by_the_spans(&record)).unwrap(), Some(before.clone()));
         let all = changes(&json::read(&before).unwrap());

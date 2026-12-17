@@ -14,6 +14,88 @@ fn entries() -> Entries {
     }
 }
 
+/// The entries of setup in the form `http`, for the daemon at the port 4317, with an invented key.
+fn http() -> Entries {
+    Entries {
+        form: Form::Http {
+            url: hook_url(4317),
+            key: "an-invented-key-of-forty-three-characters-0".to_owned(),
+        },
+        ..entries()
+    }
+}
+
+/// In the form `http` each point but the start gets a hook of the type `http` with the key in its
+/// header and no `async`, with a timeout of one second but at the points that hand the spool
+/// ahead, and none at the end of a session; the start and the status line stay commands.
+#[test]
+fn the_form_http_posts_at_every_point_but_the_start_and_the_status_line_stays_a_command() {
+    let planned = plan(None, &http()).expect("setup plans on no file");
+    let after: Value = serde_json::from_slice(&planned.after).expect("JSON");
+    for point in HookPoint::READ {
+        let handlers = &after[HOOKS][point.name()][0]["hooks"];
+        assert_eq!(
+            handlers.as_array().map(Vec::len),
+            Some(1),
+            "{}",
+            point.name()
+        );
+        let handler = &handlers[0];
+        if *point == HookPoint::SessionStart {
+            assert_eq!(handler["type"], "command", "the start stays a command");
+            assert_eq!(handler["command"], BINARY);
+            continue;
+        }
+        let mut expected = serde_json::json!({
+            "type": "http",
+            "url": "http://127.0.0.1:4317/hooks/claude-code",
+            "headers": {"Authorization": "Bearer an-invented-key-of-forty-three-characters-0"},
+        });
+        match point {
+            HookPoint::SessionEnd => {}
+            HookPoint::Stop | HookPoint::StopFailure | HookPoint::Interrupt => {
+                expected["timeout"] = Value::from(TIMEOUT);
+            }
+            _ => expected["timeout"] = Value::from(HTTP_TIMEOUT),
+        }
+        assert_eq!(
+            handler,
+            &expected,
+            "{}: look at handler in crates/hive-claude/src/setup/mod.rs",
+            point.name()
+        );
+        assert!(is_hive_handler(handler), "{}", point.name());
+    }
+    assert_eq!(after[STATUS_LINE]["type"], "command");
+    assert_eq!(
+        undo(&planned.after, &planned.record).expect("undo"),
+        None,
+        "undo of a file that setup made removes it"
+    );
+    let before = SETTINGS_OF_THE_PERSON.as_bytes();
+    let planned = plan(Some(before), &http()).expect("setup plans");
+    assert_eq!(
+        undo(&planned.after, &planned.record)
+            .expect("undo")
+            .as_deref(),
+        Some(before),
+        "undo gives the bytes before"
+    );
+    let found = undo_unrecorded(&planned.after)
+        .expect("undo without a record")
+        .after
+        .expect("undo without a record finds Hive's groups");
+    assert!(
+        !text(&found).contains("\"http\""),
+        "undo without a record finds the hooks of the form http: {}",
+        text(&found)
+    );
+}
+
+/// A settings file of the person's, for the form `http`.
+const SETTINGS_OF_THE_PERSON: &str =
+    "{\n  \"model\": \"sonnet\",\n  \"hooks\": {\n    \"Stop\": []\n  }\n}\n";
+
 /// The home of Hive of the tests where setup ran under one other than the default.
 const HOME: &str = "/srv/hive homes/one";
 
@@ -662,4 +744,27 @@ fn the_diff_names_each_changed_line_with_three_lines_around_it() {
         "--- s\n+++ s\n@@ -0,0 +1 @@\n+{}\n"
     );
     assert_eq!(diff("s", b"x\r\n", b"x\r\n"), "--- s\n+++ s\n");
+}
+
+/// What Hive's hooks of the form `http` name is read from the file whatever its layout: the
+/// address and the header of each, none in the form `command`, and nothing of a file that does not
+/// read.
+#[test]
+fn the_address_and_the_key_that_the_hooks_of_the_form_http_name_are_read_whatever_the_layout() {
+    let planned = plan(None, &http()).expect("setup plans on no file");
+    let named = http_named(&planned.after).expect("the file reads");
+    assert_eq!(
+        named,
+        BTreeSet::from([(
+            hook_url(4317),
+            "Bearer an-invented-key-of-forty-three-characters-0".to_owned()
+        )])
+    );
+    let value: Value = serde_json::from_slice(&planned.after).expect("the file reads");
+    let laid_out = serde_json::to_vec(&value).expect("the file writes");
+    assert_ne!(laid_out, planned.after);
+    assert_eq!(http_named(&laid_out), Some(named));
+    let command = plan(None, &entries()).expect("setup plans on no file");
+    assert_eq!(http_named(&command.after), Some(BTreeSet::new()));
+    assert_eq!(http_named(b"{ not json"), None);
 }
