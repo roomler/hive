@@ -25,11 +25,11 @@ use crate::finding::{FindingId, MeasureName, ProposalId};
 use crate::handle::{Handle, PatternName};
 use crate::id::{
     AccountFingerprint, AccountId, ExternalId, LoopId, PersonId, ProfileKey, ProjectId,
-    ReportedName, StepId, WorkspaceId,
+    ReportedName, StepId, TimerId, WorkspaceId,
 };
 use crate::name::{
-    AgentName, HarnessName, LandscapeName, RoleName, RuleName, RunName, ScheduleName, SwarmName,
-    TemplateName, WorkflowName, WorkflowStepName,
+    AgentName, HarnessName, JobName, LandscapeName, RoleName, RuleName, RunName, ScheduleName,
+    SwarmName, TemplateName, TimerKey, WorkflowName, WorkflowStepName,
 };
 use crate::needs::NeedsYouId;
 use crate::placement::{AccountRef, DialSetting};
@@ -515,6 +515,7 @@ fn leaves() -> Vec<Leaf> {
         id_leaf(SessionId::new),
         id_leaf(StepId::new),
         id_leaf(TaskId::new),
+        id_leaf(TimerId::new),
         id_leaf(TurnId::new),
         id_leaf(WorkspaceId::new),
         name_leaf::<AgentName>(),
@@ -522,6 +523,7 @@ fn leaves() -> Vec<Leaf> {
         name_leaf::<ConnectorName>(),
         name_leaf::<HarnessName>(),
         name_leaf::<InputName>(),
+        name_leaf::<JobName>(),
         name_leaf::<LandscapeName>(),
         name_leaf::<MeasureName>(),
         name_leaf::<OutputName>(),
@@ -532,6 +534,7 @@ fn leaves() -> Vec<Leaf> {
         name_leaf::<ScheduleName>(),
         name_leaf::<SwarmName>(),
         name_leaf::<TemplateName>(),
+        name_leaf::<TimerKey>(),
         name_leaf::<WorkflowName>(),
         name_leaf::<WorkflowStepName>(),
         leaf::<ExternalId>(

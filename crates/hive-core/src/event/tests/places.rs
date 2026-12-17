@@ -54,6 +54,10 @@ pub(in crate::event) const LEFT_OUT: &[(&str, &str)] = &[
     ),
     ("Timestamp", "a point in time, which names nothing"),
     (
+        "TimerKey",
+        "what a job keys a timer by, opaque to all but the job that set it, which names nothing",
+    ),
+    (
         "Resume",
         "where an import goes on from in a transcript, opaque to all but the adapter that gave it, which names nothing",
     ),
@@ -84,6 +88,7 @@ const PATTERN: What = Definition("a pattern of the sanitizer");
 const TOOL_CLASS: What = Definition("a class of tools of Hive's own, or the tools of a connector");
 const POINT: What = Definition("a point of the interceptor");
 const SKILL: What = Definition("a skill, by the name under which its harness knows it");
+const JOB: What = Definition("a job of Hive's own, which the build defines");
 
 /// Every place of the data of every kind whose type names something by no id
 /// ([`names_by_no_id`]), by the kind's stored name and the path of the place as the file of the
@@ -613,6 +618,10 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/transcript",
         Join(&[("import.progressed", "/transcript")]),
     ),
+    // A timer names the job of Hive's own that runs when it fires, which the build defines.
+    ("timer.set", "/job", JOB),
+    ("timer.fired", "/job", JOB),
+    ("timer.cancelled", "/job", JOB),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

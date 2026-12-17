@@ -28,7 +28,7 @@ use crate::event::{
 use crate::finding::{FindingId, ProposalId};
 use crate::id::{
     AccountId, AgentId, ExternalId, LoopId, NodeId, PersonId, ProjectId, RunId, SessionId, StepId,
-    TurnId, WorkspaceId,
+    TimerId, TurnId, WorkspaceId,
 };
 use crate::name::HarnessName;
 use crate::needs::NeedsYouId;
@@ -397,6 +397,7 @@ fn every_id() -> Vec<(&'static str, Ids)> {
         ("AccountId", (made!(AccountId), Vec::new())),
         ("PersonId", (made!(PersonId), Vec::new())),
         ("LoopId", (made!(LoopId), Vec::new())),
+        ("TimerId", (made!(TimerId), Vec::new())),
         (
             "EventId",
             with(made!(EventId), &[event.to_string(), report.to_string()]),
@@ -537,6 +538,7 @@ id_types!(
     AccountId,
     PersonId,
     LoopId,
+    TimerId,
     EventId,
     FindingId,
     ProposalId,

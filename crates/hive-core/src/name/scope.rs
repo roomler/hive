@@ -83,6 +83,14 @@ const NAMES: &[(&str, Scope)] = &[
         Scope::Not("a name of the person's landscape file, of which there is one"),
     ),
     (
+        "JobName",
+        Scope::Not("a job of Hive's own, which the build defines, of which there is one list"),
+    ),
+    (
+        "TimerKey",
+        Scope::Not("what a job keys its timers by, which the job names beside it"),
+    ),
+    (
         "AccountName",
         Scope::Not("the person's label of one of their accounts, of which there is one list"),
     ),

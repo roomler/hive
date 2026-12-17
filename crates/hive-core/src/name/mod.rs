@@ -191,6 +191,19 @@ define_name! {
     LandscapeName
 }
 
+define_name! {
+    /// The name of a job of Hive's own, which the scheduler runs at its times, such as `retention`
+    /// or `limits` (`docs/concepts/scheduler.md`). It is unique among the jobs of a build, and a
+    /// timer names the job that runs when it fires.
+    JobName
+}
+
+define_name! {
+    /// What a job of Hive keys a timer by, past where the timer stands, such as the turn after
+    /// which a session is idle: at most one timer of a job is live for one place and one key.
+    TimerKey
+}
+
 /// Why a text is not a name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NameError;

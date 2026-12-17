@@ -85,6 +85,18 @@ const ACROSS: &[(&str, &str, Edge, &str)] = &[
         "a progress counts bytes only where it counts a whole line",
     ),
     (
+        "timer.fired",
+        "/data/late/by",
+        Edge::Lowest,
+        "a late firing is late by the time from its due to its beginning",
+    ),
+    (
+        "timer.fired",
+        "/data/late/by",
+        Edge::Highest,
+        "a late firing is late by the time from its due to its beginning",
+    ),
+    (
         "loop.iteration",
         "/data/checked/exit/code",
         Edge::Lowest,
