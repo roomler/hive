@@ -238,6 +238,8 @@ pub struct RunView {
     /// From the trigger to the outcome, or to the `at` of the answer. The outcome of a run that Hive
     /// opened around a session started by hand is the last end of its sessions, so where
     /// [`RunView::quiet_since`] is set the duration reads to it, whether the run has closed or not.
+    /// Where such a run holds an end that stands of another outcome than the close, such as a stop,
+    /// that end is its outcome, and the duration reads to it.
     pub duration: Duration,
     /// The sum of the durations of its agents.
     pub agent_time: Duration,
@@ -253,14 +255,16 @@ pub struct RunView {
     pub tasks: Option<Progress>,
     /// For a run that Hive opened around a session started by hand where every session of it has
     /// an end that stands, the last of those ends: the run is quiet since then. `null` for a run
-    /// that Hive launched and while a session of the run has not ended. A session that goes on
-    /// takes it back. An answer leaves out a member that is `null`.
+    /// that Hive launched, while a session of the run has not ended, and for a run that holds an
+    /// end that stands of another outcome than the close, such as a stop, since no close of the
+    /// hour comes to it. A session that goes on takes it back. An answer leaves out a member that
+    /// is `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_since: Option<Timestamp>,
     /// For the same run, the time at which it closes, or closed, by the rule of the run tree: an
     /// hour after [`RunView::quiet_since`] (`CLOSE_AFTER_MS` and `Tree::quiet` of the projection
-    /// of the tree). `null` where `quiet_since` is. An answer leaves out a member that is
-    /// `null`.
+    /// of the tree). `null` where `quiet_since` is, a run that holds a stop among them. An answer
+    /// leaves out a member that is `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closes_at: Option<Timestamp>,
 }
