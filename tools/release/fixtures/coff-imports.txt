@@ -1,0 +1,54 @@
+
+File: hive.exe
+Format: COFF-x86-64
+Arch: x86_64
+AddressSize: 64bit
+Import {
+  Name: ws2_32.dll
+  ImportLookupTableRVA: 0x7A8DB0
+  ImportAddressTableRVA: 0x6447D8
+  Symbol: recv (0)
+  Symbol: WSASocketW (0)
+}
+Import {
+  Name: kernel32.dll
+  ImportLookupTableRVA: 0x7A8C20
+  ImportAddressTableRVA: 0x644648
+  Symbol: GetLastError (0)
+}
+Import {
+  Name: api-ms-win-core-synch-l1-2-0.dll
+  ImportLookupTableRVA: 0x7A8A68
+  ImportAddressTableRVA: 0x644490
+  Symbol: WaitOnAddress (0)
+}
+Import {
+  Name: advapi32.dll
+  ImportLookupTableRVA: 0x7A89F0
+  ImportAddressTableRVA: 0x644418
+  Symbol: RegOpenKeyExW (0)
+}
+Import {
+  Name: ntdll.dll
+  ImportLookupTableRVA: 0x7A8D18
+  ImportAddressTableRVA: 0x644740
+  Symbol: NtWriteFile (0)
+}
+Import {
+  Name: bcryptprimitives.dll
+  ImportLookupTableRVA: 0x7A8C10
+  ImportAddressTableRVA: 0x644638
+  Symbol: ProcessPrng (0)
+}
+Import {
+  Name: KERNEL32.dll
+  ImportLookupTableRVA: 0x7A85D8
+  ImportAddressTableRVA: 0x644000
+  Symbol: CreateFileW (0)
+}
+Import {
+  Name: USERENV.dll
+  ImportLookupTableRVA: 0x7A8960
+  ImportAddressTableRVA: 0x644388
+  Symbol: GetUserProfileDirectoryW (0)
+}

@@ -1,0 +1,36 @@
+hive v0.1.0 (/src/hive/crates/hive)
+axum feature "http1"
+axum v0.8.9
+axum-core feature "default"
+axum-core v0.5.6
+bytes feature "default"
+bytes v1.12.2
+bytes feature "std"
+bytes v1.12.2
+hive-adapter feature "default"
+hive-adapter v0.1.0 (/src/hive/crates/hive-adapter)
+hive-core feature "default"
+hive-core v0.1.0 (/src/hive/crates/hive-core)
+hive-core feature "default" (*)
+hive-api feature "default"
+hive-api v0.1.0 (/src/hive/crates/hive-api)
+hive-claude feature "default"
+hive-claude v0.1.0 (/src/hive/crates/hive-claude)
+hive-registry feature "default"
+hive-registry v0.1.0 (/src/hive/crates/hive-registry)
+hive-rules feature "default"
+hive-rules v0.1.0 (/src/hive/crates/hive-rules)
+hive-store feature "default"
+hive-store v0.1.0 (/src/hive/crates/hive-store)
+rusqlite feature "bundled"
+rusqlite v0.41.1
+libsqlite3-sys feature "bundled"
+libsqlite3-sys v0.37.0
+cc feature "default"
+cc v1.2.60
+serde feature "derive"
+serde v1.0.230
+serde_derive feature "default"
+serde_derive v1.0.230 (proc-macro)
+tokio feature "time"
+tokio v1.52.1

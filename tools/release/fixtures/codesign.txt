@@ -1,0 +1,2 @@
+hive: valid on disk
+hive: satisfies its Designated Requirement

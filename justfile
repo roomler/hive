@@ -175,6 +175,10 @@ twins:
 release-version *tag:
     node tools/release/version.mjs {{ tag }}
 
+# The notes of a release into a file, from the changes since the tag before: `just release-notes dist/notes.md v0.1.0`.
+release-notes file *tag:
+    node tools/release/notes.mjs {{ file }} {{ tag }}
+
 # Write a version into the root manifest and the lock file, for the build of a release. It changes the checkout.
 release-stamp version:
     node tools/release/version.mjs --stamp {{ version }}
@@ -182,6 +186,14 @@ release-stamp version:
 # The web UI, and the binary of a release for one target: `just release-build x86_64-unknown-linux-gnu`.
 release-build target: ui
     node tools/release/build.mjs {{ target }}
+
+# Hold the binary of a target to what a release is: no feature of the tests, and the floor of its system.
+release-inspect target:
+    node tools/release/inspect.mjs {{ target }}
+
+# Pack the binary of a target and its README into dist/: `just release-archive x86_64-pc-windows-msvc 0.1.0`.
+release-archive target version:
+    node tools/release/archive.mjs {{ target }} {{ version }}
 
 # Write SHA256SUMS of the archives in a folder.
 release-sums folder="dist":
