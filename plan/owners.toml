@@ -162,8 +162,9 @@ B01 = [
   "ui/src/App.vue",
 ]
 
-# The justfile is held in turn. B01 wrote it, B02 adds the checks that CI runs, B22 the recipes of a
-# release, B23 the lanes of the night, B25 the check of the nodes and B51 the landing of a block.
+# The justfile is held in turn, in this order. B01 wrote it, B02 adds the checks that CI runs, B22 the
+# recipes of a release, B25 the check of the nodes, B23 the lanes of the night and B51 the landing of a
+# block.
 # `.config/` is for the settings of the tools that CI runs: the test runner reads its file there, and
 # the others are told where theirs is.
 #

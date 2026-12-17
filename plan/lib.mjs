@@ -21,6 +21,33 @@ const LONG_DASH = new RegExp("[" + String.fromCharCode(0x2013, 0x2014) + "]");
 // The paths of every block are written in one place, plan/owners.toml, and nowhere in the block files.
 export const readOwners = () => parseMap(fs.readFileSync(new URL("./owners.toml", import.meta.url), "utf8"));
 
+// The blocks of its phase that an acceptance leaves to the acceptance of the next phase.
+export const laterOf = (b) => (b && b.accept && b.accept.later) || [];
+
+// What is wrong with the blocks that the acceptances leave to the next one, as sentences. A block left
+// to the next acceptance is a block of the same phase and no acceptance, and the last phase has no next.
+export function laterProblems(blocks) {
+  const byId = Object.fromEntries(blocks.map((b) => [b.id, b]));
+  const accept = {};
+  for (const b of blocks) if (b.accept) accept[b.phase] = b;
+  const problems = [];
+  for (const b of blocks) {
+    for (const id of laterOf(b)) {
+      if (!byId[id] || byId[id].phase !== b.phase || byId[id].accept) problems.push(`${b.id}: leaves ${id} to the next acceptance, which is no block of its phase`);
+    }
+    if (laterOf(b).length && !accept[b.phase + 1]) problems.push(`${b.id}: leaves blocks to the next acceptance, and its phase is the last`);
+  }
+  return problems;
+}
+
+// What an acceptance starts after, in words: every block of its phase but those it leaves to the next
+// acceptance, and the blocks that the acceptance before it left to it. `name` writes a block.
+export function acceptAfter(plan, b, name) {
+  const but = laterOf(b);
+  const left = laterOf(plan.accept[b.phase - 1]);
+  return `every block of phase ${b.phase}${but.length ? " but " + but.map(name).join(", ") : ""}${left.length ? ", and " + left.map(name).join(", ") + " of phase " + (b.phase - 1) : ""}`;
+}
+
 export function load() {
   const owners = readOwners();
   const source = [...foundations, ...see, ...steer, ...launch, ...spread, ...know];
@@ -65,15 +92,19 @@ export function load() {
     if (b.platforms.length) marks.add("platform");
     b.labels = ["platform", "nodes"].filter((l) => marks.has(l));
   });
-  // acceptance blocks: one per phase from 1 on, depending on everything of its phase and on the acceptance before it
+  // acceptance blocks: one per phase from 1 on, depending on everything of its phase and on the acceptance before it.
+  // `accept.later` names blocks of its phase that it does not start after. Each of them is closed before the
+  // acceptance of the next phase starts instead, which then starts after it.
   const accept = {};
   for (const b of blocks) if (b.accept) accept[b.phase] = b;
   for (const p of PHASES) if (p.n >= 1 && !accept[p.n]) problems.push(`phase ${p.n}: no acceptance block`);
+  problems.push(...laterProblems(blocks));
   for (const b of blocks) {
     b.depsOwn = [...b.deps];
     if (!b.accept) continue;
-    const mine = blocks.filter((x) => x.phase === b.phase && x.id !== b.id).map((x) => x.id);
-    b.deps = [...new Set([...b.deps, ...mine, ...(accept[b.phase - 1] ? [accept[b.phase - 1].id] : [])])];
+    const mine = blocks.filter((x) => x.phase === b.phase && x.id !== b.id && !laterOf(b).includes(x.id)).map((x) => x.id);
+    const left = laterOf(accept[b.phase - 1]);
+    b.deps = [...new Set([...b.deps, ...mine, ...(accept[b.phase - 1] ? [accept[b.phase - 1].id] : []), ...left])];
   }
   const freeze = blocks.find((b) => b.freeze);
   if (!freeze) problems.push("no block declares the contract freeze");

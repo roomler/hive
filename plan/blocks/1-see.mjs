@@ -24,7 +24,6 @@ export default [
     ],
     done: [
       ["script", "The SQLite store passes the contract suite of B04 on the three systems."],
-      ["script", "The kill test passes at every point of an append, a thousand rounds a night."],
       ["script", "Dropping and rebuilding every projection of the twelve-hour sample gives identical rows."],
       ["verifier", "A reviewer in a fresh session finds no path that writes a body without the gate."],
     ],
@@ -34,7 +33,7 @@ export default [
       ["integration", "Kill at every point of an append, then restart, on the three systems."],
       ["soak", "A simulated week of events: the ingest rate and the query times stay inside their budgets."],
     ],
-    needs: ["B04. Gate: the contract freeze (B07)."],
+    needs: ["B04. Gate: the contract freeze (B07).", "The kill test a thousand rounds a night is a line of B23, which runs it in a lane of the night, and it holds before B40 starts. It moved there with B23 on the coordinator's reading of 2026-12-18 of the person's decision of 2026-12-17, and this block closes on its other lines."],
     platforms: [
       "Windows: a file another process holds open cannot be replaced, so backup and migration copy and swap with retries. Endpoint protection scans the journal file, and the ingest rate is measured with it on a real node (B25).",
       "macOS and Linux: durable writes differ per file system. The kill test runs on the default file system of each hosted image.",
@@ -200,7 +199,7 @@ export default [
       ["script", "With the daemon stopped in the middle of a scenario, the session finishes and the tree is complete after the import."],
       ["script", "A recorded session that creates, moves and deletes tasks, in its own agent and in a worker, gives each task once, with each status that the harness reported and the agent that moved it."],
       ["node", "A hook stays under the budget of its form on a node with endpoint protection, over a hundred calls: the round trip of the type `http`, and Hive's share of the type `command` above the start of an empty process measured in turn with it."],
-      ["person", "One day of the person's own sessions is observed with the existing status line still in place."],
+      ["person", "One day of the person's own sessions is observed with the existing status line still in place. It is judged inside the three days of use of B26, and the block closes without waiting for it."],
     ],
     tests: [
       ["unit", "Every payload shape, every tool name."],
@@ -246,7 +245,7 @@ export default [
       ["script", "The fixtures of every supported version import to their expected events, and an unknown shape is counted, not dropped silently."],
       ["script", "An import interrupted at any line and resumed gives the same log as one pass."],
       ["script", "A file appended to by a second process at random intervals is followed without a lost or doubled line, on the three systems."],
-      ["person", "The corpus check on the person's own history reports less than 0.5 % skipped lines, or each skipped shape gets a ticket."],
+      ["person", "The corpus check on the person's own history reports less than 0.5 % skipped lines, or each skipped shape gets a ticket. It is judged inside the three days of use of B26, and the block closes without waiting for it."],
     ],
     tests: [
       ["unit", "Each line shape of each version."],
@@ -358,7 +357,7 @@ export default [
     done: [
       ["script", "The snapshot of every sample run equals the reference at 80, 120 and 200 columns."],
       ["script", "The pseudo-terminal smoke passes on the three systems."],
-      ["person", "The person keeps it open beside the editor for a working day and lists what is missing."],
+      ["person", "The person keeps it open beside the editor for a working day and lists what is missing. It is judged inside the three days of use of B26, and the block closes without waiting for it."],
     ],
     tests: [
       ["snapshot", "Every state of every golden log, at three widths."],
@@ -397,7 +396,7 @@ export default [
       ["script", "Each panel shows the numbers of the API for every sample run, in three browser engines."],
       ["script", "The page works with the network cut, and its bundle is under the budget."],
       ["script", "The filter set to one project changes every panel, and survives a reload."],
-      ["person", "The person compares the tab with the reviewed mock and lists the differences that matter."],
+      ["person", "The person compares the tab with the reviewed mock and lists the differences that matter. It is judged inside the three days of use of B26, and the block closes without waiting for it."],
     ],
     tests: [
       ["unit", "The live store: order, cursor, reconnection."],
@@ -420,7 +419,7 @@ export default [
     phase: 1, area: "web", klass: "B", mix: "ui", lanes: 4, person: 60, deps: ["B05"], after: ["B14", "B17"],
     goal: "One run as a tree of cards, live. A card opens into its sessions and into what the agent was given and what it used.",
     tasks: [
-      [1, "A spike at the start: two or three graph libraries on the twelve-hour sample. Layout with forty cards, live updates, size. One page of findings, and the person picks."],
+      [1, "A spike at the start: two or three graph libraries on the twelve-hour sample. Layout with forty cards, live updates, size. One page of findings, which stays for a later pick."],
       [2, "The tree: the run card, and an agent card with role, hosting, harness, tier, account, node, generation, cache, context, durations, requests and cost."],
       [1.5, "Large runs: finished subtrees fold, the generations of one agent are one card with a strip, zoom, pan and find."],
       [2, "Inside a card: the timeline of its sessions with rotations and compactions, and the lists of given and used that phase 1 can fill: tools by class with calls, failures and time, MCP servers and how many of their tools were called, skills offered and loaded."],
@@ -434,16 +433,16 @@ export default [
       ["script", "The browser flow passes: open the twelve-hour run, find the worker that rotated nine times, open its timeline, read its cost."],
       ["script", "Every number on a card equals the API's, for every sample run."],
       ["script", "A live scenario adds and updates cards without the layout jumping."],
-      ["person", "The person picks the library after the spike, and signs off the picture of each sample run."],
+      ["person", "The person signs off the picture of each sample run."],
     ],
     tests: [
       ["component", "Card, timeline and the given and used lists."],
       ["end to end", "Browser flows on golden logs and on a live scenario."],
       ["snapshot", "One picture per sample run."],
     ],
-    needs: ["B05. Joins with B14 and with the shell of B17.", "The person's choice after the spike."],
+    needs: ["B05. Joins with B14 and with the shell of B17.", "No pick of a library: the block closes on its own canvas (D1 on its ticket), on the coordinator's reading of 2026-12-18 of the person's decision of 2026-12-17. The page of the spike stays for a later pick."],
     open: [
-      ["Which library draws the graph?", "Decided by the spike, on the real sample. The Knowledge tab (B67) uses the same one."],
+      ["Which library draws the graph?", "The block's own canvas, and the pick of a library is no gate of this block. The page of the spike, on the real sample, stays for a later pick. The Knowledge tab (B67) uses the same one."],
       ["How do the cards of another block reach the graph?", "As B17 settles it for the tabs of the shell: by their folder. The graph reads the folders under `ui/src/tabs/graph/cards/` with a glob import, so that the block which adds a card writes into its own folder only."],
     ],
     refs: ["docs/concepts/run.md (the execution graph, inside a card, durations)", "docs/concepts/cockpit.md", "docs/examples/content-production.md (the tree as it ran)"],
@@ -499,7 +498,7 @@ export default [
     done: [
       ["script", "Each detector fires on its golden log and stays silent on its counter-example."],
       ["script", "The findings on the `ep-7` sample equal the list under \"What the picture shows\" on its docs page, item for item, or each difference is explained in the ticket."],
-      ["person", "The person rates the first fifty findings on their own history."],
+      ["person", "The person rates the first fifty findings on their own history. It is judged inside the three days of use of B26, and the block closes without waiting for it."],
     ],
     tests: [
       ["replay", "Two golden logs per detector."],
@@ -580,7 +579,7 @@ export default [
   {
     id: "B23",
     title: "Nightly lanes: soak, budgets, mutation, fuzzing, the coverage ledger",
-    phase: 1, area: "test", klass: "B", mix: "standard", lanes: 3, person: 20, deps: ["B02", "B06"], after: ["B22"],
+    phase: 1, area: "test", klass: "B", mix: "standard", lanes: 3, person: 20, deps: ["B02", "B06"], after: ["B22", "B25"],
     goal: "The checks that are too slow for every change, and the one list that says what has a test and what does not.",
     tasks: [
       [1, "Soak: a simulated week through a real daemon, with thousands of sessions and millions of events. Memory, open handles, file size and query times stay inside budgets."],
@@ -595,12 +594,13 @@ export default [
     done: [
       ["script", "Each lane fails on a seeded fault: a leak, a slow query, a mutant that survives, a parser crash, an event kind without a test."],
       ["script", "The ledger is generated, checked in and compared in CI."],
+      ["script", "The kill test of B08 passes at every point of an append, a thousand rounds a night, in a lane of the night."],
     ],
     tests: [
       ["static", "The ledger's generator has tests: a kind with a test, without one, and with a written reason."],
       ["integration", "Each lane against its seeded fault, on a branch."],
     ],
-    needs: ["B02 and B06. Gate: the contract freeze (B07). Joins with B22, which holds the `justfile` before it."],
+    needs: ["B02 and B06. Gate: the contract freeze (B07). Joins with B22 and B25, which hold the `justfile` before it.", "B26 does not wait for this block, on the person's decision of 2026-12-17: it is built beside phase 2 and closed before B40 starts, and not before B26.", "The kill test of B08 a thousand rounds a night moved here, and B25 holds the `justfile` before this block, on the coordinator's reading of 2026-12-18 of the same decision."],
     open: [
       ["How long may the night take?", "Two hours on hosted runners. What does not fit moves to a weekly lane."],
       ["How does another block add its target to a lane?", "By its folder. A lane runs what it finds under a folder that every crate may have, so that a block adds a file of its own and no line of the workflow. Where a tool wants one file that names every target, as the manifest of a fuzzing package does, that file is asked for as a shared path in the ownership map, with a contract change."],
@@ -628,21 +628,21 @@ export default [
     ],
     done: [
       ["script", "A fixture altered on purpose makes the canary open a ticket with the right diff."],
-      ["script", "The smoke's totals match the provider's within 2 % for seven nights in a row."],
+      ["script", "The smoke's totals match the provider's within 2 % for seven nights in a row. The nights may run inside the three days of use of B26, and the line holds before phase 2 is switched on: B24 is closed before B40 starts."],
       ["person", "The API key is stored as a repository secret with a daily cap, by the person."],
     ],
     tests: [
       ["live", "The canary and the smoke, nightly, on Linux. Weekly on Windows and macOS."],
       ["integration", "The shape differ on seeded changes: a new key, a changed type, a missing event."],
     ],
-    needs: ["B12 and B13.", "An API account with a budget, and its key as a repository secret, from the person."],
+    needs: ["B12 and B13.", "B26 does not wait for this block, on the person's decision of 2026-12-17: its seven nights in a row may run inside the three days of use of B26, and B40 starts after it.", "An API account with a budget, and its key as a repository secret, from the person."],
     open: [["How large is the nightly cap?", "One US dollar. The smoke is a single short session."]],
     refs: ["docs/testing.md (no model in a test)", "docs/concepts/harness.md (capabilities)"],
   },
   {
     id: "B25",
     title: "Test landscape and `hive-selftest` on real nodes",
-    phase: 1, area: "test", klass: "C", mix: "platform", lanes: 3, person: 120, deps: ["B06"], after: ["B22", "B23"], labels: ["platform", "nodes"],
+    phase: 1, area: "test", klass: "C", mix: "platform", lanes: 3, person: 120, deps: ["B06"], after: ["B22"], labels: ["platform", "nodes"],
     goal: "The nodes that no hosted runner resembles (a locked-down laptop, a server nobody is logged into) take part in every phase's checks, through a carrier that already reaches them.",
     tasks: [
       [1, "The test landscape: a file under `~/.hive/landscapes/` that lists test nodes by the names the person gave them, with tags for system, kind of session, network, and managed or not. The repository holds a version without names."],
@@ -672,7 +672,7 @@ export default [
       ["node", "The selftest across the test landscape."],
     ],
     needs: [
-      "B06. Joins with B22, whose build it delivers, and with B23, after which it holds the `justfile`.",
+      "B06. Joins with B22, whose build it delivers, and after which it holds the `justfile`. B23 holds it after this block.",
       "Nodes in a Roomler organisation of the person's own, tagged and enabled by the person. An organisation of throwaway virtual machines for what must not be tried on a machine somebody uses: uninstall, restart, sleep and wake, a full disk.",
     ],
     platforms: [
@@ -690,7 +690,7 @@ export default [
   {
     id: "B26",
     title: "Accept phase 1 · See",
-    phase: 1, area: "accept", klass: "C", mix: "accept", lanes: 2, person: 360, deps: [], accept: { days: 3 }, labels: ["nodes"],
+    phase: 1, area: "accept", klass: "C", mix: "accept", lanes: 2, person: 360, deps: [], accept: { days: 3, later: ["B23", "B24"] }, labels: ["nodes"],
     goal: "Phase 1 is in daily use: a real twelve-hour run with thirty-odd workers is drawn live, and its totals match a recount from the transcripts within 2 %.",
     tasks: [
       [1.5, "The recount: a program of its own, in another language and sharing no code with the importer, that reads the transcripts of a run and prices them from the price table."],
@@ -705,6 +705,7 @@ export default [
       ["person", "The twelve-hour run was watched live, and the picture was right."],
       ["script", "Hive's totals and the recount's differ by less than 2 % on that run."],
       ["node", "The cells of phase 1 are green: an unmanaged node of each system, and one locked-down node in observe mode."],
+      ["person", "The person lines of B12, B13, B16, B17 and B20 are judged inside the three days, and each is ticked on the ticket of its block or its finding is filed."],
       ["person", "The findings of the three days are fixed or filed, and the person says phase 1 is in daily use."],
       ["script", "The plan is re-based on measured figures and the later tickets are updated."],
     ],
@@ -713,7 +714,7 @@ export default [
       ["end to end", "The recount against Hive on the acceptance run and on every sample log."],
       ["node", "The cells of phase 1 through the test landscape."],
     ],
-    needs: ["Every block of phase 1.", "A day of real work with a coordinator and its workers, which is the person's ordinary day."],
+    needs: ["B23 and B24 are left to B40, on the person's decision of 2026-12-17. B23 is built beside phase 2. The seven nights in a row of B24 may run inside the three days of use, and hold before phase 2 is switched on.", "The person lines of B12, B13, B16, B17 and B20 are judged inside the three days of use, and not before each of those blocks closes, on the same decision.", "A day of real work with a coordinator and its workers, which is the person's ordinary day."],
     refs: ["docs/architecture.md, section 12 (phases)", "docs/testing.md (acceptance)", "docs/examples/content-production.md"],
   },
 ];

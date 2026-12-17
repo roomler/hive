@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { plan, totals, schedule, gateOf, money, hours, size, personTime, percent, LAYERS } from "./lib.mjs";
+import { plan, totals, schedule, gateOf, acceptAfter, money, hours, size, personTime, percent, LAYERS } from "./lib.mjs";
 import { PHASES, WIDTHS, PROFILES, PROFILE, DAY_HOURS, RATES, TIERS, MIXES, CLASSES, UNIT_HOURS, FINDINGS_SHARE, REPO } from "./rates.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -57,7 +57,7 @@ function blocks() {
     out.push(`### ${ph.n} · ${ph.name}`, "");
     out.push(table(["#", "Block", "Wave", "Starts after", "Not before", "Joins with", "Size", "Agent-hours", "Cost (range)", "Workers", "Class"], list.map((b) => [
       ref(b.id), b.title, b.wave,
-      b.accept ? `every block of phase ${b.phase}` : b.depsOwn.join(", ") || "nothing",
+      b.accept ? acceptAfter(p, b, (id) => id) : b.depsOwn.join(", ") || "nothing",
       b.accept ? (p.accept[b.phase - 1] ? p.accept[b.phase - 1].id : "") : gateOf(p, b) || "",
       b.after.join(", ") || "",
       size(b.units), Math.round(b.hours), `${money(b.cost)} (${range(b.costLow, b.costHigh, money)})`, b.accept ? "" : b.lanes, b.klass,
@@ -141,7 +141,7 @@ function reading() {
   const widest = Object.keys(sizes).sort((x, y) => sizes[y] - sizes[x])[0];
   return [
     `- **The calendar is mostly days of use.** ${floors} of the ${f1(profDays)} days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes ${f1(noLimit)} days.`,
-    `- **Width pays while phase 1 is built, and hardly after it.** Wave ${widest}, the first after the freeze, has ${sizes[widest]} blocks. With ${PROFILE.early} agents until phase 1 is built and ${PROFILE.width} after it, the calendar is ${f1(profDays)} days: ${f1(flatDays - profDays)} days less than with ${mid} agents throughout, and ${f1(profDays - at({ width: top }))} more than with ${top} throughout. More agents than that buy ${f1(profDays - noLimit)} days at most.`,
+    `- **Width pays while phase 1 is built, and hardly after it.** Wave ${widest}, the first after the freeze, has ${sizes[widest]} blocks. With ${PROFILE.early} agents until phase 1 is built and ${PROFILE.width} after it, the calendar is ${f1(profDays)} days: ${f1(flatDays - profDays)} days less than with ${mid} agents throughout, and ${f1(profDays - at({ width: top }))} more than with ${top} throughout. More agents than that buy ${f1(Math.max(0, profDays - noLimit))} days at most.`,
     `- **Building one phase ahead saves ${f1(strictFlat - flatDays)} days** at ${mid} agents against one phase at a time, ${percent((strictFlat - flatDays) / strictFlat)} of that calendar.`,
     `- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes ${f1(at(PROFILE, "free"))} days, against ${f1(profDays)} with the gate. In no row of the table is it more than ${f1(Math.max(0, bestOfFree))} days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.`,
     `- **The wide stretch is short and dense.** It runs from the freeze on day ${f1(r1(freeze))} to day ${f1(r1(built))}. In those ${f1(wideDays)} days about ${whole(wide.agentHours)} agent-hours are worked, ${whole(wide.agentHours / wideDays)} a day against ${whole(t.hours / profDays)} a day over the whole calendar, and ${wide.ended} blocks with ${personTime(wide.personMinutes)} of the person's time come to their gates. With ${mid} agents throughout, the same building takes ${f1(r1(flat.firstBuiltAt) - r1(flat.phaseEnd[0]))} days.`,

@@ -10,7 +10,7 @@ Nothing is built yet, and every number on this page is an estimate. [Section 5](
 - **68 blocks** in 6 phases, 12 waves. Size 604.5 units, of which 71 are fixes that daily use is expected to turn up.
 - **1,209 agent-hours**, with a range of 803 to 2,043.
 - **$12,100 in API-equivalent money** with tiers chosen by route, range $8,020 to $20,460. With every hour at `max`, as the work is done today: $16,930.
-- **23.6 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.1 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
+- **22.8 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.3 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
 - **83.5 h of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.
 <!-- /generated:facts -->
 
@@ -51,12 +51,12 @@ A checklist line names who may tick it, as on the [task and checklist](concepts/
 | Phase | a script | a verifier | a node | the person |
 |---|---|---|---|---|
 | **0 · Foundations** | 15 | 1 | 0 | 6 |
-| **1 · See** | 53 | 4 | 4 | 12 |
+| **1 · See** | 53 | 4 | 4 | 13 |
 | **2 · Steer** | 42 | 2 | 2 | 8 |
 | **3 · Launch** | 35 | 1 | 3 | 6 |
 | **4 · Spread** | 25 | 0 | 9 | 6 |
 | **5 · Know** | 17 | 1 | 1 | 4 |
-| **All** | **187** | **9** | **19** | **42** |
+| **All** | **187** | **9** | **19** | **43** |
 <!-- /generated:checkers -->
 
 The last block of each phase is its **acceptance**. Its checklist is the "Done when" cell of the [phase table](architecture.md#12-phases), and it is closed by use, not by tests. It also carries the budget for the fixes that daily use turns up, set at 15 % of the phase's size.
@@ -291,10 +291,10 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 | [B20](https://github.com/roomler/hive/issues/20) | Analyser: detectors and findings (hive-analyse) | 4 | B06 | B07 | B09, B10, B19 | 8 | 16 | $155 ($110 to $200) | 3 | A |
 | [B21](https://github.com/roomler/hive/issues/21) | Telemetry out, as a standard | 4 | B04 | B07 | B09 | 4 | 8 | $77 ($54 to $125) | 2 | B |
 | [B22](https://github.com/roomler/hive/issues/22) | Release v0: builds, per-user install, `hive doctor` | 4 | B02 | B07 | B12, B14, B15, B16, B17 | 7.5 | 15 | $155 ($92 to $310) | 3 | C |
-| [B23](https://github.com/roomler/hive/issues/23) | Nightly lanes: soak, budgets, mutation, fuzzing, the coverage ledger | 4 | B02, B06 | B07 | B22 | 7 | 14 | $135 ($95 to $215) | 3 | B |
+| [B23](https://github.com/roomler/hive/issues/23) | Nightly lanes: soak, budgets, mutation, fuzzing, the coverage ledger | 4 | B02, B06 | B07 | B22, B25 | 7 | 14 | $135 ($95 to $215) | 3 | B |
 | [B24](https://github.com/roomler/hive/issues/24) | Harness canary and live smoke | 5 | B12, B13 | B07 |  | 6 | 12 | $115 ($68 to $225) | 2 | C |
-| [B25](https://github.com/roomler/hive/issues/25) | Test landscape and `hive-selftest` on real nodes | 4 | B06 | B07 | B22, B23 | 8 | 16 | $165 ($99 to $330) | 3 | C |
-| [B26](https://github.com/roomler/hive/issues/26) | Accept phase 1 · See | 6 | every block of phase 1 |  |  | 26.5 | 53 | $540 ($325 to $1,080) |  | C |
+| [B25](https://github.com/roomler/hive/issues/25) | Test landscape and `hive-selftest` on real nodes | 4 | B06 | B07 | B22 | 8 | 16 | $165 ($99 to $330) | 3 | C |
+| [B26](https://github.com/roomler/hive/issues/26) | Accept phase 1 · See | 5 | every block of phase 1 but B23, B24 |  |  | 26.5 | 53 | $540 ($325 to $1,080) |  | C |
 
 19 blocks, size 172.5, 345 agent-hours, $3,380.
 
@@ -315,7 +315,7 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 | [B37](https://github.com/roomler/hive/issues/37) | Optimizer and proposals | 5 | B11 | B07 | B20, B27, B30, B32 | 9 | 18 | $170 ($120 to $270) | 3 | B |
 | [B38](https://github.com/roomler/hive/issues/38) | Cockpit for steering | 5 | B15, B16, B17 | B07 | B31, B33, B35, B36, B37 | 10 | 20 | $185 ($130 to $290) | 4 | B |
 | [B39](https://github.com/roomler/hive/issues/39) | Import and switch-off of the patch-work | 6 | B35 | B07 | B30, B38 | 6 | 12 | $115 ($69 to $230) | 2 | C |
-| [B40](https://github.com/roomler/hive/issues/40) | Accept phase 2 · Steer | 7 | every block of phase 2 | B26 |  | 20 | 40 | $405 ($245 to $810) |  | C |
+| [B40](https://github.com/roomler/hive/issues/40) | Accept phase 2 · Steer | 7 | every block of phase 2, and B23, B24 of phase 1 | B26 |  | 20 | 40 | $405 ($245 to $810) |  | C |
 
 14 blocks, size 128, 256 agent-hours, $2,590.
 
@@ -323,17 +323,17 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 
 | # | Block | Wave | Starts after | Not before | Joins with | Size | Agent-hours | Cost (range) | Workers | Class |
 |---|---|---|---|---|---|---|---|---|---|---|
-| [B41](https://github.com/roomler/hive/issues/41) | Toolbelt over MCP (hive-mcp) | 7 | B14 | B26 | B32, B33, B42, B43 | 8 | 16 | $155 ($110 to $245) | 3 | B |
-| [B42](https://github.com/roomler/hive/issues/42) | Tasks, checklists and messages | 7 | B08 | B26 | B14, B33 | 6.5 | 13 | $125 ($88 to $165) | 3 | A |
-| [B43](https://github.com/roomler/hive/issues/43) | Orchestrator: runs, swarms, worktrees (hive-orch) | 7 | B32, B36 | B26 | B42, B46 | 12 | 24 | $230 ($160 to $370) | 4 | B |
-| [B44](https://github.com/roomler/hive/issues/44) | Workflow engine | 7 | B11, B34 | B26 | B33, B43, B46 | 12 | 24 | $280 ($195 to $365) | 4 | A |
-| [B45](https://github.com/roomler/hive/issues/45) | Planner | 7 | B11, B31 | B26 | B33, B43, B44, B46 | 10 | 20 | $195 ($135 to $310) | 3 | B |
-| [B46](https://github.com/roomler/hive/issues/46) | Templates and the verifier | 7 | B11, B28 | B26 | B32 | 8 | 16 | $155 ($110 to $200) | 3 | A |
-| [B47](https://github.com/roomler/hive/issues/47) | Schedules and loops | 7 | B34 | B26 | B31, B44, B45 | 8 | 16 | $155 ($110 to $245) | 3 | B |
-| [B48](https://github.com/roomler/hive/issues/48) | Tracker: tickets as triggers, publishing to a ticket (GitHub first) | 7 | B29, B30 | B26 | B42, B44, B45 | 8 | 16 | $155 ($93 to $310) | 3 | C |
-| [B49](https://github.com/roomler/hive/issues/49) | Analyser: diagnosis and proposals | 7 | B20, B37 | B26 | B44, B45, B46 | 8 | 16 | $150 ($105 to $240) | 3 | B |
-| [B50](https://github.com/roomler/hive/issues/50) | Cockpit for launching | 7 | B38 | B26 | B43, B44, B45, B46, B47, B49 | 10 | 20 | $185 ($130 to $290) | 4 | B |
-| [B51](https://github.com/roomler/hive/issues/51) | Hive's own definitions: Hive builds Hive | 7 | B11 | B26 | B43, B44, B45, B46, B48 | 5 | 10 | $110 ($77 to $175) | 2 | B |
+| [B41](https://github.com/roomler/hive/issues/41) | Toolbelt over MCP (hive-mcp) | 6 | B14 | B26 | B32, B33, B42, B43 | 8 | 16 | $155 ($110 to $245) | 3 | B |
+| [B42](https://github.com/roomler/hive/issues/42) | Tasks, checklists and messages | 6 | B08 | B26 | B14, B33 | 6.5 | 13 | $125 ($88 to $165) | 3 | A |
+| [B43](https://github.com/roomler/hive/issues/43) | Orchestrator: runs, swarms, worktrees (hive-orch) | 6 | B32, B36 | B26 | B42, B46 | 12 | 24 | $230 ($160 to $370) | 4 | B |
+| [B44](https://github.com/roomler/hive/issues/44) | Workflow engine | 6 | B11, B34 | B26 | B33, B43, B46 | 12 | 24 | $280 ($195 to $365) | 4 | A |
+| [B45](https://github.com/roomler/hive/issues/45) | Planner | 6 | B11, B31 | B26 | B33, B43, B44, B46 | 10 | 20 | $195 ($135 to $310) | 3 | B |
+| [B46](https://github.com/roomler/hive/issues/46) | Templates and the verifier | 6 | B11, B28 | B26 | B32 | 8 | 16 | $155 ($110 to $200) | 3 | A |
+| [B47](https://github.com/roomler/hive/issues/47) | Schedules and loops | 6 | B34 | B26 | B31, B44, B45 | 8 | 16 | $155 ($110 to $245) | 3 | B |
+| [B48](https://github.com/roomler/hive/issues/48) | Tracker: tickets as triggers, publishing to a ticket (GitHub first) | 6 | B29, B30 | B26 | B42, B44, B45 | 8 | 16 | $155 ($93 to $310) | 3 | C |
+| [B49](https://github.com/roomler/hive/issues/49) | Analyser: diagnosis and proposals | 6 | B20, B37 | B26 | B44, B45, B46 | 8 | 16 | $150 ($105 to $240) | 3 | B |
+| [B50](https://github.com/roomler/hive/issues/50) | Cockpit for launching | 6 | B38 | B26 | B43, B44, B45, B46, B47, B49 | 10 | 20 | $185 ($130 to $290) | 4 | B |
+| [B51](https://github.com/roomler/hive/issues/51) | Hive's own definitions: Hive builds Hive | 6 | B11 | B26 | B23, B43, B44, B45, B46, B48 | 5 | 10 | $110 ($77 to $175) | 2 | B |
 | [B52](https://github.com/roomler/hive/issues/52) | Accept phase 3 · Launch | 8 | every block of phase 3 | B40 |  | 18.5 | 37 | $375 ($225 to $750) |  | C |
 
 12 blocks, size 114, 228 agent-hours, $2,270.
@@ -463,9 +463,9 @@ A wave is the set of blocks that can start at the same step: everything they sta
 | 2 | 3 | [B04](https://github.com/roomler/hive/issues/4) [B05](https://github.com/roomler/hive/issues/5) [B06](https://github.com/roomler/hive/issues/6) | 39 |
 | 3 | 1 | [B07](https://github.com/roomler/hive/issues/7) | 10 |
 | 4 | 22 | [B08](https://github.com/roomler/hive/issues/8) [B09](https://github.com/roomler/hive/issues/9) [B10](https://github.com/roomler/hive/issues/10) [B11](https://github.com/roomler/hive/issues/11) [B12](https://github.com/roomler/hive/issues/12) [B13](https://github.com/roomler/hive/issues/13) [B14](https://github.com/roomler/hive/issues/14) [B15](https://github.com/roomler/hive/issues/15) [B16](https://github.com/roomler/hive/issues/16) [B17](https://github.com/roomler/hive/issues/17) [B18](https://github.com/roomler/hive/issues/18) [B19](https://github.com/roomler/hive/issues/19) [B20](https://github.com/roomler/hive/issues/20) [B21](https://github.com/roomler/hive/issues/21) [B22](https://github.com/roomler/hive/issues/22) [B23](https://github.com/roomler/hive/issues/23) [B25](https://github.com/roomler/hive/issues/25) [B28](https://github.com/roomler/hive/issues/28) [B29](https://github.com/roomler/hive/issues/29) [B32](https://github.com/roomler/hive/issues/32) [B33](https://github.com/roomler/hive/issues/33) [B34](https://github.com/roomler/hive/issues/34) | 362 |
-| 5 | 8 | [B24](https://github.com/roomler/hive/issues/24) [B27](https://github.com/roomler/hive/issues/27) [B30](https://github.com/roomler/hive/issues/30) [B31](https://github.com/roomler/hive/issues/31) [B35](https://github.com/roomler/hive/issues/35) [B36](https://github.com/roomler/hive/issues/36) [B37](https://github.com/roomler/hive/issues/37) [B38](https://github.com/roomler/hive/issues/38) | 134 |
-| 6 | 2 | [B26](https://github.com/roomler/hive/issues/26) [B39](https://github.com/roomler/hive/issues/39) | 65 |
-| 7 | 12 | [B40](https://github.com/roomler/hive/issues/40) [B41](https://github.com/roomler/hive/issues/41) [B42](https://github.com/roomler/hive/issues/42) [B43](https://github.com/roomler/hive/issues/43) [B44](https://github.com/roomler/hive/issues/44) [B45](https://github.com/roomler/hive/issues/45) [B46](https://github.com/roomler/hive/issues/46) [B47](https://github.com/roomler/hive/issues/47) [B48](https://github.com/roomler/hive/issues/48) [B49](https://github.com/roomler/hive/issues/49) [B50](https://github.com/roomler/hive/issues/50) [B51](https://github.com/roomler/hive/issues/51) | 231 |
+| 5 | 9 | [B24](https://github.com/roomler/hive/issues/24) [B26](https://github.com/roomler/hive/issues/26) [B27](https://github.com/roomler/hive/issues/27) [B30](https://github.com/roomler/hive/issues/30) [B31](https://github.com/roomler/hive/issues/31) [B35](https://github.com/roomler/hive/issues/35) [B36](https://github.com/roomler/hive/issues/36) [B37](https://github.com/roomler/hive/issues/37) [B38](https://github.com/roomler/hive/issues/38) | 187 |
+| 6 | 12 | [B39](https://github.com/roomler/hive/issues/39) [B41](https://github.com/roomler/hive/issues/41) [B42](https://github.com/roomler/hive/issues/42) [B43](https://github.com/roomler/hive/issues/43) [B44](https://github.com/roomler/hive/issues/44) [B45](https://github.com/roomler/hive/issues/45) [B46](https://github.com/roomler/hive/issues/46) [B47](https://github.com/roomler/hive/issues/47) [B48](https://github.com/roomler/hive/issues/48) [B49](https://github.com/roomler/hive/issues/49) [B50](https://github.com/roomler/hive/issues/50) [B51](https://github.com/roomler/hive/issues/51) | 203 |
+| 7 | 1 | [B40](https://github.com/roomler/hive/issues/40) | 40 |
 | 8 | 6 | [B52](https://github.com/roomler/hive/issues/52) [B53](https://github.com/roomler/hive/issues/53) [B54](https://github.com/roomler/hive/issues/54) [B56](https://github.com/roomler/hive/issues/56) [B59](https://github.com/roomler/hive/issues/59) [B60](https://github.com/roomler/hive/issues/60) | 143 |
 | 9 | 6 | [B55](https://github.com/roomler/hive/issues/55) [B57](https://github.com/roomler/hive/issues/57) [B58](https://github.com/roomler/hive/issues/58) [B61](https://github.com/roomler/hive/issues/61) [B63](https://github.com/roomler/hive/issues/63) [B67](https://github.com/roomler/hive/issues/67) | 92 |
 | 10 | 4 | [B62](https://github.com/roomler/hive/issues/62) [B64](https://github.com/roomler/hive/issues/64) [B65](https://github.com/roomler/hive/issues/65) [B66](https://github.com/roomler/hive/issues/66) | 82 |
@@ -481,13 +481,13 @@ The first column of figures is the order that was decided. The two after it are 
 <!-- generated:calendar -->
 | Agents at work at once | Build days, one phase ahead (D25) | One phase at a time | No gate between phases | Agent slots in use |
 |---|---|---|---|---|
-| 6 throughout | 41.9 | 50.7 | 41.7 | 70 % |
-| 10 throughout | 27.1 | 37.1 | 28.7 | 65 % |
-| 16 throughout | 23.8 | 31.1 | 23.8 | 46 % |
-| 24 throughout | 23.3 | 29.0 | 23.3 | 32 % |
-| 16 while phase 1 is built, then 10 | 24.5 | 34.6 | 25.5 | 64 % |
-| **24 while phase 1 is built, then 10** | **23.6** | 34.1 | 25.3 | 60 % |
-| no limit | 23.2 | 28.6 | 23.2 | at most 89 at once |
+| 6 throughout | 41.4 | 49.6 | 41.2 | 71 % |
+| 10 throughout | 27.3 | 36.5 | 28.6 | 65 % |
+| 16 throughout | 23.7 | 31.1 | 24.0 | 46 % |
+| 24 throughout | 22.8 | 28.5 | 22.8 | 32 % |
+| 16 while phase 1 is built, then 10 | 23.7 | 34.6 | 25.1 | 63 % |
+| **24 while phase 1 is built, then 10** | **22.8** | 33.6 | 22.8 | 59 % |
+| no limit | 22.9 | 28.4 | 22.9 | at most 89 at once |
 <!-- /generated:calendar -->
 
 <!-- generated:phaseDays -->
@@ -496,32 +496,32 @@ With 24 while phase 1 is built, then 10:
 | Phase | Building starts on day | Built on day | In daily use on day |
 |---|---|---|---|
 | **0 · Foundations** | 0.0 | 2.2 | 2.2 (the freeze) |
-| **1 · See** | 2.2 | 4.3 | 7.6 |
-| **2 · Steer** | 3.4 | 6.9 | 14.6 |
-| **3 · Launch** | 7.6 | 11.7 | 17.6 |
-| **4 · Spread** | 14.6 | 17.6 | 21.6 |
-| **5 · Know** | 17.6 | 19.4 | 23.6 |
+| **1 · See** | 2.2 | 5.3 | 6.8 |
+| **2 · Steer** | 3.7 | 5.8 | 13.8 |
+| **3 · Launch** | 6.8 | 10.9 | 16.8 |
+| **4 · Spread** | 13.8 | 16.7 | 20.8 |
+| **5 · Know** | 16.8 | 18.6 | 22.8 |
 
 With 10 agents throughout:
 
 | Phase | Building starts on day | Built on day | In daily use on day |
 |---|---|---|---|
 | **0 · Foundations** | 0.0 | 2.5 | 2.5 (the freeze) |
-| **1 · See** | 2.5 | 7.2 | 10.2 |
-| **2 · Steer** | 5.5 | 11.1 | 18.1 |
-| **3 · Launch** | 10.7 | 14.9 | 21.1 |
-| **4 · Spread** | 18.1 | 21.1 | 25.1 |
-| **5 · Know** | 21.1 | 22.9 | 27.1 |
+| **1 · See** | 2.5 | 9.7 | 10.1 |
+| **2 · Steer** | 5.3 | 11.3 | 18.3 |
+| **3 · Launch** | 10.2 | 15.3 | 21.3 |
+| **4 · Spread** | 18.3 | 21.2 | 25.3 |
+| **5 · Know** | 21.3 | 23.1 | 27.3 |
 <!-- /generated:phaseDays -->
 
 What the calendar says:
 
 <!-- generated:reading -->
-- **The calendar is mostly days of use.** 19 of the 23.6 days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes 23.2 days.
-- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 23.6 days: 3.5 days less than with 10 agents throughout, and 0.3 more than with 24 throughout. More agents than that buy 0.4 days at most.
-- **Building one phase ahead saves 10.0 days** at 10 agents against one phase at a time, 27 % of that calendar.
-- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 25.3 days, against 23.6 with the gate. In no row of the table is it more than 0.2 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
-- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 4.3. In those 2.1 days about 357 agent-hours are worked, 170 a day against 51 a day over the whole calendar, and 20 blocks with 14 h of the person's time come to their gates. With 10 agents throughout, the same building takes 4.7 days.
+- **The calendar is mostly days of use.** 19 of the 22.8 days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes 22.9 days.
+- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 22.8 days: 4.5 days less than with 10 agents throughout, and 0.0 more than with 24 throughout. More agents than that buy 0.0 days at most.
+- **Building one phase ahead saves 9.2 days** at 10 agents against one phase at a time, 25 % of that calendar.
+- **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 22.8 days, against 22.8 with the gate. In no row of the table is it more than 0.2 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
+- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 5.3. In those 3.1 days about 494 agent-hours are worked, 160 a day against 53 a day over the whole calendar, and 29 blocks with 21.5 h of the person's time come to their gates. With 10 agents throughout, the same building takes 7.2 days.
 <!-- /generated:reading -->
 
 The width is bounded from outside, by three things the calendar does not model: the limits of the person's accounts, the hours the person has for gates, and CI. The recommended row asks the most of all three in the wide stretch, and nothing has measured yet whether the accounts carry that many agents at once. Phase 1 is the first thing that can.
@@ -531,10 +531,28 @@ So the width is a setting and not a commitment. Where a limit or the person's da
 The longest chain, with no limit on width:
 
 <!-- generated:longest -->
-[B01](https://github.com/roomler/hive/issues/1) (0.4 d), then [B03](https://github.com/roomler/hive/issues/3) (0.7 d), then [B04](https://github.com/roomler/hive/issues/4) (0.5 d), then [B06](https://github.com/roomler/hive/issues/6) (0.7 d), then [B07](https://github.com/roomler/hive/issues/7) (0.5 d), then [B08](https://github.com/roomler/hive/issues/8) (0.6 d), then [B09](https://github.com/roomler/hive/issues/9) (0.7 d), then [B10](https://github.com/roomler/hive/issues/10) (0.9 d), then [B14](https://github.com/roomler/hive/issues/14) (1.1 d), then [B15](https://github.com/roomler/hive/issues/15) (1.2 d), then [B12](https://github.com/roomler/hive/issues/12) (1.4 d), then [B24](https://github.com/roomler/hive/issues/24) (0.6 d), then [B26](https://github.com/roomler/hive/issues/26) (3 days of use), then [B40](https://github.com/roomler/hive/issues/40) (7 days of use), then [B52](https://github.com/roomler/hive/issues/52) (3 days of use), then [B62](https://github.com/roomler/hive/issues/62) (4 days of use), then [B68](https://github.com/roomler/hive/issues/68) (2 days of use).
+[B01](https://github.com/roomler/hive/issues/1) (0.4 d), then [B03](https://github.com/roomler/hive/issues/3) (0.7 d), then [B04](https://github.com/roomler/hive/issues/4) (0.5 d), then [B06](https://github.com/roomler/hive/issues/6) (0.7 d), then [B07](https://github.com/roomler/hive/issues/7) (0.5 d), then [B08](https://github.com/roomler/hive/issues/8) (0.6 d), then [B09](https://github.com/roomler/hive/issues/9) (0.7 d), then [B10](https://github.com/roomler/hive/issues/10) (0.9 d), then [B14](https://github.com/roomler/hive/issues/14) (1.1 d), then [B15](https://github.com/roomler/hive/issues/15) (1.2 d), then [B12](https://github.com/roomler/hive/issues/12) (1.4 d), then [B22](https://github.com/roomler/hive/issues/22) (1.6 d), then [B25](https://github.com/roomler/hive/issues/25) (1.7 d), then [B26](https://github.com/roomler/hive/issues/26) (3 days of use), then [B40](https://github.com/roomler/hive/issues/40) (7 days of use), then [B52](https://github.com/roomler/hive/issues/52) (3 days of use), then [B62](https://github.com/roomler/hive/issues/62) (4 days of use), then [B68](https://github.com/roomler/hive/issues/68) (2 days of use).
 
-The building on this chain takes 4.1 days. The 19 days after it are days of use.
+The building on this chain takes 3.9 days. The 19 days after it are days of use.
 <!-- /generated:longest -->
+
+### The dates held to
+
+The calendar above is an estimate in build days, and it stays one. On 2026-12-17 the person committed to dates for the phases, and the plan holds to them. They are not estimates: where the work runs slower, it is caught up by working wider or in another way. The coordinator says a slip early, with its numbers. The milestones of the tracker carry the same dates.
+
+| A phase in daily use | Its acceptance | The date held to | The estimate, in calendar days from the start of the work on 2026-12-05 |
+|---|---|---|---|
+| **1 · See** | B26 done | 2026-12-26 | 2026-12-11 |
+| **2 · Steer** | B40 done | 2027-01-02 | 2026-12-18 |
+| **3 · Launch** | B52 done | 2027-01-05 | 2026-12-21 |
+| **4 · Spread** | B62 done | 2027-01-10 | 2026-12-25 |
+| **5 · Know**, the end | B68 done | 2027-01-12 | 2026-12-27 |
+
+The blocks of phase 1 that B26 starts after are closed by 2026-12-22.
+
+The dates follow from the pace that was measured, and not from the plan's. On 2026-12-17, seven days after the freeze, about 87.5 of the 142.5 units planned for B08 to B25 before 2026-12-16 had landed: 12.5 units a calendar day, against about 70 a day that the calendar assumed in the wide stretch after the freeze. 43 of 86 reviews in a fresh session sent a change back, 50 %, and 9 of the 11 reviews of a change of more than 1,500 lines. Landing a change took about 50 minutes at the median. Agent-hours were not recorded, so the effort per unit is not measured yet. B26's step of re-basing measures it.
+
+The dates hold only with the catch-up that was decided with them, from 2026-12-18: phase 2's ready blocks built beside phase 1, every block of phase 1 that is still open staffed, changes of about 1,500 lines at most, and landing in more than one lane. Three things moved out of the way of B26 on the same day. B23 is built beside phase 2 and closed before B40. The seven nights in a row of B24 may run inside the three days of use of B26, and B24 is closed before B40. The person lines of B12, B13, B16, B17 and B20 are judged inside those three days, and not before each of those blocks closes. On 2026-12-18 the coordinator settled what the person's word "per your recommendation" carries with it. The `justfile` is held by B22, then B25, then B23, so that B25 no longer waits for B23 and B23 is off the way of B26. The kill test of B08 a thousand rounds a night moves to B23 and holds before B40, and B08 closes on its other lines. B18 closes on its own canvas: the pick of a library is no gate of it, and the page of its spike stays for a later pick. The tables of [section 3](#3-the-blocks) show what B26 and B40 start after, and the longest chain above no longer runs through B23.
 
 ## 5. Estimates
 
@@ -650,12 +668,12 @@ Agents do the building. The person decides, signs in, and uses what was built.
 | Phase | On its blocks | On its acceptance | Together | Checklist lines only the person can tick |
 |---|---|---|---|---|
 | **0 · Foundations** | 4 h |  | 4 h | 6 |
-| **1 · See** | 13 h | 6 h | 19 h | 12 |
+| **1 · See** | 13 h | 6 h | 19 h | 13 |
 | **2 · Steer** | 11.5 h | 10 h | 21.5 h | 8 |
 | **3 · Launch** | 7.5 h | 6 h | 13.5 h | 6 |
 | **4 · Spread** | 10 h | 8 h | 18 h | 6 |
 | **5 · Know** | 3.5 h | 4 h | 7.5 h | 4 |
-| **All** |  |  | **83.5 h** | 42 |
+| **All** |  |  | **83.5 h** | 43 |
 <!-- /generated:person -->
 
 The figure for a block is the time for its gates and answers. The figure for an acceptance is the time the acceptance itself takes, not the days of ordinary work during which the phase is in use.
