@@ -804,7 +804,10 @@ mod tests {
         assert_eq!(refused, reasons);
 
         // Inside a job of the writer thread, a refusal leaves the job as it was.
-        fixture.store.begin_group().expect("a group begins");
+        fixture
+            .store
+            .begin_group(crate::sqlite::Durability::Synced)
+            .expect("a group begins");
         fixture.store.mark_job().expect("a job begins");
         append(
             &mut fixture.store,

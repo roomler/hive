@@ -275,7 +275,9 @@ mod tests {
         let kept = store
             .put(clean::passed(b"a body that a kept job removes"))
             .expect("a body is put");
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(crate::sqlite::Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         assert!(store.remove_body(&dropped).expect("a removal"));
         store.drop_job().expect("the job is dropped");
@@ -1046,7 +1048,9 @@ mod tests {
             .put(clean::passed(b"a body held at the commit"))
             .expect("a body is put");
         let file = file_of(&home, &body);
-        store.begin_group().expect("a group begins");
+        store
+            .begin_group(crate::sqlite::Durability::Synced)
+            .expect("a group begins");
         store.mark_job().expect("a job begins");
         assert!(store.remove_body(&body).expect("the removal is done"));
         store.keep_job().expect("the job is kept");
