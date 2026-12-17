@@ -732,6 +732,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "socket2",
+ "toml",
  "windows-sys",
 ]
 
