@@ -19,7 +19,8 @@
 //! message, a branch, the name of a role, a skill or a server.
 //!
 //! The runs of a release are a recording of their own, a recording folder for each run under one
-//! folder, for releases 2.1.346 and 2.1.347 ([`RELEASES`]). The test
+//! folder, for releases 2.1.346 and 2.1.347, and a run of release 2.1.347 recorded apart, of the
+//! harness's own list of tasks ([`RELEASES`]). The test
 //! `a_recording_of_runs_becomes_their_fixtures` runs only where `HIVE_RECORDING_OF_RUNS` names such
 //! a folder, and scrubs the hooks and the status line of each run of the release that the runs
 //! name into `fixtures/hooks/release-<version>/<run>/` with one scrubber, so that the session that
@@ -57,6 +58,7 @@ use hive_core::id::{
 };
 use hive_core::name::AgentName;
 use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEnd};
+use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::Timestamp;
 use hive_testkit::scrub::check;
 use hive_testkit::scrub::{BASE_MS, Class, Report, Rules, SCRUBBED, Scrubber, Sort};
@@ -234,6 +236,13 @@ const TOOL_INPUT: &[(&str, Class)] = &[
     ("skill", Class::Text),
     ("run_in_background", Class::Keep),
     ("timeout", Class::Keep),
+    // As of release 2.1.347: of the tools that keep the harness's own list of tasks. The subject
+    // of a task and the form of it shown while it runs are the model's text; the id of a task in
+    // the list, which the harness numbers, and the status asked for are words of the harness.
+    ("subject", Class::Text),
+    ("activeForm", Class::Text),
+    ("taskId", Class::Keep),
+    ("status", Class::Keep),
 ];
 
 /// Where the result of a tool stands: in the hook after a call, and in the transcript.
@@ -298,6 +307,16 @@ const TOOL_RESULT: &[(&str, Class)] = &[
     // task names at the end of a turn, and the file of its output.
     ("backgroundTaskId", Class::Id),
     ("backgroundOutputPath", Class::Path),
+    // As of release 2.1.347: of the tools that keep the harness's own list of tasks, the task
+    // made, with its id in the list and the model's text of it, and of a change, the id, the
+    // fields changed and the status before and after, words of the harness.
+    ("task.id", Class::Keep),
+    ("task.subject", Class::Text),
+    ("task.description", Class::Text),
+    ("taskId", Class::Keep),
+    ("updatedFields[]", Class::Keep),
+    ("statusChange.from", Class::Keep),
+    ("statusChange.to", Class::Keep),
 ];
 
 /// The input of the status-line command.
@@ -1026,8 +1045,21 @@ const RELEASE_2_1_347: Release = Release {
     unended: UNENDED_2_1_347,
 };
 
-/// The releases recorded as a run for each case.
-const RELEASES: &[Release] = &[RELEASE_2_1_346, RELEASE_2_1_347];
+/// A run of release 2.1.347 recorded apart from those of [`RELEASE_2_1_347`], and after them, with
+/// the hooks as `hive setup claude` writes them: a run without a terminal whose agent made three
+/// tasks in the harness's own list, moved them, deleted one, and started a worker that made a task
+/// of its own and completed it. The worker's task took the next id of the list of the session, so
+/// a worker keeps no list of its own.
+const RELEASE_2_1_347_TASKS: Release = Release {
+    version: "2.1.347",
+    folder: "fixtures/hooks/release-2.1.347",
+    runs: &["h3-tasks"],
+    unended: &[],
+};
+
+/// The releases recorded as a run for each case, a release recorded again for a case of its own
+/// among them.
+const RELEASES: &[Release] = &[RELEASE_2_1_346, RELEASE_2_1_347, RELEASE_2_1_347_TASKS];
 
 /// The files of a run that its fixture takes: the hooks, and the status line where the run drew
 /// one. The stream of a run that the harness ran without a terminal is the surface of block B32,
@@ -1112,7 +1144,8 @@ fn release_of(recording: &Path) -> &'static Release {
 /// one id of the recording is one id in every run: the session that a run takes up again is the
 /// session of the run before it. It runs only where `HIVE_RECORDING_OF_RUNS` names the folder of
 /// the runs, as `a_recording_becomes_the_first_fixtures` does for its variable, and writes the
-/// fixtures of the release whose version the runs name, once.
+/// fixture of each run of the release whose runs the recording holds, once: a release recorded
+/// again for a case of its own adds its runs beside those of the first recording.
 #[test]
 fn a_recording_of_runs_becomes_their_fixtures() {
     let Some(recording) = env::var_os(RECORDING_OF_RUNS).filter(|named| !named.is_empty()) else {
@@ -1121,13 +1154,15 @@ fn a_recording_of_runs_becomes_their_fixtures() {
     let recording = PathBuf::from(recording);
     let release = release_of(&recording);
     let fixtures = crate_folder().join(release.folder);
-    assert!(
-        !fixtures.exists(),
-        "{} exists: a fixture is written once, so remove it to scrub again",
-        release.folder
-    );
+    for run in release.runs {
+        assert!(
+            !fixtures.join(run).exists(),
+            "{}/{run} exists: a fixture is written once, so remove it to scrub again",
+            release.folder
+        );
+    }
     let views = Views::named("runs");
-    let mut written = Written(vec![fixtures.clone()]);
+    let mut written = Written(release.runs.iter().map(|run| fixtures.join(run)).collect());
     let mut scrubber = Scrubber::new(rules(), Vec::new());
     for run in release.runs {
         let view = views.of_run(&recording.join(run), run);
@@ -1221,14 +1256,17 @@ fn node() -> NodeId {
 
 /// What Hive holds of the sessions of a recording as it takes the events of its hooks, one after
 /// the other: the starts that it took, the calls and the requests that stand open, in the order of
-/// the hooks, as the daemon answers them in the order of their stamps, and the ends of each turn. Hive launched no
-/// session of a recording, since the person started each, so it ended none either: an end that
+/// the hooks, as the daemon answers them in the order of their stamps, and the ends of each turn. A
+/// call is paired with its end by the harness's id of the call whatever their order, as the daemon
+/// pairs them, so a call whose end came first does not stand. Hive launched no session of a
+/// recording, since the person started each, so it ended none either: an end that
 /// the harness reported is no end that Hive made, and a session that the person takes up again
 /// ends again, as the daemon has it.
 #[derive(Default)]
 struct Taken {
     started: Mutex<BTreeSet<SessionId>>,
     open: Mutex<BTreeMap<SessionId, Standing>>,
+    finished: Mutex<BTreeSet<(SessionId, ExternalId)>>,
     ends: Mutex<BTreeMap<(SessionId, TurnId), Vec<EndedTurn>>>,
 }
 
@@ -1260,13 +1298,26 @@ impl Taken {
             }
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
             let open = open.entry(session).or_default();
+            let mut ended = self.finished.lock().unwrap_or_else(PoisonError::into_inner);
             match (&event.data, event.agent, event.turn) {
-                (Data::ToolCalled(called), Some(agent), Some(turn)) => open.calls.push(
-                    OpenCall::new(called.harness_id.clone(), called.tool.clone(), agent, turn),
-                ),
-                (Data::ToolFinished(finished), _, _) => open
-                    .calls
-                    .retain(|call| call.harness_id != finished.harness_id),
+                (Data::ToolCalled(called), Some(agent), Some(turn))
+                    if called
+                        .harness_id
+                        .as_ref()
+                        .is_none_or(|id| !ended.contains(&(session, id.clone()))) =>
+                {
+                    open.calls.push(OpenCall::new(
+                        called.harness_id.clone(),
+                        called.tool.clone(),
+                        agent,
+                        turn,
+                    ));
+                }
+                (Data::ToolFinished(finished), _, _) => {
+                    ended.extend(finished.harness_id.clone().map(|id| (session, id)));
+                    open.calls
+                        .retain(|call| call.harness_id != finished.harness_id);
+                }
                 (Data::PermissionRequested(requested), Some(agent), Some(turn)) => open
                     .requests
                     .push(OpenRequest::new(requested.tool.clone(), agent, turn)),
@@ -1656,6 +1707,105 @@ fn each_recorded_payload_of_each_supported_version_maps_to_its_expected_events()
     assert_eq!(
         tally, expected,
         "what the hooks of the runs of release 2.1.347 gave"
+    );
+
+    let tally = read_runs(&RELEASE_2_1_347_TASKS);
+    // The run of release 2.1.347 of the harness's own list of tasks: one start, one end, one
+    // prompt; 13 calls, each ended at its own point, two of them before their start, as hooks that
+    // do not wait may come: two searches for tools, four calls of `TaskCreate`, six of
+    // `TaskUpdate` and the call that started the worker; four tasks made, three by the session's
+    // agent and one by its worker, and six changes, each to a status that the table holds; one
+    // worker, and one stop ends the turn and closes nothing.
+    let expected = Tally::of(
+        &[
+            ("agent.finished", 1),
+            ("agent.started", 1),
+            ("permission.decided", 13),
+            ("session.ended", 1),
+            ("session.reported", 1),
+            ("session.started", 1),
+            ("task.created", 4),
+            ("task.updated", 6),
+            ("tool.called", 13),
+            ("tool.finished", 13),
+            ("tool.reported", 13),
+            ("turn.ended", 1),
+            ("turn.started", 1),
+        ],
+        &[],
+    );
+    assert_eq!(
+        tally, expected,
+        "what the hooks of the run of the task list of release 2.1.347 gave"
+    );
+}
+
+/// The run of the harness's own list of tasks mirrors the list: each task under the id derived
+/// from the session and the harness's id of it, owned by the agent that last moved it, in the
+/// status that the harness last gave it. The three tasks of the session's own agent end done, done
+/// and dropped, and the task that its worker made, which took the next id of the same list, ends
+/// done and is the worker's.
+#[test]
+fn the_recorded_task_list_is_mirrored_task_by_task() {
+    let release = &RELEASE_2_1_347_TASKS;
+    let fixture = format!("{}/h3-tasks", release.folder);
+    let taken = Taken::default();
+    let mut own = None;
+    let mut tasks: BTreeMap<String, (Option<AgentId>, TaskStatus, bool)> = BTreeMap::new();
+    let mut ids = BTreeMap::new();
+    for (_, line) in lines_of(&fixture, "hooks.jsonl") {
+        let observed = observed(&line["input"], &taken);
+        taken.take(&observed.events);
+        for event in &observed.events {
+            match &event.data {
+                Data::SessionStarted(_) => own = event.agent,
+                Data::TaskCreated(created) => {
+                    let harness_id = created.harness_id.clone().expect("a mirror names its id");
+                    let at = event.session.expect("a mirror sits in a session");
+                    assert_eq!(created.id, TaskId::derived(at, &harness_id));
+                    assert_eq!(created.title, None);
+                    assert_eq!(created.owner, event.agent);
+                    ids.insert(created.id, harness_id.as_str().to_owned());
+                    let entry = tasks.entry(harness_id.as_str().to_owned()).or_insert((
+                        None,
+                        TaskStatus::Todo,
+                        false,
+                    ));
+                    entry.2 = true;
+                    if entry.0.is_none() {
+                        entry.0 = created.owner;
+                    }
+                }
+                Data::TaskUpdated(updated) => {
+                    let harness_id = ids
+                        .get(&updated.task)
+                        .cloned()
+                        .unwrap_or_else(|| format!("{}", updated.task));
+                    let entry = tasks
+                        .entry(harness_id)
+                        .or_insert((None, TaskStatus::Todo, false));
+                    entry.0 = updated.owner;
+                    entry.1 = updated.status;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(own.is_some(), "the run started its session");
+    let worker = tasks.get("4").and_then(|task| task.0);
+    assert!(
+        worker.is_some() && worker != own,
+        "the worker owns its task"
+    );
+    assert_eq!(
+        tasks,
+        BTreeMap::from([
+            ("1".to_owned(), (own, TaskStatus::Done, true)),
+            ("2".to_owned(), (own, TaskStatus::Done, true)),
+            ("3".to_owned(), (own, TaskStatus::Dropped, true)),
+            ("4".to_owned(), (worker, TaskStatus::Done, true)),
+        ]),
+        "each task made, as the harness last left it"
     );
 }
 

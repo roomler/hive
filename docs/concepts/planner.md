@@ -106,7 +106,7 @@ The analyser checks the planner in turn: the estimate against the outcome, the q
 
 ## What the planner does not do
 
-- **It does not plan an adopted run.** A session the person started by hand is already running when Hive first sees it, so its run has no planner pass and no event of the plan family. What the harness reports as its plan, such as a plan-mode result or a task list, the importer records as tasks or as an event of a kind that the block of the importer adds. See [Run](run.md#adopted-runs).
+- **It does not plan an adopted run.** A session the person started by hand is already running when Hive first sees it, so its run has no planner pass and no event of the plan family. What the harness reports as its plan, such as a plan-mode result or a task list, is recorded so: a task list that the harness keeps as tasks of the run, which the adapter of the harness mirrors from its hooks ([Task](task-and-checklist.md)), and a plan-mode result as an event of a kind that the block of the importer adds. See [Run](run.md#adopted-runs).
 - **It does not do the work.** The planner's agent may read and search. It may not write, execute or delegate.
 - **It does not choose the model.** It names the kind and the size of each step, and the [router](router.md) places it.
 - **It does not invent roles or connectors.** A missing one is a need that the preflight did not find ready, and the person sees it.

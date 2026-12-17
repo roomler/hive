@@ -73,7 +73,7 @@ The pages call some things an event, or say that they are recorded, and no kind 
 - **A reached budget**, with the place of the budget, its cap, its unit and the spend ([Needs you](needs-you.md#what-it-is), [Cost](cost.md#what-it-is), [the row of `needs_you`](#kinds)): a kind that the block of budgets adds.
 - **The allowance of a false alarm** ([Sanitizer](sanitizer.md#rules)): a kind that the block of the sanitizer adds.
 - **A prompt that the person typed and that passed unchecked**, as the sanitizer proposes for a hook that cannot ask ([Sanitizer](sanitizer.md#rules)): a kind that the block of the sanitizer adds.
-- **The plan that a harness reports**, a plan-mode result or a task list, for any agent and for an adopted run, where it is not recorded as tasks ([Agent](agent.md#plan-goal-observe-act), [Run](run.md#adopted-runs), [Planner](planner.md#what-the-planner-does-not-do)): a kind that the block of the importer adds.
+- **The plan that a harness reports** as a plan-mode result, for any agent and for an adopted run ([Agent](agent.md#plan-goal-observe-act), [Run](run.md#adopted-runs), [Planner](planner.md#what-the-planner-does-not-do)): a kind that the block of the importer adds. A task list that a harness keeps is recorded as tasks, in the family `task`, which the adapter of the harness mirrors from its hooks.
 - **The event that created an entry that an agent or a person files in the knowledge base**, which its relation **produced by** names ([Knowledge base](knowledge-base.md#relations-and-the-knowledge-graph)): a kind that the block of the knowledge base adds.
 
 ## From many sources to one log

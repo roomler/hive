@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_adapter::{AdapterLevel, Capability, HarnessVersion, VersionRange, Writers};
-use hive_core::event::{KindName, Source, model_request, permission, session, skill, turn};
+use hive_core::event::{KindName, Source, model_request, permission, session, skill, task, turn};
 
 /// The ranges of tested versions, each as its first and its last version.
 pub const TESTED: &[(&str, &str)] = &[
@@ -61,19 +61,21 @@ pub fn capabilities() -> BTreeMap<Capability, BTreeSet<AdapterLevel>> {
 /// Which source writes the kinds of the hooks and of the status line that no id of the harness
 /// keys.
 ///
-/// The hook alone writes the kinds with no key that it reads: the end of a turn, a compaction and
-/// the resume of a session. The status line alone writes the readings of a session's status. The
-/// hook alone writes the keyed kinds whose input names no id of the harness: a request for a
-/// permission, whose input names no id of its call, the load of a skill that the person typed,
-/// which no call made, the failure of a request of a model, whose input names no id of the
-/// request, and the end of a session at no prompt, as of a session that took no input. Block B13
-/// writes none of them under a made id.
+/// The hook alone writes the kinds with no key that it reads: the end of a turn, a compaction, the
+/// resume of a session, and a task of the harness's own list, made and changed. The status line
+/// alone writes the readings of a session's status. The hook alone writes the keyed kinds whose
+/// input names no id of the harness: a request for a permission, whose input names no id of its
+/// call, the load of a skill that the person typed, which no call made, the failure of a request
+/// of a model, whose input names no id of the request, and the end of a session at no prompt, as
+/// of a session that took no input. Block B13 writes none of them under a made id.
 pub fn writers() -> Writers {
     let mut writers = Writers::default();
     writers.unkeyed = BTreeMap::from([
         (KindName::of::<turn::Ended>(), Source::Hook),
         (KindName::of::<session::Compacted>(), Source::Hook),
         (KindName::of::<session::Resumed>(), Source::Hook),
+        (KindName::of::<task::Created>(), Source::Hook),
+        (KindName::of::<task::Updated>(), Source::Hook),
         (KindName::of::<session::StatusRead>(), Source::StatusLine),
     ]);
     writers.unidentified = BTreeMap::from([

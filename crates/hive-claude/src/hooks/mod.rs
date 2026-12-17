@@ -21,7 +21,7 @@
 //! | `UserPromptExpansion` | `skill.loaded` of `command_name` whole, where `expansion_type` is `slash_command` | made |
 //! | `PreToolUse` | `tool.called`, with its class ([`class`]); and, where the turn of the session's own agent ended at or after the time of the input, the closing of that end ([The closings](#the-closings)) | derived from `tool_use_id`; the closing as at that end |
 //! | `PermissionRequest` | `permission.requested`, with the class of its tool | made: the input names no id of its call |
-//! | `PostToolUse` | `tool.finished` as `ok`; `tool.reported` with `duration_ms`; `permission.decided` as `allow`; for `Skill` whose `tool_response.success` is true, `skill.loaded` of `tool_input.skill` | derived from `tool_use_id`; the report on the end |
+//! | `PostToolUse` | `tool.finished` as `ok`; `tool.reported` with `duration_ms`; `permission.decided` as `allow`; for `Skill` whose `tool_response.success` is true, `skill.loaded` of `tool_input.skill`; for `TaskCreate` and `TaskUpdate`, the events of a task of the harness's own list ([The task list](#the-task-list)) | derived from `tool_use_id`; the report on the end; the event of a task made, the first draw of its input |
 //! | `PostToolUseFailure` | `tool.finished` as `interrupted` where `is_interrupt` is true and `failed` otherwise; `tool.reported` with `duration_ms`; `permission.decided` as `allow`, since the call ran | derived from `tool_use_id`; the report on the end |
 //! | `PermissionDenied` | `permission.decided` as `deny`, and `tool.finished` as `refused` | derived from `tool_use_id` |
 //! | `SubagentStart` | `agent.started`: a worker of the session's agent, hosted in its session, named by its type | derived from `agent_id` |
@@ -137,6 +137,38 @@
 //! twice ends twice, and each end stands. The daemon draws the made id from the stamp of the shim,
 //! so a hook that comes again, which the daemon takes once, gives the end of its first time and no
 //! second one.
+//!
+//! # The task list
+//!
+//! The harness keeps a list of tasks for each session, which the tools `TaskCreate` and
+//! `TaskUpdate` change, and the hook after a call of either says what changed, once the change
+//! stands, with the id of the task in the list. Hive mirrors the list into the events of tasks: a
+//! task made is `task.created` in its second version, with the harness's id of it as `harness_id`
+//! and the id of the task derived from the session and that id
+//! (`hive_core::task::TaskId::derived`), so that two sessions whose lists both hold a task `1` hold
+//! two tasks; a change is `task.updated` of that task. The agent of the call owns the task: the
+//! session's own agent, or the worker whose `agent_id` the input names, and after a change the
+//! agent that moved it. The recording of release 2.1.347 shows that the task that a worker makes
+//! takes the next id of the list of its session, so a worker keeps no list of its own. The reading
+//! takes the id and the status of a task and never its subject or its description, which are the
+//! model's text, so a mirrored task has no title until the store may keep a body.
+//!
+//! | Status of the harness | Status of Hive |
+//! |---|---|
+//! | `pending` | `todo` |
+//! | `in_progress` | `doing` |
+//! | `completed` | `done` |
+//! | `deleted` | `dropped` |
+//!
+//! A change is read where `tool_response.success` is true and a status is named: the status that
+//! the task took, `tool_response.statusChange.to`, or else the one asked for, `tool_input.status`.
+//! A change of anything else, a subject or a dependency, gives nothing, since nothing that Hive
+//! shows of a task changed. A status that the table does not hold gives nothing, and the skip says
+//! so: no status is guessed. Neither kind has a key, and the hook is the one writer of both
+//! ([`crate::versions::writers`]), so each event has a made id, the first draw of its input, and an
+//! input that comes again gives its first event again. The tools that only read the list
+//! (`TaskGet`, `TaskList`, `TaskOutput`) and the older `TodoWrite`, which writes the whole list
+//! with no id for an item, give nothing of a task.
 
 pub mod class;
 pub mod payload;
@@ -153,16 +185,17 @@ use hive_core::clock::draw;
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
-    model_request, permission, session, skill, tool, turn,
+    model_request, permission, session, skill, task, tool, turn,
 };
 use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId};
 use hive_core::name::AgentName;
 use hive_core::placement::DialSetting;
 use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEndCause};
+use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{Answer, Point};
 
-use self::payload::{Common, NotRead, Payload};
+use self::payload::{Common, NotRead, Payload, TaskKeys};
 use self::point::HookPoint;
 
 /// Why an input that is no JSON of a hook is skipped.
@@ -210,6 +243,30 @@ pub const NO_SKILL: Skipped = Skipped::Unreadable {
 pub const OWN_AGENT: Skipped = Skipped::Unreadable {
     what: "a stop of a sub-agent of an empty type",
 };
+
+/// Why the end of a call of `TaskCreate` or `TaskUpdate` that names no id of its task is skipped:
+/// the id of the task is derived from it.
+pub const NO_TASK: Skipped = Skipped::Unreadable {
+    what: "a call of the harness's list of tasks that names no id of its task",
+};
+
+/// Why a change of a task to a status that [`status_of`] does not hold is skipped: no status is
+/// guessed.
+pub const UNKNOWN_STATUS: Skipped = Skipped::Unreadable {
+    what: "a change of a task to a status that the adapter does not know",
+};
+
+/// The status of Hive that a status of the harness's own list of tasks is, as the table of [The
+/// task list](self#the-task-list) says, or `None` for a word that the table does not hold.
+pub fn status_of(word: &str) -> Option<TaskStatus> {
+    match word {
+        "pending" => Some(TaskStatus::Todo),
+        "in_progress" => Some(TaskStatus::Doing),
+        "completed" => Some(TaskStatus::Done),
+        "deleted" => Some(TaskStatus::Dropped),
+        _ => None,
+    }
+}
 
 /// The events of one input of a hook.
 pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed {
@@ -341,12 +398,13 @@ impl Place<'_> {
                 duration_ms,
                 skill,
                 success,
+                task,
             } => self.done(
                 common,
                 tool_name,
                 tool_use_id,
                 duration_ms,
-                (skill, success),
+                (skill, success, task),
                 observed,
             ),
             Payload::ToolFailed {
@@ -843,21 +901,26 @@ impl Place<'_> {
         tool_name: Option<String>,
         tool_use_id: Option<String>,
         duration_ms: Option<u64>,
-        (skill, success): (Option<String>, Option<bool>),
+        (skill, success, task): (Option<String>, Option<bool>, TaskKeys),
         observed: &mut Observed,
     ) {
         let Some(call) = Self::call(tool_name, tool_use_id, true, observed) else {
             return;
         };
-        let of_skill = call.name == "Skill";
+        let name = call.name.clone();
         let Some((agent, turn, harness_id)) =
             self.ran(common, call, tool::ToolOutcome::Ok, duration_ms, observed)
         else {
             return;
         };
+        match name.as_str() {
+            "TaskCreate" => return self.task_made(agent, turn, task.made, observed),
+            "TaskUpdate" => return self.task_moved(agent, turn, task, success, observed),
+            _ => {}
+        }
         // A call of `Skill` loaded its skill where the harness says it succeeded, and else loaded
         // nothing.
-        let Some(skill) = skill.filter(|_| of_skill && success == Some(true)) else {
+        let Some(skill) = skill.filter(|_| name == "Skill" && success == Some(true)) else {
             return;
         };
         let Ok(skill) = ExternalId::from_reported(&skill) else {
@@ -875,6 +938,87 @@ impl Place<'_> {
             observed,
             self.fields(id, loaded.into(), agent, Some(turn), None),
         );
+    }
+
+    /// A task that a call of `TaskCreate` made in the harness's own list ([The task
+    /// list](self#the-task-list)), owned by the agent of the call.
+    fn task_made(
+        &self,
+        agent: AgentId,
+        turn: TurnId,
+        made: Option<String>,
+        observed: &mut Observed,
+    ) {
+        let Some(harness_id) = Self::task_id(made, observed) else {
+            return;
+        };
+        let Some(id) = self.made("a task of the harness's list", observed) else {
+            return;
+        };
+        let created = task::Created {
+            id: TaskId::derived(self.tree.session, &harness_id),
+            title: None,
+            description: None,
+            owner: Some(agent),
+            checklist: Vec::new(),
+            ticket: None,
+            harness_id: Some(harness_id),
+        };
+        write(
+            observed,
+            self.fields(id, created.into(), agent, Some(turn), None),
+        );
+    }
+
+    /// A change of the status of a task of the harness's own list that a call of `TaskUpdate`
+    /// made, where the harness says it took ([The task list](self#the-task-list)).
+    fn task_moved(
+        &self,
+        agent: AgentId,
+        turn: TurnId,
+        task: TaskKeys,
+        success: Option<bool>,
+        observed: &mut Observed,
+    ) {
+        let Some(word) = task.to.or(task.asked).filter(|_| success == Some(true)) else {
+            return;
+        };
+        let Some(status) = status_of(&word) else {
+            observed.skipped.push(UNKNOWN_STATUS);
+            return;
+        };
+        let Some(harness_id) = Self::task_id(task.changed, observed) else {
+            return;
+        };
+        let Some(id) = self.made("a change of a task of the harness's list", observed) else {
+            return;
+        };
+        let updated = task::Updated {
+            task: TaskId::derived(self.tree.session, &harness_id),
+            status,
+            owner: Some(agent),
+            checklist: None,
+        };
+        write(
+            observed,
+            self.fields(id, updated.into(), agent, Some(turn), None),
+        );
+    }
+
+    /// The harness's id of a task of its list, or the skip of the input where it names none, or
+    /// none that is an external id.
+    fn task_id(id: Option<String>, observed: &mut Observed) -> Option<ExternalId> {
+        let Some(id) = id else {
+            observed.skipped.push(NO_TASK);
+            return None;
+        };
+        let id = ExternalId::from_reported(&id).ok();
+        if id.is_none() {
+            observed.skipped.push(Skipped::BadId {
+                what: "the harness's id of a task",
+            });
+        }
+        id
     }
 
     fn failed(

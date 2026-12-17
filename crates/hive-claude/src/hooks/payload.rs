@@ -11,9 +11,10 @@
 //! never read into a value, and a release that adds a key changes nothing. Of a prompt the reading
 //! takes one fact, whether its text begins with the tag of the notice of a task
 //! ([`TASK_NOTIFICATION`]), and keeps nothing of the text. Of the input and the result of a tool
-//! it takes one key each, the name of a skill and whether the skill loaded, and walks past the
-//! rest, so that a result of any form, an object or the list of blocks that a tool of an MCP
-//! server gives, reads alike.
+//! it takes a few keys: the name of a skill and whether the skill loaded, and of a task of the
+//! harness's own list its id and its status ([`TaskKeys`]), never its subject or its description.
+//! It walks past the rest, so that a result of any form, an object or the list of blocks that a
+//! tool of an MCP server gives, reads alike.
 //!
 //! The keys of the common part are read as B07 read them: an input whose `hook_event_name` or
 //! `session_id` is no text is no input of a hook. Every key of a point is read leniently: a key
@@ -104,8 +105,11 @@ pub enum Payload {
         duration_ms: Option<u64>,
         /// The skill of a call of `Skill`: `tool_input.skill`.
         skill: Option<String>,
-        /// Whether the skill of a call of `Skill` loaded: `tool_response.success`.
+        /// Whether the skill of a call of `Skill`, or the change of a call of `TaskUpdate`, took:
+        /// `tool_response.success`.
         success: Option<bool>,
+        /// What a call of a tool of the harness's own list of tasks says of a task.
+        task: TaskKeys,
     },
     /// `PostToolUseFailure`. The error's text is not read.
     ToolFailed {
@@ -151,6 +155,20 @@ pub enum Payload {
     },
     /// `PostCompact`. The summary and the trigger are not read.
     Compacted,
+}
+
+/// What a call of a tool of the harness's own list of tasks says of a task: its id and its status,
+/// and never its subject or its description, which are the model's text.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct TaskKeys {
+    /// The id in the list of the task that a call of `TaskCreate` made: `tool_response.task.id`.
+    pub made: Option<String>,
+    /// The id in the list of the task that a call of `TaskUpdate` changed: `tool_input.taskId`.
+    pub changed: Option<String>,
+    /// The status that a call of `TaskUpdate` asked for: `tool_input.status`.
+    pub asked: Option<String>,
+    /// The status that the call gave the task: `tool_response.statusChange.to`.
+    pub to: Option<String>,
 }
 
 /// Why an input is not read: it is no JSON of a hook, or of a point that the adapter does not read.
@@ -214,12 +232,19 @@ pub fn read(bytes: &[u8]) -> Result<(HookPoint, Common, Payload), NotRead> {
         }
         HookPoint::PostToolUse => {
             let keys: DoneKeys = keys(bytes)?;
+            let (input, response) = (keys.tool_input.0, keys.tool_response.0);
             Payload::ToolDone {
                 tool_name: keys.tool_name.text(),
                 tool_use_id: keys.tool_use_id.text(),
                 duration_ms: keys.duration_ms.whole(),
-                skill: keys.tool_input.0.text(),
-                success: keys.tool_response.0.flag(),
+                skill: input.skill.text(),
+                success: response.success.flag(),
+                task: TaskKeys {
+                    made: response.task.text(),
+                    changed: input.task_id.text(),
+                    asked: input.status.text(),
+                    to: response.to.text(),
+                },
             }
         }
         HookPoint::PostToolUseFailure => {
@@ -304,9 +329,58 @@ struct DoneKeys {
     #[serde(default)]
     duration_ms: Leaf,
     #[serde(default)]
-    tool_input: Under<SkillOf>,
+    tool_input: Within<InputKeys>,
     #[serde(default)]
-    tool_response: Under<Success>,
+    tool_response: Within<ResponseKeys>,
+}
+
+/// The keys of `tool_input` of `PostToolUse`: the skill of a call of `Skill`, and the task and the
+/// status of a call of `TaskUpdate`.
+#[derive(Default)]
+struct InputKeys {
+    skill: Leaf,
+    task_id: Leaf,
+    status: Leaf,
+}
+
+impl Keys for InputKeys {
+    fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<bool, A::Error> {
+        let slot = match key {
+            "skill" => &mut self.skill,
+            "taskId" => &mut self.task_id,
+            "status" => &mut self.status,
+            _ => return Ok(false),
+        };
+        if *slot != Leaf::Other {
+            return Ok(false);
+        }
+        *slot = map.next_value()?;
+        Ok(true)
+    }
+}
+
+/// The keys of `tool_response` of `PostToolUse`: whether a call of `Skill` or `TaskUpdate` took,
+/// the id of the task that a call of `TaskCreate` made (`task.id`), and the status that a call of
+/// `TaskUpdate` gave its task (`statusChange.to`).
+#[derive(Default)]
+struct ResponseKeys {
+    success: Leaf,
+    task: Leaf,
+    to: Leaf,
+}
+
+impl Keys for ResponseKeys {
+    fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<bool, A::Error> {
+        match key {
+            "success" if self.success == Leaf::Other => self.success = map.next_value()?,
+            "task" if self.task == Leaf::Other => self.task = map.next_value::<Under<Id>>()?.0,
+            "statusChange" if self.to == Leaf::Other => {
+                self.to = map.next_value::<Under<To>>()?.0;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
 }
 
 /// The keys of `PostToolUseFailure`.
@@ -490,18 +564,18 @@ impl Key for Name {
     const KEY: &'static str = "name";
 }
 
-/// `tool_input.skill`.
-struct SkillOf;
+/// `tool_response.task.id`.
+struct Id;
 
-impl Key for SkillOf {
-    const KEY: &'static str = "skill";
+impl Key for Id {
+    const KEY: &'static str = "id";
 }
 
-/// `tool_response.success`.
-struct Success;
+/// `tool_response.statusChange.to`.
+struct To;
 
-impl Key for Success {
-    const KEY: &'static str = "success";
+impl Key for To {
+    const KEY: &'static str = "to";
 }
 
 /// The value of one key of an object, read from a value of any form: [`Leaf::Other`] where the
@@ -569,6 +643,74 @@ impl<'de, K: Key> Visitor<'de> for UnderVisitor<K> {
             }
         }
         Ok(Under(found, PhantomData))
+    }
+}
+
+/// The keys of an object that a reading takes, each into a slot of its own.
+trait Keys: Default {
+    /// Takes the value of a key into its slot, where the key is one of these and its slot holds
+    /// nothing yet, so that the first of a key that comes twice stands, as in [`Under`], and says
+    /// whether it took it.
+    fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<bool, A::Error>;
+}
+
+/// The keys `K` of an object, read from a value of any form: none where the value is no object.
+/// Every other key of the object is walked past, and nothing of it is kept.
+#[derive(Default)]
+struct Within<K>(K);
+
+impl<'de, K: Keys> Deserialize<'de> for Within<K> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WithinVisitor::<K>(PhantomData))
+    }
+}
+
+struct WithinVisitor<K>(PhantomData<K>);
+
+impl<'de, K: Keys> Visitor<'de> for WithinVisitor<K> {
+    type Value = Within<K>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a value of JSON")
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Within<K>, E> {
+        Ok(Within::default())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Within<K>, E> {
+        Ok(Within::default())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Within<K>, E> {
+        Ok(Within::default())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Within<K>, E> {
+        Ok(Within::default())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Within<K>, E> {
+        Ok(Within::default())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Within<K>, E> {
+        Ok(Within::default())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Within<K>, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Within::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Within<K>, A::Error> {
+        let mut keys = K::default();
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.take(&key, &mut map)? {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(Within(keys))
     }
 }
 
@@ -669,6 +811,99 @@ mod tests {
         for input in [r#"{"skill":7}"#, r#"["review"]"#, r#""review""#] {
             assert_eq!(done("{}", input).0, None, "{input}");
         }
+    }
+
+    /// Of a call of the harness's list of tasks the reading takes the id and the status of the task
+    /// alone, each at its one place and in the form of a text, the first where a key comes twice.
+    #[test]
+    fn a_task_is_read_by_its_id_and_status_and_never_its_text() {
+        let done = |tool: &str, input: &str, response: &str| {
+            let bytes = format!(
+                r#"{{"hook_event_name":"PostToolUse","session_id":"s","tool_name":"{tool}","tool_use_id":"t","tool_input":{input},"tool_response":{response}}}"#
+            );
+            match read(bytes.as_bytes()) {
+                Ok((_, _, Payload::ToolDone { task, success, .. })) => (task, success),
+                other => panic!("{input} {response}: {other:?}"),
+            }
+        };
+        let (made, _) = done(
+            "TaskCreate",
+            r#"{"subject":"secret","description":"secret"}"#,
+            r#"{"task":{"id":"3","subject":"secret","description":"secret"}}"#,
+        );
+        assert_eq!(
+            made,
+            TaskKeys {
+                made: Some("3".to_owned()),
+                ..TaskKeys::default()
+            }
+        );
+        let (moved, success) = done(
+            "TaskUpdate",
+            r#"{"taskId":"3","status":"in_progress","subject":"secret"}"#,
+            r#"{"success":true,"taskId":"3","updatedFields":["status"],"statusChange":{"from":"pending","to":"in_progress"}}"#,
+        );
+        assert_eq!(
+            (moved.clone(), success),
+            (
+                TaskKeys {
+                    made: None,
+                    changed: Some("3".to_owned()),
+                    asked: Some("in_progress".to_owned()),
+                    to: Some("in_progress".to_owned()),
+                },
+                Some(true)
+            )
+        );
+        assert!(!format!("{made:?}{moved:?}").contains("secret"));
+        for response in [
+            r#"{"task":"3"}"#,
+            r#"{"task":{"id":3}}"#,
+            r#"{"task":[{"id":"3"}]}"#,
+            r#"{"nested":{"task":{"id":"3"}}}"#,
+            r#"{"id":"3"}"#,
+            r#""3""#,
+            "null",
+        ] {
+            assert_eq!(
+                done("TaskCreate", "{}", response).0.made,
+                None,
+                "{response}"
+            );
+        }
+        for input in [
+            r#"{"taskId":3}"#,
+            r#"["3"]"#,
+            r#"{"task":{"taskId":"3"}}"#,
+            r#"{"id":"3"}"#,
+        ] {
+            assert_eq!(done("TaskUpdate", input, "{}").0.changed, None, "{input}");
+        }
+        for response in [
+            r#"{"statusChange":"completed"}"#,
+            r#"{"statusChange":{"to":["completed"]}}"#,
+            r#"{"to":"completed"}"#,
+            r#"{"status":"completed"}"#,
+        ] {
+            assert_eq!(done("TaskUpdate", "{}", response).0.to, None, "{response}");
+        }
+        let (twice, success) = done(
+            "TaskUpdate",
+            r#"{"taskId":"3","taskId":"4","status":"completed","status":"deleted"}"#,
+            r#"{"success":true,"success":false,"task":{"id":"5"},"task":{"id":"6"},"statusChange":{"to":"completed","to":"deleted"}}"#,
+        );
+        assert_eq!(
+            (twice, success),
+            (
+                TaskKeys {
+                    made: Some("5".to_owned()),
+                    changed: Some("3".to_owned()),
+                    asked: Some("completed".to_owned()),
+                    to: Some("completed".to_owned()),
+                },
+                Some(true)
+            )
+        );
     }
 
     /// Of the reason of an interrupt the reading takes whether it is `permission_denied`, and

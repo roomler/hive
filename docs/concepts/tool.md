@@ -32,6 +32,8 @@ A policy written against tool names breaks on the next harness, where `Edit` is 
 
 A [role](agent.md) lists the classes it may use. The adapter turns the list into the harness's own allow and deny rules. A reviewer gets `read`, `execute`. A publisher gets `browser`, `connector:youtube`.
 
+A tool that keeps the harness's own lists or talks to the person has no class: it reaches nothing that a policy guards. A class would let a role that lacks it take away an agent's own task list, and a class of their own would be a value that no policy needs. The card shows those tools last, under no class, and the effect of the tools of a task list shows as the [tasks](task-and-checklist.md) that they keep.
+
 ## The toolbelt
 
 The toolbelt is the set of tools Hive gives every agent, whatever harness it runs in:
