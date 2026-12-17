@@ -1,13 +1,15 @@
 //! The paths of the daemon's own, outside `/v1`: no route of the document, and no client of the API
 //! asks them (the module doc of `door.rs`).
 //!
-//! - `POST /hooks/<harness>` takes the token of `api.json`, and the hub answers it with the adapter
-//!   of the harness.
+//! - `POST /hooks/<harness>` takes the token of `api.json`, or the key of the hooks of the type
+//!   `http` (`hook_key.rs`), and the hub answers it with the adapter of the harness.
 //! - `POST /statusline/<harness>` takes the token of `api.json`, and the hub answers it with the
 //!   adapter of the harness, as a hook.
 //! - `POST /telemetry/<harness>/v1/<signal>` takes the token of `api.json`, and the receiver of the
 //!   harness answers it (`telemetry.rs`).
 //! - `POST /daemon/stop` takes the token of `api.json`, and the stop answers it.
+//! - `POST /daemon/hook-key` takes the token of `api.json`, and gives, draws or turns the key of
+//!   the hooks of the type `http`, or forgets it (`hook_key.rs`).
 //! - `GET /`, `GET /ui/<path>` and `GET /assets/<file>` take nothing, and the web UI answers them
 //!   (`ui.rs`).
 //!
@@ -34,6 +36,11 @@
 //!   where it is a `GET`, and `405 method_not_allowed` with `Allow: GET` where it is not; one that
 //!   the door refused for any other reason is answered as the door said. So a page of another
 //!   site, and a name rebound to the loopback address, get no page either.
+//! - **The key of the hooks on the path of a hook alone.** The door refuses the key of the hooks as
+//!   an unknown token, `401 token_refused`. Where the request is a `POST` to the path of a hook
+//!   and its credential is that key, the daemon admits it after the door (`hook_key.rs`, What it
+//!   admits). On every other path and route, and with every other method, the door's refusal
+//!   stands.
 //! - **Nothing else.** A path outside `/v1` that the list above does not name is what the door made
 //!   of it: `404` once the door passed it. The paths near the routes that the check of the test kit
 //!   asks, such as `/v2/runs` or `/V1/RUNS`, are no page.
@@ -53,6 +60,9 @@ pub const TELEMETRY: &str = "/telemetry/";
 /// The path of the stop.
 pub const STOP: &str = "/daemon/stop";
 
+/// The path that gives the key of the hooks of the type `http`.
+pub const HOOK_KEY: &str = "/daemon/hook-key";
+
 /// One request of each kind of path of the daemon's own, by its method and its path: what a test of
 /// the door asks beside every route of the document, so that the door holds every path that the
 /// daemon answers. A test holds the list to every kind of [`Own`].
@@ -61,6 +71,7 @@ pub const EXAMPLES: &[(&str, &str)] = &[
     ("POST", "/statusline/claude-code"),
     ("POST", "/telemetry/claude-code/v1/logs"),
     ("POST", STOP),
+    ("POST", HOOK_KEY),
     ("GET", "/"),
     ("GET", "/ui/runs"),
     ("GET", "/assets/index.js"),
@@ -88,6 +99,8 @@ pub enum Own<'a> {
     },
     /// The stop.
     Stop,
+    /// The key of the hooks of the type `http`.
+    HookKey,
     /// A page of the web UI.
     Page {
         /// The path, as it came.
@@ -110,6 +123,9 @@ impl<'a> Own<'a> {
         }
         if path == STOP {
             return Some(Self::Stop);
+        }
+        if path == HOOK_KEY {
+            return Some(Self::HookKey);
         }
         if path == "/" || path.starts_with("/ui/") || path.starts_with("/assets/") {
             return Some(Self::Page { path });
@@ -154,11 +170,12 @@ mod tests {
             Own::Stop => 2,
             Own::Page { .. } => 3,
             Own::StatusLine { .. } => 4,
+            Own::HookKey => 5,
         }
     }
 
     /// The kinds of [`kind`].
-    const KINDS: usize = 5;
+    const KINDS: usize = 6;
 
     #[test]
     fn every_kind_of_path_of_the_daemons_own_has_an_example() {

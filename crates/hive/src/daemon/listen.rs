@@ -25,8 +25,9 @@
 //!    takes the record of the hooks that the daemons of the home took (`taken.rs`), and that of
 //!    the inputs of the ends of turns of the sessions that stand (`ends.rs`), and the start says
 //!    where one does not read.
-//! 3. It binds `127.0.0.1` on the port of the start before, or on a drawn port, or on one that the
-//!    system picks (`kept.rs`), and says which and why.
+//! 3. It binds `127.0.0.1` on the port that the hooks of the form `http` name where the home holds
+//!    their key (`hook_key.rs`), else on the port of the start before, or on a drawn port, or on
+//!    one that the system picks (`kept.rs`), and says which and why.
 //! 4. It draws its token and its proof key, as every start does.
 //! 5. It writes `api.json`, and only then: a client that finds the file finds a daemon that
 //!    listens. It reads the file back as its clients read it (below).
@@ -334,6 +335,7 @@ use super::ends::Ends;
 use super::home::{
     NotOwn, make_own_folder, read_api_file, remove_api_file, rights_line, write_api_file,
 };
+use super::hook_key::{self, Keys};
 use super::hub::{
     Given, HOOK_MOST, Hub, Kept as JobKept, NotWritten, Parts, Rebuild, Request, Served, Waiting,
 };
@@ -641,9 +643,23 @@ fn start_from(
         ));
         None
     });
-    let (listener, took) = kept::bind(kept.map(|kept| kept.port), entropy.as_ref())?;
+    // The key of the hooks of the type `http`, which the start before kept (`hook_key.rs`).
+    let (hook_keys, unread) = Keys::load(&config.home);
+    if let Some(line) = unread {
+        diagnostics.say(line);
+    }
+    let hook_keys = Arc::new(hook_keys);
+    // The hooks of the type `http` name the port that the daemon last gave with their key, and go
+    // to it whatever holds it, so a start binds that port first, and then the port of the start
+    // before, which the web UI and telemetry found (`hook_key.rs`, The port of the hooks).
+    let hooks_port = hook_keys.port();
+    let before = kept.map(|kept| kept.port);
+    let (listener, took) = kept::bind(&[hooks_port, before], entropy.as_ref())?;
     let port = took.port();
-    diagnostics.say(said_of(took, kept.map(|kept| kept.port)));
+    diagnostics.say(said_of(took, hooks_port, before));
+    if let Some(line) = hook_key::port_line(hooks_port, took) {
+        diagnostics.say(line);
+    }
     let token = Token::from_bytes(token_bytes().map_err(io::Error::other)?);
     let proof = ProofKey::from_bytes(proof_bytes().map_err(io::Error::other)?);
     let (node, person) = (home_ids.node, home_ids.person);
@@ -656,6 +672,7 @@ fn start_from(
     let given = Given {
         token: Some(token.clone()),
         dev: config.dev.clone(),
+        hook_keys: Some(hook_keys),
         ..beside
     };
     let started_at = clock.now();
@@ -895,18 +912,42 @@ impl HomeHeld {
     }
 }
 
-/// What a start says of the port that it took.
-fn said_of(took: Took, kept: Option<u16>) -> String {
-    match (took, kept) {
-        (Took::Kept(port), _) => {
-            format!("hive daemon: listens on 127.0.0.1:{port}, the port of the start before")
-        }
-        (Took::Drawn(port) | Took::Picked(port), None) => {
-            format!("hive daemon: listens on 127.0.0.1:{port}, as no start before kept a port")
-        }
-        (Took::Drawn(port) | Took::Picked(port), Some(kept)) => format!(
-            "hive daemon: listens on 127.0.0.1:{port}, as the system did not let it bind the port of the start before, {kept}"
+/// What a start says of the port that it took, where it wanted `hooks`, the port that the hooks of
+/// the form `http` name, and then `before`, the port of the start before: which of them it bound,
+/// or which the system did not let it bind.
+fn said_of(took: Took, hooks: Option<u16>, before: Option<u16>) -> String {
+    let hooks = hooks.filter(|port| *port != 0);
+    let before = before.filter(|port| *port != 0 && Some(*port) != hooks);
+    let of_hooks = |port: u16| format!("the port that the hooks of the form http name, {port}");
+    let of_before = |port: u16| format!("the port of the start before, {port}");
+    match took {
+        Took::Kept(port) if hooks == Some(port) => format!(
+            "hive daemon: listens on 127.0.0.1:{port}, the port that the hooks of the form http name"
         ),
+        Took::Kept(port) => match hooks {
+            Some(hooks) => format!(
+                "hive daemon: listens on 127.0.0.1:{port}, the port of the start before, as the system did not let it bind {}",
+                of_hooks(hooks)
+            ),
+            None => {
+                format!("hive daemon: listens on 127.0.0.1:{port}, the port of the start before")
+            }
+        },
+        Took::Drawn(port) | Took::Picked(port) => {
+            let refused: Vec<String> = hooks
+                .map(of_hooks)
+                .into_iter()
+                .chain(before.map(of_before))
+                .collect();
+            if refused.is_empty() {
+                format!("hive daemon: listens on 127.0.0.1:{port}, as no start before kept a port")
+            } else {
+                format!(
+                    "hive daemon: listens on 127.0.0.1:{port}, as the system did not let it bind {}",
+                    refused.join(", nor ")
+                )
+            }
+        }
     }
 }
 
@@ -2192,7 +2233,7 @@ fn body_most(own: Option<&Own<'_>>) -> usize {
     match own {
         Some(Own::Hook { .. } | Own::StatusLine { .. }) => HOOK_MOST,
         Some(Own::Telemetry { .. }) => TELEMETRY_MOST,
-        Some(Own::Stop | Own::Page { .. }) | None => BODY_MOST + 1,
+        Some(Own::Stop | Own::HookKey | Own::Page { .. }) | None => BODY_MOST + 1,
     }
 }
 
@@ -2461,8 +2502,19 @@ where
             headers: &headers,
         };
         // The route that takes a code passed the door with no credential, and keeps its connection
-        // no more than a refusal does (the module doc, The serving).
-        admit(hub.door(), &asked).map(|passed| matches!(passed.reach(), Reached::Code { .. }))
+        // no more than a refusal does (the module doc, The serving). A hook that the key of the
+        // hooks admits after the door keeps it, as one with a credential (`hook_key.rs`).
+        match admit(hub.door(), &asked) {
+            Ok(passed) => Ok(matches!(passed.reach(), Reached::Code { .. })),
+            Err(ErrorCode::TokenRefused)
+                if hub
+                    .admits_by_key(asked.method, asked.path, asked.headers)
+                    .is_some() =>
+            {
+                Ok(false)
+            }
+            Err(code) => Err(code),
+        }
     })
     .await;
     let closes = match admitted {
@@ -3566,6 +3618,7 @@ mod tests {
             declarations: None,
             dev: None,
             stand_in: None,
+            hook_keys: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -7794,6 +7847,178 @@ mod tests {
         );
         stop_serving(stop, &served);
     }
+
+    /// While another program holds the port that the hooks of the form `http` name, each start
+    /// binds the port of the start before, so the daemon stays where the web UI and telemetry found
+    /// it, and each says that it could not bind the port of the hooks (`kept.rs`, The port).
+    #[test]
+    fn while_the_port_of_the_hooks_is_held_a_start_keeps_the_port_of_the_start_before() {
+        let home = TestHome::new("hook-port-held").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port of the test");
+        let hooks = holder.local_addr().expect("its address").port();
+        Keys::load(home.folder())
+            .0
+            .give(hook_key::Ask::Give, at, hooks, || Some([1; 32]))
+            .expect("a key is kept");
+        let line = format!(
+            "the port {hooks} that the hooks of the form http of this home are sent to could not be bound"
+        );
+        let (diagnostics, said) = Diagnostics::new();
+        let first = started_by(&home, diagnostics, 7);
+        let (first_took, lines) = (first.took, said.taken());
+        stop(first).expect("the daemon stops");
+        assert!(
+            matches!(first_took, Took::Kept(port) if port != hooks),
+            "the first start binds the port that the start before kept: {first_took:?} {lines}"
+        );
+        assert!(lines.contains(&line), "the first start says it: {lines}");
+        // The second start reads the port that the first kept, as a restart does.
+        let (diagnostics, said) = Diagnostics::new();
+        let second = start(
+            &Config {
+                home: home.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::new(SimulatedClock::new(at)),
+            Arc::new(SeededEntropy::new(8)),
+            diagnostics,
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test does not start again: {why}"));
+        let (second_took, lines) = (second.took, said.taken());
+        stop(second).expect("the daemon stops");
+        assert_eq!(
+            second_took,
+            Took::Kept(first_took.port()),
+            "while the port of the hooks is held, a start keeps the port of the start before: look at kept::bind in crates/hive/src/daemon/listen.rs: {lines}"
+        );
+        assert!(lines.contains(&line), "the second start says it: {lines}");
+        assert!(
+            lines.contains(&format!(
+                "listens on 127.0.0.1:{}, the port of the start before, as the system did not let it bind the port that the hooks of the form http name, {hooks}",
+                first_took.port()
+            )),
+            "the start names the port that it kept and the one that it could not bind: {lines}"
+        );
+        drop(holder);
+    }
+
+    /// A start of a home that holds the key of the hooks binds the port that the hooks of the form
+    /// `http` name, which the file of the key keeps, before the port of the start before: where
+    /// another program holds it, the start takes another and says so, and once it is free again, the
+    /// next start binds it (`hook_key.rs`, The port of the hooks).
+    #[test]
+    fn a_start_binds_the_port_that_the_hooks_name_and_says_where_it_cannot() {
+        let home = TestHome::new("hook-port").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let holder = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port of the test");
+        let hooks = holder.local_addr().expect("its address").port();
+        Keys::load(home.folder())
+            .0
+            .give(hook_key::Ask::Give, at, hooks, || Some([1; 32]))
+            .expect("a key is kept");
+        // Each start of the test keeps another port of the system as the port of the start before.
+        let (diagnostics, said) = Diagnostics::new();
+        let started = started_by(&home, diagnostics, 7);
+        let (took, lines) = (started.took, said.taken());
+        stop(started).expect("the daemon stops");
+        assert_ne!(took.port(), hooks);
+        assert!(
+            lines.contains(&format!(
+                "the port {hooks} that the hooks of the form http of this home are sent to could not be bound"
+            )),
+            "the start says that it could not bind the port of the hooks: {lines}"
+        );
+        drop(holder);
+        let (diagnostics, said) = Diagnostics::new();
+        let started = started_by(&home, diagnostics, 7);
+        let (took, lines) = (started.took, said.taken());
+        stop(started).expect("the daemon stops");
+        assert_eq!(
+            took,
+            Took::Kept(hooks),
+            "the start binds the port that the hooks name, not that of the start before: {lines}"
+        );
+        assert!(
+            !lines.contains("could not be bound"),
+            "a start that binds it says nothing of it: {lines}"
+        );
+    }
+
+    /// A hook that the key of the hooks admitted keeps its connection, as one with a credential;
+    /// a key that the daemon did not give closes it (`hook_key.rs`).
+    #[test]
+    fn a_hook_that_the_key_admitted_keeps_its_connection() {
+        let home = TestHome::new("key-kept").expect("a home of the test");
+        let started = started(&home);
+        let file = read_api_file(home.folder()).expect("api.json is written at the start");
+        let port = started.port;
+        let (stop, served) = serving(started);
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
+        let given = raw_answer(
+            port,
+            &format!(
+                "POST /daemon/hook-key HTTP/1.1\r\n{host}Authorization: Bearer {}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}",
+                file.token.as_str()
+            ),
+        );
+        let given = read_answer(&given).expect("the key is given");
+        assert_eq!(given.status, 200);
+        let given: serde_json::Value = serde_json::from_slice(&given.body).expect("the key reads");
+        let key = given["key"].as_str().expect("a key").to_owned();
+        let hook = |bearer: &str, session: &str, last: &str| {
+            let input = format!(
+                r#"{{"hook_event_name":"SessionStart","session_id":"{session}","cwd":"/work/shop","source":"startup"}}"#
+            );
+            format!(
+                "POST /hooks/claude-code HTTP/1.1\r\n{host}Authorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{last}\r\n{input}",
+                input.len()
+            )
+        };
+        let mut stream = connected(port);
+        stream
+            .write_all(hook(&key, "one", "").as_bytes())
+            .unwrap_or_else(|why| panic!("the first hook is not written: {why}"));
+        let first = next_answer(&stream);
+        assert_eq!(
+            read_answer(&first).map(|answered| answered.status),
+            Some(200),
+            "{}",
+            String::from_utf8_lossy(&first)
+        );
+        assert!(
+            !says_close(&first),
+            "a hook that the key admitted keeps its connection: look at crates/hive/src/daemon/listen.rs: {}",
+            String::from_utf8_lossy(&first)
+        );
+        stream
+            .write_all(hook(&key, "two", "Connection: close\r\n").as_bytes())
+            .unwrap_or_else(|why| panic!("the second hook is not written: {why}"));
+        let second = rest_of(&stream).unwrap_or_else(|why| {
+            panic!("the connection is not closed after its last answer: {why}")
+        });
+        assert_eq!(
+            read_answer(&second).map(|answered| answered.status),
+            Some(200)
+        );
+        let nobody = Token::from_bytes([9; 32]);
+        let mut stream = connected(port);
+        stream
+            .write_all(hook(nobody.as_str(), "three", "").as_bytes())
+            .unwrap_or_else(|why| panic!("the hook is not written: {why}"));
+        let refused = rest_of(&stream).unwrap_or_else(|why| {
+            panic!("a key that the daemon did not give keeps its connection: {why}")
+        });
+        assert_eq!(
+            read_answer(&refused).map(|answered| answered.status),
+            Some(401)
+        );
+        assert!(says_close(&refused));
+        stop_serving(stop, &served);
+    }
+
     /// A file of the web UI goes out over the socket as it lies in the binary, with its type and
     /// the headers of a page, to a request without a credential.
     #[test]

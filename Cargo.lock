@@ -571,6 +571,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "socket2",
  "tokio",
  "uuid",
  "windows-sys",
