@@ -190,6 +190,9 @@ needs_you.raised /question BodyRef label
 needs_you.answered /item NeedsYouId
 needs_you.answered /text BodyRef label
 needs_you.expired /item NeedsYouId
+needs_you.withdrawn /cause EventId
+needs_you.withdrawn /item NeedsYouId
+needs_you.deferred /item NeedsYouId
 task.created /checklist/#/by(script)/command BodyRef label
 task.created /checklist/#/by(verifier)/role RoleName definition of a role
 task.created /checklist/#/id ChecklistItemId

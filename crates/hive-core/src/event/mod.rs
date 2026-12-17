@@ -353,6 +353,10 @@ kinds! {
     NeedsYouAnswered(needs::Answered),
     /// `needs_you.expired`
     NeedsYouExpired(needs::Expired),
+    /// `needs_you.withdrawn`
+    NeedsYouWithdrawn(needs::Withdrawn),
+    /// `needs_you.deferred`
+    NeedsYouDeferred(needs::Deferred),
     /// `task.created`
     TaskCreated(task::Created),
     /// `task.updated`

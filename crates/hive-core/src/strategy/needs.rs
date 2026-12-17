@@ -86,7 +86,17 @@ pub(super) fn needs_kinds() -> Vec<Generator> {
         })
         .prop_map(|(item, choice, text)| needs::Answered { item, choice, text });
     let expired = id(NeedsYouId::new).prop_map(|item| needs::Expired { item });
-    vec![kind(raised), kind(answered), kind(expired)]
+    let withdrawn = (id(NeedsYouId::new), id(EventId::new))
+        .prop_map(|(item, cause)| needs::Withdrawn { item, cause });
+    let deferred = (id(NeedsYouId::new), timestamp())
+        .prop_map(|(item, until)| needs::Deferred { item, until });
+    vec![
+        kind(raised),
+        kind(answered),
+        kind(expired),
+        kind(withdrawn),
+        kind(deferred),
+    ]
 }
 
 /// The fields of an answer, which may break its rules.
