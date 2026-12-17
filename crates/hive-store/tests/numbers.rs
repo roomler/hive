@@ -1,5 +1,5 @@
-//! The numbers of the cards: cost, cache, context, limits and time, from the projections of block
-//! B10, held to the golden logs of the kit and to the checklist of the block.
+//! The numbers of the cards: cost, cache, context, limits, time and tasks, from the projections of
+//! block B10, held to the golden logs of the kit and to the checklist of the block.
 //!
 //! The replay layer reads every golden log of the bench, at every checkpoint, through a store in
 //! memory, with the world that the bench plays in: its price table from the start of time, the
@@ -12,6 +12,7 @@ mod numbers {
     pub mod cost;
     pub mod limits;
     pub mod pricing;
+    pub mod tasks;
     pub mod time;
     pub mod world;
 }
