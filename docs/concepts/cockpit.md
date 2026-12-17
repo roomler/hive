@@ -25,6 +25,8 @@ It is a view. All of it is computed from [events](event.md). Nothing in it is a 
 
 All three read the same API. A run can also publish its tree as Mermaid text into its ticket, which makes a fourth, static rendering.
 
+Every figure of the execution graph is the API's at the time of its answer. While a run is live, the graph asks for its tree again at each whole minute of the daemon's time and on the marks of the live stream, and it moves no figure by a clock of its own.
+
 ## The terminal layout
 
 ```text
@@ -78,6 +80,8 @@ The browser has room for more than the first screen. It has five tabs, and the s
 | **Knowledge** | a search over the knowledge base, the relations of a hit drawn as a graph, and the secrets view | [Knowledge base](knowledge-base.md#relations-and-the-knowledge-graph), [Vault](vault.md#the-secrets-view) |
 | **Templates** | the templates in force, where each stands on a run's path, and how often each needed a model | [Template](template.md) |
 
+The address of a run in the execution graph is `/ui/graph/<run>`, and of a run with a card open `/ui/graph/<run>/<card>`, so a run and its open card are kept as a bookmark, and Back closes a card that was opened. Without a run the tab lists the live runs and those that ended, to pick from.
+
 The terminal UI keeps to the first screen and the tree. The command line reaches the rest as text: `hive nodes`, `hive search`, `hive secrets`, `hive templates`.
 
 ## Narrowing to projects
@@ -95,7 +99,7 @@ What narrows, tab by tab:
 | Tab | With a set of projects chosen |
 |---|---|
 | Cockpit | the inbox, the runs, the proposals and the spend of those projects. Limits stay whole, because an account serves every project, and the share those projects used is marked |
-| Execution graph | the runs of those projects |
+| Execution graph | the runs of those projects. A run outside them is not drawn: the tab says so, and offers it with every project |
 | Landscape | the landscapes those projects may use, with the nodes that carry their sessions marked |
 | Knowledge | entries those projects own, and the node, landscape and personal entries related to them. Handles in their scope |
 | Templates | the templates in force for those projects, after inheritance |
