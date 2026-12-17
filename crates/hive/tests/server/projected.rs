@@ -1,7 +1,8 @@
 //! The daemon's own views (`server::read::Projected`) against the golden views of the test kit:
 //! each golden log of the bench, cut at each checkpoint, in a store in memory, the projections of
 //! blocks B09 and B10 rebuilt from that store, and every view that the server answers from held to
-//! the views of the checkpoint.
+//! the views of the checkpoint, and the tasks to what the kit reads of the log
+//! (`hive_testkit::mock_api::tasks`), since the golden views hold no list of tasks.
 //!
 //! The logs play in the world of the bench, as the tests of the numbers of block B10 make it
 //! (`crates/hive-store/tests/numbers/world.rs`): its price table from the start of time, the
@@ -17,8 +18,6 @@
 //! Where the views and the projections differ by what a block has not built, the test states the
 //! difference and holds it, and does not hide it:
 //!
-//! - No projection counts tasks (block B42), so no view counts them, and the tasks of the golden
-//!   views are left out.
 //! - A window that its latest reading reads whole is used up at the first of the readings of its
 //!   period that read it whole (block B10, `LimitState::used_up_at`), where the kit states no time
 //!   ([`USED_UP`]).
@@ -27,26 +26,28 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hive_api::contract::cost::CostTable;
+use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
-    AccountView, AgentView, CostSum, IdleFor, NodeState, NodeView, Page, RunView, SessionState,
-    SessionView,
+    AccountView, CostSum, IdleFor, NodeState, NodeView, Page, Progress, SessionState, SessionView,
 };
 use hive_api::server::Answered;
 use hive_api::server::read::{Projected, Views, World};
 use hive_core::cost::{Count, PriceTable};
 use hive_core::event::placement::Level;
-use hive_core::id::{NodeId, SessionId};
+use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId};
 use hive_core::placement::DialSetting;
+use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::{MemoryStore, Projection, Reader, Store, Writer, rebuild};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::limits::Limits;
+use hive_store::projections::tasks::Tasks;
 use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
-use hive_testkit::golden::standing::seed_world;
+use hive_testkit::golden::standing::{Standing, Stated, seed_world};
 use hive_testkit::mock_api::golden::{Checkpoint, GoldenLog};
 use hive_testkit::runner::bench;
 use serde::de::DeserializeOwned;
@@ -139,6 +140,8 @@ pub struct Rebuilt {
     pub time: Time,
     /// Limits.
     pub limits: Limits,
+    /// Tasks.
+    pub tasks: Tasks,
 }
 
 impl Rebuilt {
@@ -153,6 +156,7 @@ impl Rebuilt {
             cost: rebuilt_from(Cost::new(prices, zone), &reader),
             time: rebuilt_from(Time::default(), &reader),
             limits: rebuilt_from(Limits::default(), &reader),
+            tasks: rebuilt_from(Tasks::default(), &reader),
         }
     }
 
@@ -171,6 +175,7 @@ impl Rebuilt {
             cost: &self.cost,
             time: &self.time,
             limits: &self.limits,
+            tasks: &self.tasks,
             projects: world
                 .projects
                 .first()
@@ -219,20 +224,14 @@ fn named(name: &str) -> GoldenLog {
     GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"))
 }
 
-/// A run view without what no projection counts yet: its tasks.
-fn without_tasks_of_run(view: &RunView) -> RunView {
-    RunView {
-        tasks: None,
-        ..view.clone()
-    }
-}
-
-/// An agent view without its tasks.
-fn without_tasks_of_agent(view: &AgentView) -> AgentView {
-    AgentView {
-        tasks: None,
-        ..view.clone()
-    }
+/// The tasks of a golden log at a checkpoint, as the test kit reads the route of the tasks over
+/// its texts: the golden views hold no list of tasks.
+fn tasks_of(log: &GoldenLog, checkpoint: &Checkpoint) -> Vec<TaskView> {
+    let taken = hive_testkit::mock_api::golden::taken(&log.texts);
+    hive_testkit::mock_api::tasks(&log.texts, &taken, checkpoint.after, &checkpoint.views)
+        .into_iter()
+        .map(|(_, view)| view)
+        .collect()
 }
 
 /// A list of values as their texts, sorted: the cost lines, which the server sums in any order.
@@ -268,11 +267,16 @@ fn the_daemon_s_views_are_the_golden_views_at_every_checkpoint() {
                 views.projects,
                 "the projects of {case}"
             );
-            let runs: Vec<RunView> = views.runs.iter().map(without_tasks_of_run).collect();
+            let runs = views.runs.as_slice();
             assert_eq!(projected.runs(), runs, "the runs of {case}");
-            let agents: Vec<AgentView> = views.agents.iter().map(without_tasks_of_agent).collect();
+            let agents = views.agents.as_slice();
             assert_eq!(projected.agents(), agents, "the agents of {case}");
-            for run in &runs {
+            assert_eq!(
+                projected.tasks(),
+                tasks_of(&log, checkpoint),
+                "the tasks of {case}"
+            );
+            for run in runs {
                 let tree = projected
                     .run_tree(run.run.id)
                     .unwrap_or_else(|| panic!("the tree of the run {} of {case}", run.run.id));
@@ -301,7 +305,7 @@ fn the_daemon_s_views_are_the_golden_views_at_every_checkpoint() {
                     );
                 }
             }
-            for agent in &agents {
+            for agent in agents {
                 let id = agent.agent.id;
                 let golden = views
                     .uses
@@ -492,7 +496,7 @@ fn accounts_known_by_a_fingerprint_follow_the_list_by_fingerprint() {
     assert_eq!(order, expected, "{VIEWS}");
 }
 
-/// The seed log of the mock in its world: its projects, its runs and agents but their tasks, its
+/// The seed log of the mock in its world: its projects, its runs and agents with their tasks, its
 /// sessions, its placements, its accounts, its two nodes, the home and a named one, and its lines
 /// of cost are those of its views at every checkpoint. So the runs that the seed ends in no order
 /// of their starts, `teaser-1` and `promo-3` among them, and the agent of `promo-3` that runs in
@@ -505,18 +509,7 @@ fn the_views_of_the_seed_are_its_golden_views() {
     let log = GoldenLog::read(&hive_testkit::mock_api::seed::folder())
         .unwrap_or_else(|why| panic!("{why}"));
     let stated = seed_world();
-    let world = World {
-        projects: vec![(None, stated.projects.clone())],
-        accounts: stated.accounts.clone(),
-        profiles: Vec::new(),
-        nodes: stated
-            .nodes
-            .iter()
-            .map(|(node, name)| (*node, name.as_ref().map(ToString::to_string)))
-            .collect(),
-        online_after: stated.online_for,
-        windows: stated.windows.clone(),
-    };
+    let world = world_of_seed(&stated);
     let zone = Zone::named(&stated.zone).expect("the zone of the seed");
     let mut decided = Vec::new();
     for checkpoint in &log.views.checkpoints {
@@ -533,10 +526,13 @@ fn the_views_of_the_seed_are_its_golden_views() {
             views.projects,
             "the projects of {case}"
         );
-        let runs: Vec<RunView> = views.runs.iter().map(without_tasks_of_run).collect();
-        assert_eq!(projected.runs(), runs, "the runs of {case}");
-        let agents: Vec<AgentView> = views.agents.iter().map(without_tasks_of_agent).collect();
-        assert_eq!(projected.agents(), agents, "the agents of {case}");
+        assert_eq!(projected.runs(), views.runs, "the runs of {case}");
+        assert_eq!(projected.agents(), views.agents, "the agents of {case}");
+        assert_eq!(
+            projected.tasks(),
+            tasks_of(&log, checkpoint),
+            "the tasks of {case}"
+        );
         assert_eq!(
             projected.sessions(),
             views.sessions,
@@ -561,6 +557,300 @@ fn the_views_of_the_seed_are_its_golden_views() {
         !decided.is_empty() && decided.iter().all(|level| *level == Level::Shadow),
         "the seed decides placements at the level shadow alone: {decided:?}"
     );
+}
+
+/// The world that the seed log of the mock states, in which it plays.
+fn world_of_seed(stated: &Stated) -> World {
+    World {
+        projects: vec![(None, stated.projects.clone())],
+        accounts: stated.accounts.clone(),
+        profiles: Vec::new(),
+        nodes: stated
+            .nodes
+            .iter()
+            .map(|(node, name)| (*node, name.as_ref().map(ToString::to_string)))
+            .collect(),
+        online_after: stated.online_for,
+        windows: stated.windows.clone(),
+    }
+}
+
+/// What the lines of tasks after the seed log hold: the lines, the session, the run and the agent of
+/// the list of a harness, the worker, and the run, the agent and the id of the task that Hive keeps.
+struct Mirrored {
+    lines: Vec<String>,
+    session: SessionId,
+    run: RunId,
+    agent: AgentId,
+    worker: AgentId,
+    other_run: RunId,
+    other_agent: AgentId,
+    kept: TaskId,
+}
+
+/// The lines of a list of a harness's tasks after the seed log, in the session of the seed whose
+/// run has a second agent: three tasks, `1`, `2` and `3`, made by the agent of the session; the
+/// first moved to done, the second to done by a change that comes first in the log and to doing by
+/// an earlier one after it, and the third dropped by the second agent of the run, a worker. And a
+/// task that Hive keeps, in no session, in a run of another project, owned by an agent of that run
+/// and left todo; a task that Hive keeps in a run that the log never started; and a change of a
+/// task that the log never made. Neither of the last two is listed.
+fn mirrored_list(log: &GoldenLog) -> Mirrored {
+    let views = &log
+        .views
+        .checkpoints
+        .last()
+        .expect("a last checkpoint")
+        .views;
+    let (session, worker) = views
+        .sessions
+        .iter()
+        .find_map(|view| {
+            let worker = views.agents.iter().find(|agent| {
+                agent.agent.run == view.run && agent.agent.id != view.session.agent
+            })?;
+            Some((view, worker.agent.id))
+        })
+        .expect("a session of the seed whose run has a second agent");
+    let (run, agent, session) = (session.run, session.session.agent, session.session.id);
+    let project_of = |run: RunId| {
+        views
+            .runs
+            .iter()
+            .find(|view| view.run.id == run)
+            .map(|view| view.run.project)
+    };
+    let other_run = views
+        .runs
+        .iter()
+        .find(|view| Some(view.run.project) != project_of(run))
+        .expect("a run of the seed in another project")
+        .run
+        .id;
+    let other_agent = views
+        .agents
+        .iter()
+        .find(|view| view.agent.run == other_run)
+        .expect("an agent of the other run")
+        .agent
+        .id;
+    let node = log.views.installation.node;
+    let person = log.views.installation.person;
+    let mirrored = |harness: &str| {
+        TaskId::derived(
+            session,
+            &ExternalId::from_reported(harness).expect("a harness's id of the test"),
+        )
+    };
+    let event = |id: u8, at: &str, by: AgentId, kind: &str, version: u8, data: String| {
+        format!(
+            r#"{{"id":"01a24f00-0000-700e-8f00-0000000000{id:02x}","at":"2026-12-06T{at}.000Z","node":"{node}","source":"hook","run":"{run}","agent":"{by}","session":"{session}","turn":null,"actor":{{"kind":"agent","agent":"{by}"}},"kind":"{kind}","version":{version},"data":{data}}}"#
+        )
+    };
+    let made = |id: u8, at: &str, harness: &str| {
+        event(
+            id,
+            at,
+            agent,
+            "task.created",
+            2,
+            format!(
+                r#"{{"id":"{}","title":null,"description":null,"owner":"{agent}","checklist":[],"ticket":null,"harness_id":"{harness}"}}"#,
+                mirrored(harness)
+            ),
+        )
+    };
+    let moved = |id: u8, at: &str, harness: &str, status: &str, by: AgentId| {
+        event(
+            id,
+            at,
+            by,
+            "task.updated",
+            1,
+            format!(
+                r#"{{"task":"{}","status":"{status}","owner":"{by}","checklist":null}}"#,
+                mirrored(harness)
+            ),
+        )
+    };
+    let at_kept: Timestamp = "2026-12-06T09:59:55.000Z"
+        .parse()
+        .expect("a time of the test");
+    let kept = TaskId::new(at_kept, [0x4b; hive_core::id::RANDOM_BYTES]);
+    let title = "5".repeat(64);
+    let unstarted = RunId::new(at_kept, [0x52; hive_core::id::RANDOM_BYTES]);
+    let stray = TaskId::new(at_kept, [0x53; hive_core::id::RANDOM_BYTES]);
+    let lines = vec![
+        made(1, "09:59:10", "1"),
+        made(2, "09:59:20", "2"),
+        made(3, "09:59:30", "3"),
+        moved(4, "09:59:40", "1", "done", agent),
+        moved(5, "09:59:45", "2", "done", agent),
+        moved(6, "09:59:35", "2", "doing", agent),
+        moved(7, "09:59:50", "3", "dropped", worker),
+        format!(
+            r#"{{"id":"01a24f00-0000-700e-8f00-000000000008","at":"{at_kept}","node":"{node}","source":"hive","run":"{other_run}","agent":null,"session":null,"turn":null,"actor":{{"kind":"person","person":"{person}"}},"kind":"task.created","version":1,"data":{{"id":"{kept}","title":"sha256:{title}","description":null,"owner":"{other_agent}","checklist":[],"ticket":null}}}}"#
+        ),
+        format!(
+            r#"{{"id":"01a24f00-0000-700e-8f00-000000000009","at":"{at_kept}","node":"{node}","source":"hive","run":"{unstarted}","agent":null,"session":null,"turn":null,"actor":{{"kind":"person","person":"{person}"}},"kind":"task.created","version":1,"data":{{"id":"{stray}","title":"sha256:{title}","description":null,"owner":"{other_agent}","checklist":[],"ticket":null}}}}"#
+        ),
+        moved(10, "09:59:58", "9", "doing", agent),
+    ];
+    Mirrored {
+        lines,
+        session,
+        run,
+        agent,
+        worker,
+        other_run,
+        other_agent,
+        kept,
+    }
+}
+
+/// A list of a harness's tasks, mirrored into the seed log of the mock beside a task that Hive
+/// keeps in a run of another project, is counted on the cards of its run and of its agents and
+/// listed by the route of the tasks over the daemon's projections as the kit reads the log: the
+/// runs and the agents are those of the kit's own reading of the log (`Standing`), counts of tasks
+/// and all; the route gives what it gives over the kit's reading of the route
+/// (`hive_testkit::mock_api::tasks`), and each narrowing, by project, run, owner and session, gives
+/// the tasks that it names and no other; and a walk of one item a page gives the whole list.
+#[test]
+fn a_mirrored_list_is_counted_and_listed_as_the_kit_reads_it() {
+    let seed = GoldenLog::read(&hive_testkit::mock_api::seed::folder())
+        .unwrap_or_else(|why| panic!("{why}"));
+    let Mirrored {
+        lines,
+        session,
+        run,
+        agent,
+        worker,
+        other_run,
+        other_agent,
+        kept,
+    } = mirrored_list(&seed);
+    let mut texts = seed.texts.clone();
+    texts.extend(lines);
+    let stated = seed_world();
+    let world = world_of_seed(&stated);
+    let zone = Zone::named(&stated.zone).expect("the zone of the seed");
+    let mut last = seed
+        .views
+        .checkpoints
+        .last()
+        .expect("a last checkpoint")
+        .clone();
+    let mut standing = Standing::new(seed_world());
+    for text in &texts {
+        standing
+            .take(text)
+            .unwrap_or_else(|why| panic!("the kit reads the line {text}: {why:?}"));
+    }
+    last.after = u32::try_from(texts.len()).expect("a few lines");
+    last.views = standing.views(last.at);
+    let rebuilt = Rebuilt::of(&store_of(&texts), stated.prices.clone(), zone);
+    let projected = rebuilt.projected(&world, None, last.at);
+    assert_eq!(projected.runs(), last.views.runs, "the runs: {VIEWS}");
+    assert_eq!(projected.agents(), last.views.agents, "the agents: {VIEWS}");
+    let counted = |of: Option<Progress>| of.map(|progress| (progress.done, progress.of));
+    let run_view = |id: RunId| {
+        projected
+            .runs()
+            .into_iter()
+            .find(|view| view.run.id == id)
+            .expect("a run of the tasks")
+    };
+    let of_agent = |id: AgentId| {
+        projected
+            .agents()
+            .into_iter()
+            .find(|view| view.agent.id == id)
+            .and_then(|view| counted(view.tasks))
+    };
+    assert_eq!(
+        (
+            counted(run_view(run).tasks),
+            of_agent(agent),
+            of_agent(worker),
+            counted(run_view(other_run).tasks),
+            of_agent(other_agent)
+        ),
+        (
+            Some((2, 3)),
+            Some((2, 3)),
+            Some((0, 0)),
+            Some((0, 1)),
+            Some((0, 2))
+        ),
+        "the run counts its four tasks but the dropped one, two done and the one that only a change names doing; its agent owns the two and that one, and the worker the dropped one; the other run counts the task that Hive keeps, todo, and its agent that one and the one in the run that the log never started"
+    );
+    let project = run_view(run).run.project;
+    let other_project = run_view(other_run).run.project;
+    let mut views = seed.views.clone();
+    views.checkpoints.push(last.clone());
+    let log = Arc::new(GoldenLog { texts, views });
+    let listed = projected.tasks();
+    assert_eq!(listed, tasks_of(&log, &last), "the tasks: {VIEWS}");
+    let named = |view: &TaskView| {
+        (
+            view.task
+                .harness_id
+                .as_ref()
+                .map_or_else(|| view.task.id.to_string(), |id| id.as_str().to_owned()),
+            view.task.status,
+            view.session,
+        )
+    };
+    let all = [
+        ("1".to_owned(), TaskStatus::Done, Some(session)),
+        ("2".to_owned(), TaskStatus::Done, Some(session)),
+        ("3".to_owned(), TaskStatus::Dropped, Some(session)),
+        (kept.to_string(), TaskStatus::Todo, None),
+    ];
+    assert_eq!(
+        listed.iter().map(named).collect::<Vec<_>>(),
+        all,
+        "the list of the harness in its order, each in the status of its latest change, then the task that Hive keeps"
+    );
+    let logged = Logged::new(Arc::clone(&log), super::store_id(), last.after);
+    let mut served = Served::new(logged);
+    for (target, expected) in [
+        ("/v1/tasks".to_owned(), &all[..]),
+        (format!("/v1/tasks?run={run}"), &all[..3]),
+        (format!("/v1/tasks?run={other_run}"), &all[3..]),
+        (format!("/v1/tasks?agent={agent}"), &all[..2]),
+        (format!("/v1/tasks?agent={worker}"), &all[2..3]),
+        (format!("/v1/tasks?agent={other_agent}"), &all[3..]),
+        (format!("/v1/tasks?session={session}"), &all[..3]),
+        // The project of the other run lies under the project of the list, so that one names
+        // every task, and the other one the task that Hive keeps alone.
+        (format!("/v1/tasks?project={project}"), &all[..]),
+        (format!("/v1/tasks?project={other_project}"), &all[3..]),
+        (
+            format!("/v1/tasks?project={project}&agent={agent}"),
+            &all[..2],
+        ),
+    ] {
+        let golden: Page<TaskView> = get_over(&mut served, None, &target);
+        let answered: Page<TaskView> = get_over(&mut served, Some(&projected), &target);
+        assert_eq!(answered, golden, "GET {target}: {VIEWS}");
+        assert_eq!(
+            answered.items.iter().map(named).collect::<Vec<_>>(),
+            expected,
+            "GET {target}: the tasks that it names"
+        );
+    }
+    let mut walked = Vec::new();
+    let mut target = "/v1/tasks?limit=1".to_owned();
+    for _ in 0..=all.len() {
+        let page: Page<TaskView> = get_over(&mut served, Some(&projected), &target);
+        walked.extend(page.items);
+        match page.next {
+            Some(next) => target = format!("/v1/tasks?limit=1&next={}", next.as_str()),
+            None => break,
+        }
+    }
+    assert_eq!(walked, listed, "a walk of one task a page");
 }
 
 /// What an account spent today is what the requests of the day of the answer cost: a day after the

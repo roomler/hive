@@ -143,6 +143,7 @@ use hive_store::log::follow::{Followers, Twice};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::limits::Limits;
+use hive_store::projections::tasks::Tasks;
 use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
@@ -2489,8 +2490,8 @@ fn no_prices() -> PriceTable {
 }
 
 /// The projections of the daemon, before the first event: the tree, the activity and every decision
-/// of a placement, cost, time and limits, what stands open in each session and the ends of its
-/// turns. Cost counts its days in the zone of the installation, or in UTC where that is no zone it
+/// of a placement, cost, time, limits and tasks, what stands open in each session and the ends of
+/// its turns. Cost counts its days in the zone of the installation, or in UTC where that is no zone it
 /// knows, and prices with `prices`, or with a table that prices nothing where there is none: every
 /// request stays unpriced.
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
@@ -2504,6 +2505,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Cost::new(prices, zone))?;
         followers.add(Time::default())?;
         followers.add(Limits::default())?;
+        followers.add(Tasks::default())?;
         followers.add(Outstanding::default())
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -2532,6 +2534,7 @@ fn projected<'a>(
         cost: one_of(followers),
         time: one_of(followers),
         limits: one_of(followers),
+        tasks: one_of(followers),
         projects,
         world,
         here: Some(here),
