@@ -1,0 +1,60 @@
+{
+  "org": "primary",
+  "items": [
+    {
+      "kind": "agent",
+      "id": "6a0b1c2d3e4f5a6b7c8d9e0f",
+      "name": "laptop-a",
+      "display_name": "Laptop A",
+      "os": "windows",
+      "version": "0.9.1",
+      "presence": "online",
+      "is_online": true,
+      "last_seen_at": "2030-01-07T08:00:00Z",
+      "overlay_ip": "192.0.2.11",
+      "overlay_node_id": "0a1b2c3d4e5f",
+      "magic_dns_name": "laptop-a",
+      "magic_dns_fqdn": "laptop-a.mesh.example",
+      "tags": ["hive-test", "daily"],
+      "reachable": true,
+      "is_self": true
+    },
+    {
+      "kind": "agent",
+      "id": "6a0b1c2d3e4f5a6b7c8d9e1a",
+      "name": "server-c",
+      "display_name": null,
+      "os": "linux",
+      "version": "0.9.1",
+      "presence": "offline",
+      "is_online": false,
+      "last_seen_at": "2030-01-07T07:00:00Z",
+      "overlay_ip": "192.0.2.12",
+      "magic_dns_name": "server-c",
+      "magic_dns_fqdn": "server-c.mesh.example",
+      "tags": ["hive-test"],
+      "reachable": false,
+      "is_self": false
+    },
+    {
+      "kind": "tunnel_client",
+      "id": "6a0b1c2d3e4f5a6b7c8d9e2b",
+      "name": "printer-h",
+      "os": "android",
+      "version": null,
+      "presence": "stale",
+      "is_online": false,
+      "tags": null,
+      "reachable": false,
+      "is_self": false,
+      "some_later_field": {"nested": 1}
+    }
+  ],
+  "total": 3,
+  "page": 1,
+  "per_page": 100,
+  "total_pages": 1,
+  "overlay": "ok",
+  "acl_mode": "off",
+  "self_node_id": "0a1b2c3d4e5f"
+}
