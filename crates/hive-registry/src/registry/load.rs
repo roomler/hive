@@ -323,6 +323,17 @@ fn stopped(origin: &Origin, path: Option<FilePath>, why: Stopped) -> Said {
 pub(crate) fn list(kinds: &Kinds, root: &Root, files: &dyn Files) -> Listing {
     let scope = root.scope();
     let in_repository = root.in_repository();
+    let built_personal = kinds
+        .built()
+        .iter()
+        .filter(|kind| kind.personal() && in_repository)
+        .flat_map(|kind| {
+            let name = kind.name();
+            kind.layout()
+                .patterns
+                .iter()
+                .map(move |pattern| (name, *pattern))
+        });
     let personal: Vec<(&'static str, crate::kind::Pattern)> = kinds
         .later_kinds()
         .iter()
@@ -333,6 +344,7 @@ pub(crate) fn list(kinds: &Kinds, root: &Root, files: &dyn Files) -> Listing {
                 .iter()
                 .map(move |pattern| (later.kind, *pattern))
         })
+        .chain(built_personal)
         .collect();
     let named: BTreeSet<&'static str> = kinds
         .patterns()

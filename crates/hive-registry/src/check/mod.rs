@@ -11,7 +11,6 @@
 //! A check holds where no problem is an error. The command line ends with the code 0 where it
 //! holds, 1 where it does not, and 2 where its words are wrong.
 
-use hive_core::id::ProjectId;
 use serde::Serialize;
 
 use crate::problem::{Code, Problem, Severity};
@@ -46,9 +45,11 @@ impl Report {
         }
     }
 
-    /// Adds to the message of each `no_id` problem a line with a fresh id to write, drawn by the
-    /// caller: the command line draws it from the clock and the entropy of the system.
-    pub fn suggest_ids(&mut self, fresh: &mut dyn FnMut() -> Option<ProjectId>) {
+    /// Adds to the message of each `no_id` problem, of a project file or of an account, a line
+    /// with a fresh id to write, drawn by the caller: the command line draws it from the clock and
+    /// the entropy of the system. An id is a UUID in its canonical spelling, which a project and
+    /// an account spell alike, so the caller gives its text.
+    pub fn suggest_ids(&mut self, fresh: &mut dyn FnMut() -> Option<String>) {
         for problem in &mut self.problems {
             if problem.code == Code::NoId
                 && let Some(id) = fresh()

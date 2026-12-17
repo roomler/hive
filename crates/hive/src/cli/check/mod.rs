@@ -12,9 +12,9 @@
 //! (`hive_registry::check`). No line that the command prints holds a control character, a format
 //! character or a separator of lines: each is written as its escape (`hive_registry::problem`). A
 //! file is shown relative to the current folder where it lies below it. A project file without an
-//! id is given a fresh id to write, drawn from the clock and the entropy of the system. The code
-//! is 0 where the check holds, 1 where it does not, and 2 where the words are wrong or a folder
-//! named is wrong. Block B15 brings the parser of the command line, and this module reads its
+//! id, and an account of the accounts file without one, is given a fresh id to write, drawn from
+//! the clock and the entropy of the system. The code is 0 where the check holds, 1 where it does
+//! not, and 2 where the words are wrong or a folder named is wrong. Block B15 brings the parser of the command line, and this module reads its
 //! words itself until then.
 //!
 //! The command reads files and writes none: the registry's `Files` has no write, and the command
@@ -50,7 +50,8 @@ pub fn run(
     let mut fresh = || {
         draw(&SystemClock, &SystemEntropy)
             .ok()
-            .map(|made| made.id(ProjectId::new))
+            // Every id type makes the one UUID of a draw, so the text is an account's id as well.
+            .map(|made| made.id(ProjectId::new).to_string())
     };
     check(home, person, words, here, &Disk, &mut fresh, output, errors)
 }
@@ -90,7 +91,7 @@ fn check(
     words: &[&str],
     here: Option<&Path>,
     files: &dyn Files,
-    fresh: &mut dyn FnMut() -> Option<ProjectId>,
+    fresh: &mut dyn FnMut() -> Option<String>,
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
@@ -554,6 +555,87 @@ mod tests {
         }
     }
 
+    /// An accounts file of the home with an account without an id and a profile that names a
+    /// node, and an accounts file in a repository: each mistake is said with its file and its
+    /// line, and the account without an id is given a fresh one to write.
+    #[test]
+    fn the_mistakes_of_an_accounts_file_are_said_with_their_file_and_line() {
+        let (_made, folder) = place("check-accounts");
+        let home = folder.join("home");
+        let app = folder.join("app");
+        write(
+            &home.join("accounts.toml"),
+            "[[account]]\nname = \"personal-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n\
+             [[account]]\nid = \"019a3c00-0000-7000-8000-000000000003\"\nname = \"second-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n\
+             \x20 [[account.profile]]\n  node = \"laptop\"\n  harness = \"claude-code\"\n  config_dir = \"~/.claude-second\"\n",
+        );
+        write(&app.join(".hive").join("project.toml"), PROJECT);
+        write(
+            &app.join(".hive").join("accounts.toml"),
+            "[[account]]\nid = \"019a3c00-0000-7000-8000-000000000004\"\nname = \"work-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n",
+        );
+        let at = Timestamp::from_unix_millis(1_767_225_600_000)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let given = Draw::given(at, [9; 10]).id(ProjectId::new).to_string();
+        let mut fresh = || Some(Draw::given(at, [9; 10]).id(ProjectId::new).to_string());
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = check(
+            &home,
+            None,
+            &["app"],
+            Some(&folder),
+            &Disk,
+            &mut fresh,
+            &mut output,
+            &mut errors,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            String::from_utf8(errors).unwrap_or_else(|error| panic!("{error}")),
+            ""
+        );
+        let output = String::from_utf8(output).unwrap_or_else(|error| panic!("{error}"));
+        let said: Vec<(String, String)> = output
+            .lines()
+            .filter(|line| line.contains(": error: "))
+            .map(|line| {
+                let (place, rest) = line.split_once(": error: ").unwrap_or_default();
+                let code = rest
+                    .rsplit_once(" [")
+                    .map(|(_, code)| code)
+                    .unwrap_or_default();
+                (
+                    place.replace('\\', "/"),
+                    code.trim_end_matches(']').to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("home/accounts.toml:1:1".to_owned(), "no_id".to_owned()),
+                ("home/accounts.toml:13:3".to_owned(), "not_built".to_owned()),
+                (
+                    "app/.hive/accounts.toml:1:1".to_owned(),
+                    "personal_file".to_owned()
+                ),
+            ],
+            "{output}"
+        );
+        let no_id = output
+            .lines()
+            .find(|line| line.ends_with("[no_id]"))
+            .unwrap_or_default();
+        assert!(
+            no_id.contains(&format!("write `id = \"{given}\"`")),
+            "{no_id}"
+        );
+        assert!(
+            !output.contains("laptop") && !output.contains("work-max"),
+            "no value of a file is repeated: {output}"
+        );
+    }
+
     #[test]
     fn one_checkout_named_twice_is_checked_once() {
         let clean = clean();
@@ -1006,7 +1088,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("{error:?}"));
         let given = Draw::given(at, [7; 10]).id(ProjectId::new);
         let wanted = format!("write `id = \"{given}\"`");
-        let mut fresh = || Some(Draw::given(at, [7; 10]).id(ProjectId::new));
+        let mut fresh = || Some(Draw::given(at, [7; 10]).id(ProjectId::new).to_string());
         let (mut output, mut errors) = (Vec::new(), Vec::new());
         let code = check(
             &seeded.join("installation"),

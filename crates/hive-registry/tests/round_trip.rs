@@ -13,17 +13,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use hive_core::account::{AccountName, Tag};
-use hive_core::id::ProjectId;
+use hive_core::account::{AccountKind, AccountName, ProviderName, Tag};
+use hive_core::id::{AccountId, ProjectId};
 use hive_core::name::{
     HarnessName, LandscapeName, ProjectName, RoleName, RuleName, SwarmName, TemplateName,
     WorkflowName,
 };
 use hive_core::plan::ConnectorName;
-use hive_core::strategy::{dial, folder, handle, id, name};
+use hive_core::strategy::{dial, every, folder, handle, id, name, name_text};
 use hive_registry::file::{FilePath, Root};
 use hive_registry::format::{self, Format};
 use hive_registry::kind::{FileOf, Kind};
+use hive_registry::kinds::accounts::{AccountEntry, AccountsFile, AccountsKind, ProfileEntry};
 use hive_registry::kinds::prices::{
     ModelEntry, NeutralSettings, PriceEntry, PricesFile, PricesKind, UseEntry,
 };
@@ -574,6 +575,53 @@ fn a_price_table_round_trips() {
         });
     round_trips("prices", fields, |fields| {
         holds(&PricesKind, "prices.toml", &fields, None)
+    });
+}
+
+#[test]
+fn an_accounts_file_round_trips() {
+    let ids = prop::option::of(prop_oneof![
+        6 => id(AccountId::new).prop_map(|id| id.to_string()),
+        1 => text(),
+    ]);
+    // A folder below the person's, written with either separator, a folder written whole, and
+    // now and then a text that is neither.
+    let config_dir = prop_oneof![
+        3 => (name_text(), prop::sample::select(vec!["/", "\\"]))
+            .prop_map(|(name, separator)| format!("~{separator}{name}")),
+        3 => folder().prop_map(String::from),
+        1 => text(),
+    ];
+    let profile = (
+        prop::option::weighted(0.2, name::<LandscapeName>()),
+        name::<HarnessName>(),
+        config_dir,
+    )
+        .prop_map(|(node, harness, config_dir)| ProfileEntry {
+            node,
+            harness,
+            config_dir,
+        });
+    let account = (
+        ids,
+        name::<AccountName>(),
+        name::<ProviderName>(),
+        every::<AccountKind>(),
+        prop::collection::vec(name::<Tag>(), 0..3),
+        prop::collection::vec(profile, 0..3),
+    )
+        .prop_map(|(id, name, provider, kind, tags, profiles)| AccountEntry {
+            id,
+            name,
+            provider,
+            kind,
+            tags,
+            profiles,
+        });
+    let fields =
+        prop::collection::vec(account, 0..4).prop_map(|accounts| AccountsFile { accounts });
+    round_trips("accounts", fields, |fields| {
+        holds(&AccountsKind, "accounts.toml", &fields, None)
     });
 }
 
