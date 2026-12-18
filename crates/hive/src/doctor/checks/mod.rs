@@ -1,0 +1,252 @@
+//! The table of the checks, in the order that they run and print.
+//!
+//! A check is a function of what is given ([`Given`]) and of the findings of the checks before
+//! it, so a check that needs another (the roundtrip needs the daemon) says `skip` where that one
+//! failed, and names it ([`needs`]). No check changes anything. Each check catches what it calls:
+//! a check that cannot learn what it asks is a `fail` or a `warn` that says why, or a `skip` where
+//! this build or this system cannot tell, never a panic and never the end of the doctor. [`run`]
+//! holds that last rule as well: a check that panics all the same is a `fail` that says so, and
+//! the checks after it run.
+//!
+//! | Module | Checks |
+//! |---|---|
+//! | [`install`] | `binary`, `marks`, `logon` |
+//! | [`store`] | `home`, `database`, `bodies` |
+//!
+//! | Check | Needs |
+//! |---|---|
+//! | `database`, `bodies` | `home` |
+
+pub mod install;
+pub mod store;
+
+use std::fs;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+use hive_core::place::System;
+
+use super::machine::Machine;
+use super::report::{Check, Id, Report, State};
+use crate::setup::layout::{Layout, NoLayout};
+use crate::setup::record::Record;
+
+/// What the checks are given.
+pub struct Given<'a> {
+    /// The machine.
+    pub machine: &'a dyn Machine,
+    /// The home that the command line found.
+    pub home: PathBuf,
+    /// The record of setup in the home, where there is one.
+    pub record: Option<Record>,
+    /// The profiles of the harness: those of `--config-dir`, else those of the record, else the
+    /// one of the environment. Empty where setup was asked for no harness.
+    pub profiles: Vec<PathBuf>,
+    /// The version of this build.
+    pub hive: &'static str,
+    /// When this build was made, as the release sets it at build time, where it did.
+    pub built_at: Option<&'static str>,
+}
+
+impl Given<'_> {
+    /// The installed program: the program of the record, or else the one of the user's layout.
+    pub fn program(&self) -> Result<PathBuf, NoLayout> {
+        if let Some(record) = &self.record {
+            return Ok(record.program.clone());
+        }
+        let machine = self.machine;
+        let user = machine.user();
+        Layout::of_user(
+            machine.system(),
+            &|name| machine.var(name),
+            user.as_deref(),
+            &self.home,
+        )
+        .map(|layout| layout.program())
+    }
+}
+
+/// A check: what it is given and the findings before it, to its finding.
+pub type Run = fn(&Given<'_>, &[Check]) -> Check;
+
+/// The table, in order.
+pub const TABLE: [(Id, Run); 6] = [
+    (Id::Binary, install::binary),
+    (Id::Marks, install::marks),
+    (Id::Home, store::home),
+    (Id::Database, store::database),
+    (Id::Bodies, store::bodies),
+    (Id::Logon, install::logon),
+];
+
+/// Runs the checks of the table, or those of `only` where it names any, and makes the report.
+pub fn run(given: &Given<'_>, only: &[Id]) -> Report {
+    run_table(given, only, &TABLE)
+}
+
+/// Runs the checks of `table` as [`run`] runs those of [`TABLE`].
+fn run_table(given: &Given<'_>, only: &[Id], table: &[(Id, Run)]) -> Report {
+    let mut done: Vec<Check> = Vec::new();
+    for &(id, check) in table {
+        if only.is_empty() || only.contains(&id) {
+            let found = panic::catch_unwind(AssertUnwindSafe(|| check(given, &done)))
+                .unwrap_or_else(|_| {
+                    Check::fail(
+                        id,
+                        "the check stopped on a fault of this build",
+                        "run hive doctor again, and report the fault with its output",
+                    )
+                });
+            done.push(found);
+        }
+    }
+    Report::of(given.hive, given.machine.system(), done)
+}
+
+/// The finding of the check `id` among those before, where it ran.
+pub fn earlier(done: &[Check], id: Id) -> Option<&Check> {
+    done.iter().find(|check| check.id == id)
+}
+
+/// The `skip` of the check `id` where the check `need` ran before it and failed, naming it. A
+/// check that did not run, as under `--only`, is no reason to skip.
+pub fn needs(done: &[Check], id: Id, need: Id) -> Option<Check> {
+    earlier(done, need)
+        .filter(|check| check.state == State::Fail)
+        .map(|_| Check::skip(id, format!("needs the check {need}, which failed")))
+}
+
+/// Whether a path is the file `file`: the same text (on Windows without regard to case, as its
+/// file systems read a name), or the same file (`crate::setup::binary::same_file`), as a hard
+/// link or another spelling of the path.
+pub fn is_the(path: &Path, file: &Path) -> bool {
+    let same_text = if cfg!(windows) {
+        path.as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&file.as_os_str().to_string_lossy())
+    } else {
+        path == file
+    };
+    same_text || crate::setup::binary::same_file(path, file)
+}
+
+/// The endings that Windows tries after a name on the path where `PATHEXT` is not set.
+pub const PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
+
+/// The first program of the name `name` on the path of the machine: in the order of the
+/// folders of `PATH`, and on Windows with each ending of `PATHEXT` in its order, the first
+/// file that is there and, on the systems that have file modes, may be run.
+pub fn on_path(machine: &dyn Machine, name: &str) -> Option<PathBuf> {
+    let path = machine.var("PATH")?;
+    let endings: Vec<String> = if machine.system() == System::Windows {
+        machine
+            .var("PATHEXT")
+            .map_or_else(
+                || PATHEXT.to_owned(),
+                |text| text.to_string_lossy().into_owned(),
+            )
+            .split(';')
+            .filter(|ending| !ending.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    std::env::split_paths(&path)
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .find_map(|folder| {
+            endings
+                .iter()
+                .map(|ending| folder.join(format!("{name}{ending}")))
+                .find(|file| runnable(file))
+        })
+}
+
+/// Whether a file is there and may be run.
+fn runnable(file: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(file) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        metadata.is_file()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::testing::Fake;
+
+    /// A check of a table of the test that fails.
+    fn home_fails(_: &Given<'_>, _: &[Check]) -> Check {
+        Check::fail(Id::Home, "the home is not there", "run hive setup")
+    }
+
+    /// A check of a table of the test that needs the one before.
+    fn database_needs_home(_: &Given<'_>, done: &[Check]) -> Check {
+        needs(done, Id::Database, Id::Home)
+            .unwrap_or_else(|| Check::pass(Id::Database, "the database reads"))
+    }
+
+    /// A check of a table of the test with a fault of its own.
+    fn bodies_panics(_: &Given<'_>, _: &[Check]) -> Check {
+        panic!("a fault of a check of the test")
+    }
+
+    #[test]
+    fn a_check_whose_need_failed_skips_and_names_it() {
+        let folder = std::env::temp_dir();
+        let machine = Fake::in_folder(&folder);
+        let given = machine.given(&folder);
+        let table: [(Id, Run); 2] = [(Id::Home, home_fails), (Id::Database, database_needs_home)];
+        let report = run_table(&given, &[], &table);
+        let database = &report.checks[1];
+        assert_eq!(database.state, State::Skip, "{database:?}");
+        assert!(
+            database.says.contains("home"),
+            "the skip names the check it needs: {}",
+            database.says
+        );
+        let alone = run_table(&given, &[Id::Database], &table);
+        assert_eq!(
+            alone.checks,
+            vec![Check::pass(Id::Database, "the database reads")],
+            "a need that did not run, under --only, is no reason to skip"
+        );
+        let warned = [Check::warn(Id::Daemon, "another build", "restart it")];
+        assert_eq!(
+            needs(&warned, Id::Web, Id::Daemon),
+            None,
+            "a need that warned is met"
+        );
+    }
+
+    #[test]
+    fn a_check_that_panics_is_a_fail_and_the_checks_after_it_run() {
+        let folder = std::env::temp_dir();
+        let machine = Fake::in_folder(&folder);
+        let given = machine.given(&folder);
+        let table: [(Id, Run); 2] = [
+            (Id::Bodies, bodies_panics),
+            (Id::Database, database_needs_home),
+        ];
+        let report = run_table(&given, &[], &table);
+        assert_eq!(report.checks[0].state, State::Fail, "{report:?}");
+        assert_eq!(report.checks[0].id, Id::Bodies);
+        assert_eq!(report.checks[1].state, State::Pass, "{report:?}");
+        assert!(!report.green);
+    }
+
+    #[test]
+    fn the_table_holds_each_check_once_in_the_order_of_the_ids() {
+        let ids: Vec<Id> = TABLE.iter().map(|(id, _)| *id).collect();
+        let in_order: Vec<Id> = Id::ALL.into_iter().filter(|id| ids.contains(id)).collect();
+        assert_eq!(ids, in_order, "each check once, in the order of the ids");
+    }
+}
