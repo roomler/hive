@@ -1,0 +1,479 @@
+//! Setup and undo of the binary of this build, as a process, under a prefix of the test.
+//!
+//! Each test lists every file under its folder, which holds the prefix and the profile, before
+//! setup and after undo, and the two lists are equal, file by file and byte by byte, the profile's
+//! settings among them. Setup starts the daemon of the prefix's home once (`--no-logon`) and runs
+//! `hive setup claude` for the profile, so the tests that run it to its end wait for blocks B14
+//! and B12, whose commands setup starts as children.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use hive::daemon::install::{Entry, Installed as Entered, installed};
+use hive::setup::record::{self, LogonDone};
+use hive::setup::steps::{Outcome, State};
+use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::time::Timestamp;
+use hive_store::sqlite::local::Roots;
+use hive_store::sqlite::moving::Pause;
+use hive_store::sqlite::schema;
+use hive_store::sqlite::{FILE, SqliteStore};
+use hive_testkit::runner::home::Home;
+
+use crate::{listed, logon_tests, run, said, starts};
+
+/// The settings of the person's profile of Claude Code, invented.
+const SETTINGS: &[u8] = b"{\n  \"model\": \"a model\",\n  \"hooks\": {\n    \"Stop\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"notify-send done\"\n          }\n        ]\n      }\n    ]\n  }\n}\n";
+
+/// The folders of one test: the prefix, the profile, and a home for the command line that no step
+/// uses.
+struct Folders {
+    test: Home,
+    prefix: PathBuf,
+    profile: PathBuf,
+    home: PathBuf,
+}
+
+impl Folders {
+    /// The folders of a test, with the person's profile in place.
+    fn new(word: &str) -> Self {
+        let test = Home::new(word).expect("a folder of the test");
+        let prefix = test.folder().join("prefix");
+        let profile = test.folder().join("profile");
+        fs::create_dir_all(&profile).expect("the profile is made");
+        fs::write(profile.join("settings.json"), SETTINGS).expect("the settings are written");
+        let home = test.folder().join("command-home");
+        Self {
+            test,
+            prefix,
+            profile,
+            home,
+        }
+    }
+
+    /// The installed program.
+    fn program(&self) -> PathBuf {
+        self.prefix
+            .join("bin")
+            .join(if cfg!(windows) { "hive.exe" } else { "hive" })
+    }
+
+    /// The home under the prefix.
+    fn prefix_home(&self) -> PathBuf {
+        self.prefix.join("home")
+    }
+
+    /// Runs `hive setup` with `words` after the words of the prefix, from `program`.
+    fn setup(&self, program: &Path, words: &[&str]) -> Output {
+        let mut all = vec![
+            "setup",
+            "--prefix",
+            self.prefix.to_str().expect("a path of the test is text"),
+            "--no-path",
+            "--json",
+        ];
+        all.extend_from_slice(words);
+        run(program, all, &self.home, &self.profile)
+    }
+
+    /// The words that name the profile.
+    fn config_dir(&self) -> [&str; 2] {
+        [
+            "--config-dir",
+            self.profile.to_str().expect("a path of the test is text"),
+        ]
+    }
+}
+
+impl Drop for Folders {
+    /// A test that fails midway leaves no daemon of its prefix running: undo, through the
+    /// installed program, stops it and takes back what setup did. Nothing here may panic, as a
+    /// second panic would end the run.
+    fn drop(&mut self) {
+        let program = self.program();
+        if !std::thread::panicking() || !program.is_file() {
+            return;
+        }
+        let Some(prefix) = self.prefix.to_str() else {
+            return;
+        };
+        let starts = starts();
+        let child = Command::new(&program)
+            .args([
+                "setup",
+                "--prefix",
+                prefix,
+                "--no-path",
+                "--no-logon",
+                "--no-harness",
+                "--undo",
+                "--remove-home",
+            ])
+            .env("HIVE_HOME", &self.home)
+            .env("CLAUDE_CONFIG_DIR", &self.profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        drop(starts);
+        if let Ok(mut child) = child {
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The binary of this build.
+fn this_build() -> &'static Path {
+    Path::new(env!("CARGO_BIN_EXE_hive"))
+}
+
+/// The outcome that a run printed, which ended with `code`.
+fn outcome(output: &Output, code: i32) -> Outcome {
+    assert_eq!(output.status.code(), Some(code), "{}", said(output));
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("the outcome is JSON ({error}): {}", said(output)))
+}
+
+/// The state of each step of an outcome, by its name.
+fn states(outcome: &Outcome) -> Vec<(String, State)> {
+    outcome
+        .steps
+        .iter()
+        .map(|ran| (ran.step.clone(), ran.state))
+        .collect()
+}
+
+#[test]
+fn setup_then_undo_with_remove_home_leaves_the_files_as_they_were() {
+    let folders = Folders::new("setup-prefix-undo");
+    let before = listed(folders.test.folder());
+    let mut words = vec!["--no-logon"];
+    words.extend(folders.config_dir());
+    let set_up = outcome(&folders.setup(this_build(), &words), 0);
+    let record = set_up.record.expect("setup leaves its record");
+    assert_eq!(record.logon, Some(LogonDone::Started));
+    assert_eq!(record.profiles(), std::slice::from_ref(&folders.profile));
+    assert_eq!(
+        fs::read(folders.program()).expect("the program is installed"),
+        fs::read(this_build()).expect("the binary of this build reads")
+    );
+    assert_ne!(
+        fs::read(folders.profile.join("settings.json")).expect("the settings read"),
+        SETTINGS,
+        "hive setup claude wrote Hive's entries"
+    );
+    // Undo runs from the installed program, as a person runs it: on Windows a copy removes the
+    // program once undo has ended, and holds the output of undo until then.
+    words.push("--undo");
+    words.push("--remove-home");
+    let undone = outcome(&folders.setup(&folders.program(), &words), 0);
+    assert!(undone.undo);
+    assert_eq!(undone.record, None);
+    assert_eq!(
+        listed(folders.test.folder()),
+        before,
+        "undo with --remove-home leaves every file as it was before setup"
+    );
+}
+
+#[test]
+fn undo_with_remove_home_keeps_a_folder_that_holds_no_hive() {
+    let folders = Folders::new("setup-prefix-no-hive");
+    let other = folders.test.folder().join("other");
+    let letter = other.join("notes").join("deep").join("letter.txt");
+    fs::create_dir_all(letter.parent().expect("a folder")).expect("the folders are made");
+    fs::write(&letter, "kept").expect("the letter is written");
+    let undone = outcome(
+        &folders.setup(
+            this_build(),
+            &[
+                "--home",
+                other.to_str().expect("a path of the test is text"),
+                "--no-logon",
+                "--no-harness",
+                "--undo",
+                "--remove-home",
+            ],
+        ),
+        0,
+    );
+    let kept = undone
+        .steps
+        .iter()
+        .find(|ran| ran.step == "remove_home")
+        .expect("the step of the home is named");
+    assert_eq!(kept.state, State::Skipped, "{kept:?}");
+    assert!(kept.says.contains("holds no Hive"), "{kept:?}");
+    assert_eq!(
+        fs::read_to_string(&letter).expect("the letter stays"),
+        "kept"
+    );
+}
+
+#[test]
+fn setup_twice_changes_nothing_the_second_time() {
+    let folders = Folders::new("setup-prefix-twice");
+    let mut words = vec!["--no-logon"];
+    words.extend(folders.config_dir());
+    outcome(&folders.setup(this_build(), &words), 0);
+    let record = fs::read(record::file(&folders.prefix_home())).expect("the record reads");
+    let settings = fs::read(folders.profile.join("settings.json")).expect("the settings read");
+    let again = outcome(&folders.setup(&folders.program(), &words), 0);
+    let skipped: Vec<String> = again
+        .steps
+        .iter()
+        .filter(|ran| ran.state == State::Skipped)
+        .map(|ran| ran.step.clone())
+        .collect();
+    assert_eq!(
+        skipped,
+        ["place_binary", "add_path", "harness"],
+        "the binary is the installed one, the path is left, and the profile is set: {again:?}"
+    );
+    assert_eq!(
+        fs::read(record::file(&folders.prefix_home())).expect("the record reads"),
+        record,
+        "the record is as it was"
+    );
+    assert_eq!(
+        fs::read(folders.profile.join("settings.json")).expect("the settings read"),
+        settings,
+        "the profile is as it was"
+    );
+    words.extend(["--undo", "--remove-home"]);
+    outcome(&folders.setup(&folders.program(), &words), 0);
+}
+
+#[test]
+fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
+    let folders = Folders::new("setup-prefix-upgrade");
+    let older = folders.test.folder().join("older");
+    fs::create_dir_all(&older).expect("a folder of the older binary is made");
+    let older = older.join(if cfg!(windows) { "hive.exe" } else { "hive" });
+    // The older binary runs as this build does, and differs from it by a tail of bytes, so the test
+    // tells which of the two is in place.
+    let mut bytes = fs::read(this_build()).expect("this build reads");
+    bytes.extend_from_slice(b"older");
+    let starts = starts();
+    fs::write(&older, &bytes).expect("the older binary is written");
+    fs::set_permissions(
+        &older,
+        fs::metadata(this_build())
+            .expect("this build is there")
+            .permissions(),
+    )
+    .expect("the older binary runs");
+    drop(starts);
+    let words = ["--no-logon", "--no-harness"];
+    outcome(&folders.setup(&older, &words), 0);
+    assert!(
+        folders.prefix_home().join(FILE).is_file(),
+        "the daemon made the database of the home"
+    );
+    assert_eq!(
+        fs::read(folders.program()).expect("the program reads"),
+        bytes,
+        "the older binary is in place"
+    );
+    let kept = folders.prefix_home().join("kept.txt");
+    fs::write(&kept, "kept").expect("a file of the home is written");
+    let upgraded = outcome(&folders.setup(this_build(), &words), 0);
+    let states = states(&upgraded);
+    let stop = states
+        .iter()
+        .position(|(step, _)| step == "stop_daemon")
+        .expect("the daemon is stopped through the installed binary");
+    let place = states
+        .iter()
+        .position(|(step, _)| step == "place_binary")
+        .expect("the binary is placed");
+    assert!(
+        stop < place,
+        "the daemon stops before its binary is replaced"
+    );
+    assert_eq!(states[place].1, State::Done);
+    assert!(
+        upgraded.steps[place].says.contains("is replaced"),
+        "{:?}",
+        upgraded.steps[place]
+    );
+    assert!(
+        folders.prefix_home().join(FILE).is_file(),
+        "the database of the home stays"
+    );
+    assert_eq!(
+        fs::read_to_string(&kept).expect("the file of the home stays"),
+        "kept"
+    );
+    assert!(
+        fs::read(folders.program()).expect("the program reads")
+            == fs::read(this_build()).expect("this build reads"),
+        "the binary is this build"
+    );
+    assert!(
+        hive::setup::binary::leftovers(&folders.program()).is_empty(),
+        "nothing is left beside the program"
+    );
+    outcome(
+        &folders.setup(
+            &folders.program(),
+            &["--no-logon", "--no-harness", "--undo", "--remove-home"],
+        ),
+        0,
+    );
+    assert!(
+        !folders.prefix.exists(),
+        "undo leaves no prefix that setup made"
+    );
+}
+
+#[test]
+fn a_newer_database_stops_setup_before_it_changes_anything() {
+    let folders = Folders::new("setup-prefix-newer");
+    let home = folders.prefix_home();
+    fs::create_dir_all(&home).expect("the home is made");
+    let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(5))
+        .expect("a seeded source never fails");
+    SqliteStore::open(&home, made, &Roots::default(), Pause::none())
+        .unwrap_or_else(|error| panic!("the store of {} opens: {error}", home.display()))
+        .store
+        .close()
+        .expect("the store closes");
+    // A newer Hive wrote it: the version of its schema is one above what this build knows, in the
+    // four bytes of the user version at byte 60 of the file, as SQLite keeps them.
+    let file = home.join(FILE);
+    let mut bytes = fs::read(&file).expect("the database reads");
+    let newer = schema::known() + 1;
+    bytes[60..64].copy_from_slice(&newer.to_be_bytes());
+    fs::write(&file, bytes).expect("the database is written");
+    let before = listed(folders.test.folder());
+    let mut words = vec!["--no-logon"];
+    words.extend(folders.config_dir());
+    let refused = folders.setup(this_build(), &words);
+    let outcome = outcome(&refused, 1);
+    assert_eq!(states(&outcome), [("guard".to_owned(), State::Failed)]);
+    assert!(
+        outcome.steps[0].says.contains("newer Hive"),
+        "the store's own message says why: {}",
+        outcome.steps[0].says
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("stopped"),
+        "{}",
+        said(&refused)
+    );
+    assert_eq!(
+        listed(folders.test.folder()),
+        before,
+        "setup changes nothing over a database of a newer Hive"
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn undo_from_the_installed_binary_removes_it_after_it_ends() {
+    let folders = Folders::new("setup-prefix-self");
+    let words = ["--no-logon", "--no-harness"];
+    outcome(&folders.setup(this_build(), &words), 0);
+    let program = folders.program();
+    let undone = outcome(
+        &folders.setup(&program, &["--no-logon", "--no-harness", "--undo"]),
+        0,
+    );
+    let removal = undone
+        .steps
+        .iter()
+        .find(|ran| ran.step == "remove_binary")
+        .expect("undo removes the binary");
+    let copy = removal
+        .says
+        .split_once("by its copy ")
+        .map(|(_, copy)| PathBuf::from(copy))
+        .unwrap_or_else(|| panic!("the program that runs undo is removed by a copy: {removal:?}"));
+    // The copy holds the output of undo, which it inherited, until it ends: the run above returns
+    // once the copy has removed the program.
+    assert!(
+        !program.exists(),
+        "the program is removed once undo has ended"
+    );
+    assert!(
+        hive::setup::binary::leftovers(&program).is_empty(),
+        "and what was beside it"
+    );
+    assert!(
+        !program.parent().expect("a folder").exists(),
+        "and the folder that setup made"
+    );
+    assert!(folders.prefix_home().is_dir(), "undo keeps the home");
+    // The system removes the copy as the last handle of its file closes, which nothing signals:
+    // the test looks a tenth of a second apart, with block B14's pause, at most a minute.
+    let gone = (0..600).any(|_| {
+        let gone = !copy.exists();
+        if !gone {
+            hive::setup::joins::pause(std::time::Duration::from_millis(100));
+        }
+        gone
+    });
+    assert!(
+        gone,
+        "the system removes the copy {} once it has ended",
+        copy.display()
+    );
+}
+
+#[test]
+fn setup_with_logon_starts_the_daemon_and_undo_removes_the_entry() {
+    if !logon_tests() {
+        return;
+    }
+    let folders = Folders::new("setup-prefix-logon");
+    let set_up = outcome(&folders.setup(this_build(), &["--no-harness"]), 0);
+    assert_eq!(
+        set_up.record.as_ref().expect("a record").logon,
+        Some(LogonDone::Installed),
+        "{set_up:?}"
+    );
+    let status = run(
+        &folders.program(),
+        ["daemon", "status"],
+        &folders.prefix_home(),
+        &folders.profile,
+    );
+    assert_eq!(
+        status.status.code(),
+        Some(0),
+        "the daemon runs: {}",
+        said(&status)
+    );
+    let entry =
+        Entry::of(&folders.program(), &folders.prefix_home()).expect("the entry of the home");
+    assert!(
+        !matches!(installed(&entry), Ok(Entered::No)),
+        "setup made the entry"
+    );
+    outcome(
+        &folders.setup(
+            &folders.program(),
+            &["--no-harness", "--undo", "--remove-home"],
+        ),
+        0,
+    );
+    let status = run(
+        this_build(),
+        ["daemon", "status"],
+        &folders.prefix_home(),
+        &folders.profile,
+    );
+    assert_ne!(
+        status.status.code(),
+        Some(0),
+        "no daemon runs: {}",
+        said(&status)
+    );
+    assert_eq!(
+        installed(&entry).expect("the system reads"),
+        Entered::No,
+        "undo removed the entry"
+    );
+}

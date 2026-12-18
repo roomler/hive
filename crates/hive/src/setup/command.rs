@@ -1,0 +1,774 @@
+//! The words of `hive setup`, and its codes.
+//!
+//! `hive setup claude ...` is passed on to block B12's command unread. Every other form is read
+//! here. The command's row in the table of the command line (block B15) is a command that reads
+//! its own words (`Run::Passed`), of the kind `Local`, with the subcommand `claude`.
+//!
+//! | Code | When |
+//! |---|---|
+//! | 0 | every step ran, or `--dry-run` printed them |
+//! | 1 | a step failed, the home's database is newer than this build ([`super::guard`]), or the process is elevated ([`super::session`]) |
+//! | 2 | the words are wrong |
+//!
+//! Without `--json` each step is said on the standard output as it ends, with what the children
+//! print. With `--json` the standard output holds the [`Outcome`] alone, and what the children
+//! print is in the line of their step where they fail.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use hive_core::place::System;
+
+use crate::cli::words::engine::HELP;
+use crate::cli::words::help;
+use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
+
+use super::binary;
+use super::harness;
+use super::joins::setup_claude;
+use super::layout::{Layout, NoLayout};
+use super::path;
+use super::record::{self, PathDone};
+use super::session;
+use super::steps::{self, Found, Options, Outcome, Real, carry_out, planned};
+
+/// The words that setup and undo take. Undo takes the same words as setup, so a program that set
+/// up with some words undoes with them; where the home holds a record, the record decides what is
+/// taken back, and a word that differs from it is said and passed over.
+pub const WORDS: [&str; 10] = [
+    "--prefix",
+    "--home",
+    "--config-dir",
+    "--no-path",
+    "--no-logon",
+    "--no-harness",
+    "--json",
+    "--dry-run",
+    "--undo",
+    "--remove-home",
+];
+
+/// The name of the command.
+pub const NAME: &str = "setup";
+
+/// What the command prints where its words are wrong.
+pub const USAGE: &str = "usage: hive setup [--prefix <folder>] [--home <folder>] [--config-dir <folder>]... [--no-path] [--no-logon] [--no-harness] [--json] [--dry-run]\n       hive setup --undo [the same words] [--remove-home]\n       hive setup claude [--config-dir <folder>]... [--dry-run] [--undo]\n";
+
+/// The about of `hive setup`, in the table of the command line and in its row of the commands of
+/// `docs/architecture.md`, section 7.
+pub const ABOUT: &str = "Puts Hive in place for the user, or takes it out again.";
+
+/// The row of `hive setup` in the table of the command line (block B15). It reads its own words
+/// ([`main`]), and passes the words after `claude` to block B12's `hive setup claude` unread.
+/// The engine of the table walks into the subcommands of a group alone, so the row names none:
+/// `hive setup claude --help` is answered here with the help of B12's row ([`claude_help`]).
+pub const COMMAND: Command = Command {
+    name: NAME,
+    phase: 1,
+    block: "B22",
+    kind: Kind::Local,
+    about: ABOUT,
+    words: &[
+        Word {
+            name: "--prefix",
+            value: Value::Path,
+            many: false,
+            required: false,
+            about: "A folder that holds the binary and the home, in place of the user's.",
+        },
+        Word {
+            name: "--home",
+            value: Value::Path,
+            many: false,
+            required: false,
+            about: "The home, in place of the default or of the prefix's.",
+        },
+        Word {
+            name: "--config-dir",
+            value: Value::Path,
+            many: true,
+            required: false,
+            about: "A profile of Claude Code; else CLAUDE_CONFIG_DIR, or .claude in the user's home folder.",
+        },
+        Word {
+            name: "--no-path",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Leaves the user's path as it is.",
+        },
+        Word {
+            name: "--no-logon",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Starts the daemon once, with no start at logon.",
+        },
+        Word {
+            name: "--no-harness",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Sets up no profile of a harness.",
+        },
+        Word {
+            name: "--json",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Prints what each step did as JSON.",
+        },
+        Word {
+            name: "--dry-run",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Prints the steps, and does nothing.",
+        },
+        Word {
+            name: "--undo",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "Takes out again what setup put in place, as its record names it.",
+        },
+        Word {
+            name: "--remove-home",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "With --undo, removes the home last, its database and logs with it.",
+        },
+    ],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Passed(passed),
+};
+
+/// The words of `hive setup`, as the command line passes them on.
+fn passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
+    main(home, words, streams.output, streams.errors)
+}
+
+/// The word of the hidden step of the removal on Windows (`super::remove`).
+pub const REMOVE_AFTER: &str = "--remove-after";
+
+/// Why words are no form of the command.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Wrong {
+    /// A word that the command does not take.
+    Unknown(String),
+    /// A word that needs a value, without one.
+    NoValue(&'static str),
+    /// Two words that do not go together, as `--remove-home` without `--undo`.
+    Clash(&'static str, &'static str),
+    /// A word that is given twice, which only `--config-dir` may be.
+    Twice(&'static str),
+}
+
+impl fmt::Display for Wrong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(word) => write!(f, "{word} is no word of hive setup"),
+            Self::NoValue(word) => write!(f, "{word} names no folder"),
+            Self::Clash(word, other) => write!(f, "{word} goes with {other} alone"),
+            Self::Twice(word) => write!(f, "{word} is given twice"),
+        }
+    }
+}
+
+/// What the words ask for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// `hive setup claude ...`: block B12's command, with the words after `claude`.
+    Claude(Vec<String>),
+    /// Setup or undo.
+    Setup(Options),
+    /// The hidden step of the removal on Windows (`super::remove`).
+    RemoveAfter {
+        /// The process of undo.
+        process: u32,
+        /// The program to remove.
+        program: PathBuf,
+        /// The folders that setup made, which go where they are empty.
+        made: Vec<PathBuf>,
+    },
+}
+
+/// Reads the words after `setup`.
+pub fn read(words: &[&str]) -> Result<Asked, Wrong> {
+    match words {
+        ["claude", rest @ ..] => {
+            return Ok(Asked::Claude(
+                rest.iter().map(|word| (*word).to_owned()).collect(),
+            ));
+        }
+        [REMOVE_AFTER, process, program, made @ ..] => {
+            let process = process
+                .parse()
+                .map_err(|_| Wrong::Unknown((*process).to_owned()))?;
+            return Ok(Asked::RemoveAfter {
+                process,
+                program: PathBuf::from(program),
+                made: made.iter().map(PathBuf::from).collect(),
+            });
+        }
+        _ => {}
+    }
+    let mut options = Options::default();
+    let mut rest = words.iter();
+    while let Some(word) = rest.next() {
+        let mut folder = |name: &'static str| {
+            rest.next()
+                .filter(|folder| !folder.is_empty())
+                .map(PathBuf::from)
+                .ok_or(Wrong::NoValue(name))
+        };
+        let flag = match *word {
+            "--prefix" if options.prefix.is_some() => return Err(Wrong::Twice("--prefix")),
+            "--prefix" => {
+                options.prefix = Some(folder("--prefix")?);
+                continue;
+            }
+            "--home" if options.home.is_some() => return Err(Wrong::Twice("--home")),
+            "--home" => {
+                options.home = Some(folder("--home")?);
+                continue;
+            }
+            "--config-dir" => {
+                options.profiles.push(folder("--config-dir")?);
+                continue;
+            }
+            "--no-path" => &mut options.no_path,
+            "--no-logon" => &mut options.no_logon,
+            "--no-harness" => &mut options.no_harness,
+            "--json" => &mut options.json,
+            "--dry-run" => &mut options.dry_run,
+            "--undo" => &mut options.undo,
+            "--remove-home" => &mut options.remove_home,
+            other => return Err(Wrong::Unknown(other.to_owned())),
+        };
+        if *flag {
+            let named = WORDS
+                .iter()
+                .copied()
+                .find(|known| known == word)
+                .unwrap_or("a word");
+            return Err(Wrong::Twice(named));
+        }
+        *flag = true;
+    }
+    if options.remove_home && !options.undo {
+        return Err(Wrong::Clash("--remove-home", "--undo"));
+    }
+    Ok(Asked::Setup(options))
+}
+
+/// Runs `hive setup` in the home that the command line found.
+pub fn main(
+    home: &Path,
+    words: &[&str],
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let asked = match read(words) {
+        Ok(asked) => asked,
+        Err(wrong) => {
+            let _ = write!(errors, "hive setup: {wrong}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match asked {
+        Asked::Claude(rest) => {
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            if let ([one], Some(help)) = (rest.as_slice(), claude_help())
+                && HELP.contains(one)
+            {
+                return match output.write_all(help.as_bytes()) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::FAILURE,
+                };
+            }
+            setup_claude(&rest, home, output, errors)
+        }
+        Asked::RemoveAfter {
+            process,
+            program,
+            made,
+        } => remove_after(process, &program, &made, errors),
+        Asked::Setup(options) => setup(home, &options, output, errors),
+    }
+}
+
+/// The help of `hive setup claude`, from block B12's row under its group `setup`.
+pub fn claude_help() -> Option<String> {
+    crate::setup::claude::COMMAND
+        .subcommands
+        .iter()
+        .find(|command| command.name == "claude")
+        .map(|claude| help::of_one("setup claude", claude))
+}
+
+/// The hidden step of the removal, which runs from the copy that undo started alone.
+fn remove_after(
+    process: u32,
+    program: &Path,
+    made: &[PathBuf],
+    errors: &mut dyn Write,
+) -> ExitCode {
+    #[cfg(windows)]
+    {
+        let this = std::env::current_exe().unwrap_or_default();
+        if !super::remove::may_remove_after(&this, &std::env::temp_dir()) {
+            let _ = writeln!(
+                errors,
+                "hive setup: {REMOVE_AFTER} is the step of the copy that undo starts, and runs from that copy alone"
+            );
+            return ExitCode::from(2);
+        }
+        match super::remove::remove_after(process, program, made) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let _ = writeln!(errors, "hive setup: {} is left: {error}", program.display());
+                ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (process, program, made);
+        let _ = write!(
+            errors,
+            "hive setup: {REMOVE_AFTER} is a step of Windows alone\n{USAGE}"
+        );
+        ExitCode::from(2)
+    }
+}
+
+/// A path that the system gave, without the prefix `\\?\` that Windows may give it.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// A path as a full one, against the folder that the command runs in.
+fn full(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// A full prefix, tidied as the home is ([`full`]), so that the paths under it have one kind of
+/// separator. A relative one stays as it is given, and the layout refuses it.
+fn tidied(prefix: &Path) -> PathBuf {
+    if prefix.is_absolute() {
+        full(prefix)
+    } else {
+        prefix.to_path_buf()
+    }
+}
+
+/// Setup or undo, as the options say.
+fn setup(
+    home: &Path,
+    options: &Options,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let system = System::here();
+    let env = |name: &str| std::env::var_os(name);
+    let user = std::env::home_dir();
+    let mut options = options.clone();
+    options.home = options.home.as_deref().map(full);
+    options.prefix = options.prefix.as_deref().map(tidied);
+    options.profiles = options
+        .profiles
+        .iter()
+        .map(|profile| full(profile))
+        .collect();
+    let layout = match &options.prefix {
+        Some(prefix) => Layout::under(system, prefix, options.home.as_deref()),
+        None => Layout::of_user(
+            system,
+            &env,
+            user.as_deref(),
+            &options.home.clone().unwrap_or_else(|| full(home)),
+        ),
+    };
+    let layout = match layout {
+        Ok(layout) => layout,
+        Err(NoLayout::PrefixNotFull(prefix)) => {
+            let _ = write!(
+                errors,
+                "hive setup: --prefix names {}, which is no full path\n{USAGE}",
+                prefix.display()
+            );
+            return ExitCode::from(2);
+        }
+        // The command makes --home a full path above, so this is the guard of the layout alone.
+        Err(NoLayout::HomeNotFull(home)) => {
+            let _ = write!(
+                errors,
+                "hive setup: --home names {}, which is no full path\n{USAGE}",
+                home.display()
+            );
+            return ExitCode::from(2);
+        }
+        Err(NoLayout::NoUser) => {
+            let _ = writeln!(
+                errors,
+                "hive setup: the user's folder is not known (HOME, or USERPROFILE on Windows): set it, or name a folder with --prefix"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let found = match found(&options, layout, user.as_deref(), &env) {
+        Ok(found) => found,
+        Err(error) => {
+            let _ = writeln!(errors, "hive setup: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if options.dry_run {
+        return dry_run(&options, &found, output, errors);
+    }
+    let mut doer = Real {
+        home: found.layout.home.clone(),
+        user,
+        this: found.this.clone(),
+    };
+    let mut sink = io::sink();
+    let said: &mut dyn Write = if options.json { &mut sink } else { output };
+    match carry_out(&options, &found, &mut doer, said) {
+        Err(refused) => {
+            let _ = writeln!(errors, "hive setup: {refused}");
+            ExitCode::FAILURE
+        }
+        Ok(outcome) => ended(&outcome, &options, &found.layout, output, errors),
+    }
+}
+
+/// What setup finds on the machine before it plans (`steps::Found`).
+fn found(
+    options: &Options,
+    layout: Layout,
+    user: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> io::Result<Found> {
+    let this = plain(std::env::current_exe().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("the binary does not say where it lies: {error}"),
+        )
+    })?);
+    let program = layout.program();
+    let installed = program.is_file();
+    let record = record::read(&layout.home)?;
+    let named_home = (!layout.default_home).then_some(layout.home.as_path());
+    let profiles = match (options.no_harness, user) {
+        (true, _) => Vec::new(),
+        (false, Some(user)) => harness::profiles(&options.profiles, env, user),
+        (false, None) => harness::profiles(&options.profiles, env, Path::new(""))
+            .into_iter()
+            .filter(|profile| profile.is_absolute())
+            .collect(),
+    };
+    let profiles = profiles
+        .into_iter()
+        .map(|profile| {
+            let state = harness::read(&profile, &program, named_home);
+            (profile, state)
+        })
+        .collect();
+    let path = match (options.undo && record.is_none() && !options.no_path, user) {
+        (true, Some(user)) => path::found(&layout.bin, env, user)?,
+        _ => PathDone::NotAsked,
+    };
+    Ok(Found {
+        this_is_installed: installed && binary::same_file(&this, &program),
+        logon: session::logon(
+            layout.system,
+            env,
+            &|path| path.exists(),
+            &session::owner,
+            session::user(),
+        ),
+        elevated: session::elevated(),
+        home_exists: layout.home.is_dir(),
+        database: layout.home.join(hive_store::sqlite::FILE).is_file(),
+        missing: steps::missing(&layout),
+        this,
+        installed,
+        record,
+        profiles,
+        path,
+        layout,
+    })
+}
+
+/// `--dry-run`: the steps, and nothing done.
+fn dry_run(
+    options: &Options,
+    found: &Found,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    if found.elevated {
+        let _ = writeln!(errors, "hive setup: {}", steps::Refused::Elevated);
+        return ExitCode::FAILURE;
+    }
+    let plan = steps::plan(options, found);
+    let outcome = planned(&plan, &found.layout);
+    if options.json {
+        return json(&outcome, output, errors);
+    }
+    for ran in &outcome.steps {
+        let _ = writeln!(output, "hive setup would: {}", ran.says);
+    }
+    ExitCode::SUCCESS
+}
+
+/// The end of a run: the outcome as JSON, or the line that says where a failed run stopped.
+fn ended(
+    outcome: &Outcome,
+    options: &Options,
+    layout: &Layout,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let code = if options.json {
+        json(outcome, output, errors)
+    } else {
+        ExitCode::SUCCESS
+    };
+    if outcome.done() {
+        return code;
+    }
+    let failed = outcome.steps.last().map_or("", |ran| ran.says.as_str());
+    let next = if options.undo {
+        "hive setup --undo again goes on from there"
+    } else {
+        "hive setup again goes on from there, and hive setup --undo takes back what was done"
+    };
+    let _ = writeln!(
+        errors,
+        "hive setup: stopped: {failed}\nThe steps that ran are in the record {}: {next}",
+        record::file(&layout.home).display()
+    );
+    ExitCode::FAILURE
+}
+
+/// Prints the outcome as JSON on its own line.
+fn json(outcome: &Outcome, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
+    match serde_json::to_string(outcome) {
+        Ok(text) => {
+            let _ = writeln!(output, "{text}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            let _ = writeln!(
+                errors,
+                "hive setup: the outcome does not write as JSON: {error}"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_testkit::runner::home::Home;
+
+    use super::*;
+
+    /// Runs the command in a home of the test with the words given.
+    fn ran(home: &Path, words: &[&str]) -> (ExitCode, String, String) {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = main(home, words, &mut output, &mut errors);
+        (
+            code,
+            String::from_utf8(output).expect("text"),
+            String::from_utf8(errors).expect("text"),
+        )
+    }
+
+    #[test]
+    fn claude_is_passed_on_unread() {
+        assert_eq!(
+            read(&["claude", "--config-dir", "one", "--no-such-word"]),
+            Ok(Asked::Claude(
+                ["--config-dir", "one", "--no-such-word"]
+                    .map(str::to_owned)
+                    .to_vec()
+            ))
+        );
+    }
+
+    #[test]
+    fn the_help_of_claude_is_that_of_its_row() {
+        for word in HELP {
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let code = main(
+                Path::new("home"),
+                &["claude", word],
+                &mut output,
+                &mut errors,
+            );
+            assert_eq!(code, ExitCode::SUCCESS, "{word}");
+            let output = String::from_utf8(output).expect("the help is text");
+            assert_eq!(Some(output.clone()), claude_help(), "{word}");
+            assert!(output.contains("--config-dir"), "{output}");
+            assert!(errors.is_empty(), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_row_names_every_word_that_setup_reads() {
+        let named: Vec<&str> = COMMAND.words.iter().map(|word| word.name).collect();
+        assert_eq!(named, WORDS.to_vec());
+        assert_eq!(COMMAND.about, ABOUT);
+    }
+
+    #[test]
+    fn every_word_reads() {
+        let words = [
+            "--prefix",
+            "p",
+            "--home",
+            "h",
+            "--config-dir",
+            "one",
+            "--config-dir",
+            "two",
+            "--no-path",
+            "--no-logon",
+            "--no-harness",
+            "--json",
+            "--dry-run",
+            "--undo",
+            "--remove-home",
+        ];
+        assert_eq!(
+            read(&words),
+            Ok(Asked::Setup(Options {
+                undo: true,
+                prefix: Some(PathBuf::from("p")),
+                home: Some(PathBuf::from("h")),
+                profiles: vec![PathBuf::from("one"), PathBuf::from("two")],
+                no_path: true,
+                no_logon: true,
+                no_harness: true,
+                remove_home: true,
+                dry_run: true,
+                json: true,
+            }))
+        );
+        assert_eq!(read(&[]), Ok(Asked::Setup(Options::default())));
+        for word in WORDS {
+            assert!(
+                words.contains(&word),
+                "{word} is read by the test of every word"
+            );
+        }
+    }
+
+    #[test]
+    fn remove_home_without_undo_clashes() {
+        assert_eq!(
+            read(&["--remove-home"]),
+            Err(Wrong::Clash("--remove-home", "--undo"))
+        );
+        let home = Home::new("setup-command-clash").expect("a folder of the test");
+        let (code, output, errors) = ran(home.folder(), &["--remove-home", "--no-path"]);
+        assert_eq!(code, ExitCode::from(2));
+        assert_eq!(output, "");
+        assert!(
+            errors.contains("--remove-home goes with --undo alone"),
+            "{errors}"
+        );
+        assert!(errors.contains(USAGE));
+    }
+
+    #[test]
+    fn an_unknown_word_is_code_2() {
+        let home = Home::new("setup-command-unknown").expect("a folder of the test");
+        for (words, said) in [
+            (
+                &["--no-such-word"][..],
+                "--no-such-word is no word of hive setup",
+            ),
+            (&["--prefix"], "--prefix names no folder"),
+            (&["--home", ""], "--home names no folder"),
+            (&["--no-path", "--no-path"], "--no-path is given twice"),
+            (
+                &["--prefix", "a", "--prefix", "b"],
+                "--prefix is given twice",
+            ),
+        ] {
+            let (code, output, errors) = ran(home.folder(), words);
+            assert_eq!(code, ExitCode::from(2), "{words:?}");
+            assert_eq!(output, "", "{words:?}");
+            assert!(
+                errors.starts_with(&format!("hive setup: {said}\n")),
+                "{words:?}: {errors}"
+            );
+        }
+        assert_eq!(
+            fs_entries(home.folder()),
+            0,
+            "words that are wrong change nothing"
+        );
+    }
+
+    /// The count of the entries of a folder.
+    fn fs_entries(folder: &Path) -> usize {
+        std::fs::read_dir(folder).map_or(0, Iterator::count)
+    }
+
+    #[test]
+    fn a_full_prefix_is_tidied_and_a_relative_one_is_left() {
+        assert_eq!(tidied(Path::new("relative")), PathBuf::from("relative"));
+        // A path compares by its parts, so the text is compared, separators and all.
+        #[cfg(windows)]
+        assert_eq!(
+            tidied(Path::new("C:/an/invented/p")).as_os_str(),
+            std::ffi::OsStr::new(r"C:\an\invented\p")
+        );
+    }
+
+    #[test]
+    fn a_relative_prefix_is_code_2() {
+        let home = Home::new("setup-command-relative").expect("a folder of the test");
+        let (code, _, errors) = ran(home.folder(), &["--prefix", "relative", "--dry-run"]);
+        assert_eq!(code, ExitCode::from(2));
+        assert!(errors.contains("which is no full path"), "{errors}");
+    }
+
+    #[test]
+    fn remove_after_is_refused_outside_the_temporary_folder() {
+        let home = Home::new("setup-command-remove-after").expect("a folder of the test");
+        let program = home.folder().join("hive.exe");
+        std::fs::write(&program, b"an invented program").expect("a program is written");
+        assert_eq!(
+            read(&[REMOVE_AFTER, "7", program.to_str().expect("text")]),
+            Ok(Asked::RemoveAfter {
+                process: 7,
+                program: program.clone(),
+                made: Vec::new()
+            })
+        );
+        let (code, _, errors) = ran(
+            home.folder(),
+            &[REMOVE_AFTER, "7", program.to_str().expect("text")],
+        );
+        assert_eq!(
+            code,
+            ExitCode::from(2),
+            "the test's program is no copy in the temporary folder: {errors}"
+        );
+        assert!(program.exists(), "nothing is removed");
+    }
+}
