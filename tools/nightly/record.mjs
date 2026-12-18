@@ -7,7 +7,8 @@
 // failed where a system failed it, or where the job of the lane failed on a system before the lane
 // wrote its result there; not run where the plan left the lane out or its job was cancelled or
 // skipped. It adds the line of the night to the history (history.mjs) and keeps the tickets
-// (tickets.mjs).
+// (tickets.mjs). It marks the flaky tests that the lane `tests` found, and keeps a ticket for each
+// that stays flaky for a week (flaky.mjs).
 //
 // With `--act true`, which the workflow gives a run on the schedule on the main branch alone, it
 // writes the history and the tickets. Any other run, a lane tried on a branch by hand among them,
@@ -16,9 +17,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isMain } from "../ci/main.mjs";
-import { addToHistory, ghHistory, NIGHTS } from "./history.mjs";
+import { flakyOf, MARKS } from "./flaky.mjs";
+import { addToHistory, ghHistory, linesOf, NIGHTS } from "./history.mjs";
 import { flagsOf, LANES, SYSTEMS } from "./plan.mjs";
-import { ghForge, keepTickets } from "./tickets.mjs";
+import { ghForge, keepTickets, LABEL } from "./tickets.mjs";
 
 /** The tickets of each lane: a lane may report to more than one. */
 export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests"] };
@@ -90,22 +92,41 @@ export function nightLineOf({ night, event, run, commit }, outcomes) {
  * @returns {Promise<boolean>} whether it did all that it should
  */
 export async function record(given, io) {
-  const outcomes = outcomesOf(readResults(given.folder), given);
+  const results = readResults(given.folder);
+  const outcomes = outcomesOf(results, given);
   const line = nightLineOf(given, outcomes);
   let whole = true;
   io.print(`## The record of the night of ${given.night}`);
   io.print("");
+  /** @type {Map<string, unknown[]>} */
+  const additions = new Map([[NIGHTS, [line]]]);
+  /** @type {Map<string, { passed: boolean, failures: string[] }>} */
+  let flakyTickets = new Map();
+  if (outcomes.get("tests")) {
+    try {
+      const head = await io.history.head();
+      const past = head === null ? [] : linesOf(await io.history.read(MARKS, head));
+      const flaky = flakyOf(given.night, results, past, await io.forge.open(LABEL));
+      if (flaky.marks.length) additions.set(MARKS, flaky.marks);
+      flakyTickets = flaky.tickets;
+      for (const text of flaky.printed) io.print(text);
+    } catch (error) {
+      whole = false;
+      io.print(`The flaky tests could not be listed: ${/** @type {Error} */ (error).message}`);
+    }
+    io.print("");
+  }
   for (const [ticket, outcome] of outcomes) io.print(`- ${ticket}: ${line.lanes[ticket]}${outcome && !outcome.passed ? `, ${outcome.failures.length} failing` : ""}`);
   io.print("");
   try {
-    if (given.act) io.print(`The history: the night is commit ${await addToHistory(io.history, new Map([[NIGHTS, [line]]]), `The night of ${given.night}`)} of the branch.`);
-    else io.print(`The history: a run that is not on the schedule on the main branch adds nothing. It would add to ${NIGHTS}: \`${JSON.stringify(line)}\``);
+    if (given.act) io.print(`The history: the night is commit ${await addToHistory(io.history, additions, `The night of ${given.night}`)} of the branch.`);
+    else io.print(`The history: a run that is not on the schedule on the main branch adds nothing. It would add to ${NIGHTS}: \`${JSON.stringify(line)}\`, and ${additions.get(MARKS)?.length ?? 0} marks of flaky tests to ${MARKS}.`);
   } catch (error) {
     whole = false;
     io.print(`The history could not be written: ${/** @type {Error} */ (error).message}`);
   }
   try {
-    const done = await keepTickets(io.forge, outcomes, { night: given.night, run: given.run, act: given.act });
+    const done = await keepTickets(io.forge, new Map([...outcomes, ...flakyTickets]), { night: given.night, run: given.run, act: given.act });
     io.print(done.length ? "The tickets:" : "The tickets: nothing to do.");
     for (const step of done) io.print(`- ${step}`);
   } catch (error) {
