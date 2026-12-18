@@ -28,6 +28,7 @@
 import type { AccountView, AgentView, NodeView, RunTree, RunView } from "../../../api/generated.ts";
 import { accountName, agentState, cacheWords, money, percent, type RunTone, runState, span, type StateInk } from "../../../shell/words.ts";
 import { INDENTED_DEPTH_MOST } from "../layout/sizes.ts";
+import type { Strip } from "./strip.ts";
 import type { CardNode, SubtreeState } from "./tree.ts";
 
 /** The names that a card shows in the place of ids. */
@@ -184,8 +185,9 @@ export function agentCardOf(tree: RunTree, view: AgentView, node: CardNode, name
   };
 }
 
-/** The words of a card that find searches, in the order of the card. */
-export function wordsOf(card: AgentCardWords): string[] {
+/** The words of a card that find searches, in the order of the card, the words of its strip where
+ * it shows one (`./strip.ts`) among them. */
+export function wordsOf(card: AgentCardWords, strip: Strip | null): string[] {
   return [
     card.number,
     card.name,
@@ -198,6 +200,7 @@ export function wordsOf(card: AgentCardWords): string[] {
     card.generation,
     card.cache ?? "",
     card.context ?? "",
+    strip?.said ?? "",
     card.state,
     card.tasks,
     card.duration,

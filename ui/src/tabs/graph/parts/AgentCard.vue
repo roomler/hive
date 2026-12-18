@@ -2,13 +2,17 @@
 `../model/card.ts`'s. A word that does not fit is cut with the mark and keeps its whole in its
 title; a figure is never cut. The box of the card is the canvas's, so no line of it sets a size,
 and a card holds its lines at any figure. Its title is the button that opens it. A state that needs
-the person is said by its words and its weight, never by colour alone. -->
+the person is said by its words and its weight, never by colour alone. An agent of more than one
+generation shows the strip of its generations (`./Strip.vue`) under its session. Its first line is
+`top`, since the theme's `.head` is the bar of a page and would take room from the box. -->
 <script setup lang="ts">
 import { computed } from "vue";
 
 import type { AgentCardWords } from "../model/card.ts";
+import type { Strip as StripOf } from "../model/strip.ts";
+import Strip from "./Strip.vue";
 
-const props = defineProps<{ words: AgentCardWords; open: boolean; onOpen: () => void }>();
+const props = withDefaults(defineProps<{ words: AgentCardWords; strip?: StripOf | null; open: boolean; onOpen: () => void }>(), { strip: null });
 
 /** The words of where the agent runs, each keyed by its place on the line, since two of them, as an
  * account and a node of one name, may read alike. */
@@ -22,7 +26,7 @@ const placed = computed(() => [
 
 <template>
   <article class="agent" :class="words.ink" :data-id="words.id">
-    <p class="head">
+    <p class="top">
       <button type="button" class="name" tabindex="-1" :aria-pressed="open" :title="`${words.number} ${words.name}`" @click="onOpen">{{ words.number }} {{ words.name }}</button>
       <span v-if="words.role !== ''" class="word" :title="words.role">{{ words.role }}</span>
     </p>
@@ -39,6 +43,7 @@ const placed = computed(() => [
       <span v-if="words.cache !== null">{{ words.cache }}</span>
       <span v-if="words.context !== null">{{ words.context }}</span>
     </p>
+    <Strip v-if="strip !== null" :strip="strip" />
     <p class="line">
       <span class="state">{{ words.state }}</span>
       <span v-if="words.tasks !== ''">tasks {{ words.tasks }}</span>
