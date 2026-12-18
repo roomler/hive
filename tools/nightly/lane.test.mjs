@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { casesOf, commandsOf, filterOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
+import { casesOf, commandsOf, filterOf, imageOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
 
 /** A report of nextest, in its form of JUnit, with invented tests. */
 const REPORT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -129,4 +129,13 @@ test("a lane writes the result of each of its tickets and the report of each run
   const soak = JSON.parse(fs.readFileSync(path.join(root, OUT, "soak-macos-arm64.json"), "utf8"));
   assert.equal(soak.passed, false);
   assert.throws(() => runLane("tests", { system: "a machine", night: "2027-03-07", root, target }, spawn), /as the matrix names it/);
+});
+
+test("the result names the image of a hosted runner, and none on a machine that names none", () => {
+  assert.equal(imageOf({ ImageOS: "ubuntu24", ImageVersion: "20270301.1" }), "ubuntu24-20270301.1");
+  assert.equal(imageOf({ ImageOS: "ubuntu24" }), null);
+  assert.equal(imageOf({}), null);
+  const of = { lane: "measure", ticket: "budgets", system: "linux-x86_64", night: "2027-03-07" };
+  assert.equal(resultOf({ ...of, image: "ubuntu24-20270301.1" }, []).image, "ubuntu24-20270301.1");
+  assert.equal(resultOf(of, []).image, null);
 });

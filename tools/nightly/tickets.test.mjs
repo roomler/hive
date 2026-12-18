@@ -1,7 +1,7 @@
 // Tests of the keeper of the tickets of the night. No forge: a stand-in keeps the tickets.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { commentOf, failuresOf, ghForge, keepTickets, LABEL, laneOf, markerOf, planOf, textOf, TITLE } from "./tickets.mjs";
+import { COMMENTED, commentOf, failuresOf, ghForge, keepTickets, LABEL, laneOf, LISTED, LONGEST, markerOf, planOf, textOf, TITLE } from "./tickets.mjs";
 
 const NIGHT = "2027-03-07";
 const RUN = "https://forge.example/runs/1";
@@ -128,4 +128,42 @@ test("the forge through gh hands every text on its standard input, and reads the
   for (const [args, input] of calls) assert.ok(!args.includes("the body") && !args.includes("closed"), `no text on the command line: ${args.join(" ")} ${input ?? ""}`);
   assert.throws(() => ghForge("not a repository", gh), /<owner>\/<name>/);
   await assert.rejects(ghForge("o/r", () => "made nothing").create("t", "b", LABEL), /named no ticket/);
+});
+
+test("the comments of a ticket through gh say which come from a member of the repository", async () => {
+  /** @type {string[][]} */
+  const calls = [];
+  const comments = [
+    { body: "accept: linux-x86_64 hook.load answers.p99: a reason", createdAt: "2027-03-08T09:00:00Z", authorAssociation: "MEMBER" },
+    { body: "accept: linux-x86_64 hook.load answers.p50: a reason", createdAt: "2027-03-08T10:00:00Z", authorAssociation: "NONE" },
+    { body: "seen", createdAt: "2027-03-08T11:00:00Z", authorAssociation: "OWNER" },
+  ];
+  const gh = (/** @type {string[]} */ args) => (calls.push(args), JSON.stringify({ comments }));
+  assert.deepEqual(await ghForge("o/r", gh).comments(7), [
+    { body: comments[0].body, at: "2027-03-08T09:00:00Z", member: true },
+    { body: comments[1].body, at: "2027-03-08T10:00:00Z", member: false },
+    { body: "seen", at: "2027-03-08T11:00:00Z", member: true },
+  ]);
+  assert.deepEqual(calls, [["issue", "view", "7", "--repo", "o/r", "--json", "comments"]]);
+});
+
+test("a night on which hundreds of tests fail on four systems stays within the text and the comment of GitHub, and its set is still compared", () => {
+  const systems = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64"];
+  const many = systems.flatMap((system) => Array.from({ length: 400 }, (_, n) => `${system}: hive daemon::case_${String(n).padStart(3, "0")}_${"x".repeat(300)}`));
+  const { body } = textOf("tests", many, NIGHT, RUN);
+  assert.ok(body.length < 65536, `the text holds ${body.length} characters`);
+  const listed = failuresOf(body);
+  assert.equal(listed.length, LISTED + 1, "the listed failures and the line of the rest");
+  assert.ok(listed.every((f) => f.length <= LONGEST + 60), "each failure is cut");
+  assert.match(listed[LISTED], new RegExp(`^and ${many.length - LISTED} more, which the run lists`));
+  // The same night again writes the ticket and does not comment; one more failure past the list does.
+  assert.deepEqual(planOf("tests", { number: 9, failures: listed }, { passed: false, failures: [...many].reverse() }).map((s) => s.act), ["edit"]);
+  const more = [...many, "windows-x86_64: hive zz"];
+  const plan = planOf("tests", { number: 9, failures: listed }, { passed: false, failures: more });
+  assert.deepEqual(plan.map((s) => s.act), ["edit", "comment"]);
+  assert.deepEqual(failuresOf(textOf("tests", plan[0].failures, NIGHT, RUN).body), plan[0].failures, "the text of a listed night lists it as it is");
+  const other = systems.flatMap((system) => Array.from({ length: 400 }, (_, n) => `${system}: hive store::case_${n}`));
+  const comment = commentOf(listed, planOf("tests", null, { passed: false, failures: other })[0].failures, NIGHT, RUN);
+  assert.ok(comment.length < 65536, `the comment holds ${comment.length} characters`);
+  assert.equal(comment.split("\n").filter((line) => line.startsWith("- ")).length, 2 * (COMMENTED + 1));
 });
