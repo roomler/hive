@@ -12,14 +12,16 @@
 //! point and the most that the point lets an answer do (`ask.can.and(point.most())`). A verdict
 //! that cannot be applied is recorded as `Done::Unable`, and a rule that fails closed then
 //! refuses, where the point can refuse. A refusal or a hold ends the answer. The list reads no
-//! clock and catches no panic: whoever asks it does both.
+//! clock and catches no panic: whoever asks it does both ([`asker`]).
 //!
 //! What a point does when the list cannot be asked is made once with the list, as an
 //! [`Unreachables`]: for each point, the first rule that fails closed when the node is lost and
 //! when the home is lost. The daemon publishes it beside the list (`crates/hive/src/rules/table.rs`)
 //! for the shim, which reads it where the daemon does not answer.
 
+pub mod asker;
 pub mod defined;
+pub mod record;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
