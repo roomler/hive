@@ -4,11 +4,14 @@
 //!
 //! The test of the server (`tests/server`) and the test of the examples (`tests/daemon`) share it.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use hive_api::contract::cost::CostLine;
+use hive_api::contract::error::Problem;
 use hive_api::contract::query::Day;
+use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
 use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionView,
@@ -297,4 +300,64 @@ impl Views for Golden {
     fn today(&self) -> Day {
         self.checkpoint().today.clone()
     }
+
+    /// Each session of the checkpoint as the mock of the kit makes its item ([`router_items`]).
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+        Ok(router_items(self.views()))
+    }
+}
+
+/// The list of the router over golden views, as the mock of the kit makes it: each session in the
+/// order of its list, with the role of its agent, the first decision of its agent and the first of
+/// each worker hosted in it, by `at` and then by the id of the event, and no prediction and no
+/// drift, which a golden log, holding no request one by one, does not give.
+pub fn router_items(views: &hive_testkit::mock_api::golden::Views) -> Vec<RouterSessionView> {
+    views
+        .sessions
+        .iter()
+        .map(|view| {
+            let role = views
+                .agents
+                .iter()
+                .find(|agent| agent.agent.id == view.session.agent)
+                .and_then(|agent| agent.agent.role.clone());
+            let mut first: BTreeMap<_, &PlacementView> = BTreeMap::new();
+            for placement in views
+                .placements
+                .iter()
+                .filter(|placement| placement.session == view.session.id)
+            {
+                let held = first.entry(placement.agent).or_insert(placement);
+                if (placement.at, placement.event) < (held.at, held.event) {
+                    *held = placement;
+                }
+            }
+            let own = first.remove(&view.session.agent);
+            let workers = first
+                .into_values()
+                .map(|placement| {
+                    WorkerDecision::new(placement.agent, placement.event, placement.decided.clone())
+                })
+                .collect();
+            RouterSessionView::new(
+                view.session.id,
+                view.session.agent,
+                view.run,
+                view.project,
+                role,
+                view.session.started_at,
+                own.map_or(RouterDecision::Undecided, |placement| {
+                    RouterDecision::Decided {
+                        event: placement.event,
+                        decided: Box::new(placement.decided.clone()),
+                    }
+                }),
+                view.requests,
+                view.cost,
+                None,
+                None,
+            )
+            .with_workers(workers)
+        })
+        .collect()
 }

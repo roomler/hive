@@ -13,14 +13,15 @@
 //! answer.
 //!
 //! Every resource of phase 1 is served ([`SERVES`]) but those that it does not serve yet, which
-//! this build answers `501 not_built`: the router until the join with block B19, which builds it.
-//! `GET /v1/installation` names the resources served from that list and from nothing else. The
-//! views come from [`read::Views`], unnarrowed and in the order of each route, and the server
-//! filters, narrows and pages them itself (`lists.rs`). The events come from the store's reader
-//! (`events.rs`), the stream from `stream.rs`, and the two routes that change the door from
-//! `codes.rs`. A route of a resource that a build does not serve is answered `501 not_built` as
-//! soon as the door has found it, before its values, its query and its body, as a path under a
-//! reserved resource is.
+//! this build answers `501 not_built`: the findings, until the daemon follows the findings of the
+//! analyser (block B20). `GET /v1/installation` names the resources served from that list and from
+//! nothing else. The views come from [`read::Views`], unnarrowed and in the order of each route,
+//! the list of the router among them, which the daemon makes from the ledger of shadow mode of
+//! block B19 ([`read::Made`]), and the server filters, narrows and pages them itself (`lists.rs`).
+//! The events come from the store's reader (`events.rs`), the stream from `stream.rs`, and the two
+//! routes that change the door from `codes.rs`. A route of a resource that a build does not serve
+//! is answered `501 not_built` as soon as the door has found it, before its values, its query and
+//! its body, as a path under a reserved resource is.
 //!
 //! The routes of a later phase reach the server through the one list of the daemon
 //! (`hive::daemon::parts`): a crate that serves a resource gives a function that answers its
@@ -46,7 +47,7 @@ use crate::contract::door::{Door, Passed, Reached, headers, no_body, refusal, re
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{
     self, AgentsQuery, CostQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, PlacementsQuery,
-    ProjectsQuery, RunsQuery, SessionsQuery, TasksQuery,
+    ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery,
 };
 use crate::contract::resource::Resource;
 use crate::contract::routes::{Method, Route, path_value};
@@ -56,8 +57,8 @@ use crate::contract::{MAJOR, REVISION};
 use lists::{Order, Place, within};
 
 /// The resources that this build serves, which are every resource of phase 1 but those that it
-/// does not serve yet: the router ([`Resource::Router`]) until the join with block B19. They stand
-/// in the order of [`Resource::ALL`], in which the installation lists them, as the mock lists them.
+/// does not serve yet: the findings ([`Resource::Findings`]). They stand in the order of
+/// [`Resource::ALL`], in which the installation lists them, as the mock lists them.
 pub const SERVES: &[Resource] = &[
     Resource::Installation,
     Resource::Actor,
@@ -72,6 +73,7 @@ pub const SERVES: &[Resource] = &[
     Resource::Cost,
     Resource::Codes,
     Resource::Open,
+    Resource::Router,
     Resource::Tasks,
 ];
 
@@ -425,6 +427,26 @@ fn served(
                 .collect();
             let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
                 Place::of(Some(view.at), view.event.as_bytes())
+            })?;
+            Ok(ok(&Page {
+                next,
+                ..whole(state, set, items)
+            }))
+        }
+        "router.sessions" => {
+            let query: RouterSessionsQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .router_sessions()?
+                .into_iter()
+                .filter(|view| {
+                    within(set.as_ref(), view.project)
+                        && query.run.is_none_or(|run| run == view.run)
+                })
+                .collect();
+            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
+                Place::of(Some(view.started_at), view.session.as_bytes())
             })?;
             Ok(ok(&Page {
                 next,
