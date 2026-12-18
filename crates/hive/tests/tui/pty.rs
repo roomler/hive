@@ -17,8 +17,10 @@
 //! and writes the mode before it and after it ([`a_helper_that_measures_the_console`]), and the
 //! two are the same. The product holds no switch for a test.
 //!
-//! The cockpit runs against the mock server of the kit on the seed log until B14 merges ([`served`]),
-//! and then against the daemon.
+//! The cockpit runs against `hive daemon` of this build, over a home whose store holds the seed log
+//! of the kit ([`served`]), so that its first frame has rows and a key selects one. The smoke asks
+//! the installation of that home, which names the node of the home's ids, as the mock server of the
+//! kit does not.
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -27,7 +29,7 @@ use std::thread;
 use std::time::Duration;
 
 use hive_testkit::mock_api::logs;
-use hive_testkit::runner::server::{Mock, Server};
+use hive_testkit::runner::server::Server;
 use hive_tui::term;
 use portable_pty::{ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
 
@@ -79,11 +81,12 @@ const REVERSE: &[u8] = b"\x1b[7m";
 /// The request of the position of the cursor, which ConPTY sends as it starts and waits on.
 const ASKS_POSITION: &[u8] = b"\x1b[6n";
 
-/// The server that the cockpit under test reads. Until B14 merges it is the mock server of the
-/// kit on its seed log; at the join with the daemon this is the one place that changes, to
-/// `hive_testkit::runner::server::Daemon::start(Path::new(env!("CARGO_BIN_EXE_hive")), WAIT)`.
+/// The server that the cockpit under test reads: `hive daemon` of this build, a program of its own
+/// as a person starts it, over a home whose store holds the seed log of the kit
+/// ([`crate::served::daemon`]). It serves within [`START_WAIT`], a bound for a debug build on a
+/// loaded machine.
 fn served() -> Box<dyn Server> {
-    Box::new(Mock::start(logs().join("seed"), |_| {}).expect("the mock server starts"))
+    Box::new(crate::served::daemon(&logs().join("seed"), START_WAIT))
 }
 
 /// A program in a pseudo-terminal of its own.
@@ -435,6 +438,13 @@ fn last_at(output: &[u8], start: &[u8], mode: u8) -> Option<usize> {
 #[test]
 fn the_cockpit_starts_draws_takes_a_key_and_quits_leaving_the_terminal_as_found() {
     let server = served();
+    // The home is the daemon's: its installation names the node of the home's ids, and not the
+    // node of the seed log's installation, which the mock server of the kit names.
+    assert_eq!(
+        crate::served::node_of(server.as_ref(), WAIT),
+        crate::served::node(),
+        "the server of the home is hive daemon over the home's ids"
+    );
     let mut pty = Pty::start(cockpit(server.home()), 120, 40);
 
     // The first frame, down to its key line, with no row selected.

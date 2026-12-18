@@ -1,7 +1,12 @@
 //! The cockpit wired as the binary wires it (`hive::cli::tui::wires::cockpit`), on a screen of
-//! text, against the mock server of the test kit until block B14 merges, and then against the
-//! daemon. A scenario runs while the cockpit is open, and the frame that it ends on is the page of
-//! the answers at the end, drawn as a snapshot draws it.
+//! text, against the mock server of the test kit. A scenario runs while the cockpit is open, and
+//! the frame that it ends on is the page of the answers at the end, drawn as a snapshot draws it.
+//!
+//! The scenarios hold the log of the server and release it while the cockpit is open, or kill the
+//! server and start another: the mock server does both, and the daemon, whose log grows by what it
+//! ingests, does neither. The daemon answers the golden views of the kit at every checkpoint of
+//! every golden log (`views_match_the_golden_views_at_every_checkpoint` in the tests of the
+//! daemon), and the smoke in the pseudo-terminal and the budgets run against it (`pty`, `budget`).
 //!
 //! The cockpit runs on a simulated clock, which the test moves on by [`STEP`] at each look, so that
 //! a load that waits for its gap starts; every wait of the test is the timeout of a channel, and a
@@ -167,7 +172,7 @@ fn mock(home: &Path, hold: bool) -> MockApi {
 }
 
 /// The mock server on the golden log in the folder `log`, in `home`, held where `hold` says.
-pub(crate) fn mock_of(log: &Path, home: &Path, hold: bool) -> MockApi {
+fn mock_of(log: &Path, home: &Path, hold: bool) -> MockApi {
     let mut options =
         mock_api::Options::new(log.to_path_buf(), home.to_path_buf(), mock_api::draw());
     options.hold = hold;
