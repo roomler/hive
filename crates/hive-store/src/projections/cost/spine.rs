@@ -152,6 +152,12 @@ impl<'t> Spine<'t> {
         self.tree.runs()
     }
 
+    /// Where a run that Hive opened around a session started by hand went quiet: the `since` of
+    /// `Tree::quiet`, the one rule of the tree, which says for which runs and from when.
+    pub fn quiet_since(&self, run: RunId) -> Option<Timestamp> {
+        self.tree.quiet(run).map(|quiet| quiet.since)
+    }
+
     /// Every session that counts, by id.
     pub fn counted(&self) -> impl Iterator<Item = (&SessionId, &Counted<'t>)> {
         self.sessions.iter()
