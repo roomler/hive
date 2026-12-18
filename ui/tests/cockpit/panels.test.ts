@@ -131,6 +131,25 @@ test("an unknown cost, the windows of D16 and the caches of D19 read as they mea
   t.assert.snapshot(html, asText);
 });
 
+test("Runs counts a quiet run apart and says when it went quiet, when it closes and the time left", async () => {
+  const load = structuredClone(await loaded("export-214", 4332, false));
+  const run = load.live.items[0]!;
+  load.live.items = [
+    { ...run, run: { ...run.run, id: "a-quiet-run", name: "session-a" }, needs_you: 0, quiet_since: "2030-01-04T21:54:00.000Z", closes_at: "2030-01-04T22:54:00.000Z" },
+    run,
+  ];
+  const page = pageOf(load, { now: Date.parse("2030-01-04T22:14:00.000Z"), zone: ZONE, projects: "projects: all" });
+  const html = (await draw(page)).split("\n");
+  assert.ok(html.some((line) => line.includes('<h2 id="runs-title">Runs (1 live, 1 quiet)</h2>')), "the count of the quiet runs stands apart");
+  const quiet = html.findIndex((line) => line.includes('data-id="a-quiet-run"'));
+  assert.ok(quiet > html.findIndex((line) => line.includes(`data-id="${run.run.id}"`)), "the quiet run stands after the run that runs");
+  assert.match(html[quiet] ?? "", /class="run quiet"/);
+  assert.ok(
+    html.slice(quiet).some((line) => line.includes('<span class="state">quiet since 21:54, closes 22:54, in 40m</span>')),
+    "the state of the quiet run, with the time left to its close",
+  );
+});
+
 test("a list that the API cut says so: the count says + and the foot says that there are more", async (t) => {
   const load = structuredClone(await loaded("export-214", 4332, false));
   load.needs.next = "page-2";

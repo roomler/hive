@@ -57,8 +57,12 @@ export interface RunBlock {
   cost: string;
   /** `4/6`, or nothing while the run records no task. */
   tasks: string | null;
-  /** `running`, `needs you`, `needs you (2)`, or the outcome of its end: `met`, `given up`. */
+  /** `running`, `needs you`, `needs you (2)`, `quiet since 14:02, closes 15:02`, or the outcome
+   * of its end: `met`, `given up`, `closed 15:02`. */
   state: string;
+  /** For a quiet run, the time left to its close: `38m`, or `<1m` (`countdown`); nothing
+   * where its close has passed or the run is not quiet. */
+  closesIn: string | null;
   /** Where it stands, which the panel marks by its style beside the words. */
   tone: RunTone;
   /** The rows of its agents in the order of the tree, or `null` for an ended run not opened. */
@@ -224,8 +228,11 @@ export interface CockpitPage {
   head: HeadRow;
   needs: NeedRow[];
   runs: RunBlock[];
-  /** How many runs are live, of those that the page shows. */
+  /** How many runs are live and not quiet, of those that the page shows. */
   live: number;
+  /** How many live runs are quiet: every session of a run started by hand ended, and the run
+   * waits for its close. */
+  quiet: number;
   more: More;
   limits: AccountRow[];
   spend: SpendPanel;

@@ -64,7 +64,8 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
     head: headOf(loaded, seen),
     needs: needsOf(loaded, seen),
     runs: runsOf(loaded, seen),
-    live: loaded.live.items.length,
+    live: loaded.live.items.filter((view) => !isQuiet(view, seen)).length,
+    quiet: loaded.live.items.filter((view) => isQuiet(view, seen)).length,
     more: moreOf(loaded),
     limits: limitsOf(loaded, seen),
     spend: spendOf(loaded, seen),
@@ -167,27 +168,39 @@ function running(view: AgentView): boolean {
   return view.agent.end == null && view.started_at != null;
 }
 
-/** The runs: the live ones, then those that ended today, each newest first, and each run once. */
+/** Whether a live run is quiet: every session of a run started by hand ended, and it waits for its
+ * close. */
+function isQuiet(view: RunView, seen: Seen): boolean {
+  return runState(view, seen.zone).tone === "quiet";
+}
+
+/** The runs: the live ones that run, then the quiet ones, then those that ended today, each newest
+ * first, and each run once, in the order of the terminal cockpit (B16). */
 export function runsOf(loaded: Loaded, seen: Seen): RunBlock[] {
-  const live = loaded.live.items.map((view) => runBlock(loaded, view, elapsed(loaded.live.at, seen), seen));
+  const block = (view: RunView): RunBlock => runBlock(loaded, view, elapsed(loaded.live.at, seen), seen);
+  const running = loaded.live.items.filter((view) => !isQuiet(view, seen)).map(block);
+  const quiet = loaded.live.items.filter((view) => isQuiet(view, seen)).map(block);
   const ended = endedToday(loaded, seen.zone).map((view) => runBlock(loaded, view, 0, seen));
-  return [...live, ...ended];
+  return [...running, ...quiet, ...ended];
 }
 
 function runBlock(loaded: Loaded, view: RunView, moved: number, seen: Seen): RunBlock {
   const tree = loaded.trees.get(view.run.id);
   const end = view.run.end ?? null;
   const runningAgents = tree === undefined ? 0 : tree.item.agents.filter(running).length;
-  const state = runState(view);
+  const state = runState(view, seen.zone);
+  // The duration of a quiet run stands at the last end of its sessions, which the view gives.
+  const quiet = state.tone === "quiet";
   return {
     id: view.run.id,
     name: view.run.name,
     project: view.project_path,
-    duration: span(view.duration + moved),
+    duration: span(view.duration + (quiet ? 0 : moved)),
     agentTime: span(view.agent_time + moved * runningAgents),
     cost: money(view.cost),
     tasks: view.tasks == null ? null : `${view.tasks.done}/${view.tasks.of}`,
     state: state.words,
+    closesIn: quiet && view.closes_at != null ? countdown(seen.now, Date.parse(view.closes_at)) : null,
     tone: state.tone,
     agents: tree === undefined ? null : agentsOf(tree.item, loaded, seen, end === null ? elapsed(tree.at, seen) : 0),
   };

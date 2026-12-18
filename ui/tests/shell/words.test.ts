@@ -53,7 +53,7 @@ interface Cases {
   head: Case<At>[];
   agent: Case<{ end: AgentOutcome | null; session: CurrentSession | null; now: string }>[];
   runs: Case<{ shown: number; ended_cut: boolean }, string[]>[];
-  run: Case<{ end: string | null; needs_you: number }>[];
+  run: Case<{ end: string | null; needs_you: number; at?: string; quiet_since?: string; closes_at?: string; zone?: string }>[];
   cache: Case<{ warm: boolean; cold_at: string; now: string; before: string }>[];
   account: Case<{ accounts: { reference: AccountRef; name: string | null }[]; reference: AccountRef }>[];
 }
@@ -83,7 +83,16 @@ const WORDS: { [K in keyof Cases]: (input: Cases[K][number]["input"]) => Cases[K
     return [said.empty, said.foot].filter((words) => words !== null);
   },
   // The table names what each rule reads of a view of the API, and the test makes the rest of it.
-  run: (input) => runState({ run: { end: input.end === null ? null : { outcome: input.end } }, needs_you: input.needs_you } as unknown as RunView).words,
+  run: (input) =>
+    runState(
+      {
+        run: { end: input.end === null ? null : { at: input.at ?? null, outcome: input.end } },
+        needs_you: input.needs_you,
+        quiet_since: input.quiet_since ?? null,
+        closes_at: input.closes_at ?? null,
+      } as unknown as RunView,
+      input.zone ?? "UTC",
+    ).words,
   cache: (input) => cacheWords({ warm: input.warm, cold_at: input.cold_at } as CacheView, ms(input.now), input.before),
   account: (input) =>
     accountName(
@@ -104,4 +113,17 @@ for (const kind of Object.keys(WORDS) as (keyof Cases)[]) {
 
 test("the table holds no kind of words that the page does not write", () => {
   assert.deepEqual(Object.keys(CASES).sort(), Object.keys(WORDS).sort());
+});
+
+test("a run read without a zone says the words it said before the quiet run", () => {
+  const view = (end: string | null, needs_you: number): RunView =>
+    ({
+      run: { end: end === null ? null : { at: "2030-01-04T15:02:00.000Z", outcome: end } },
+      needs_you,
+      quiet_since: "2030-01-04T14:02:00.000Z",
+      closes_at: "2030-01-04T15:02:00.000Z",
+    }) as unknown as RunView;
+  assert.deepEqual(runState(view(null, 0)), { words: "running", tone: "running" });
+  assert.deepEqual(runState(view(null, 2)), { words: "needs you (2)", tone: "needs" });
+  assert.deepEqual(runState(view("closed", 0)), { words: "closed", tone: "ended" });
 });

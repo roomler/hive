@@ -82,6 +82,7 @@ test("export-214 at its last checkpoint: every panel shows the figures of the an
     cost: "$18.39",
     tasks: "4/6",
     state: "needs you",
+    closesIn: null,
     tone: "needs",
   });
   assert.deepEqual(agents?.map(cells), [
@@ -581,6 +582,53 @@ test("the state of a run and the name of an account read as the Cockpit said the
     ],
   );
   assert.deepEqual(page.limits.map((row) => row.name), [account.account!.name, "a1b2c3d4", "an-account-not-in-the-answer"]);
+});
+
+test("a quiet run stands after the runs that run, counted apart, with its times, the time left to its close and a duration that stands", async () => {
+  const load = structuredClone(await loaded("export-214", 4332));
+  const run = load.live.items[0]!;
+  const view = (id: string, name: string, change: Partial<RunView>): RunView => ({
+    ...run,
+    run: { ...run.run, id, name, end: null },
+    needs_you: 0,
+    duration: 32 * MINUTE,
+    quiet_since: null,
+    closes_at: null,
+    ...change,
+  });
+  // The newest first, as the API gives them: the quiet run before the one that runs.
+  load.live.items = [
+    view("a-quiet-run", "session-a", { quiet_since: "2030-01-04T21:54:00.000Z", closes_at: "2030-01-04T22:54:00.000Z" }),
+    view("a-running-run", "session-c", {}),
+  ];
+  const closed = view("a-closed-run", "session-b", { quiet_since: "2030-01-04T20:00:00.000Z", closes_at: "2030-01-04T21:00:00.000Z" });
+  load.ended.items = [{ ...closed, run: { ...closed.run, end: { at: "2030-01-04T21:00:00.000Z", outcome: "closed" } } }];
+  const rows = (minutes: number, zone = ZONE) => {
+    const page = pageOf(load, { ...at(load, minutes), zone });
+    return { counts: [page.live, page.quiet], rows: page.runs.map((block) => [block.name, block.state, block.tone, block.closesIn, block.duration]) };
+  };
+  const now = rows(0);
+  assert.deepEqual(now.counts, [1, 1], "one live run that runs, and one quiet");
+  const left = now.rows[1]![3];
+  assert.ok(left === "40m" || left === "39m", `the time left to the close at 22:54, from ${load.at}: ${left}`);
+  assert.deepEqual(now.rows, [
+    ["session-c", "running", "running", null, "32m"],
+    ["session-a", "quiet since 21:54, closes 22:54", "quiet", left, "32m"],
+    ["session-b", "closed 21:00", "ended", null, "32m"],
+  ]);
+  const later = rows(10).rows;
+  assert.deepEqual(
+    later.map((row) => row[4]),
+    ["42m", "32m", "32m"],
+    "ten minutes on, the run that runs moves on, the quiet one stands at the last end of its sessions",
+  );
+  assert.notEqual(later[1]![3], left, "the time left to the close counts down");
+  assert.equal(rows(60).rows[1]![3], null, "past its close the quiet run says no time left, until the daemon closes it");
+  assert.deepEqual(
+    rows(0, "Europe/Vienna").rows.map((row) => row[1]),
+    ["running", "quiet since 22:54, closes 23:54", "closed 22:00"],
+    "the times in the zone of the installation",
+  );
 });
 
 test("the model is pure: the same load at the same time gives the same page", async () => {

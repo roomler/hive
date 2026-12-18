@@ -184,8 +184,9 @@ export function head(at: number, zone: string): string {
 }
 
 /** Where a run stands, which a surface says in words and marks by its style: it runs, a session
- * of it needs the person, or it ended. */
-export type RunTone = "running" | "needs" | "ended";
+ * of it needs the person, every session of a run started by hand ended and it waits for its close,
+ * or it ended. */
+export type RunTone = "running" | "needs" | "quiet" | "ended";
 
 /** The words of the end of a run. An outcome of a later revision of the API is written as it is. */
 const RUN_ENDS: Record<string, string> = {
@@ -197,11 +198,22 @@ const RUN_ENDS: Record<string, string> = {
   not_started: "not started",
 };
 
-/** The state of a run: the outcome of its end, `needs you` or `needs you (2)` where sessions of it
- * need the person, or `running`. */
-export function runState(view: RunView): { words: string; tone: RunTone } {
+/** The state of a run, with its times in `zone`: the outcome of its end, `needs you` or `needs
+ * you (2)` where sessions of it need the person, or `running`. A run that Hive opened around a
+ * session started by hand, whose view gives the last end of its sessions and the time of its close,
+ * reads `quiet since 14:02, closes 15:02` while it waits for its close and needs nothing of the
+ * person, and `closed 15:02` once it closed, as the terminal cockpit says it (B16). Without a
+ * zone it says neither, and such a run reads `running` or `closed`. */
+export function runState(view: RunView, zone?: string): { words: string; tone: RunTone } {
   const end = view.run.end ?? null;
+  const since = view.quiet_since ?? null;
+  const closes = view.closes_at ?? null;
+  const quiet = zone !== undefined && since !== null && closes !== null;
+  if (end !== null && end.outcome === "closed" && quiet) return { words: `closed ${timeOfDay(Date.parse(end.at), zone)}`, tone: "ended" };
   if (end !== null) return { words: RUN_ENDS[end.outcome] ?? end.outcome, tone: "ended" };
+  if (view.needs_you === 0 && quiet) {
+    return { words: `quiet since ${timeOfDay(Date.parse(since), zone)}, closes ${timeOfDay(Date.parse(closes), zone)}`, tone: "quiet" };
+  }
   if (view.needs_you === 0) return { words: "running", tone: "running" };
   return { words: view.needs_you === 1 ? "needs you" : `needs you (${view.needs_you})`, tone: "needs" };
 }
