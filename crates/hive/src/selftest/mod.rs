@@ -33,6 +33,7 @@ pub mod names;
 pub mod prefix;
 pub mod process;
 pub mod report;
+pub mod session;
 pub mod steps;
 pub mod watch;
 
