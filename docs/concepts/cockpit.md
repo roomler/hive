@@ -84,6 +84,8 @@ The browser has room for more than the first screen. It has five tabs, and the s
 
 The address of a run in the execution graph is `/ui/graph/<run>`, and of a run with a card open `/ui/graph/<run>/<card>`, so a run and its open card are kept as a bookmark, and Back closes a card that was opened. Without a run the tab lists the live runs and those that ended, to pick from.
 
+A run in the execution graph is read with no scrolling sideways. A zoom lays the tree out again at the width of the graph divided by the zoom, so zooming out puts more cards in a row and zooming in fewer, and a narrow screen is offered no zoom above the whole. The zoom is set by its buttons, or by Ctrl and the wheel on the graph, never by a key. A live update, a fold or a zoom keeps the card under the eye where it stood on the screen. The cards form a tree for a reader: the arrow keys move along it and fold, Home and End go to its ends, Enter opens a card and Escape closes it.
+
 The terminal UI keeps to the first screen and the tree. The command line reaches the rest as text: `hive nodes`, `hive search`, `hive secrets`, `hive templates`.
 
 ## Narrowing to projects
