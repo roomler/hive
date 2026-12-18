@@ -767,7 +767,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import and the events of a timer alone hold their
 /// source in their own checks.
-pub const ONLY_HIVE: [&str; 36] = [
+pub const ONLY_HIVE: [&str; 40] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -778,6 +778,10 @@ pub const ONLY_HIVE: [&str; 36] = [
     "secret.caught",
     "secret.exposed",
     "rule.decided",
+    "secret.stored",
+    "secret.rotated",
+    "secret.scoped",
+    "secret.removed",
     "needs_you.answered",
     "needs_you.expired",
     "needs_you.withdrawn",

@@ -1289,6 +1289,142 @@
     {
       "properties": {
         "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.stored"
+        },
+        "kind": {
+          "const": "secret.stored"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.rotated"
+        },
+        "kind": {
+          "const": "secret.rotated"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.scoped"
+        },
+        "kind": {
+          "const": "secret.scoped"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.removed"
+        },
+        "kind": {
+          "const": "secret.removed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
           "type": "null"
         },
         "data": {
@@ -2759,6 +2895,21 @@
       "maximum": 4294967295,
       "minimum": 2
     },
+    "Backend": {
+      "description": "Where the vault keeps the value of a handle (`docs/concepts/vault.md`, backends).\n\nSerialised as `\"system\"` or `\"file\"`.",
+      "oneOf": [
+        {
+          "description": "The store of the system: the credential store of Windows, the keychain of macOS or the\nsecret service of Linux.",
+          "type": "string",
+          "const": "system"
+        },
+        {
+          "description": "A file of the node, encrypted in the format of age.",
+          "type": "string",
+          "const": "file"
+        }
+      ]
+    },
     "Billing": {
       "description": "What one request was billed under, beside its counts of tokens: the conditions that the vendor\nprices it by, its uses that are no tokens, and whether those uses are reported. A leaf type,\nwhich the model-request event carries beside [`TokenCounts`](super::TokenCounts).\n\nA vendor prices one model differently by speed, by where the inference ran and by batch, and\ncharges for uses such as a web search, which it counts per request beside the tokens. A\ncondition is a name and a setting, such as `speed` and `fast` or `inference_geo` and `us`. A\nuse is a unit and a count above zero, such as `web_search_requests` and `2`. Each is named as\nthe harness reports it, in printable text without spaces, as an [`ExternalId`] is. The adapter\nwrites what the harness reported and judges nothing, so a standard setting is written like any\nother. The price table decides what each one costs.\n\nA source that sees a request but not its uses says that its uses are not reported\n([`Billing::with_uses_unreported`]), as telemetry does for a side request of the harness whose\nfee stands on no line it reads. The uses it lists are then not all the uses of the request, and\nits cost is unknown ([`CostError::UsesUnreported`]): never a known cost from uses that nobody\ncounted. A billing made by [`Billing::new`] reports its uses, as every billing did before the\nmember was added.\n\nConditions are sorted by name with each name once, and uses by unit with each unit once, so\nthat one billing has one spelling. A condition or a unit that a vendor adds later is one more\nvalue, and no new version of any kind. Serialised as\n`{\"conditions\":[{\"name\":\"speed\",\"setting\":\"fast\"}],\"uses\":[{\"unit\":\"web_search_requests\",\"count\":2}]}`,\nand with `\"uses_unreported\":true` after the uses where they are not reported. A billing whose\nuses are reported is written without the member, as it was before.",
       "type": "object",
@@ -4166,6 +4317,21 @@
       "minLength": 1,
       "pattern": "^[^\\u{0}]+$"
     },
+    "Guard": {
+      "description": "Whether the sanitizer guards the value of a handle (`docs/concepts/sanitizer.md`, known values).\n\nSerialised as `\"guarded\"` or `\"too_short\"`.",
+      "oneOf": [
+        {
+          "description": "The matcher keeps fingerprints of the value and finds it at every door.",
+          "type": "string",
+          "const": "guarded"
+        },
+        {
+          "description": "The value is shorter than the least that the matcher finds, so no door finds it, and the\nvault delivers it brokered alone.",
+          "type": "string",
+          "const": "too_short"
+        }
+      ]
+    },
     "Handle": {
       "description": "A reference to a secret that a text carries in place of the value, such as\n`vault:client/reports-db`. It names the secret and never holds it. A leaf type.\n\n`vault:` and one or more names joined by `/`, each name as the name types spell them, 256\ncharacters at most in all. Serialised as the text.",
       "type": "string",
@@ -5337,6 +5503,49 @@
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
+    "NodeIdReach": {
+      "description": "One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and\naudit).\n\nA list names at most [`Reach::MOST`], and none twice. Serialised as `{\"kind\":\"every\"}` or\n`{\"kind\":\"only\",\"only\":[\"reviewer\"]}`.",
+      "oneOf": [
+        {
+          "description": "Every one, those made later included.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "every"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Only those named.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "only"
+            },
+            "only": {
+              "description": "The ones named, at most [`Reach::MOST`], none twice.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/NodeId"
+              },
+              "maxItems": 64,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "only"
+          ]
+        }
+      ]
+    },
     "NodeSource": {
       "description": "What chose the node of a chosen placement.\n\nSerialised with its kind: `{\"kind\":\"workflow\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`,\n`{\"kind\":\"fit\"}`, `{\"kind\":\"parent\"}`, `{\"kind\":\"kept\"}` or\n`{\"kind\":\"person\",\"person\":\"<id>\"}`. The routes file names no node, so no rule chooses one. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
       "oneOf": [
@@ -5836,6 +6045,49 @@
       "minLength": 36,
       "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
+    "ProjectIdReach": {
+      "description": "One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and\naudit).\n\nA list names at most [`Reach::MOST`], and none twice. Serialised as `{\"kind\":\"every\"}` or\n`{\"kind\":\"only\",\"only\":[\"reviewer\"]}`.",
+      "oneOf": [
+        {
+          "description": "Every one, those made later included.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "every"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Only those named.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "only"
+            },
+            "only": {
+              "description": "The ones named, at most [`Reach::MOST`], none twice.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ProjectId"
+              },
+              "maxItems": 64,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "only"
+          ]
+        }
+      ]
+    },
     "ProposalId": {
       "description": "The id of a proposal.",
       "type": "string",
@@ -6000,6 +6252,49 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "RoleNameReach": {
+      "description": "One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and\naudit).\n\nA list names at most [`Reach::MOST`], and none twice. Serialised as `{\"kind\":\"every\"}` or\n`{\"kind\":\"only\",\"only\":[\"reviewer\"]}`.",
+      "oneOf": [
+        {
+          "description": "Every one, those made later included.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "every"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "Only those named.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "only"
+            },
+            "only": {
+              "description": "The ones named, at most [`Reach::MOST`], none twice.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RoleName"
+              },
+              "maxItems": 64,
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "only"
+          ]
+        }
+      ]
+    },
     "RotationCause": {
       "description": "What ends a session before the work ends, so that the agent rotates. A later generation that a\nrotation started names its cause, and one that the harness began by continuing the conversation\nunder a new id of its own names none.\n\nSerialised as `\"context\"`, `\"cache\"`, `\"account\"`, `\"tier\"`, `\"place\"` or `\"loss\"`.",
       "oneOf": [
@@ -6162,6 +6457,30 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Scope": {
+      "description": "Who may use a handle: the projects, the roles and the nodes (`docs/concepts/vault.md`, scope\nand audit).\n\nA scope is three lists and no policy language. How a use is held against it, up the line of\nprojects and with their seals, is the vault's. Serialised as\n`{\"projects\":{\"kind\":\"every\"},\"roles\":{\"kind\":\"only\",\"only\":[\"reviewer\"]},\"nodes\":{\"kind\":\"every\"}}`.",
+      "type": "object",
+      "properties": {
+        "nodes": {
+          "description": "The nodes on which it may be used.",
+          "$ref": "#/$defs/NodeIdReach"
+        },
+        "projects": {
+          "description": "The projects, each covering the projects below it up to a seal.",
+          "$ref": "#/$defs/ProjectIdReach"
+        },
+        "roles": {
+          "description": "The roles of the agents that may use it.",
+          "$ref": "#/$defs/RoleNameReach"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "projects",
+        "roles",
+        "nodes"
+      ]
     },
     "SecretRef": {
       "description": "How a secret is named where its value must never be: by its handle, or by the pattern that\nfound the value where no handle covers it. A leaf type.\n\nA pattern is named with the project whose files add it, or none for one of the installation's\nown, the ones that ship with Hive among them, as an actor that is a rule is\n([`Actor`](crate::actor::Actor)): a project adds patterns to those of its ancestors, so the\npatterns of several projects of one line of the tree are in force together\n(`docs/concepts/sanitizer.md`).\n\nSerialised with its kind: `{\"kind\":\"handle\",\"handle\":\"vault:client/reports-db\"}` or\n`{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\",\"project\":null}`.",
@@ -8934,6 +9253,92 @@
       "required": [
         "secret",
         "tool"
+      ]
+    },
+    "secret.removed": {
+      "description": "`secret.removed`: a handle and its value were removed from the vault of a node\n(`docs/concepts/vault.md`, the vault).\n\nThe actor is a person, another agent, a schedule or a rule: who asked. Serialised as\n`{\"handle\":\"vault:client/reports-db\"}`.",
+      "type": "object",
+      "properties": {
+        "handle": {
+          "description": "The secret.",
+          "$ref": "#/$defs/Handle"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "handle"
+      ]
+    },
+    "secret.rotated": {
+      "description": "`secret.rotated`: the value of a handle was replaced in its backend (`docs/concepts/vault.md`,\nthe vault).\n\nThe person rotated the value where it was issued, and `hive secrets rotated` stored the new\none. The handle, its backend, its delivery and its scope stay. The actor is a person, another\nagent, a schedule or a rule: who asked. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"guard\":\"guarded\"}`.",
+      "type": "object",
+      "properties": {
+        "guard": {
+          "description": "Whether the sanitizer guards the new value.",
+          "$ref": "#/$defs/Guard"
+        },
+        "handle": {
+          "description": "The secret.",
+          "$ref": "#/$defs/Handle"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "handle",
+        "guard"
+      ]
+    },
+    "secret.scoped": {
+      "description": "`secret.scoped`: who may use a handle changed (`docs/concepts/vault.md`, scope and audit).\n\nThe scope replaces the one before it whole. The actor is a person, another agent, a schedule or\na rule: who asked. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\n\"scope\":{\"projects\":{\"kind\":\"every\"},\"roles\":{\"kind\":\"every\"},\"nodes\":{\"kind\":\"every\"}}}`.",
+      "type": "object",
+      "properties": {
+        "handle": {
+          "description": "The secret.",
+          "$ref": "#/$defs/Handle"
+        },
+        "scope": {
+          "description": "Who may use it from now on.",
+          "$ref": "#/$defs/Scope"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "handle",
+        "scope"
+      ]
+    },
+    "secret.stored": {
+      "description": "`secret.stored`: a value was stored under a handle in the vault of a node\n(`docs/concepts/vault.md`, the vault).\n\n`hive secrets add` wrote the value into its backend, and the daemon records the handle. No\nfield holds the value or any form of it. The actor is a person, another agent, a schedule or a\nrule: who asked. The node is the envelope's, and the value never leaves it. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"backend\":\"system\",\"delivery\":\"helper\",\n\"scope\":{\"projects\":{\"kind\":\"every\"},\"roles\":{\"kind\":\"every\"},\"nodes\":{\"kind\":\"every\"}},\n\"guard\":\"guarded\"}`.",
+      "type": "object",
+      "properties": {
+        "backend": {
+          "description": "Where the value is kept.",
+          "$ref": "#/$defs/Backend"
+        },
+        "delivery": {
+          "description": "How the value is delivered.",
+          "$ref": "#/$defs/Delivery"
+        },
+        "guard": {
+          "description": "Whether the sanitizer guards it.",
+          "$ref": "#/$defs/Guard"
+        },
+        "handle": {
+          "description": "The secret.",
+          "$ref": "#/$defs/Handle"
+        },
+        "scope": {
+          "description": "Who may use it.",
+          "$ref": "#/$defs/Scope"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "handle",
+        "backend",
+        "delivery",
+        "scope",
+        "guard"
       ]
     },
     "secret.used": {
