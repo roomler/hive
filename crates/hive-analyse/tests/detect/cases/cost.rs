@@ -1,8 +1,9 @@
 //! The cases of the detectors of cost (`detectors/cost.rs`), the norms among them.
 //!
-//! `shadow-tier` has no row. What a session would have cost at the tier of its shadow decision
-//! comes through the seam to the router, which no log fills, so the detector fires on no log; its
-//! test gives the seam a double. The near miss of the module is the case `cost-near-miss`.
+//! What a session would have cost at the tier of its shadow decision comes through the seam to the
+//! router, which the world of the tests fills from the log as the daemon is to fill it: the ledger
+//! of shadow mode and the projection of cost (`detectors::shadow`). The near miss of the module is
+//! the case `cost-near-miss`, and of `shadow-tier` the case `shadow-near`.
 
 use std::collections::BTreeMap;
 
@@ -15,12 +16,11 @@ use hive_analyse::norms::{Measured, Norms};
 use hive_core::cost::Money;
 use hive_core::event::placement::Level;
 use hive_core::id::{AgentId, SessionId};
+use hive_core::placement::Tier;
 use hive_core::spine::Run;
-use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::amounts::Amounts;
 use hive_store::projections::cost::measures::coordinator_share;
 use hive_store::projections::cost::spine::Spine;
-use hive_store::projections::tree::decisions::Decisions;
 use hive_testkit::golden::samples::Sample;
 
 use super::Cases;
@@ -53,6 +53,11 @@ pub const CASES: &[Cases] = &[
         fires: [Log::Case("cost-heavy"), Log::Case("cost-unpriced")],
         silent: Log::Case("cost-near-miss"),
     },
+    Cases {
+        detector: "shadow-tier",
+        fires: [Log::Case("cost-heavy"), Log::Case("shadow-cheaper")],
+        silent: Log::Case("shadow-near"),
+    },
 ];
 
 /// The norms of a run of a folded log: of the runs of its project in the log that ended before the
@@ -68,8 +73,8 @@ fn norms_of(folded: &Folded, run: &Run, index: &Index) -> Norms {
     )
 }
 
-/// What a detector finds in each run of a folded log, with the norms of each run, the runs oldest
-/// first.
+/// What a detector finds in each run of a folded log, with the norms of each run and the seam to
+/// the router over the log, the runs oldest first.
 fn found_in(detector: &dyn Detector, folded: &Folded) -> Vec<Found> {
     folded
         .runs()
@@ -77,7 +82,10 @@ fn found_in(detector: &dyn Detector, folded: &Folded) -> Vec<Found> {
         .flat_map(|run| {
             let index = folded.index(run);
             let norms = norms_of(folded, run, &index);
-            detector.detect(&facts(folded, run, &norms, &index))
+            detector.detect(&Facts {
+                shadow: Some(folded),
+                ..facts(folded, run, &norms, &index)
+            })
         })
         .collect()
 }
@@ -117,45 +125,6 @@ fn the_detectors_of_cost_fire_on_their_cases_and_not_on_their_near_miss() {
     }
 }
 
-/// A double of the seam to the router: each session with a shadow decision at the model of that
-/// decision, each of its requests priced by the one function of the price table, as the router's
-/// shadow mode prices it.
-struct Router<'a> {
-    cost: &'a Cost,
-    decisions: &'a Decisions,
-}
-
-impl Shadow for Router<'_> {
-    fn predicted(&self, session: SessionId) -> Option<Predicted> {
-        let decision = self.decisions.newest_first().into_iter().find(|decision| {
-            decision.session == session && decision.decided.level == Level::Shadow
-        })?;
-        let model = &decision.decided.placement.model;
-        let chain = self.cost.chain(session)?;
-        let (mut compared, mut measured, mut predicted, mut left_out) = (0, 0, 0, 0);
-        for ((at, _), request) in &chain.requests {
-            let at_decided = self
-                .cost
-                .prices()
-                .cost(model, *at, &request.tokens, &request.billing);
-            match (&request.cost, at_decided) {
-                (Ok(was), Ok(would)) => {
-                    compared += 1;
-                    measured += was.micros();
-                    predicted += would.micros();
-                }
-                _ => left_out += 1,
-            }
-        }
-        Some(Predicted {
-            compared,
-            measured: Money::from_micros(measured).ok()?,
-            predicted: Money::from_micros(predicted).ok()?,
-            left_out,
-        })
-    }
-}
-
 /// A double of the seam that predicts more than every session spent.
 struct Dearer;
 
@@ -175,7 +144,7 @@ fn dollars(micros: u64) -> Measure {
 }
 
 #[test]
-fn shadow_tier_finds_the_saving_that_its_seam_gives_and_nothing_without_one() {
+fn shadow_tier_finds_the_saving_that_the_router_gives_and_nothing_without_its_seam() {
     let folded = folded_log(&Log::Case("cost-heavy").log());
     let runs = folded.runs();
     let heavy = &runs[0];
@@ -187,12 +156,8 @@ fn shadow_tier_finds_the_saving_that_its_seam_gives_and_nothing_without_one() {
         "silent while the seam is empty"
     );
 
-    let router = Router {
-        cost: &folded.cost,
-        decisions: &folded.decisions,
-    };
     let found = ShadowTier.detect(&Facts {
-        shadow: Some(&router),
+        shadow: Some(&folded),
         ..facts(&folded, heavy, &norms, &index)
     });
     assert_eq!(found.len(), 1, "{found:?}");
@@ -220,6 +185,72 @@ fn shadow_tier_finds_the_saving_that_its_seam_gives_and_nothing_without_one() {
         }),
         [],
         "a tier that would have cost more saves nothing"
+    );
+}
+
+/// What `shadow-tier` finds through the seam to the router, which prices each session at the model
+/// of its own shadow decision: the sessions that save, summed over the run, beside a session that
+/// would have cost more, which is left out; and on the near miss, a tier kept and a saving short of
+/// the dollar from which it is a finding. The sums are those of the heads of the two cases.
+#[test]
+fn shadow_tier_sums_the_sessions_that_save_at_their_own_decisions() {
+    let folded = folded_log(&Log::Case("shadow-cheaper").log());
+    let runs = folded.runs();
+    assert_eq!(runs.len(), 1, "shadow-cheaper is one run");
+    let index = folded.index(&runs[0]);
+    let norms = Norms::none();
+    let found = ShadowTier.detect(&Facts {
+        shadow: Some(&folded),
+        ..facts(&folded, &runs[0], &norms, &index)
+    });
+    assert_eq!(found.len(), 1, "{found:?}");
+    let found = &found[0];
+    found.check().expect("the finding keeps the rules");
+    assert_eq!(found.number("saving"), Some(dollars(1_760_000)));
+    assert_eq!(found.number("measured"), Some(dollars(2_400_000)));
+    assert_eq!(found.number("predicted"), Some(dollars(640_000)));
+    assert_eq!(found.number("sessions"), Some(Measure::Count(3)));
+    assert_eq!(found.number("left_out"), Some(Measure::Count(0)));
+    let mut saving: Vec<_> = folded
+        .decisions
+        .newest_first()
+        .into_iter()
+        .filter(|decision| decision.decided.placement.tier != Tier::Deep)
+        .map(|decision| (decision.at, decision.id))
+        .collect();
+    saving.sort_unstable();
+    let mut events = found.events.clone();
+    events.sort_unstable();
+    assert_eq!(
+        events, saving,
+        "the decisions of the three sessions that save"
+    );
+
+    let folded = folded_log(&Log::Case("shadow-near").log());
+    let runs = folded.runs();
+    let index = folded.index(&runs[0]);
+    let predicted: Vec<_> = folded
+        .tree
+        .agents(runs[0].id)
+        .into_iter()
+        .flat_map(|node| folded.tree.sessions(node.agent.id))
+        .map(|session| folded.predicted(session.id))
+        .collect();
+    assert_eq!(predicted.len(), 3, "{predicted:?}");
+    assert!(
+        predicted
+            .iter()
+            .flatten()
+            .any(|kept| kept.compared > 0 && kept.predicted == kept.measured),
+        "a tier kept: {predicted:?}"
+    );
+    assert_eq!(
+        ShadowTier.detect(&Facts {
+            shadow: Some(&folded),
+            ..facts(&folded, &runs[0], &norms, &index)
+        }),
+        [],
+        "a saving of $0.90 is short of a dollar"
     );
 }
 

@@ -1,0 +1,143 @@
+# The case `shadow-cheaper` of the detector `shadow-tier`: the router's shadow rules would have
+# placed a coordinator on the tier `standard` and two of its workers on the tier `fast`, each a
+# saving short of a dollar alone and above it over the run, and a third worker on the tier `deep`,
+# which would have cost more.
+#
+# What `shadow-tier` finds here, at the kit's prices, with the seam to the router that reads the
+# ledger of shadow mode:
+# - lead: $0.40 at opus-5.5, $0.24 at sonnet-5.5, a saving of $0.16;
+# - worker-a and worker-b: $1.00 each at opus-5.5, $0.20 each at haiku-5.5, a saving of $0.80 each;
+# - worker-c: $0.10 at haiku-5.5 and $0.50 at opus-5.5, no saving, so it is left out;
+# so a saving of $1.76 over three sessions, $2.40 measured against $0.64 predicted.
+#
+# What the other detectors do not find: the coordinator spends 16 percent of the run; no first
+# request of a worker comes near 50,000 tokens; no request writes to the cache; some session runs at
+# every moment; no request follows a pause with a short answer; no task stands blocked; no request
+# fails and no tool fails; every session ends in its first generation; the log holds no earlier run
+# of its project, so no norm stands.
+scenario: 1
+name: shadow decisions at cheaper tiers save more than a dollar over a run
+clock: simulated
+seed: 22
+start: 2030-02-12T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: cheaper
+    project: shop
+    goal: Move the tests of the cart to the new runner.
+    trigger: prompt
+sessions:
+  # Six requests, $0.40 at opus-5.5.
+  - id: lead
+    run: cheaper
+    model: opus-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Move the tests of the cart to the new runner."
+      - work: { requests: 6, tools: 6, usage: { input: 40000, output: 8000 }, over: 6m }
+      - stop
+      - end
+  # Five requests, $1.00 at opus-5.5.
+  - id: worker-a
+    parent: lead
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Move the tests of the basket."
+      - work: { requests: 5, tools: 5, usage: { input: 100000, output: 20000 }, over: 4m }
+      - stop
+      - end
+  - id: worker-b
+    parent: lead
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Move the tests of the checkout."
+      - work: { requests: 5, tools: 5, usage: { input: 100000, output: 20000 }, over: 4m }
+      - stop
+      - end
+  # Five requests, $0.10 at haiku-5.5.
+  - id: worker-c
+    parent: lead
+    model: haiku-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Move the tests of the coupons."
+      - work: { requests: 5, tools: 5, usage: { input: 50000, output: 10000 }, over: 4m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: cheaper
+  - when: lead.prompt#1
+    kind: placement.decided
+    session: lead
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: coordinators-standard, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: worker-a.prompt#1
+    kind: placement.decided
+    session: worker-a
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: fast
+        model: haiku-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: tests-fast, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: worker-b.prompt#1
+    kind: placement.decided
+    session: worker-b
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: fast
+        model: haiku-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: tests-fast, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: worker-c.prompt#1
+    kind: placement.decided
+    session: worker-c
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: deep
+        model: opus-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: coupons-deep, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: lead.end
+    kind: run.ended
+    run: cheaper
+    data: { outcome: met }
+expect:
+  events: shadow-cheaper                       # the golden log, in shadow-cheaper/ beside this file
+  inbox: empty

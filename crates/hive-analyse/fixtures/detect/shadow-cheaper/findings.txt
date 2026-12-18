@@ -1,0 +1,6 @@
+The findings on shadow-cheaper, run by run.
+
+run cheaper, ended
+  shadow-tier
+    shadow-tier: saving $1.76, measured $2.40, predicted $0.64, sessions 3, left out 0
+    rests on 3 events, names 3

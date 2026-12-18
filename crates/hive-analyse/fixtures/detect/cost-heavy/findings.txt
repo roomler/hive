@@ -10,6 +10,9 @@ run heavy, ended
   opening-block
     opening-block: median opening 63,000 tokens, sessions 3, requests 12, resent 756,000 tokens, resent share 80.0 %
     rests on 3 events, names 3
+  shadow-tier
+    shadow-tier: saving $2.03, measured $2.54, predicted $0.51, sessions 1, left out 0
+    rests on 1 event, names 1
 
 run odd, ended
   unpriced · model-without-a-price

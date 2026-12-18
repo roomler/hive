@@ -1,0 +1,118 @@
+# The case `shadow-near` of the detector `shadow-tier`, its near miss: the router's shadow rules
+# keep a coordinator on its tier, would have placed one worker on the tier `fast` for a saving short
+# of a dollar, and another on the tier `deep`, which would have cost more.
+#
+# What `shadow-tier` reads here, at the kit's prices, with the seam to the router that reads the
+# ledger of shadow mode:
+# - lead: $0.24 at sonnet-5.5, and $0.24 at sonnet-5.5, the model of its tier: no saving;
+# - worker-a: $1.35 at sonnet-5.5, $0.45 at haiku-5.5, a saving of $0.90;
+# - worker-b: $0.10 at haiku-5.5 and $0.50 at opus-5.5, no saving;
+# so a saving of $0.90 over the run, short of the dollar from which it is a finding.
+#
+# What the other detectors do not find: the coordinator spends 14 percent of the run; no first
+# request of a worker comes near 50,000 tokens; no request writes to the cache; some session runs at
+# every moment; no request follows a pause with a short answer; no task stands blocked; no request
+# fails and no tool fails; every session ends in its first generation; the log holds no earlier run
+# of its project, so no norm stands.
+scenario: 1
+name: shadow decisions that keep a tier or save less than a dollar over a run
+clock: simulated
+seed: 23
+start: 2030-02-13T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: near
+    project: shop
+    goal: Move the tests of the stock to the new runner.
+    trigger: prompt
+sessions:
+  # Six requests, $0.24 at sonnet-5.5.
+  - id: lead
+    run: near
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Move the tests of the stock to the new runner."
+      - work: { requests: 6, tools: 6, usage: { input: 40000, output: 8000 }, over: 6m }
+      - stop
+      - end
+  # Six requests, $1.35 at sonnet-5.5.
+  - id: worker-a
+    parent: lead
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Move the tests of the shelves."
+      - work: { requests: 6, tools: 6, usage: { input: 225000, output: 45000 }, over: 4m }
+      - stop
+      - end
+  # Five requests, $0.10 at haiku-5.5.
+  - id: worker-b
+    parent: lead
+    model: haiku-5.5
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Move the tests of the orders."
+      - work: { requests: 5, tools: 5, usage: { input: 50000, output: 10000 }, over: 4m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: near
+  - when: lead.prompt#1
+    kind: placement.decided
+    session: lead
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: standard
+        model: sonnet-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: coordinators-standard, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: worker-a.prompt#1
+    kind: placement.decided
+    session: worker-a
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: fast
+        model: haiku-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: tests-fast, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: worker-b.prompt#1
+    kind: placement.decided
+    session: worker-b
+    data:
+      placement:
+        harness: hive-fake
+        node: "${node}"
+        workspace: "${workspace}"
+        tier: deep
+        model: opus-5.5
+        effort: null
+        account: null
+        reason: { harness: null, tier: { kind: rule, rule: orders-deep, project: null }, downgraded_from: null, account: { kind: kept }, node: null, workspace: null }
+      level: shadow
+  - when: lead.end
+    kind: run.ended
+    run: near
+    data: { outcome: met }
+expect:
+  events: shadow-near                          # the golden log, in shadow-near/ beside this file
+  inbox: empty

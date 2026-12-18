@@ -1,10 +1,10 @@
 //! What a detector reads of one run.
 //!
 //! The projections are the daemon's own, rebuilt from the same log, so a detector counts what the
-//! cards count. Two facts have no projection yet, and come through a seam that phase 1 leaves
-//! empty: what the shadow rules of the router would have cost (`hive-router`, block B19) and what
-//! a session was given (a kind that an adapter block adds). A detector whose seam is empty says
-//! nothing.
+//! cards count. Two facts come through a seam: what the shadow rules of the router would have cost
+//! (`hive-router`, block B19), which [`super::shadow::ShadowMode`] reads from the ledger of shadow
+//! mode and the projection of cost, and what a session was given (a kind that an adapter block
+//! adds), which phase 1 leaves empty. A detector whose seam is empty says nothing.
 
 use hive_core::account::Account;
 use hive_core::cost::Money;
@@ -49,7 +49,8 @@ pub struct Facts<'a> {
     pub index: &'a Index,
     /// What the run spent, read once for the pass from the chains of its sessions.
     pub spent: Spent,
-    /// What the shadow rules would have cost, `None` until the router's shadow mode is joined.
+    /// What the shadow rules would have cost ([`super::shadow::ShadowMode`]), `None` where the
+    /// pass is given no seam to the router.
     pub shadow: Option<&'a dyn Shadow>,
     /// What each session was given, `None` until a kind holds it.
     pub given: Option<&'a dyn Given>,

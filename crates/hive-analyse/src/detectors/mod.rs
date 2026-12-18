@@ -15,6 +15,7 @@ pub mod facts;
 pub mod index;
 pub mod launch;
 pub mod reliability;
+pub mod shadow;
 pub mod time;
 
 use hive_core::finding::Topic;
