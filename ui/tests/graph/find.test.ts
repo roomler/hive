@@ -17,7 +17,7 @@ function wordsOfTree(tree: RunTree): { cards: CardTree; words: Map<string, strin
   const cards = treeOf(tree, []);
   const words = new Map<string, string[]>();
   for (const view of tree.agents) {
-    const card = agentCardOf(tree, view, cards.cards.get(view.agent.id)!, { nodes: [], accounts: [] }, tree.run.run.started_at, false);
+    const card = agentCardOf(tree, view, cards.cards.get(view.agent.id)!, { nodes: [], accounts: [] }, tree.run.run.started_at);
     words.set(view.agent.id, wordsOf(card, stripOf(tree.sessions, view.agent.id, tree.run.run.started_at)));
   }
   return { cards, words };
