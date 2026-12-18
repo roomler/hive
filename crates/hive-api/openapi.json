@@ -61,6 +61,29 @@
       }
     },
     "schemas": {
+      "Accepted": {
+        "description": "The answer to a command that the server took.",
+        "properties": {
+          "command": {
+            "$ref": "#/components/schemas/AnyUuid",
+            "description": "The id of the command, as its header named it."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of that event: the live stream after the cursor before it gives it."
+          },
+          "event": {
+            "$ref": "#/components/schemas/EventId",
+            "description": "The event that records it, with its actor."
+          }
+        },
+        "required": [
+          "command",
+          "event",
+          "cursor"
+        ],
+        "type": "object"
+      },
       "Account": {
         "additionalProperties": false,
         "description": "An account in the person's list: the identity that pays.\n\nIts tags are listed once each, in the order of the alphabet. It holds no login, as the\nmodule says. It is what Hive records about an account, and the type of the accounts file\nholds it beside the person's settings for it. It is not a projection of events: what the\nevents leave about an account is its latest limit reading per window, kept beside it.\nSerialised as its fields,\n`{\"id\":\"<id>\",\"name\":\"personal-max\",\"provider\":\"anthropic\",\"kind\":\"subscription\",\"fingerprint\":\"3f9a0c12b7e4d561\",\"tags\":[\"personal\"]}`.",
@@ -886,6 +909,21 @@
           "revision"
         ],
         "type": "object"
+      },
+      "Backend": {
+        "description": "Where the vault keeps the value of a handle (`docs/concepts/vault.md`, backends).\n\nSerialised as `\"system\"` or `\"file\"`.",
+        "oneOf": [
+          {
+            "const": "system",
+            "description": "The store of the system: the credential store of Windows, the keychain of macOS or the\nsecret service of Linux.",
+            "type": "string"
+          },
+          {
+            "const": "file",
+            "description": "A file of the node, encrypted in the format of age.",
+            "type": "string"
+          }
+        ]
       },
       "BodyRef": {
         "description": "A reference to a body, as the store made it. A leaf type.\n\nOnly the store makes a reference, when it writes the body, and only the store resolves one.\nNothing else derives a reference from a body, or compares a body with one. The scheme before\nthe colon names how the store made the reference, so a store can begin to make references in\nanother way, such as a keyed hash, without a new version of any kind, and an older node still\nreads and forwards them. Whether a way is keyed is the store's decision.\n\nThe text is `<scheme>:<digest>`. The scheme is 1 to 16 characters, a lowercase letter first,\nthen lowercase letters, digits and hyphens. The digest is lowercase hexadecimal, 32 to 128\ndigits, an even number of them. The one scheme of today is `sha256`, the SHA-256 hash of the\ncontent, with exactly 64 digits. A reference with another scheme is read, kept and written\nback as it came, and nothing in this crate interprets it. Serialised as the text,\n`\"sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08\"`.",
@@ -1765,12 +1803,169 @@
         ],
         "type": "object"
       },
+      "Delivery": {
+        "description": "How the vault delivers a secret (`docs/concepts/vault.md`, how a secret is delivered).\n\nSerialised as `\"environment\"`, `\"helper\"` or `\"brokered\"`.",
+        "oneOf": [
+          {
+            "const": "environment",
+            "description": "Put into the environment of the session at its start.",
+            "type": "string"
+          },
+          {
+            "const": "helper",
+            "description": "Handed to a helper command that the harness or the tool calls.",
+            "type": "string"
+          },
+          {
+            "const": "brokered",
+            "description": "Held by Hive, which opens the connection and hands over only the endpoint.",
+            "type": "string"
+          }
+        ]
+      },
       "DialSetting": {
         "description": "The setting of one of the two dials, the model or the effort, in the harness's own spelling,\nsuch as `claude-opus-4-5` or `high`.\n\nIt is 1 to 128 characters of printable ASCII, `!` (U+0021) to `~` (U+007E), as every model and\neffort name is: no space, no control character and nothing outside ASCII. An adapter makes a\nsetting from what the harness reported with [`DialSetting::from_reported`] and with nothing\nelse, so that two adapters cannot store one setting in two ways. `TryFrom` and serde read text\nthat is stored already. Serialised as the stored text.",
         "maxLength": 128,
         "minLength": 1,
         "pattern": "^[!-~]{1,128}$",
         "type": "string"
+      },
+      "Door": {
+        "description": "The six doors of the sanitizer (`docs/concepts/sanitizer.md`).\n\nThe three doors of a call name the call, by the harness's id of it where it has one and by the\ntool as the harness names it, as `tool.called` and `tool.finished` do. The other three name\nnothing more. Serialised with its kind: `{\"kind\":\"composed\"}`, `{\"kind\":\"typed_prompt\"}`,\n`{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"}`,\n`{\"kind\":\"connector_result\",\"harness_id\":\"toolu_01\",\"tool\":\"...\"}`,\n`{\"kind\":\"harness_result\",\"harness_id\":\"toolu_01\",\"tool\":\"Read\"}` or `{\"kind\":\"stored\"}`. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Text Hive puts together: a brief, a handoff, a pack, a message between agents, an answer,\nmemory, a hit of the knowledge base, or the text of a ticket.",
+            "properties": {
+              "kind": {
+                "const": "composed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A prompt the person types into a harness.",
+            "properties": {
+              "kind": {
+                "const": "typed_prompt",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A tool call about to run.",
+            "properties": {
+              "harness_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The harness's own id of the call."
+              },
+              "kind": {
+                "const": "tool_call",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/ExternalId",
+                "description": "The tool as the harness names it."
+              }
+            },
+            "required": [
+              "kind",
+              "tool"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A result from a connector's tool, which the tool gateway fronts, where the sanitizer acts\nin the gateway.",
+            "properties": {
+              "harness_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The harness's own id of the call."
+              },
+              "kind": {
+                "const": "connector_result",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/ExternalId",
+                "description": "The tool as the harness names it."
+              }
+            },
+            "required": [
+              "kind",
+              "tool"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "A result from a tool that the harness runs itself, its own or one of an MCP server that the\ngateway does not front, where the sanitizer acts in a hook that may rewrite it.",
+            "properties": {
+              "harness_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The harness's own id of the call."
+              },
+              "kind": {
+                "const": "harness_result",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/ExternalId",
+                "description": "The tool as the harness names it."
+              }
+            },
+            "required": [
+              "kind",
+              "tool"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "What Hive stores and publishes.",
+            "properties": {
+              "kind": {
+                "const": "stored",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "DriftCounts": {
         "description": "The requests of a session by whether the model that answered is the one that the request asked\nfor (`docs/concepts/model-and-effort.md`). Every request of the session is counted in exactly\none of the three, so that they add up to the requests of the session.\n\nSerialised as `{\"same\":10,\"drifted\":1,\"unjudged\":1}`.",
@@ -2570,6 +2765,31 @@
         "minimum": 1,
         "type": "integer"
       },
+      "Guard": {
+        "description": "Whether the sanitizer guards the value of a handle (`docs/concepts/sanitizer.md`, known values).\n\nSerialised as `\"guarded\"` or `\"too_short\"`.",
+        "oneOf": [
+          {
+            "const": "guarded",
+            "description": "The matcher keeps fingerprints of the value and finds it at every door.",
+            "type": "string"
+          },
+          {
+            "const": "too_short",
+            "description": "The value is shorter than the least that the matcher finds, so no door finds it, and the\nvault delivers it brokered alone.",
+            "type": "string"
+          }
+        ]
+      },
+      "Handle": {
+        "description": "A reference to a secret that a text carries in place of the value, such as\n`vault:client/reports-db`. It names the secret and never holds it. A leaf type.\n\n`vault:` and one or more names joined by `/`, each name as the name types spell them, 256\ncharacters at most in all. Serialised as the text.",
+        "maxLength": 256,
+        "minLength": 7,
+        "not": {
+          "pattern": "(?:^vault:|/)(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:/|$)"
+        },
+        "pattern": "^vault:[a-z0-9][a-z0-9_-]{0,63}(?:/[a-z0-9][a-z0-9_-]{0,63})*$",
+        "type": "string"
+      },
       "HarnessName": {
         "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
         "maxLength": 64,
@@ -3146,6 +3366,49 @@
         "minLength": 36,
         "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
+      },
+      "NodeIdReach": {
+        "description": "One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and\naudit).\n\nA list names at most [`Reach::MOST`], and none twice. Serialised as `{\"kind\":\"every\"}` or\n`{\"kind\":\"only\",\"only\":[\"reviewer\"]}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Every one, those made later included.",
+            "properties": {
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Only those named.",
+            "properties": {
+              "kind": {
+                "const": "only",
+                "type": "string"
+              },
+              "only": {
+                "description": "The ones named, at most [`Reach::MOST`], none twice.",
+                "items": {
+                  "$ref": "#/components/schemas/NodeId"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "kind",
+              "only"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "NodeSource": {
         "description": "What chose the node of a chosen placement.\n\nSerialised with its kind: `{\"kind\":\"workflow\",\"workflow\":\"<name>\",\"step\":\"<name>\"}`,\n`{\"kind\":\"fit\"}`, `{\"kind\":\"parent\"}`, `{\"kind\":\"kept\"}` or\n`{\"kind\":\"person\",\"person\":\"<id>\"}`. The routes file names no node, so no rule chooses one. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
@@ -3756,6 +4019,49 @@
         "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         "type": "string"
       },
+      "ProjectIdReach": {
+        "description": "One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and\naudit).\n\nA list names at most [`Reach::MOST`], and none twice. Serialised as `{\"kind\":\"every\"}` or\n`{\"kind\":\"only\",\"only\":[\"reviewer\"]}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Every one, those made later included.",
+            "properties": {
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Only those named.",
+            "properties": {
+              "kind": {
+                "const": "only",
+                "type": "string"
+              },
+              "only": {
+                "description": "The ones named, at most [`Reach::MOST`], none twice.",
+                "items": {
+                  "$ref": "#/components/schemas/ProjectId"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "kind",
+              "only"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ProjectName": {
         "description": "The name of a project within its parent, such as `shop-backend`. The project tree gives its\nfull path.",
         "maxLength": 64,
@@ -4050,7 +4356,7 @@
           },
           {
             "const": "secrets",
-            "description": "Reserved: handles and the secrets view, never a value (phase 2).",
+            "description": "The handles of the vault, never a value (phase 2): built, and served behind the switch of\nphase 2.",
             "type": "string"
           },
           {
@@ -4074,6 +4380,63 @@
         },
         "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
         "type": "string"
+      },
+      "RoleNameReach": {
+        "description": "One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and\naudit).\n\nA list names at most [`Reach::MOST`], and none twice. Serialised as `{\"kind\":\"every\"}` or\n`{\"kind\":\"only\",\"only\":[\"reviewer\"]}`.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Every one, those made later included.",
+            "properties": {
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Only those named.",
+            "properties": {
+              "kind": {
+                "const": "only",
+                "type": "string"
+              },
+              "only": {
+                "description": "The ones named, at most [`Reach::MOST`], none twice.",
+                "items": {
+                  "$ref": "#/components/schemas/RoleName"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "kind",
+              "only"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "RotatedBody": {
+        "additionalProperties": false,
+        "description": "`POST /v1/secrets/{handle}/rotated`: the value of the handle was replaced. The command that\nrecords it as `secret.rotated`.",
+        "properties": {
+          "guard": {
+            "$ref": "#/components/schemas/Guard",
+            "description": "Whether the sanitizer guards the new value."
+          }
+        },
+        "required": [
+          "guard"
+        ],
+        "type": "object"
       },
       "RotationCause": {
         "description": "What ends a session before the work ends, so that the agent rotates. A later generation that a\nrotation started names its cause, and one that the harness began by continuing the conversation\nunder a new id of its own names none.\n\nSerialised as `\"context\"`, `\"cache\"`, `\"account\"`, `\"tier\"`, `\"place\"` or `\"loss\"`.",
@@ -4768,6 +5131,276 @@
         "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
         "type": "string"
       },
+      "Scope": {
+        "additionalProperties": false,
+        "description": "Who may use a handle: the projects, the roles and the nodes (`docs/concepts/vault.md`, scope\nand audit).\n\nA scope is three lists and no policy language. How a use is held against it, up the line of\nprojects and with their seals, is the vault's. Serialised as\n`{\"projects\":{\"kind\":\"every\"},\"roles\":{\"kind\":\"only\",\"only\":[\"reviewer\"]},\"nodes\":{\"kind\":\"every\"}}`.",
+        "properties": {
+          "nodes": {
+            "$ref": "#/components/schemas/NodeIdReach",
+            "description": "The nodes on which it may be used."
+          },
+          "projects": {
+            "$ref": "#/components/schemas/ProjectIdReach",
+            "description": "The projects, each covering the projects below it up to a seal."
+          },
+          "roles": {
+            "$ref": "#/components/schemas/RoleNameReach",
+            "description": "The roles of the agents that may use it."
+          }
+        },
+        "required": [
+          "projects",
+          "roles",
+          "nodes"
+        ],
+        "type": "object"
+      },
+      "ScopeBody": {
+        "additionalProperties": false,
+        "description": "`POST /v1/secrets/{handle}/scope`: who may use the handle changed. The command that records it\nas `secret.scoped`.",
+        "properties": {
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Who may use it from now."
+          }
+        },
+        "required": [
+          "scope"
+        ],
+        "type": "object"
+      },
+      "SecretCatch": {
+        "description": "One catch of a value: when, and at which door.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the sanitizer found it."
+          },
+          "door": {
+            "$ref": "#/components/schemas/Door",
+            "description": "The door it was found at."
+          }
+        },
+        "required": [
+          "at",
+          "door"
+        ],
+        "type": "object"
+      },
+      "SecretCaught": {
+        "description": "The catches of a value by the sanitizer, as `secret.caught` records them.",
+        "properties": {
+          "last": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretCatch"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last time, or `null` where it never did."
+          },
+          "times": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How often the sanitizer found the value where it did not belong."
+          }
+        },
+        "required": [
+          "times"
+        ],
+        "type": "object"
+      },
+      "SecretUse": {
+        "description": "A use of a value, as `secret.used` records it: when, on which node, by which agent in which\nrun, and how it was delivered.",
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The agent that used it, or `null` for a use outside any run."
+          },
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the value was delivered."
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/Delivery",
+            "description": "How the value was delivered."
+          },
+          "node": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "The node it was delivered on."
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The run it was used in, or `null` for a use outside any run."
+          }
+        },
+        "required": [
+          "at",
+          "node",
+          "delivery"
+        ],
+        "type": "object"
+      },
+      "SecretView": {
+        "description": "One handle of the vault, never its value.",
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/Backend",
+            "description": "Where the value is kept."
+          },
+          "caught": {
+            "$ref": "#/components/schemas/SecretCaught",
+            "description": "How often the sanitizer found the value where it did not belong, and where last."
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/Delivery",
+            "description": "How the value reaches a session."
+          },
+          "guard": {
+            "$ref": "#/components/schemas/Guard",
+            "description": "Whether the sanitizer guards the value."
+          },
+          "handle": {
+            "$ref": "#/components/schemas/Handle",
+            "description": "The handle."
+          },
+          "last_use": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The last use of the value, or `null` where it was never used."
+          },
+          "node": {
+            "$ref": "#/components/schemas/NodeId",
+            "description": "The node whose store keeps the value. A value is used on its node only."
+          },
+          "rotated": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the value was last rotated, or `null` where it never was."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Who may use it."
+          },
+          "seen": {
+            "description": "Whether the vault has read the value since it was stored: `false` for a value that was never\ndelivered and whose fingerprints the matcher does not hold yet.",
+            "type": "boolean"
+          },
+          "stored": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the value was stored."
+          }
+        },
+        "required": [
+          "handle",
+          "backend",
+          "node",
+          "delivery",
+          "scope",
+          "guard",
+          "seen",
+          "stored",
+          "caught"
+        ],
+        "type": "object"
+      },
+      "SecretViewOne": {
+        "description": "One thing. Serialised as `{\"cursor\":\"...\",\"at\":\"...\",\"item\":{...}}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the answer."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the answer reflects."
+          },
+          "item": {
+            "$ref": "#/components/schemas/SecretView",
+            "description": "The thing."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "item"
+        ],
+        "type": "object"
+      },
+      "SecretViewPage": {
+        "description": "A page of a list. Serialised as\n`{\"cursor\":\"...\",\"at\":\"...\",\"narrowed\":null,\"items\":[...],\"next\":null}`.",
+        "properties": {
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the server made the page. A duration of something that is still open is as of then."
+          },
+          "cursor": {
+            "$ref": "#/components/schemas/Cursor",
+            "description": "The cursor of the last event that the page reflects."
+          },
+          "items": {
+            "description": "The items, in the order of the list.",
+            "items": {
+              "$ref": "#/components/schemas/SecretView"
+            },
+            "type": "array"
+          },
+          "narrowed": {
+            "description": "The projects that the page covers, every subtree expanded, or `null` where the request named\nnone and the page covers them all.",
+            "items": {
+              "$ref": "#/components/schemas/ProjectId"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PageToken"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the next page starts, or `null` on the last page."
+          }
+        },
+        "required": [
+          "cursor",
+          "at",
+          "items"
+        ],
+        "type": "object"
+      },
       "Session": {
         "additionalProperties": false,
         "description": "One conversation of one agent in one harness: one context window and one transcript.\n\nHive adds to the harness's session which agent it belongs to, which generation of that\nagent it is, why it started where a rotation started it, and its placement. The run it\nserves is its agent's, kept once on the agent. An in-session worker has sessions of its own,\nhosted inside its parent's harness session.\n\nThe first session names no rotation. A later one names the cause of the rotation that\nstarted it, and none where the harness continued the conversation under a new id of its\nown, which no rotation started. The first session cannot have kept the account of a\ngeneration before it. Serialised as its fields,\n`{\"id\":\"<id>\",\"agent\":\"<id>\",\"generation\":2,\"rotation\":\"context\",\"placement\":{...},\"harness_id\":\"...\",\"started_at\":\"...\",\"end\":null}`,\nwith `\"rotation\":null` for g1 and for a generation that no rotation started.",
@@ -5161,6 +5794,40 @@
           "step",
           "visit",
           "item"
+        ],
+        "type": "object"
+      },
+      "StoreBody": {
+        "additionalProperties": false,
+        "description": "`POST /v1/secrets`: a value was stored under a handle on the node of the daemon. The command\nthat records it as `secret.stored`.",
+        "properties": {
+          "backend": {
+            "$ref": "#/components/schemas/Backend",
+            "description": "Where the value is kept."
+          },
+          "delivery": {
+            "$ref": "#/components/schemas/Delivery",
+            "description": "How the value reaches a session."
+          },
+          "guard": {
+            "$ref": "#/components/schemas/Guard",
+            "description": "Whether the sanitizer guards the value."
+          },
+          "handle": {
+            "$ref": "#/components/schemas/Handle",
+            "description": "The handle."
+          },
+          "scope": {
+            "$ref": "#/components/schemas/Scope",
+            "description": "Who may use it."
+          }
+        },
+        "required": [
+          "handle",
+          "backend",
+          "delivery",
+          "scope",
+          "guard"
         ],
         "type": "object"
       },
@@ -5930,6 +6597,20 @@
           }
         ]
       },
+      "UseBody": {
+        "additionalProperties": false,
+        "description": "`POST /v1/secrets/{handle}/use`: the helper of the vault asks to read the value of the handle\nfor the session of a grant. The daemon admits the use and records it as `secret.used`, with\nthe tree of the grant and no actor, before the helper reads the value; or it refuses it, `422\ncommand_refused`, and records `secret.denied`.\n\nIts `Debug` shows nothing of the token: `UseBody { grant: .. }`.",
+        "properties": {
+          "grant": {
+            "description": "The token of the grant, as the session has it in its environment. The server never writes\nit into an answer, an event or a log.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "grant"
+        ],
+        "type": "object"
+      },
       "Uses": {
         "description": "What an agent used: `GET /v1/agents/{agent}/uses`. Phase 1 fills the tools, which the events\nof tool calls say. The MCP servers, the skills, the connectors, the scripts and the templates of\nthe card arrive as fields of their own with the blocks whose events say them.",
         "properties": {
@@ -6103,7 +6784,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.9.0"
+    "version": "1.10.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -11766,6 +12447,2106 @@
         "x-hive-credential": "any"
       }
     },
+    "/v1/secrets": {
+      "get": {
+        "operationId": "secrets.list",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretViewPage"
+                }
+              }
+            },
+            "description": "The handles of the vault, each with where its value is kept, who may use it and whether the sanitizer guards it, and never a value.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "The handles of the vault, each with where its value is kept, who may use it and whether the sanitizer guards it, and never a value.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "any"
+      },
+      "post": {
+        "operationId": "secrets.store",
+        "parameters": [
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StoreBody"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Records a value that hive secrets stored under a handle on the node of the daemon, as secret.stored. The value never comes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused, token_needed. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused",
+              "token_needed"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Records a value that hive secrets stored under a handle on the node of the daemon, as secret.stored. The value never comes.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "installation"
+      }
+    },
+    "/v1/secrets/{handle}": {
+      "get": {
+        "operationId": "secrets.get",
+        "parameters": [
+          {
+            "description": "a handle of the vault, percent-encoded as one segment",
+            "example": "vault%3Aclient%2Freports-db",
+            "in": "path",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretViewOne"
+                }
+              }
+            },
+            "description": "One handle of the vault, and never its value.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "One handle of the vault, and never its value.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/secrets/{handle}/remove": {
+      "post": {
+        "operationId": "secrets.remove",
+        "parameters": [
+          {
+            "description": "a handle of the vault, percent-encoded as one segment",
+            "example": "vault%3Aclient%2Freports-db",
+            "in": "path",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Records that the value of a handle was removed from its backend, as secret.removed.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused, token_needed. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused",
+              "token_needed"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Records that the value of a handle was removed from its backend, as secret.removed.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "installation"
+      }
+    },
+    "/v1/secrets/{handle}/rotated": {
+      "post": {
+        "operationId": "secrets.rotated",
+        "parameters": [
+          {
+            "description": "a handle of the vault, percent-encoded as one segment",
+            "example": "vault%3Aclient%2Freports-db",
+            "in": "path",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotatedBody"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Records that the value of a handle was replaced, as secret.rotated. The value never comes.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused, token_needed. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused",
+              "token_needed"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Records that the value of a handle was replaced, as secret.rotated. The value never comes.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "installation"
+      }
+    },
+    "/v1/secrets/{handle}/scope": {
+      "post": {
+        "operationId": "secrets.scope",
+        "parameters": [
+          {
+            "description": "a handle of the vault, percent-encoded as one segment",
+            "example": "vault%3Aclient%2Freports-db",
+            "in": "path",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScopeBody"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Records who may use a handle from now, as secret.scoped.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused, token_needed. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused",
+              "token_needed"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Records who may use a handle from now, as secret.scoped.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "installation"
+      }
+    },
+    "/v1/secrets/{handle}/use": {
+      "post": {
+        "operationId": "secrets.use",
+        "parameters": [
+          {
+            "description": "a handle of the vault, percent-encoded as one segment",
+            "example": "vault%3Aclient%2Freports-db",
+            "in": "path",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.",
+            "in": "header",
+            "name": "Hive-Command",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$",
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UseBody"
+              }
+            }
+          },
+          "description": "One JSON object of at most 16384 bytes, read strictly.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Accepted"
+                }
+              }
+            },
+            "description": "Admits one use of the value of a handle by the session of a grant before the helper of the vault reads it, and records it as secret.used with the tree of the grant and no actor: the one command whose event does not carry the actor of its credential. A use that the scope does not allow is refused, 422 command_refused, and recorded as secret.denied.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused, token_needed. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused",
+              "token_needed"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_conflict. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_conflict"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: command_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "command_refused"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "Admits one use of the value of a handle by the session of a grant before the helper of the vault reads it, and records it as secret.used with the tree of the grant and no actor: the one command whose event does not carry the actor of its credential. A use that the scope does not allow is refused, 422 command_refused, and recorded as secret.denied.",
+        "tags": [
+          "secrets"
+        ],
+        "x-hive-credential": "installation"
+      }
+    },
     "/v1/sessions": {
       "get": {
         "operationId": "sessions.list",
@@ -12759,6 +15540,9 @@
     },
     {
       "name": "tasks"
+    },
+    {
+      "name": "secrets"
     }
   ],
   "x-hive-event-schema": "crates/hive-core/schema/event.schema.json",
@@ -12780,11 +15564,6 @@
     {
       "name": "proposals",
       "path": "/v1/proposals",
-      "phase": 2
-    },
-    {
-      "name": "secrets",
-      "path": "/v1/secrets",
       "phase": 2
     },
     {

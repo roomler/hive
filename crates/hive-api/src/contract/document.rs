@@ -37,7 +37,7 @@
 use schemars::{Schema, SchemaGenerator};
 use serde_json::{Map, Value, json};
 
-use super::command::Accepted;
+use super::command::{Accepted, COMMAND, COMMAND_ABOUT, COMMAND_PATTERN};
 use super::cursor::Cursor;
 use super::door::{self, BODY_MOST};
 use super::error::{ErrorCode, Problem};
@@ -275,8 +275,8 @@ fn parameter_components() -> Value {
     })
 }
 
-/// The parameters of a route: its path, its query, on the stream the cursor of a reconnect, and
-/// the nonce that every route takes.
+/// The parameters of a route: its path, its query, on the stream the cursor of a reconnect, on a
+/// command the header that names it, and the nonce that every route takes.
 fn parameters(route: &Route, generator: &mut SchemaGenerator) -> Vec<Value> {
     let mut parameters: Vec<Value> = route
         .path_params
@@ -329,6 +329,15 @@ fn parameters(route: &Route, generator: &mut SchemaGenerator) -> Vec<Value> {
             "required": false,
             "description": "On a reconnect, the cursor of the last item that the client took. It comes before the query's after.",
             "schema": made(generator, |generator| generator.subschema_for::<Cursor>()),
+        }));
+    }
+    if matches!(route.answer, Answer::Accepted) {
+        parameters.push(json!({
+            "name": COMMAND,
+            "in": "header",
+            "required": true,
+            "description": COMMAND_ABOUT,
+            "schema": { "type": "string", "pattern": COMMAND_PATTERN },
         }));
     }
     parameters.push(json!({ "$ref": format!("{PARAMETERS}/{NONCE}") }));
@@ -1107,6 +1116,52 @@ pub(crate) mod tests {
                         route.id
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_needs_the_header_that_names_it_and_is_answered_202_with_its_event() {
+        let document = document();
+        for route in ROUTES {
+            let operation = operation_of(&document, route);
+            let commands: Vec<&Value> = operation["parameters"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the route {} has its parameters", route.id))
+                .iter()
+                .filter(|parameter| parameter["name"] == COMMAND)
+                .collect();
+            if matches!(route.answer, Answer::Accepted) {
+                assert_eq!(
+                    commands,
+                    [&json!({
+                        "name": COMMAND,
+                        "in": "header",
+                        "required": true,
+                        "description": COMMAND_ABOUT,
+                        "schema": { "type": "string", "pattern": COMMAND_PATTERN },
+                    })],
+                    "the command {} needs the header {COMMAND} once: parameters() in document.rs; run {WRITE}",
+                    route.id
+                );
+                let answer = &operation["responses"]["202"];
+                assert_eq!(
+                    answer["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/Accepted",
+                    "the command {} is answered 202 with Accepted",
+                    route.id
+                );
+                assert!(
+                    operation["responses"].get("200").is_none(),
+                    "the command {} has a 200",
+                    route.id
+                );
+            } else {
+                assert!(
+                    commands.is_empty(),
+                    "{} is no command and takes the header {COMMAND}",
+                    route.id
+                );
             }
         }
     }

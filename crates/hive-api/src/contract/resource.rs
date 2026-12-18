@@ -6,6 +6,12 @@
 //! door, with `501` and the error `not_built`. The document lists the reserved names under
 //! `x-hive-reserved`, with their phase, and holds no route for them. Building a reserved resource
 //! adds its routes and moves its name from the one list to the other.
+//!
+//! A resource of a later phase whose routes are built ([`Resource::built`]) is reserved no longer.
+//! Its routes are in the table and the document, and a server serves them only where the
+//! installation turns its phase on. Until then `GET /v1/installation` does not name it under
+//! `serves`, and the server answers each of its routes `501 not_built`, as it does for any route
+//! of a resource that it does not serve.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -58,7 +64,8 @@ pub enum Resource {
     Schedules,
     /// Reserved: proposals of the analyser and the optimizer (phase 2).
     Proposals,
-    /// Reserved: handles and the secrets view, never a value (phase 2).
+    /// The handles of the vault, never a value (phase 2): built, and served behind the switch of
+    /// phase 2.
     Secrets,
     /// Reserved: the navigator over the knowledge base (phase 5).
     Search,
@@ -134,9 +141,16 @@ impl Resource {
         }
     }
 
-    /// Whether the resource is reserved: named now and served by a later phase.
+    /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
+    /// later phases that are built behind the switch of their phase, `secrets` of phase 2.
+    pub fn built(self) -> bool {
+        self.phase() == Some(1) || matches!(self, Self::Secrets)
+    }
+
+    /// Whether the resource is reserved: named now, served by a later phase, and with no route in
+    /// this build.
     pub fn reserved(self) -> bool {
-        self.phase().is_some_and(|phase| phase > 1)
+        self.phase().is_some_and(|phase| phase > 1) && !self.built()
     }
 
     /// The resource of this build whose name is `name`, as the first segment of a path after
@@ -228,15 +242,22 @@ mod tests {
     }
 
     #[test]
-    fn the_reserved_resources_are_those_of_later_phases() {
+    fn the_reserved_resources_are_those_of_later_phases_with_no_route() {
         let reserved: Vec<&str> = Resource::ALL
             .iter()
             .filter(|r| r.reserved())
             .map(|r| r.name())
             .collect();
-        assert_eq!(
-            reserved,
-            ["inbox", "schedules", "proposals", "secrets", "search"]
+        assert_eq!(reserved, ["inbox", "schedules", "proposals", "search"]);
+        let later_and_built: Vec<&str> = Resource::ALL
+            .iter()
+            .filter(|r| r.built() && r.phase().is_some_and(|phase| phase > 1))
+            .map(|r| r.name())
+            .collect();
+        assert_eq!(later_and_built, ["secrets"]);
+        assert!(
+            !Resource::Other.built(),
+            "the name other is built by no build"
         );
         for resource in Resource::ALL {
             assert!(
