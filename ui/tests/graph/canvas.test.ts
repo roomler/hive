@@ -43,7 +43,7 @@ test("the cards form a tree for a reader, with one card in the order of the Tab 
   );
   assert.deepEqual(
     drawn.map((card) => card["aria-label"]),
-    ["Run nightly-docs, running", "1 worker-a1, running", "2 worker-a2, running"],
+    ["Run nightly-docs, running", "#1 worker-a1, running", "#2 worker-a2, running"],
   );
 });
 

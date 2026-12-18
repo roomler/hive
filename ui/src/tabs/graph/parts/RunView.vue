@@ -2,22 +2,25 @@
 outside the chosen projects is not drawn: the tab says so, and offers the same run with every
 project. Else the run is drawn on the canvas as a tree of cards (`../canvas/Canvas.vue`), laid out
 at the width of the canvas divided by its zoom (`../layout/layout.ts`), with the folds of the run
-kept for the life of the page (`../model/folds.ts`). Until the cards of the run and of an agent are
-built, each card says its name and its state. -->
+kept for the life of the page (`../model/folds.ts`). The run card and each agent card say the words of
+`../model/card.ts`; a card of another kind says its own words. -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
 import { write } from "../../../shell/address.ts";
-import { agentState, runState } from "../../../shell/words.ts";
+import { runState } from "../../../shell/words.ts";
 import Canvas from "../canvas/Canvas.vue";
 import type { CardEntry } from "../canvas/keys.ts";
 import { fit, layoutWidth, offered, type Zoom } from "../canvas/view.ts";
 import { layout } from "../layout/layout.ts";
 import type { RunLoaded } from "../load.ts";
+import { agentCardOf, type Names, runCardOf } from "../model/card.ts";
 import { folds } from "../model/folds.ts";
 import { shown, treeOf } from "../model/tree.ts";
+import AgentCard from "./AgentCard.vue";
 import Inside from "./Inside.vue";
 import NameCard from "./NameCard.vue";
+import RunCard from "./RunCard.vue";
 
 const props = defineProps<{ loaded: RunLoaded; card: string | null }>();
 const emit = defineEmits<{ open: [card: string | null] }>();
@@ -52,7 +55,7 @@ const fitted = computed(() => fit(drawingAt, height.value, zooms.value));
 
 const cards = computed(() => {
   const run = view.value.run.id;
-  const now = Date.parse(props.loaded.at);
+  const names: Names = { nodes: props.loaded.nodes.items, accounts: props.loaded.accounts.items };
   const drawn = new Set(cardsShown.value);
   const entries = new Map<string, CardEntry>();
   const opener = (id: string) => () => emit("open", id === props.card ? null : id);
@@ -62,26 +65,38 @@ const cards = computed(() => {
     children: tree.value.roots.some((root) => drawn.has(root)),
     folded: null,
     label: `Run ${view.value.run.name}, ${state.value.words}`,
-    component: NameCard,
-    props: { title: view.value.run.name, lines: [state.value.words], open: props.card === run, onOpen: opener(run) },
+    component: RunCard,
+    props: { words: runCardOf(view.value), open: props.card === run, onOpen: opener(run) },
   });
   const agents = new Map(props.loaded.tree.item.agents.map((agent) => [agent.agent.id, agent]));
   const others = new Map(props.loaded.others.map((other) => [other.id, other]));
   for (const id of cardsShown.value) {
     const node = tree.value.cards.get(id)!;
     const agent = agents.get(id);
-    const session = agent === undefined ? null : (props.loaded.tree.item.sessions.find((one) => one.session.id === agent.current) ?? null);
-    const title = agent !== undefined ? `${node.number} ${agent.agent.name}` : (others.get(id)?.words[0] ?? id);
-    const words = agent !== undefined ? agentState(agent.agent.end?.outcome ?? null, session, now).words : node.ended ? "ended" : "running";
-    entries.set(id, {
+    const entry = {
       id,
       parent: node.parent ?? run,
       children: node.children.some((child) => drawn.has(child)),
       folded: node.children.length > 0 ? folded.value.has(id) : null,
-      label: `${title}, ${words}`,
-      component: NameCard,
-      props: { title, lines: [words], open: props.card === id, onOpen: opener(id) },
-    });
+    };
+    if (agent !== undefined) {
+      const words = agentCardOf(props.loaded.tree.item, agent, node, names, props.loaded.at, folded.value.has(id));
+      entries.set(id, {
+        ...entry,
+        label: `${words.number} ${words.name}, ${words.state}`,
+        component: AgentCard,
+        props: { words, open: props.card === id, onOpen: opener(id) },
+      });
+    } else {
+      const lines = others.get(id)?.words ?? [id];
+      const title = lines[0] ?? id;
+      entries.set(id, {
+        ...entry,
+        label: `${title}, ${node.ended ? "ended" : "running"}`,
+        component: NameCard,
+        props: { title, lines: lines.slice(1), open: props.card === id, onOpen: opener(id) },
+      });
+    }
   }
   return entries;
 });

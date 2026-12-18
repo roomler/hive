@@ -26,7 +26,7 @@ export type Answer = (target: string, cursor: string) => unknown;
 const RUN_VIEW = (made: Made) => ({
   agent_time: 0,
   agents: 2,
-  cost: { exact: 0, estimated: 0 },
+  cost: { money: 0, unpriced: 0 },
   duration: 0,
   needs_you: 0,
   project_path: "acme/app",
@@ -44,12 +44,12 @@ const RUN_VIEW = (made: Made) => ({
 });
 
 const AGENT = (id: string, parent: string | null) => ({
-  agent: { id, name: `worker-${id}`, hosting: "own", parent, run: "r1" },
-  cost: { exact: 0, estimated: 0 },
+  agent: { id, name: `worker-${id}`, hosting: "own_session", parent, run: "r1" },
+  cost: { money: 0, unpriced: 0 },
   generations: 1,
   project: "p1",
   requests: 0,
-  time: { model: 0, tools: 0, waiting: 0 },
+  time: { model: 0, tools: 0, total: 0, waiting: 0 },
   tokens: { input: 0, output: 0, cache_read: 0, cache_write: [] },
 });
 

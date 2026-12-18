@@ -1,6 +1,7 @@
 // One run as one load gave it, drawn on the server from answers made in the test: a run outside the
 // chosen projects is not drawn and is offered with every project, a kind of card that did not load
-// is named, and the open card says what it loaded.
+// is named, the run card, the agent cards and the cards of another kind say their words, and the
+// open card says what it loaded.
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -42,5 +43,21 @@ test("the open card says what it loaded", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", "a2", [], null, null, all(), () => 0);
   const html = await renderer.render(VIEW, { loaded, card: "a2" });
   assert.match(html, /<h3>worker-a2<\/h3>[\s\S]*It called no tool\.[\s\S]*What this agent was given is not recorded/);
-  assert.match(html, /aria-pressed="true"[^>]*>2 worker-a2</);
+  assert.match(html, /aria-pressed="true"[^>]*>#2 worker-a2</);
+});
+
+test("the run card, each agent card and a card of another kind say their words", async () => {
+  const plan = { id: "plan:p1", kind: "plan", parent: "a1", at: "2026-03-02T09:30:00Z", ended: false, words: ["plan of the docs", "3 steps"], data: null };
+  const kinds: CardKind[] = [{ name: "plan", load: async () => [plan], component: {} }];
+  const loaded = await loadRun(answering(made()).api, "r1", null, kinds, null, null, all(), () => 0);
+  const html = await renderer.render(VIEW, { loaded, card: null });
+  assert.match(html, /<article class="run running" data-id="r1"/);
+  assert.match(html, />&lt;1m of agent time<\/span>/);
+  assert.equal(html.match(/<article class="agent /g)?.length, 2);
+  assert.match(html, /title="#1 worker-a1"[^>]*>#1 worker-a1<\/button>/);
+  assert.match(html, /aria-label="#1 worker-a1, [^"]+"/);
+  assert.match(html, /aria-pressed="false"[^>]*>plan of the docs<\/button>/);
+  assert.match(html, /<p[^>]*>3 steps<\/p>/);
+  assert.doesNotMatch(html, /<p[^>]*>plan of the docs<\/p>/, "the title of a card of another kind is not one of its lines");
+  assert.doesNotMatch(html, /NaN|undefined/);
 });

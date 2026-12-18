@@ -1,5 +1,5 @@
-<!-- A card as the canvas draws it until the cards of the run and of an agent are built: its title,
-which opens it, and its lines of words. -->
+<!-- The card of another kind (`../kinds.ts`): its first word as its title, which opens it, and its
+other words as its lines. -->
 <script setup lang="ts">
 defineProps<{ title: string; lines: readonly string[]; open: boolean; onOpen: () => void }>();
 </script>
