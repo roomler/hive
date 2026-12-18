@@ -1,0 +1,70 @@
+// Usage: node tools/nightly/plan.mjs --event <name> --week <true|false> --lanes <names|all> --night <date> --weekday <1-7>
+//
+// The plan of a run of the nightly workflow, as lines `name=value` for the outputs of its job
+// `plan`, which every lane of block B23 reads:
+//   lanes    the lanes of the run, as a list of JSON: every lane on the schedule, and on a run by
+//            hand those that it names, or every lane where it names `all`
+//   week     true on a run on the schedule on a Sunday, and on a run by hand that asks for it
+//   night    the date of the night, as the runner gave it
+//
+// The date is read once, by the runner, in the step that starts this script, and handed to every
+// lane from here: no script of the lanes reads the clock.
+import { isMain } from "../ci/main.mjs";
+
+/** The lanes that the plan turns on and off, each a job of the nightly workflow. */
+export const LANES = ["measure", "tests"];
+
+/**
+ * The systems on which the lanes that run on each system run, as the matrix of their jobs names
+ * them. The record of the night reads a lane as failed on a system that left no result.
+ */
+export const SYSTEMS = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64"];
+
+/** The scale of the simulated week of the soak on a night, and in the week. */
+export const NIGHT_SCALE = 16;
+export const WEEK_SCALE = 64;
+
+/**
+ * The plan, from what the workflow says.
+ * @param {{ event: string, week?: string, lanes?: string, night: string, weekday: string }} given
+ * @returns {{ lanes: string[], week: boolean, scale: number, night: string }}
+ */
+export function outputsOf({ event, week = "", lanes = "all", night, weekday }) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(night ?? "")) throw new Error(`the night is a date of the form YYYY-MM-DD, not ${JSON.stringify(night)}`);
+  if (!/^[1-7]$/.test(weekday ?? "")) throw new Error(`the day of the week is 1 to 7, Monday to Sunday, not ${JSON.stringify(weekday)}`);
+  const isWeek = week === "true" || (event === "schedule" && weekday === "7");
+  const named = (lanes ?? "").split(/[\s,]+/).filter(Boolean);
+  const asked = event === "schedule" || named.length === 0 || named.includes("all") ? LANES : [...new Set(named)];
+  const unknown = asked.find((lane) => !LANES.includes(lane));
+  if (unknown !== undefined) throw new Error(`${unknown} is no lane of the night. There are: ${LANES.join(", ")}, or all.`);
+  return { lanes: LANES.filter((lane) => asked.includes(lane)), week: isWeek, scale: isWeek ? WEEK_SCALE : NIGHT_SCALE, night };
+}
+
+/**
+ * The lines of the outputs of the job.
+ * @param {{ lanes: string[], week: boolean, scale: number, night: string }} plan
+ */
+export const linesOf = (plan) => [`lanes=${JSON.stringify(plan.lanes)}`, `week=${plan.week}`, `scale=${plan.scale}`, `night=${plan.night}`];
+
+/**
+ * The value of each `--<name> <value>` of the command line.
+ * @param {string[]} argv
+ * @param {string[]} names
+ */
+export function flagsOf(argv, names) {
+  /** @type {Record<string, string>} */
+  const flags = {};
+  for (let at = 0; at < argv.length; at += 2) {
+    const name = /^--([a-z]+)$/.exec(argv[at])?.[1];
+    if (name === undefined || !names.includes(name)) throw new Error(`no such flag here: ${argv[at]}. There are: ${names.map((n) => `--${n}`).join(", ")}.`);
+    if (at + 1 >= argv.length) throw new Error(`--${name} needs a value`);
+    flags[name] = argv[at + 1];
+  }
+  return flags;
+}
+
+if (isMain(import.meta.url)) {
+  const flags = flagsOf(process.argv.slice(2), ["event", "week", "lanes", "night", "weekday"]);
+  const plan = outputsOf({ event: flags.event ?? "", week: flags.week, lanes: flags.lanes, night: flags.night ?? "", weekday: flags.weekday ?? "" });
+  process.stdout.write(linesOf(plan).map((line) => `${line}\n`).join(""));
+}
