@@ -11,6 +11,7 @@ mod carrier;
 mod cells;
 mod landscape;
 mod probe;
+mod release;
 mod remote;
 mod safety;
 mod shell;

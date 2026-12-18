@@ -343,6 +343,16 @@ fn a_line_for_wsl_holds_no_double_quote() {
         },
         Step::Probe { user: None },
         Step::CleanBefore,
+        Step::Fetch {
+            url: "https://127.0.0.1:1/r/hive-0.0.9-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+            file: "hive-0.0.9-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+        },
+        Step::Sum {
+            file: "hive-0.0.9-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+        },
+        Step::Unpack {
+            file: "hive-0.0.9-x86_64-unknown-linux-gnu.tar.gz".to_owned(),
+        },
         Step::Selftest {
             checks: vec!["setup".to_owned(), "undo".to_owned()],
             within: Duration::from_secs(250),
