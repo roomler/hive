@@ -60,11 +60,13 @@
 //!   smallest of any route, a few dozen bytes, where `GET /v1/installation` builds the lists of the
 //!   resources that it names. Its time is what the machine gives a request before the store. Where
 //!   its 99th percentile is within 20 ms, a node's, it adds nothing.
-//! - The disk. The store answers a hook once the commit of its event is durable ("Durable when
-//!   answered" in `hive-store/src/sqlite/mod.rs`), so every answer waits on the flush of the disk
-//!   below the home. The test makes 200 appends to a file in the home, each synced as the journal
-//!   of the store syncs a commit. Where its 99th percentile flush is within 10 ms, a node's, it
-//!   adds nothing.
+//! - The disk. The store answers a hook once the commit of its event is written, and syncs the
+//!   journal behind the answer ("Durable when answered, and synced behind" in
+//!   `hive-store/src/sqlite/mod.rs`, and the module doc of `daemon/hub.rs`), so an answer waits
+//!   on the disk below the home where a write of the journal does, and where a group holds a job
+//!   that asks for a sync. The test makes 200 appends to a file in the home, each synced as the
+//!   journal of the store syncs a commit. Where its 99th percentile flush is within 10 ms, a
+//!   node's, it adds nothing.
 //!
 //! An answer is late after 50 ms, to which the floor's 99th percentile is added where the machine
 //! is slower than a node, and the flush's where the disk is: the test then says that it held the
@@ -75,21 +77,23 @@
 //! # Where the budget is not held
 //!
 //! On a runner hosted by GitHub, of any system, the test holds neither the budget of the answers
-//! nor the time of the run, and says the same numbers. There the answers wait on the durable commit
-//! of the store on that runner's disk, which other workloads share. A commit of the store's writer runs SQLite's automatic checkpoint
-//! now and then, which writes the journal into the database file and syncs that file, and there it
-//! took up to hundreds of milliseconds, longer as the file grew, while every hook in flight waited
-//! for it. Beside it a sync of the journal stalled now and then for as long. The floor of the
-//! machine and the flush of one append stayed within a node's, every hook was answered, and no
-//! event was lost: only the budget was missed. It was seen first on Windows, and then on Linux,
-//! where three tries of one job each let more than a hundred answers come late (the 99th
-//! percentile at 69.5 to 207.5 ms) beside a floor of 1.2 to 1.6 ms. The budget is held there by
-//! the nightly lane of budgets (block B23), which keeps the times of each night on the hosted
-//! runners and fails where they grow against the nights before, and on the real nodes (block B25),
-//! which hold it as it is.
-//! The test knows such a runner by the variable `RUNNER_ENVIRONMENT`, which GitHub sets to
-//! `github-hosted` on a runner that it hosts. A person's machine, a node and every runner that a
-//! person hosts hold the budget.
+//! nor the time of the run, and says the same numbers. When that was measured, each answer waited
+//! on the durable commit of the store on that runner's disk, which other workloads share. A commit
+//! of the store's writer ran SQLite's automatic checkpoint now and then, which writes the journal
+//! into the database file and syncs that file, and there it took up to hundreds of milliseconds,
+//! longer as the file grew, while every hook in flight waited for it. Beside it a sync of the
+//! journal stalled now and then for as long. The floor of the machine and the flush of one append
+//! stayed within a node's, every hook was answered, and no event was lost: only the budget was
+//! missed. It was seen first on Windows, and then on Linux, where three tries of one job each let
+//! more than a hundred answers come late (the 99th percentile at 69.5 to 207.5 ms) beside a floor
+//! of 1.2 to 1.6 ms. The budget is held there by the nightly lane of budgets (block B23), which
+//! keeps the times of each night on the hosted runners and fails where they grow against the nights
+//! before, and on the real nodes (block B25), which hold it as it is. Since then the answer of a
+//! hook waits for no sync of the journal, and on three hosted runners of Linux the round trip of a
+//! hook of the form `http` went from 92 to 266 ms at the 99th percentile to 1 to 42 ms
+//! (`daemon/hub.rs`); the rule stands until this test is measured there again. The test knows such
+//! a runner by the variable `RUNNER_ENVIRONMENT`, which GitHub sets to `github-hosted` on a runner
+//! that it hosts. A person's machine, a node and every runner that a person hosts hold the budget.
 //!
 //! The test runs alone under nextest: an override of `.config/nextest.toml` (#280) gives it every
 //! thread of the run, so that no other test runs beside it. Its budget is a time on the real
@@ -585,14 +589,15 @@ struct Floored {
 /// module doc says, since the budget is a time on the real clock.
 #[test]
 fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
-    // Read once, here. On a runner hosted by GitHub the answers wait on the durable commit of the
-    // store on that runner's disk: SQLite's automatic checkpoint, which a commit of the
-    // store's writer runs and which syncs the database file, and syncs of the journal that stall,
-    // each up to hundreds of milliseconds there, while the floor of the machine and the flush of
-    // one append stay within a node's. So the test holds neither the budget of the answers nor the
-    // time of the run there, and prints them: the nightly lane of budgets (block B23) holds the
-    // budget on those runners against the times of the nights before, and the real nodes (block
-    // B25) hold it as it is. Everything else holds there as everywhere.
+    // Read once, here. On a runner hosted by GitHub the answers waited on the durable commit of the
+    // store on that runner's disk: SQLite's automatic checkpoint, which a commit of the store's
+    // writer ran and which synced the database file, and syncs of the journal that stalled, each up
+    // to hundreds of milliseconds there, while the floor of the machine and the flush of one append
+    // stayed within a node's (the module doc, Where the budget is not held). So the test holds
+    // neither the budget of the answers nor the time of the run there, and prints them: the nightly
+    // lane of budgets (block B23) holds the budget on those runners against the times of the
+    // nights before, and the real nodes (block B25) hold it as it is. Everything else holds there
+    // as everywhere.
     let budget = Budget::on(std::env::var(RUNNER_ENVIRONMENT).ok().as_deref());
     let mut daemon = Daemon::start(Path::new(env!("CARGO_BIN_EXE_hive")), WAIT)
         .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
@@ -871,7 +876,7 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
             );
         }
         Budget::Printed => println!(
-            "the budget is not held on a runner hosted by GitHub, where the answers wait on the durable commit of the store on the runner's disk; the nightly lane of budgets (block B23) and the real nodes (block B25) hold it. Every hook was answered and is in the log once. {lateness}; and the run took {:.1} s, where {SECONDS} s may",
+            "the budget is not held on a runner hosted by GitHub, whose disk other workloads share; the nightly lane of budgets (block B23) and the real nodes (block B25) hold it. Every hook was answered and is in the log once. {lateness}; and the run took {:.1} s, where {SECONDS} s may",
             run.as_secs_f64()
         ),
     }

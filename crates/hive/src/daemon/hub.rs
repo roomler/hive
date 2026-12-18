@@ -23,17 +23,26 @@
 //! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and the
 //! events of a body of telemetry, go to that thread as one job, and the hub gives the wait for its
 //! answer ([`Served::Waits`]), which the socket waits for outside the lock of the hub: so the hooks
-//! in flight share one commit. The job observes the input and hands what the adapter made of it to
-//! the ingest, in the order in which the hooks came, both over the tree as the writer sees it: what
-//! the commits and the jobs before it in its group wrote. So a hook sees the start of its session
-//! that another hook of its group took, and the ingest opens the run of a new session once. Once
-//! the job is kept, the hub answers the request under its lock again ([`Hub::answer_kept`]). The
-//! projections follow the log with one cursor (`hive_store::log::follow`): the tree and the
-//! activity of the run tree, cost, time and limits, and what stands open in each session
-//! (`open.rs`), caught up after each commit and before the answer. The tree of the writer, and
-//! what stands open as the writer sees it, are kept apart from them, on the thread of the keeper:
-//! they hold what a group wrote before its commit, which no reader sees yet, and they follow the
-//! writer's own view again where a group is rolled back.
+//! in flight share one commit. The answer of a hook decides nothing, as the skeleton runs no rule,
+//! so its job asks only that what it wrote be written (`keep.rs`): its group commits without a sync
+//! of the journal, a crash of the daemon loses nothing of it, and the syncer of the store syncs the
+//! journal behind the answer, so that a loss of power may take the hooks answered since the last
+//! sync, a tail and never one in the middle (`docs/concepts/storage.md`). An answer that waits for
+//! a sync waits for the disk: on hosted runners of Linux whose disks took 0.3 ms for the median
+//! sync and up to 210 ms at the 99th percentile, the round trip of a hook of the type `http` went
+//! past 50 ms at the 99th percentile in 12 rounds of 18, at 92 to 266 ms, where each answer waited
+//! for a sync, and in none, at 1 to 42 ms, where none did. Every other job of the hub asks for a
+//! sync, but the opening of a reader, which writes nothing. The job observes the input and hands
+//! what the adapter made of it to the ingest, in the order in which the hooks came, both over the
+//! tree as the writer sees it: what the commits and the jobs before it in its group wrote. So a
+//! hook sees the start of its session that another hook of its group took, and the ingest opens
+//! the run of a new session once. Once the job is kept, the hub answers the request under its lock
+//! again ([`Hub::answer_kept`]). The projections follow the log with one cursor
+//! (`hive_store::log::follow`): the tree and the activity of the run tree, cost, time and limits,
+//! and what stands open in each session (`open.rs`), caught up after each commit and before the
+//! answer. The tree of the writer, and what stands open as the writer sees it, are kept apart from
+//! them, on the thread of the keeper: they hold what a group wrote before its commit, which no
+//! reader sees yet, and they follow the writer's own view again where a group is rolled back.
 //!
 //! The made ids of a hook are drawn from its stamp: the observation and the ingest draw from the
 //! one clock and source of randomness of the stamp (`stamp.rs`). A hook comes again under its
@@ -138,6 +147,7 @@ use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
+use hive_store::sqlite::Durability;
 use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
@@ -319,16 +329,32 @@ type Write<S> = Box<dyn FnOnce(&mut S, Viewing<S>) -> Result<(), StoreError> + S
 type Written = Box<dyn FnOnce(Result<(), StoreError>) + Send>;
 
 /// A keeper as the hub holds it: whatever its type, it runs the writes of the hub
-/// ([`Keeper::try_run`]).
+/// ([`Keeper::try_run_as`]), and says when the store is synced ([`Keeper::once_synced`]).
 trait Hands<S>: Send + Sync {
-    /// Queues `write`, and calls `written` once what it wrote is kept. A full queue is
-    /// [`Busy::Full`] at once.
-    fn hand(&self, write: Write<S>, written: Written) -> Result<(), Busy>;
+    /// Queues `write`, and calls `written` once what it wrote is as durable as `durability`
+    /// asks. A full queue is [`Busy::Full`] at once.
+    fn hand(&self, write: Write<S>, written: Written, durability: Durability) -> Result<(), Busy>;
+
+    /// Calls `then` once the store is synced through every write that was answered before.
+    fn once_synced(&self, then: Box<dyn FnOnce() + Send>);
 }
 
 impl<K: Keeper> Hands<K::Writer> for K {
-    fn hand(&self, write: Write<K::Writer>, written: Written) -> Result<(), Busy> {
-        self.try_run(move |writer| write(writer, K::own_view), written)
+    fn hand(
+        &self,
+        write: Write<K::Writer>,
+        written: Written,
+        durability: Durability,
+    ) -> Result<(), Busy> {
+        self.try_run_as(
+            durability,
+            move |writer| write(writer, K::own_view),
+            written,
+        )
+    }
+
+    fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
+        Keeper::once_synced(self, then);
     }
 }
 
@@ -1036,6 +1062,7 @@ where
                 Box::new(move |kept| {
                     let _ = answer.send(kept);
                 }),
+                Durability::Synced,
             )
             .map_err(NotWritten::Busy)?;
         match answered.recv() {
@@ -1051,23 +1078,25 @@ where
     }
 
     /// Hands `job` to the writer of the store with the way to read the writer's own view, and gives
-    /// the wait for what it gave, which comes once what it wrote is kept: at once where the hub
-    /// writes its store itself, and from the thread of the keeper otherwise. It never waits: a full
-    /// queue is [`Busy::Full`] at once (`keep.rs`, Jobs in flight).
+    /// the wait for what it gave, which comes once what it wrote is synced to the disk: at once
+    /// where the hub writes its store itself, and from the thread of the keeper otherwise. It never
+    /// waits: a full queue is [`Busy::Full`] at once (`keep.rs`, Jobs in flight).
     fn hand_off(
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
     ) -> Result<Waiting, NotWritten> {
-        self.hand_off_settled(job, |_| {})
+        self.hand_off_settled(job, |_| {}, Durability::Synced)
     }
 
-    /// [`Hub::hand_off`], and `settle` called once with whether what the job wrote is kept, before
+    /// [`Hub::hand_off`], with the wait answered once what the job wrote is as durable as
+    /// `durability` asks, and `settle` called once with whether what the job wrote is kept, before
     /// the wait is answered: `true` once the job and its group are kept, and `false` where the job
     /// failed, its group did not commit, the job panicked, or the keeper did not take it.
     fn hand_off_settled(
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
         settle: impl FnOnce(bool) + Send + 'static,
+        durability: Durability,
     ) -> Result<Waiting, NotWritten> {
         let (answer, answered) = oneshot::channel();
         match &mut self.writes {
@@ -1101,12 +1130,28 @@ where
                             });
                             let _ = answer.send(took);
                         }),
+                        durability,
                     )
                     .map_err(NotWritten::Busy)?;
             }
             Writes::Gone => return Err(NotWritten::Lost),
         }
         Ok(Waiting(answered, None))
+    }
+
+    /// Calls `then` once the store is synced to the disk through every job that was answered
+    /// before this call, on a thread of the store, or at once where it is already, or where the hub
+    /// writes its store itself (`keep.rs`): `then` must not block. The close of the store syncs
+    /// it and calls what waits, and only a sync that failed drops `then` without a call, as do a
+    /// call made once the close has begun and a hub whose store went to a keeper that did not
+    /// start. The drain of the spool removes the file of a hook that a job took once it is called
+    /// (`listen.rs`, The serving).
+    pub fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
+        match &self.writes {
+            Writes::Own(_) => then(),
+            Writes::Kept(keeper) => keeper.once_synced(then),
+            Writes::Gone => drop(then),
+        }
     }
 
     /// Serves the files `assets` as the files of the web UI, in place of those of the build.
@@ -1367,6 +1412,9 @@ where
                             });
                             let _ = answer.send(opened);
                         }),
+                        // It writes nothing, so it asks for no sync, and holds the hooks of its
+                        // group to none.
+                        Durability::Written,
                     )
                     .map_err(NotWritten::Busy)?;
             }
@@ -1589,7 +1637,8 @@ where
                 lock(&settled).forget(id, at);
             }
         };
-        match self.hand_off_settled(job, settle) {
+        // A command is answered `202` once what it decided is kept, so it waits for the sync.
+        match self.hand_off_settled(job, settle, Durability::Synced) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => Served::Whole(not_written(&not)),
         }
@@ -2078,7 +2127,9 @@ where
                 })),
             })
         };
-        match self.hand_off_settled(job, settle) {
+        // The answer of a hook decides nothing, as the skeleton runs no rule: it is answered once
+        // what its job wrote is written, and waits for no sync of the disk (the module doc).
+        match self.hand_off_settled(job, settle, Durability::Written) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => Served::Whole(not_written(&not)),
         }

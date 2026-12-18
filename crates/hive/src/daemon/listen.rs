@@ -168,6 +168,15 @@
 //! these points, and each of its hooks has a budget of its own, so the answer waits for no write of
 //! the spool.
 //!
+//! A hook is answered once its job is written, before the store syncs it (`hub.rs`), so the file
+//! of a hook of the spool that a job took, of a pass or handed ahead, goes only once the store is
+//! synced to the disk through that job (`Hub::once_synced`), and those that wait for the file
+//! learn what became of its hook before: a loss of power never takes a hook out of the spool and
+//! out of the log at once. That holds where the job took nothing, as for a hook that the shim
+//! spooled after the daemon took it: the take before it may not be synced yet. The close of the
+//! store syncs it and lets the wait go on, and only where a sync failed does the file stay for a
+//! later pass or start.
+//!
 //! A read of the API, a `GET` of a route, comes after every hook that the spool holds: a hook that
 //! its shim spooled was fired before the read, as the harness went on only once the shim ended, so
 //! the views that answer the read hold it. Without that, a read in the time between the keep of a
@@ -1295,6 +1304,38 @@ impl Drop for Flying {
     }
 }
 
+/// Waits on this thread, which may block, until the store of `hub` is synced to the disk through
+/// the jobs that took the hooks of the spool of which `taken` says what became: a hook is
+/// answered before its job is synced (`hub.rs`), and the file of a hook that a job took goes only
+/// once a loss of power can no longer take the hook out of the log (the module doc, The serving).
+/// The close of the store syncs it and calls what waits, and only where a sync failed does each
+/// hook taken stay for a later pass or start, which the record of the takes keeps from being taken
+/// twice. A hook refused, or not taken, is as it was, and nothing is waited for where none was
+/// taken.
+fn once_synced<S>(hub: &Mutex<Hub<S>>, taken: &mut [io::Result<()>])
+where
+    S: Store,
+    S::Reader: Reader + Send + Sync,
+{
+    if !taken.iter().any(Result::is_ok) {
+        return;
+    }
+    let (synced, sync) = mpsc::sync_channel(1);
+    hub.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .once_synced(Box::new(move || {
+            let _ = synced.send(());
+        }));
+    if sync.recv().is_ok() {
+        return;
+    }
+    for taken in taken.iter_mut().filter(|taken| taken.is_ok()) {
+        *taken = Err(io::Error::other(
+            "the store was not synced through the take of the hook, as a sync failed or the store closed",
+        ));
+    }
+}
+
 /// Whether what became of a hook settles it: taken, or refused for what it holds, which moves its
 /// file aside and holds no hook back (the module doc, The serving).
 fn settles(taken: &io::Result<()>) -> bool {
@@ -1483,8 +1524,12 @@ impl Drain {
             Hand::Busy(answer) => answer,
             Hand::Flying(_) => return (Err(spool::flying()), flying),
         };
-        let taken = taken(&answer);
-        flying.tell([settles(&taken)]);
+        let mut taken = [taken(&answer)];
+        flying.tell(taken.iter().map(settles));
+        // Those that wait for the file learned what became of its hook, and it goes once the store
+        // is synced through its take (the module doc, The serving).
+        once_synced(&self.hub, &mut taken);
+        let [taken] = taken;
         (taken, flying)
     }
 
@@ -1512,12 +1557,14 @@ impl Drain {
             Ok((handed, _)) if handed.is_empty() && waits.is_empty() => None,
             Ok((handed, given)) => {
                 let (home, diagnostics) = (self.home.clone(), self.diagnostics.clone());
+                let hub = Arc::clone(&self.hub);
                 Some(Ahead {
                     cut: handed.cut(),
                     given,
                     waits,
                     flying,
-                    settle: Box::new(move |taken| {
+                    settle: Box::new(move |mut taken| {
+                        once_synced(&hub, &mut taken);
                         if let Some(line) = drained_line(&home, handed.settle(taken).as_ref()) {
                             diagnostics.say(line);
                         }
@@ -3354,6 +3401,8 @@ mod tests {
     use crate::daemon::diagnostics::QUEUE;
     use crate::daemon::home::testing::let_others_write;
     use crate::daemon::hub::testing::{PORT, ReadsFail};
+    use crate::daemon::keep::Keeper;
+    use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
     use crate::daemon::telemetry::{NotReceived, Receiver, Signal};
@@ -4647,6 +4696,19 @@ mod tests {
         adapter: Arc<dyn Adapter>,
         queue: NonZeroUsize,
     ) -> Started {
+        started_reading_kept(home, adapter, |store| Log::start(store, queue))
+    }
+
+    /// A daemon of a test started as [`started_reading`] starts one, whose store `keep` hands to
+    /// the keeper that it starts, with the writer thread of the store.
+    fn started_reading_kept<K>(
+        home: &TestHome,
+        adapter: Arc<dyn Adapter>,
+        keep: impl FnOnce(SqliteStore) -> io::Result<(K, Running)>,
+    ) -> Started
+    where
+        K: Keeper<Writer = SqliteStore>,
+    {
         let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
         let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
         let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(7));
@@ -4690,9 +4752,7 @@ mod tests {
                 ..Given::default()
             },
         );
-        let running = hub
-            .hand_over(|store| Log::start(store, queue))
-            .expect("the writer of the store starts");
+        let running = hub.hand_over(keep).expect("the writer of the store starts");
         write_api_file(
             home.folder(),
             &ApiFile {
@@ -5078,6 +5138,175 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
         stop_serving(stop, &served);
+    }
+
+    /// The file of a hook of the spool whose job took it goes only once the store is synced through
+    /// that job, since the hook was answered before the sync (`hub.rs`): the drain waits until the
+    /// store syncs and then leaves what became of each hook as it was, and where the sync fails
+    /// each take becomes an error that leaves its file for a later pass, while a hook refused for
+    /// what it holds is still moved aside. Where no job took a hook, nothing waits for a sync.
+    #[test]
+    fn a_file_of_the_spool_whose_hook_was_taken_goes_once_the_store_is_synced() {
+        let (hub, _) = hub_over(MemoryStore::new);
+        let (holding, running) = hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hand_over(|store| {
+                let (holding, running) = Holding::start(store)?;
+                Ok((holding.clone(), (holding, running)))
+            })
+            .expect("the keeper of the test starts");
+        let refused = || Err(io::Error::from(io::ErrorKind::InvalidData));
+        let kinds = |taken: [io::Result<()>; 2]| taken.map(|taken| taken.map_err(|why| why.kind()));
+        let mut none = [refused(), Err(io::Error::other("the hub answered 503"))];
+        once_synced(&hub, &mut none);
+        assert_eq!(
+            (holding.waiting(), kinds(none)),
+            (
+                0,
+                [Err(io::ErrorKind::InvalidData), Err(io::ErrorKind::Other)]
+            ),
+            "where no job took a hook, nothing waits for a sync"
+        );
+        for synced in [true, false] {
+            let waiting = {
+                let hub = Arc::clone(&hub);
+                thread::spawn(move || {
+                    let mut taken = [Ok(()), refused()];
+                    once_synced(&hub, &mut taken);
+                    kinds(taken)
+                })
+            };
+            assert!(
+                comes(|| holding.waiting() == 1),
+                "the drain waits for the sync of the store"
+            );
+            assert!(
+                !waiting.is_finished(),
+                "no file goes before the store is synced"
+            );
+            if synced {
+                holding.sync();
+            } else {
+                holding.fail();
+            }
+            let taken = waiting.join().expect("the wait ends with the sync");
+            let expected = if synced {
+                [Ok(()), Err(io::ErrorKind::InvalidData)]
+            } else {
+                [Err(io::ErrorKind::Other), Err(io::ErrorKind::InvalidData)]
+            };
+            assert_eq!(taken, expected, "synced: {synced}");
+        }
+        running.stop().expect("the keeper stops");
+    }
+
+    /// Keeps `input` in the spool of a test under `stamp`, as [`spooled_at`] does, and gives its
+    /// file.
+    fn spooled_file(home: &TestHome, stamp: &Stamp, input: &str) -> PathBuf {
+        match spool::keep(
+            home.folder(),
+            "claude-code",
+            stamp,
+            input.as_bytes(),
+            &spool::BOUND,
+        ) {
+            Ok(spool::Kept::File(file)) => file,
+            kept => panic!("the hook is not kept in the spool: {kept:?}"),
+        }
+    }
+
+    /// Over the store on SQLite, whose syncs the test holds: the file of a hook that a pass of the
+    /// drain took, and that of a hook handed ahead of an end, stay in the spool while the sync of
+    /// the store is held, go once it is synced, and stay where the sync fails, for a later pass or
+    /// start (the module doc, The serving). The end is answered meanwhile.
+    #[test]
+    fn the_drain_removes_a_file_that_it_took_only_once_the_store_is_synced() {
+        let home = TestHome::new("held-syncs").expect("a home of the test");
+        let mut held = None;
+        let started = started_reading_kept(&home, Arc::new(ClaudeCode::observing()), |store| {
+            let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+            let holding = Holding::over(log);
+            held = Some(holding.clone());
+            Ok((holding, running))
+        });
+        let holding = held.expect("the keeper of the test started");
+        let drain = drain_of(&home, &started);
+        // A pass, synced and then failed.
+        for (n, synced) in [(1, true), (2, false)] {
+            let session = format!("passed{n}");
+            let file = spooled_file(&home, &stamp_at(n), &session_start(&session));
+            let pass = {
+                let drain = Arc::clone(&drain);
+                thread::spawn(move || drain.pass())
+            };
+            assert!(
+                comes(|| holding.waiting() == 1),
+                "the pass waits for the sync of the store"
+            );
+            assert!(
+                file.exists() && !pass.is_finished(),
+                "the file stays while the sync is held"
+            );
+            if synced {
+                holding.sync();
+            } else {
+                holding.fail();
+            }
+            let passed = pass.join().expect("the pass ends");
+            if synced {
+                assert!(
+                    passed.as_ref().is_ok_and(|passed| passed.taken == 1),
+                    "{passed:?}"
+                );
+                assert!(!file.exists(), "the file goes once the store is synced");
+            } else {
+                assert!(
+                    passed.as_ref().is_err_and(|cut| cut.drained.taken == 0),
+                    "{passed:?}"
+                );
+                assert!(file.exists(), "the file stays where the sync failed");
+            }
+        }
+        // An end, with one hook of its session handed ahead of it, synced and then failed.
+        let before = before_of(&drain);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        for (n, synced) in [(3, true), (5, false)] {
+            let worker = format!("w{n}");
+            let file = spooled_file(
+                &home,
+                &stamp_at(n),
+                &of_worker_named("SubagentStart", "ended", &worker),
+            );
+            let end = hook_of(&started, &stamp_at(n + 1), turn_end("ended"));
+            let status = answering(&runtime, &started, &before, end)
+                .recv_timeout(WAIT)
+                .expect("the end is answered while the sync is held");
+            assert_eq!(status, StatusCode::OK, "the end");
+            assert!(
+                comes(|| holding.waiting() == 1),
+                "the settling of the hook handed ahead waits for the sync of the store"
+            );
+            assert!(
+                file.exists() && in_flight(&drain) == 1,
+                "the file stays in flight while the sync is held"
+            );
+            if synced {
+                holding.sync();
+            } else {
+                holding.fail();
+            }
+            assert!(
+                comes(|| in_flight(&drain) == 0),
+                "the file is settled once the sync ends"
+            );
+            assert_eq!(file.exists(), !synced, "synced: {synced}");
+        }
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
     }
 
     /// The stamp of the `n`th hook that a test keeps in the spool.

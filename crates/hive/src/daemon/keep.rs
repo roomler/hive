@@ -17,6 +17,17 @@
 //! the writer commits each group once. A job reads the store as the writer sees it
 //! ([`Keeper::own_view`]): what the commits and the jobs before it in its open group wrote. So the
 //! ingest opens the run of a new session once, however many of its hooks share a group.
+//!
+//! What a job asks before it is answered: a job of a hook asks only that what it wrote be written
+//! ([`Keeper::try_run_as`] with `Durability::Written`), as does the opening of a reader, which
+//! writes nothing, and every other job asks that it be synced to the disk ([`Keeper::try_run`]).
+//! The writer of the store on SQLite commits a group of jobs that ask only to be written without a
+//! sync of its journal, and answers them at once, and its syncer syncs the journal behind them
+//! (the module doc of `hive_store::sqlite::syncer`): so the answer of a hook waits for no sync of
+//! the disk, whose syncs a busy disk holds for hundreds of milliseconds, but where its group holds
+//! a job that asks for one, as telemetry or a close of runs does, and the whole group then waits
+//! for that sync. What must not come before what a job wrote is on the disk, as the removal of a
+//! file of the spool whose hook a job took, waits for [`Keeper::once_synced`].
 
 use core::fmt;
 use std::io;
@@ -27,7 +38,7 @@ use std::thread::JoinHandle;
 
 use hive_store::contract::{MemoryStore, Reader, Store, StoreError, Writer};
 use hive_store::log::writer::{Log, Refused};
-use hive_store::sqlite::SqliteStore;
+use hive_store::sqlite::{Durability, SqliteStore};
 
 /// The most jobs that wait for the keeper.
 pub const QUEUE: usize = 1024;
@@ -66,6 +77,29 @@ pub trait Keeper: Clone + Send + Sync + 'static {
         R: Send + 'static,
         J: FnOnce(&mut Self::Writer) -> Result<R, StoreError> + Send + 'static,
         D: FnOnce(Result<R, StoreError>) + Send + 'static;
+
+    /// Queues `job` as [`Keeper::try_run`] does, and calls `done` once what it wrote is as
+    /// durable as `durability` asks: written, so that a crash of the process loses nothing of it,
+    /// or synced to the disk. A keeper whose store keeps each write at once, as the store in memory,
+    /// answers every job alike.
+    fn try_run_as<R, J, D>(&self, durability: Durability, job: J, done: D) -> Result<(), Busy>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut Self::Writer) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        let _ = durability;
+        self.try_run(job, done)
+    }
+
+    /// Calls `then` once the store is synced through every job that was answered before this call,
+    /// on the thread that synced, or at once where it is already: `then` must not block. The
+    /// close of the store syncs it and calls what waits, and only a sync that failed, or a call
+    /// made once the close has begun, drops `then` without a call. A keeper whose store keeps each
+    /// write at once calls it at once.
+    fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
+        then();
+    }
 
     /// Reads the store as a job of this keeper sees it: the writer's own view, which holds what the
     /// jobs before the job in its open group wrote before the group commits. `read` is called once.
@@ -153,6 +187,24 @@ impl Keeper for Log {
         })
     }
 
+    fn try_run_as<R, J, D>(&self, durability: Durability, job: J, done: D) -> Result<(), Busy>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        Self::try_run_as(self, durability, job, done).map_err(|refused| match refused {
+            Refused::Full => Busy::Full,
+            Refused::Stopped => Busy::Stopped,
+        })
+    }
+
+    /// The syncs of the store say when it is synced through the commits that ended
+    /// (`hive_store::sqlite::syncer`, What waits for a sync).
+    fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
+        self.syncs().once_synced(then);
+    }
+
     /// The writer of the store on SQLite is a reader of its own view (`hive_store::sqlite`).
     fn own_view(writer: &SqliteStore, read: &mut dyn FnMut(&dyn Reader)) {
         read(writer);
@@ -180,6 +232,118 @@ fn work(mut store: MemoryStore, queue: &Receiver<Order>) -> MemoryStore {
         }
     }
     store
+}
+
+/// A keeper of the tests whose store holds its syncs until the test lets them go.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use super::*;
+
+    /// What waits for a sync of the store.
+    type Then = Box<dyn FnOnce() + Send>;
+
+    /// A keeper of the tests over the keeper `K`, the store in memory ([`InMemory`]) or the
+    /// writer of the store on SQLite (`Log`), that notes what each job asked before it is
+    /// answered, and holds what waits for a sync of the store ([`Keeper::once_synced`]) until the
+    /// test syncs it or fails the sync: a store whose syncs the test holds. Each job is run and
+    /// answered by `K` as it asked.
+    #[derive(Clone)]
+    pub(crate) struct Holding<K> {
+        keeper: K,
+        asked: Arc<Mutex<Vec<Durability>>>,
+        waiting: Arc<Mutex<Vec<Then>>>,
+    }
+
+    impl Holding<InMemory> {
+        /// Starts the thread of the keeper over `store`.
+        pub(crate) fn start(store: MemoryStore) -> io::Result<(Self, InMemoryRunning)> {
+            let (keeper, running) = InMemory::start(store, QUEUE_OF_JOBS)?;
+            Ok((Self::over(keeper), running))
+        }
+    }
+
+    impl<K: Keeper> Holding<K> {
+        /// Holds the syncs of the store of `keeper`, which runs the jobs.
+        pub(crate) fn over(keeper: K) -> Self {
+            Self {
+                keeper,
+                asked: Arc::default(),
+                waiting: Arc::default(),
+            }
+        }
+
+        /// What each job asked, in the order in which the jobs were queued.
+        pub(crate) fn asked(&self) -> Vec<Durability> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        /// How many wait for a sync.
+        pub(crate) fn waiting(&self) -> usize {
+            self.waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len()
+        }
+
+        /// Lets the store sync: hands what waits for a sync to the keeper `K`, which calls it once
+        /// its store is synced, and at once where its store keeps each write at once.
+        pub(crate) fn sync(&self) {
+            let due =
+                core::mem::take(&mut *self.waiting.lock().unwrap_or_else(PoisonError::into_inner));
+            for then in due {
+                self.keeper.once_synced(then);
+            }
+        }
+
+        /// Fails the sync of the store: drops what waits for it without a call.
+        pub(crate) fn fail(&self) {
+            drop(core::mem::take(
+                &mut *self.waiting.lock().unwrap_or_else(PoisonError::into_inner),
+            ));
+        }
+    }
+
+    impl<K: Keeper> Keeper for Holding<K> {
+        type Writer = K::Writer;
+
+        fn try_run<R, J, D>(&self, job: J, done: D) -> Result<(), Busy>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut K::Writer) -> Result<R, StoreError> + Send + 'static,
+            D: FnOnce(Result<R, StoreError>) + Send + 'static,
+        {
+            self.try_run_as(Durability::Synced, job, done)
+        }
+
+        fn try_run_as<R, J, D>(&self, durability: Durability, job: J, done: D) -> Result<(), Busy>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut K::Writer) -> Result<R, StoreError> + Send + 'static,
+            D: FnOnce(Result<R, StoreError>) + Send + 'static,
+        {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(durability);
+            self.keeper.try_run_as(durability, job, done)
+        }
+
+        fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
+            self.waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(then);
+        }
+
+        fn own_view(writer: &K::Writer, read: &mut dyn FnMut(&dyn Reader)) {
+            K::own_view(writer, read);
+        }
+    }
 }
 
 #[cfg(test)]
