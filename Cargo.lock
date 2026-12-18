@@ -664,6 +664,7 @@ version = "0.0.0"
 name = "hive-orch"
 version = "0.0.0"
 dependencies = [
+ "hive-analyse",
  "hive-core",
  "hive-store",
  "hive-testkit",

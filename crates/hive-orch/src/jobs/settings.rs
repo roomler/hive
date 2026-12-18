@@ -102,7 +102,7 @@ pub struct Retention {
     /// The time of day it runs at, `HH:MM`.
     #[serde(default)]
     pub at: Option<String>,
-    /// How many days a turn is kept whole.
+    /// How many days a turn is kept whole, one at the least.
     #[serde(default)]
     pub keep_days: Option<u32>,
 }
@@ -127,6 +127,8 @@ pub enum Unread {
     Time(String),
     /// A length of time that is no whole number above 0 with its unit.
     Length(String),
+    /// A number of days to keep that is no whole number above 0.
+    Days(u32),
 }
 
 impl fmt::Display for Unread {
@@ -144,6 +146,10 @@ impl fmt::Display for Unread {
             Self::Length(text) => write!(
                 f,
                 "{FILE} gives the length of time {text:?}, which is no whole number above 0 with s, m or h, and every job is off"
+            ),
+            Self::Days(days) => write!(
+                f,
+                "{FILE} keeps the steps of a turn for {days} days, where a turn is kept a day at the least, and every job is off"
             ),
         }
     }
@@ -163,6 +169,9 @@ impl Settings {
         }
         if let Some(at) = &settings.retention.at {
             time_of_day(at)?;
+        }
+        if settings.retention.keep_days == Some(0) {
+            return Err(Unread::Days(0));
         }
         Ok(settings)
     }
