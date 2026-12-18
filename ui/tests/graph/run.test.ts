@@ -41,6 +41,6 @@ test("a kind of card that did not load is named, and the agents are drawn", asyn
 test("the open card says what it loaded", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", "a2", [], null, null, all(), () => 0);
   const html = await renderer.render(VIEW, { loaded, card: "a2" });
-  assert.match(html, /worker-a2: 0 tools used, 0 compactions and loaded skills\./);
+  assert.match(html, /<h3>worker-a2<\/h3>[\s\S]*It called no tool\.[\s\S]*What this agent was given is not recorded/);
   assert.match(html, /aria-pressed="true"[^>]*>2 worker-a2</);
 });
