@@ -1,0 +1,415 @@
+//! The checks of the daemon: `daemon`, `web` and `roundtrip`.
+//!
+//! - `daemon`: `crate::cli::client::Client::find` of the home, then `GET /v1/installation` with
+//!   the proof of the nonce, as `hive daemon status` asks it (block B14). The findings: no
+//!   `api.json` (`fail`, the daemon is not running: `hive daemon start`); an `api.json` that no
+//!   daemon answers (`fail`, stale: `hive daemon start`); an answer without the proof (`fail`,
+//!   another program holds the port); an `api.json` that the user does not own (`fail`, with the
+//!   message of `NotOwn`); a daemon of another build than this program (`warn` where only the
+//!   build differs, `fail` where the version of the API differs: `hive daemon restart`).
+//! - `web`: `GET /` of the daemon answers 200 with an HTML page, the embedded web UI (block
+//!   B17). A `404` is a build without the web UI, a `warn` that says so. `skip` where `daemon`
+//!   failed.
+//! - `roundtrip`: the input of a hook of a point that no adapter reads, `{"hook_event_name":
+//!   "HiveDoctor", ...}` ([`PROBE`]), goes two ways. In this process it is posted to the daemon's
+//!   path of the hooks of Claude Code through the client of the command line, which must answer
+//!   200: the daemon took it and answered, and wrote no event, since it skips a point that it does
+//!   not read. It goes through the client and not through block B12's `deliver`, which keeps in
+//!   the spool of the home an input that the daemon does not answer within the shim's wait, and
+//!   counts what it drops: both write into the home, and the doctor changes nothing. As a child,
+//!   the installed program with the words of the hook that setup writes (`HOOK_ARGS`, and
+//!   `--home <home>`), as the harness starts it, must end with 0 within the harness's `TIMEOUT`
+//!   seconds, as the machine's clock reads it before and after: a start that takes longer, which
+//!   endpoint protection that scans each start can cause, is a `fail` that names the time and the
+//!   folder to exclude. The child is the shim itself, so it posts the probe as a hook would, and
+//!   where the daemon does not answer it within the shim's wait it keeps it as a hook would: the
+//!   daemon drains it and skips it. `skip` where `daemon` failed, and where `database` failed:
+//!   the daemon takes each hook into its store, so a database that fails fails each hook too.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::Path;
+use std::time::Duration;
+
+use hive_api::contract::views::Installation;
+use hive_api::contract::{MAJOR, REVISION};
+use hive_claude::adapter::HARNESS;
+use hive_claude::setup::{HOME_WORD, HOOK_ARGS, TIMEOUT};
+
+use super::{Given, needs};
+use crate::cli::client::{Answered, Client, NotTheDaemon};
+use crate::daemon::home::{HOME_VAR, NotOwn};
+use crate::daemon::hub::HOOKS;
+use crate::doctor::machine::CHILD_MOST;
+use crate::doctor::report::{Check, Findings, Id};
+
+/// The point of the probe of the roundtrip, which no adapter reads.
+pub const PROBE_POINT: &str = "HiveDoctor";
+
+/// The input of the probe of the roundtrip: a hook of [`PROBE_POINT`], of a session of its own.
+pub const PROBE: &[u8] = br#"{"hook_event_name":"HiveDoctor","session_id":"hive-doctor"}"#;
+
+/// The most that the doctor waits for each step of a request to the daemon.
+pub const ASK_WAIT: Duration = Duration::from_secs(5);
+
+/// The daemon of the home and its answer to a request, or the finding of the check `id` where it
+/// does not answer.
+fn ask(
+    given: &Given<'_>,
+    id: Id,
+    method: &str,
+    target: &str,
+    body: &[u8],
+) -> Result<Answered, Check> {
+    let client = Client::find(&given.home).map_err(|error| found_none(given, id, &error))?;
+    client
+        .ask(method, target, body, ASK_WAIT)
+        .map_err(|error| answered_none(id, &error))
+}
+
+/// The finding of a home whose `api.json` names no daemon.
+fn found_none(given: &Given<'_>, id: Id, error: &io::Error) -> Check {
+    let api_file = given.home.join(hive_api::contract::door::API_FILE);
+    if let Some(why) = NotOwn::of(error) {
+        return Check::fail(
+            id,
+            format!(
+                "{} is not the user's own ({why}), so no command of Hive takes it",
+                api_file.display()
+            ),
+            format!(
+                "remove {} and start the daemon with hive daemon start",
+                api_file.display()
+            ),
+        );
+    }
+    if error.kind() == io::ErrorKind::NotFound {
+        return Check::fail(
+            id,
+            format!(
+                "no daemon runs for the home {}: it holds no api.json",
+                given.home.display()
+            ),
+            "start it with hive daemon start",
+        );
+    }
+    Check::fail(
+        id,
+        format!("{} does not read: {error}", api_file.display()),
+        "start the daemon again with hive daemon restart",
+    )
+}
+
+/// The finding of a request that no daemon of the home answered.
+fn answered_none(id: Id, error: &io::Error) -> Check {
+    match NotTheDaemon::of(error) {
+        Some(not) => Check::fail(
+            id,
+            format!("{not}: another program holds the port"),
+            "stop the program that holds the port, and start the daemon with hive daemon start",
+        ),
+        None => Check::fail(
+            id,
+            format!(
+                "the api.json of the home names a port where no daemon answers ({error}): a daemon that ended left it"
+            ),
+            "start the daemon again with hive daemon start",
+        ),
+    }
+}
+
+/// The check `daemon`.
+pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
+    let _ = done;
+    let answered = match ask(given, Id::Daemon, "GET", "/v1/installation", b"") {
+        Ok(answered) => answered,
+        Err(check) => return check,
+    };
+    if answered.status != 200 {
+        return Check::fail(
+            Id::Daemon,
+            format!(
+                "the daemon answered GET /v1/installation with {}",
+                answered.status
+            ),
+            "start the daemon again with hive daemon restart",
+        );
+    }
+    let installation: Installation = match serde_json::from_slice(&answered.body) {
+        Ok(installation) => installation,
+        Err(error) => {
+            return Check::fail(
+                Id::Daemon,
+                format!("the answer of the daemon to GET /v1/installation does not read: {error}"),
+                "start the daemon again with hive daemon restart",
+            );
+        }
+    };
+    let (major, revision) = (installation.api.major, installation.api.revision);
+    if (major, revision) != (MAJOR, REVISION) {
+        return Check::fail(
+            Id::Daemon,
+            format!(
+                "the daemon of the home is of the build {} and serves the API {major}.{revision}, and this program of the build {} speaks {MAJOR}.{REVISION}",
+                installation.build, given.hive
+            ),
+            "start the daemon of the installed program with hive daemon restart, or run hive setup from the newer download",
+        );
+    }
+    if installation.build != given.hive {
+        return Check::warn(
+            Id::Daemon,
+            format!(
+                "the daemon of the home answers with its proof, and is of the build {}, where this program is of {}",
+                installation.build, given.hive
+            ),
+            "start the daemon of the installed program with hive daemon restart",
+        );
+    }
+    Check::pass(
+        Id::Daemon,
+        format!(
+            "the daemon of the home answers with its proof: build {}, API {major}.{revision}",
+            installation.build
+        ),
+    )
+}
+
+/// The check `web`.
+pub fn web(given: &Given<'_>, done: &[Check]) -> Check {
+    if let Some(skip) = needs(done, Id::Web, Id::Daemon) {
+        return skip;
+    }
+    let answered = match ask(given, Id::Web, "GET", "/", b"") {
+        Ok(answered) => answered,
+        Err(check) => return check,
+    };
+    let page = answered
+        .body
+        .windows(5)
+        .any(|five| five.eq_ignore_ascii_case(b"<html"));
+    match answered.status {
+        200 if page => Check::pass(Id::Web, "the daemon serves the web UI"),
+        404 => Check::warn(
+            Id::Web,
+            "the daemon serves no web UI: this build holds none",
+            "use a release of Hive, which holds it; a build from the sources holds it after just ui",
+        ),
+        status => Check::fail(
+            Id::Web,
+            format!("the daemon answered GET / with {status} and no page of the web UI"),
+            "start the daemon again with hive daemon restart",
+        ),
+    }
+}
+
+/// The check `roundtrip`.
+pub fn roundtrip(given: &Given<'_>, done: &[Check]) -> Check {
+    if let Some(skip) =
+        needs(done, Id::Roundtrip, Id::Daemon).or_else(|| needs(done, Id::Roundtrip, Id::Database))
+    {
+        return skip;
+    }
+    let mut findings = Findings::of(Id::Roundtrip);
+    match ask(
+        given,
+        Id::Roundtrip,
+        "POST",
+        &format!("{HOOKS}{HARNESS}"),
+        PROBE,
+    ) {
+        Ok(answered) if answered.status == 200 => {
+            findings.pass("the daemon takes a hook of Claude Code and answers it");
+        }
+        Ok(answered) => findings.fail(
+            format!(
+                "the daemon answered the probe of a hook with {}",
+                answered.status
+            ),
+            "start the daemon again with hive daemon restart",
+        ),
+        Err(check) => return check,
+    }
+    match given.program() {
+        Ok(program) if program.is_file() => hook(given, &program, &mut findings),
+        _ => findings.pass("no hook is started, since the installed program is not there"),
+    }
+    findings.check()
+}
+
+/// The installed program `program`, started as Claude Code starts a hook, ends with 0 within the
+/// harness's `TIMEOUT`: the second way of the roundtrip.
+fn hook(given: &Given<'_>, program: &Path, findings: &mut Findings) {
+    let mut words: Vec<OsString> = HOOK_ARGS.iter().map(OsString::from).collect();
+    words.push(HOME_WORD.into());
+    words.push(given.home.as_os_str().to_owned());
+    let vars = [(OsString::from(HOME_VAR), given.home.as_os_str().to_owned())];
+    let bound = Duration::from_secs(u64::from(TIMEOUT));
+    let folder = program.parent().unwrap_or(program).display().to_string();
+    let scanned = format!(
+        "exclude {folder} from the scan of each start by endpoint protection, or ask the administrator of the machine to"
+    );
+    match given
+        .machine
+        .run(program, &words, &vars, PROBE, CHILD_MOST)
+    {
+        Ok(ran) if ran.code == Some(0) && ran.took <= bound => findings.pass(format!(
+            "a hook started as Claude Code starts it ends with 0 in {} ms",
+            ran.took.as_millis()
+        )),
+        Ok(ran) if ran.code == Some(0) => findings.fail(
+            format!(
+                "a hook started as Claude Code starts it took {} ms, more than the {TIMEOUT} s that Claude Code gives it",
+                ran.took.as_millis()
+            ),
+            scanned,
+        ),
+        Ok(ran) if ran.code.is_none() => findings.fail(
+            format!(
+                "a hook started as Claude Code starts it did not end within {} s",
+                CHILD_MOST.as_secs()
+            ),
+            scanned,
+        ),
+        Ok(ran) => findings.fail(
+            format!(
+                "a hook started as Claude Code starts it ended with code {}: {}",
+                ran.code.unwrap_or_default(),
+                String::from_utf8_lossy(&ran.errors).trim()
+            ),
+            "run hive setup again, which puts the program in place",
+        ),
+        Err(error) => findings.fail(
+            format!(
+                "the installed program {} did not start as a hook: {error}",
+                program.display()
+            ),
+            scanned,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::report::State;
+    use crate::doctor::testing::Fake;
+
+    #[test]
+    fn the_roundtrip_skips_where_the_daemon_or_the_database_failed() {
+        let folder = std::env::temp_dir();
+        let machine = Fake::in_folder(&folder);
+        for need in [Id::Daemon, Id::Database] {
+            let done = [Check::fail(need, "failed", "mend it")];
+            let check = roundtrip(&machine.given(&folder), &done);
+            assert_eq!(check.state, State::Skip, "{check:?}");
+            assert!(check.says.contains(&need.to_string()), "{check:?}");
+        }
+    }
+
+    #[test]
+    fn a_hook_that_starts_slowly_or_ends_badly_fails() {
+        let folder = std::env::temp_dir();
+        let mut machine = Fake::in_folder(&folder);
+        let program = folder.join("hive-doctor-roundtrip-program");
+        let name = "hive-doctor-roundtrip-program".to_owned();
+        let bound = Duration::from_secs(u64::from(TIMEOUT));
+        let started = |machine: &Fake| {
+            let mut findings = Findings::of(Id::Roundtrip);
+            hook(&machine.given(&folder), &program, &mut findings);
+            findings.check()
+        };
+        machine
+            .children
+            .insert(name.clone(), (Some(0), String::new()));
+        machine.took = bound;
+        assert_eq!(started(&machine).state, State::Pass);
+        machine.took = bound + Duration::from_millis(1);
+        let slow = started(&machine);
+        assert_eq!(slow.state, State::Fail, "{slow:?}");
+        assert!(slow.says.contains("more than"), "{slow:?}");
+        assert!(
+            slow.advice
+                .as_deref()
+                .is_some_and(|advice| advice.contains("endpoint protection")),
+            "{slow:?}"
+        );
+        machine.took = Duration::ZERO;
+        for (code, says) in [(None, "did not end within"), (Some(3), "ended with code 3")] {
+            machine.children.insert(name.clone(), (code, String::new()));
+            let ended = started(&machine);
+            assert_eq!(ended.state, State::Fail, "{ended:?}");
+            assert!(ended.says.contains(says), "{ended:?}");
+        }
+        machine.children.clear();
+        let unstarted = started(&machine);
+        assert_eq!(unstarted.state, State::Fail, "{unstarted:?}");
+        assert!(unstarted.says.contains("did not start"), "{unstarted:?}");
+    }
+
+    /// The page of a build of the web UI of the test's own making, which the daemon of the test
+    /// serves in place of the files of the build: a build of the tests holds no web UI.
+    const PAGE: &[crate::daemon::ui::Asset] = &[crate::daemon::ui::Asset {
+        path: "index.html",
+        bytes: b"<!doctype html><html><head><title>Hive</title></head></html>",
+        content_type: "text/html; charset=utf-8",
+    }];
+
+    /// The checks `daemon` and `web` against the real answers of a daemon that serves a page of
+    /// the web UI, in a home of the test's own, on a port of its own: the page comes to the doctor
+    /// through the client, which takes no answer without the proof of api.json.
+    #[test]
+    fn the_web_ui_of_a_daemon_passes() {
+        use std::sync::{Arc, PoisonError, mpsc};
+
+        use hive_core::clock::{SeededEntropy, SimulatedClock};
+        use hive_core::time::Timestamp;
+        use hive_testkit::runner::home::Home as TestHome;
+
+        use crate::daemon::diagnostics::Diagnostics;
+        use crate::daemon::kept;
+        use crate::daemon::listen::{Config, serve, start};
+
+        let test = TestHome::new("doctor-web").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        kept::keep_a_port_of_the_system(test.folder(), at).expect("a port of its own");
+        let started = start(
+            &Config {
+                home: test.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::new(SimulatedClock::new(at)),
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+        )
+        .expect("the daemon of the test starts");
+        started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serving(PAGE);
+        let (stop, stops) = tokio::sync::oneshot::channel::<()>();
+        let (ended, end) = mpsc::channel();
+        let serving = std::thread::spawn(move || {
+            let served = serve(started, async move {
+                let _ = stops.await;
+            });
+            let _ = ended.send(served);
+        });
+        let machine = Fake::in_folder(test.folder());
+        let given = machine.given(test.folder());
+        let daemon = daemon(&given, &[]);
+        let web = web(&given, std::slice::from_ref(&daemon));
+        let _ = stop.send(());
+        let served = end.recv_timeout(Duration::from_secs(30));
+        let _ = serving.join();
+        assert_ne!(daemon.state, State::Fail, "{daemon:?}");
+        assert_eq!(web.state, State::Pass, "{web:?}");
+        assert!(
+            matches!(served, Ok(Ok(()))),
+            "the serving ended well: {served:?}"
+        );
+    }
+}
