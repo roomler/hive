@@ -6573,6 +6573,117 @@ mod tests {
             );
             assert!(hub.close_runs().is_none(), "a run closes once");
         }
+
+        /// The view of a run that the ingest opened says when the run went quiet and when it
+        /// closes: neither while its session runs, then the end of the session and the time
+        /// [`CLOSE_AFTER_MS`] after it, and both still once the tick closed the run at that time on
+        /// the moved clock.
+        #[test]
+        fn the_view_of_an_opened_run_says_when_it_went_quiet_and_when_it_closes() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let (mut hub, bearer) = hub(&clock);
+            post(&mut hub, &bearer, &clock, &[session_start("coordinator")]);
+            let view = |hub: &mut Hub<MemoryStore>| {
+                let runs: Page<RunView> = get!(hub, &bearer, "/v1/runs");
+                assert_eq!(runs.items.len(), 1, "one run");
+                let view = &runs.items[0];
+                (view.quiet_since, view.closes_at, view.run.end.clone())
+            };
+            assert_eq!(
+                view(&mut hub),
+                (None, None, None),
+                "neither time while the session runs"
+            );
+            post(&mut hub, &bearer, &clock, &[end("coordinator")]);
+            let after = Duration::from_millis(CLOSE_AFTER_MS).expect("a duration");
+            // The end of the session came a second after the start.
+            let ended = start().checked_add(seconds(1)).expect("a time");
+            let closes = ended.checked_add(after).expect("a time");
+            assert_eq!(
+                view(&mut hub),
+                (Some(ended), Some(closes), None),
+                "quiet since the end of its session, closing an hour later"
+            );
+            clock.advance(after);
+            clock.advance(seconds(30));
+            let waiting = hub
+                .close_runs()
+                .expect("the run closes on the first tick after its time");
+            hub.closed(waiting.kept_now());
+            assert_eq!(
+                view(&mut hub),
+                (
+                    Some(ended),
+                    Some(closes),
+                    Some(hive_core::spine::RunEnd {
+                        at: closes,
+                        outcome: hive_core::spine::RunOutcome::Closed,
+                    })
+                ),
+                "both times stand once the run closed at the time of the rule"
+            );
+        }
+
+        /// The view of a run that the ingest opened and that holds an end of another outcome than
+        /// the close, as a stop by the person after its session ended, says neither when it went
+        /// quiet nor when it closes, by the rule of the tree: no close of the hour comes to it, and
+        /// the tick closes nothing.
+        #[test]
+        fn the_view_of_an_opened_run_that_ended_otherwise_says_no_quiet_and_no_close() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let (mut hub, bearer) = hub(&clock);
+            post(&mut hub, &bearer, &clock, &[session_start("coordinator")]);
+            post(&mut hub, &bearer, &clock, &[end("coordinator")]);
+            let runs: Page<RunView> = get!(&mut hub, &bearer, "/v1/runs");
+            let run = runs.items[0].run.clone();
+            assert!(
+                runs.items[0].quiet_since.is_some(),
+                "quiet once its session ended"
+            );
+            let first: serde_json::Value =
+                serde_json::from_str(&texts(&hub)[0]).expect("an event reads");
+            let node: NodeId =
+                serde_json::from_value(first["node"].clone()).expect("the node of the event");
+            let stopped = start().checked_add(seconds(5)).expect("a time");
+            let stop = Event::new(EventFields {
+                id: EventId::new(stopped, [7; RANDOM_BYTES]),
+                at: stopped,
+                node,
+                source: Source::Hive,
+                run: Some(run.id),
+                agent: None,
+                session: None,
+                turn: None,
+                actor: Some(Actor::Person { person: run.owner }),
+                data: hive_core::event::run::Ended {
+                    outcome: hive_core::spine::RunOutcome::Stopped,
+                }
+                .into(),
+            })
+            .expect("the stop keeps the rules of its kind");
+            hub.grow(vec![
+                serde_json::to_string(&stop).expect("an event is written"),
+            ])
+            .expect("the log grows");
+            let runs: Page<RunView> = get!(&mut hub, &bearer, "/v1/runs");
+            let view = &runs.items[0];
+            assert_eq!(
+                (
+                    view.quiet_since,
+                    view.closes_at,
+                    view.run.end.as_ref().map(|end| (end.at, end.outcome))
+                ),
+                (
+                    None,
+                    None,
+                    Some((stopped, hive_core::spine::RunOutcome::Stopped))
+                ),
+                "a stopped run says no time of a close: Tree::quiet in crates/hive-store/src/projections/tree/mod.rs, which run_view reads"
+            );
+            clock.advance(Duration::from_millis(CLOSE_AFTER_MS).expect("a duration"));
+            clock.advance(seconds(30));
+            assert!(hub.close_runs().is_none(), "and the tick closes nothing");
+        }
     }
 
     /// Two sub-agents of one type stand by their starts, the second as `<type>-2`. A skill that
