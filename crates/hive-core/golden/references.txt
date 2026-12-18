@@ -169,6 +169,16 @@ rule.decided /call/tool ExternalId join tool.called /tool
 rule.decided /point Point definition of a point of the interceptor
 rule.decided /project ProjectId
 rule.decided /rule RuleName definition of a rule
+secret.stored /handle Handle definition of a secret of the vault
+secret.stored /scope/nodes(only)/only/# NodeId
+secret.stored /scope/projects(only)/only/# ProjectId
+secret.stored /scope/roles(only)/only/# RoleName definition of a role
+secret.rotated /handle Handle join secret.stored /handle
+secret.scoped /handle Handle join secret.stored /handle
+secret.scoped /scope/nodes(only)/only/# NodeId
+secret.scoped /scope/projects(only)/only/# ProjectId
+secret.scoped /scope/roles(only)/only/# RoleName definition of a role
+secret.removed /handle Handle join secret.stored /handle
 needs_you.raised /id NeedsYouId
 needs_you.raised /kind(budget)/reached EventId
 needs_you.raised /kind(failure)/cause(check_failed_twice)/item ChecklistItemId

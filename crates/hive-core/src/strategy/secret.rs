@@ -4,8 +4,11 @@ use proptest::option::of;
 use proptest::prelude::*;
 
 use super::event::{Generator, kind};
-use super::{every, external_id, handle, id, secret_ref};
+use super::{every, external_id, handle, id, name, secret_ref};
 use crate::event::secret::{self, DenyReason, Door};
+use crate::handle::{Reach, Scope};
+use crate::id::{NodeId, ProjectId};
+use crate::name::RoleName;
 use crate::needs::NeedsYouId;
 
 /// Any door of the sanitizer. A door of a call names the call.
@@ -30,6 +33,40 @@ pub fn deny_reason() -> impl Strategy<Value = DenyReason> {
         Just(DenyReason::Unknown {}),
         id(NeedsYouId::new).prop_map(|item| DenyReason::Person { item }),
     ]
+}
+
+/// A list of a scope: every one, or up to a few named, none twice.
+pub fn reach<T: PartialEq + core::fmt::Debug + Clone + 'static>(
+    one: impl Strategy<Value = T> + 'static,
+) -> impl Strategy<Value = Reach<T>> {
+    prop_oneof![
+        Just(Reach::Every {}),
+        proptest::collection::vec(one, 0..4).prop_map(|mut only| {
+            let mut seen = Vec::new();
+            only.retain(|one| {
+                let new = !seen.contains(one);
+                if new {
+                    seen.push(one.clone());
+                }
+                new
+            });
+            Reach::Only { only }
+        }),
+    ]
+}
+
+/// Who may use a handle.
+pub fn scope() -> impl Strategy<Value = Scope> {
+    (
+        reach(id(ProjectId::new)),
+        reach(name::<RoleName>()),
+        reach(id(NodeId::new)),
+    )
+        .prop_map(|(projects, roles, nodes)| Scope {
+            projects,
+            roles,
+            nodes,
+        })
 }
 
 /// The generators of the data of the secret family. A catch is one that its door allows.
@@ -61,5 +98,26 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
                 tool,
             }
         });
-    vec![kind(used), kind(denied), kind(caught), kind(exposed)]
+    let stored = (handle(), every(), every(), scope(), every()).prop_map(
+        |(handle, backend, delivery, scope, guard)| secret::Stored {
+            handle,
+            backend,
+            delivery,
+            scope,
+            guard,
+        },
+    );
+    let rotated = (handle(), every()).prop_map(|(handle, guard)| secret::Rotated { handle, guard });
+    let scoped = (handle(), scope()).prop_map(|(handle, scope)| secret::Scoped { handle, scope });
+    let removed = handle().prop_map(|handle| secret::Removed { handle });
+    vec![
+        kind(used),
+        kind(denied),
+        kind(caught),
+        kind(exposed),
+        kind(stored),
+        kind(rotated),
+        kind(scoped),
+        kind(removed),
+    ]
 }

@@ -11,8 +11,8 @@ use core::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::id::ProjectId;
-use crate::name::define_name;
+use crate::id::{NodeId, ProjectId};
+use crate::name::{RoleName, define_name};
 
 /// A reference to a secret that a text carries in place of the value, such as
 /// `vault:client/reports-db`. It names the secret and never holds it. A leaf type.
@@ -117,11 +117,142 @@ impl fmt::Display for HandleError {
 
 impl std::error::Error for HandleError {}
 
+/// Where the vault keeps the value of a handle (`docs/concepts/vault.md`, backends).
+///
+/// Serialised as `"system"` or `"file"`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    /// The store of the system: the credential store of Windows, the keychain of macOS or the
+    /// secret service of Linux.
+    System,
+    /// A file of the node, encrypted in the format of age.
+    File,
+}
+
+/// One list of a [`Scope`]: every one, or only those named (`docs/concepts/vault.md`, scope and
+/// audit).
+///
+/// A list names at most [`Reach::MOST`], and none twice. Serialised as `{"kind":"every"}` or
+/// `{"kind":"only","only":["reviewer"]}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "{T}Reach")]
+pub enum Reach<T> {
+    /// Every one, those made later included.
+    Every {},
+    /// Only those named.
+    Only {
+        /// The ones named, at most [`Reach::MOST`], none twice.
+        #[schemars(extend("uniqueItems" = true, "maxItems" = REACH_MOST))]
+        only: Vec<T>,
+    },
+}
+
+/// The most that a list of a [`Reach`] names, which its schema states as `maxItems`.
+const REACH_MOST: usize = 64;
+
+impl<T: PartialEq> Reach<T> {
+    /// The most that a list names.
+    pub const MOST: usize = REACH_MOST;
+
+    /// Whether the list keeps its rules: at most [`Reach::MOST`] named, and none twice.
+    pub fn fits(&self) -> bool {
+        match self {
+            Self::Every {} => true,
+            Self::Only { only } => {
+                only.len() <= Self::MOST
+                    && only
+                        .iter()
+                        .enumerate()
+                        .all(|(at, one)| !only[..at].contains(one))
+            }
+        }
+    }
+
+    /// Whether the list covers `one`: it is every one, or it names `one`.
+    pub fn covers(&self, one: &T) -> bool {
+        match self {
+            Self::Every {} => true,
+            Self::Only { only } => only.contains(one),
+        }
+    }
+}
+
+/// Who may use a handle: the projects, the roles and the nodes (`docs/concepts/vault.md`, scope
+/// and audit).
+///
+/// A scope is three lists and no policy language. How a use is held against it, up the line of
+/// projects and with their seals, is the vault's. Serialised as
+/// `{"projects":{"kind":"every"},"roles":{"kind":"only","only":["reviewer"]},"nodes":{"kind":"every"}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Scope {
+    /// The projects, each covering the projects below it up to a seal.
+    pub projects: Reach<ProjectId>,
+    /// The roles of the agents that may use it.
+    pub roles: Reach<RoleName>,
+    /// The nodes on which it may be used.
+    pub nodes: Reach<NodeId>,
+}
+
+impl Scope {
+    /// Whether each of the three lists keeps its rules ([`Reach::fits`]).
+    pub fn fits(&self) -> bool {
+        self.projects.fits() && self.roles.fits() && self.nodes.fits()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::strategy::{assert_covers, config, handle, kinds_without_fields, secret_ref};
     use proptest::prelude::*;
+
+    #[test]
+    fn a_reach_names_at_most_64_and_none_twice() {
+        let named = |n: usize| Reach::Only {
+            only: (0..n).collect(),
+        };
+        assert!(Reach::<usize>::Every {}.fits());
+        assert!(named(0).fits());
+        assert!(named(64).fits(), "64 named");
+        assert!(!named(65).fits(), "65 named fit");
+        assert_eq!(Reach::<usize>::MOST, 64);
+        let schema = serde_json::to_value(
+            crate::schema::settings()
+                .into_generator()
+                .into_root_schema_for::<Reach<usize>>(),
+        )
+        .expect("a schema writes as JSON");
+        let most: Vec<&serde_json::Value> = schema
+            .pointer("/oneOf")
+            .and_then(|kinds| kinds.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|kind| kind.pointer("/properties/only/maxItems"))
+            .collect();
+        assert_eq!(
+            most,
+            [&serde_json::json!(64)],
+            "the schema of a reach states the most that it names as maxItems"
+        );
+        assert!(
+            !Reach::Only {
+                only: vec![1, 2, 1]
+            }
+            .fits(),
+            "a list that names one twice fits"
+        );
+    }
+
+    #[test]
+    fn a_reach_covers_every_one_or_only_those_named() {
+        assert!(Reach::<usize>::Every {}.covers(&7));
+        let only = Reach::Only { only: vec![1, 2] };
+        assert!(only.covers(&2));
+        assert!(!only.covers(&3), "a list covers one that it does not name");
+    }
 
     #[test]
     fn a_handle_names_a_secret_and_never_holds_it() {

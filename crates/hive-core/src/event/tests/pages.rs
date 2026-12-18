@@ -563,6 +563,26 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of secret, column Carries",
+        form: Form::Text(
+            "where the value is kept, its `backend` (in stored): `system` or `file`, who may use it",
+        ),
+        words: &[("`system`", "system"), ("`file`", "file")],
+        of: "Backend",
+        values: values::<crate::handle::Backend>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of secret, column Carries",
+        form: Form::Text(
+            "whether the sanitizer finds it, its `guard` (in stored and rotated): `guarded` or `too_short`",
+        ),
+        words: &[("`guarded`", "guarded"), ("`too_short`", "too_short")],
+        of: "Guard",
+        values: values::<crate::event::secret::Guard>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of analysis, column Carries",
         form: Form::Text(
             "with its `value` in `money`, a `duration`, `tokens`, a `count` or a `share` in parts per million",
@@ -1632,6 +1652,30 @@ const IN_PROSE: &[Said] = &[
         words: "keeps it by the name that the harness reports for it",
     },
     Said {
+        of: "NodeIdReach",
+        value: "every",
+        page: "docs/concepts/event.md",
+        words: "each `every` one",
+    },
+    Said {
+        of: "NodeIdReach",
+        value: "only",
+        page: "docs/concepts/event.md",
+        words: "or `only` those named",
+    },
+    Said {
+        of: "ProjectIdReach",
+        value: "every",
+        page: "docs/concepts/event.md",
+        words: "each `every` one",
+    },
+    Said {
+        of: "ProjectIdReach",
+        value: "only",
+        page: "docs/concepts/event.md",
+        words: "or `only` those named",
+    },
+    Said {
         of: "ProposalVerdict",
         value: "accepted",
         page: "docs/concepts/analyser.md",
@@ -1648,6 +1692,18 @@ const IN_PROSE: &[Said] = &[
         value: "rejected",
         page: "docs/concepts/analyser.md",
         words: "A proposal the person rejects ends there",
+    },
+    Said {
+        of: "RoleNameReach",
+        value: "every",
+        page: "docs/concepts/event.md",
+        words: "each `every` one",
+    },
+    Said {
+        of: "RoleNameReach",
+        value: "only",
+        page: "docs/concepts/event.md",
+        words: "or `only` those named",
     },
     Said {
         of: "StepOutcome",

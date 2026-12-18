@@ -403,9 +403,16 @@ fn every_kind_is_named_by_the_rule_and_once() {
         assert!(Data::current(name).is_some());
     }
     let mut runner = TestRunner::new(config());
-    let made: BTreeSet<&str> = (0..512)
+    // The draws grow with the kinds, so that a kind added to the list does not leave another
+    // undrawn: 64 draws a kind leave a given kind undrawn about once in e^64.
+    let made: BTreeSet<&str> = (0..64 * Data::KINDS.len())
         .map(|_| data().new_tree(&mut runner).unwrap().current().name())
         .collect();
+    let undrawn: Vec<&str> = names.difference(&made).copied().collect();
+    assert!(
+        undrawn.is_empty(),
+        "the generator never drew these kinds in its draws: {undrawn:?}"
+    );
     assert_eq!(made, names);
 }
 
@@ -883,6 +890,38 @@ pub(crate) const TABLE: &[Row] = &[
         Who::Absent,
         Keying::Unkeyed,
         &[By::Nobody],
+    ),
+    (
+        "secret.stored",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::OtherAgent, By::Schedule, By::Rule],
+    ),
+    (
+        "secret.rotated",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::OtherAgent, By::Schedule, By::Rule],
+    ),
+    (
+        "secret.scoped",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::OtherAgent, By::Schedule, By::Rule],
+    ),
+    (
+        "secret.removed",
+        Depth::Installation,
+        Depth::Installation,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person, By::OtherAgent, By::Schedule, By::Rule],
     ),
     (
         "needs_you.raised",

@@ -350,6 +350,14 @@ kinds! {
     SecretExposed(secret::Exposed),
     /// `rule.decided`
     RuleDecided(rule::Decided),
+    /// `secret.stored`
+    SecretStored(secret::Stored),
+    /// `secret.rotated`
+    SecretRotated(secret::Rotated),
+    /// `secret.scoped`
+    SecretScoped(secret::Scoped),
+    /// `secret.removed`
+    SecretRemoved(secret::Removed),
     /// `needs_you.raised`
     NeedsYouRaised(crate::needs::RaisedItem),
     /// `needs_you.answered`
@@ -888,6 +896,8 @@ pub enum EventError {
     /// was due or after the time of the event, or that was late by other than the time from when it
     /// was due to when it began.
     Timer,
+    /// A change to the vault whose scope names more than the most of a list, or one twice.
+    Scope,
 }
 
 impl fmt::Display for EventError {
@@ -915,6 +925,9 @@ impl fmt::Display for EventError {
             ),
             Self::Workspace => f.write_str(
                 "only Hive records a workspace, with its checkout and its repository together or neither, and a source of a mount only on Linux beside a resolved folder",
+            ),
+            Self::Scope => f.write_str(
+                "a list of a scope names at most 64, and none twice",
             ),
             Self::Import => f.write_str(
                 "only Hive records how far an import read a transcript, with no more whole lines than bytes, bytes only with a whole line, and a head exactly where a whole line was read",

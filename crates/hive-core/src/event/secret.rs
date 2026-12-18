@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::actor::Actor;
-use crate::handle::{Handle, SecretRef};
+use crate::handle::{Backend, Handle, Scope, SecretRef};
 use crate::id::ExternalId;
 use crate::needs::NeedsYouId;
 
@@ -281,6 +281,137 @@ pub enum Action {
     Refused,
 }
 
+/// Whether the sanitizer guards the value of a handle (`docs/concepts/sanitizer.md`, known values).
+///
+/// Serialised as `"guarded"` or `"too_short"`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Guard {
+    /// The matcher keeps fingerprints of the value and finds it at every door.
+    Guarded,
+    /// The value is shorter than the least that the matcher finds, so no door finds it, and the
+    /// vault delivers it brokered alone.
+    TooShort,
+}
+
+/// `secret.stored`: a value was stored under a handle in the vault of a node
+/// (`docs/concepts/vault.md`, the vault).
+///
+/// `hive secrets add` wrote the value into its backend, and the daemon records the handle. No
+/// field holds the value or any form of it. The actor is a person, another agent, a schedule or a
+/// rule: who asked. The node is the envelope's, and the value never leaves it. Serialised as
+/// `{"handle":"vault:client/reports-db","backend":"system","delivery":"helper",
+/// "scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}},
+/// "guard":"guarded"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Stored {
+    /// The secret.
+    pub handle: Handle,
+    /// Where the value is kept.
+    pub backend: Backend,
+    /// How the value is delivered.
+    pub delivery: Delivery,
+    /// Who may use it.
+    pub scope: Scope,
+    /// Whether the sanitizer guards it.
+    pub guard: Guard,
+}
+
+impl Kind for Stored {
+    const NAME: &'static str = "secret.stored";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// Each list of the scope names at most its most, and none twice.
+    fn check(&self, _event: &EventFields) -> Result<(), EventError> {
+        scope_fits(&self.scope)
+    }
+}
+
+/// `secret.rotated`: the value of a handle was replaced in its backend (`docs/concepts/vault.md`,
+/// the vault).
+///
+/// The person rotated the value where it was issued, and `hive secrets rotated` stored the new
+/// one. The handle, its backend, its delivery and its scope stay. The actor is a person, another
+/// agent, a schedule or a rule: who asked. Serialised as
+/// `{"handle":"vault:client/reports-db","guard":"guarded"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Rotated {
+    /// The secret.
+    pub handle: Handle,
+    /// Whether the sanitizer guards the new value.
+    pub guard: Guard,
+}
+
+impl Kind for Rotated {
+    const NAME: &'static str = "secret.rotated";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `secret.scoped`: who may use a handle changed (`docs/concepts/vault.md`, scope and audit).
+///
+/// The scope replaces the one before it whole. The actor is a person, another agent, a schedule or
+/// a rule: who asked. Serialised as
+/// `{"handle":"vault:client/reports-db",
+/// "scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Scoped {
+    /// The secret.
+    pub handle: Handle,
+    /// Who may use it from now on.
+    pub scope: Scope,
+}
+
+impl Kind for Scoped {
+    const NAME: &'static str = "secret.scoped";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// Each list of the scope names at most its most, and none twice.
+    fn check(&self, _event: &EventFields) -> Result<(), EventError> {
+        scope_fits(&self.scope)
+    }
+}
+
+/// `secret.removed`: a handle and its value were removed from the vault of a node
+/// (`docs/concepts/vault.md`, the vault).
+///
+/// The actor is a person, another agent, a schedule or a rule: who asked. Serialised as
+/// `{"handle":"vault:client/reports-db"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Removed {
+    /// The secret.
+    pub handle: Handle,
+}
+
+impl Kind for Removed {
+    const NAME: &'static str = "secret.removed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// A scope whose lists keep their rules, or [`EventError::Scope`].
+fn scope_fits(scope: &Scope) -> Result<(), EventError> {
+    if scope.fits() {
+        Ok(())
+    } else {
+        Err(EventError::Scope)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,6 +420,66 @@ mod tests {
 
     const HANDLE: &str = r#"{"kind":"handle","handle":"vault:client/reports-db"}"#;
     const PATTERN: &str = r#"{"kind":"pattern","pattern":"aws-access-key","project":null}"#;
+
+    #[test]
+    fn a_change_to_the_vault_keeps_the_limits_of_its_scope() {
+        let every = r#"{"kind":"every"}"#;
+        // A list of the one named of each kind, as its place in the list makes it.
+        type One = fn(usize) -> String;
+        let role: One = |at| format!(r#""role-{at}""#);
+        let id: One = |at| format!(r#""019af463-8f9b-7006-8203-0405060708{at:02x}""#);
+        let list = |one: One, ats: &[usize]| {
+            let named: Vec<String> = ats.iter().map(|at| one(*at)).collect();
+            format!(r#"{{"kind":"only","only":[{}]}}"#, named.join(","))
+        };
+        let lists = ["projects", "roles", "nodes"];
+        let scope = |at: &str, reach: &str| {
+            let three: Vec<String> = lists
+                .iter()
+                .map(|name| {
+                    let value = if *name == at { reach } else { every };
+                    format!(r#""{name}":{value}"#)
+                })
+                .collect();
+            format!("{{{}}}", three.join(","))
+        };
+        let stored = |scope: &str| {
+            format!(
+                r#"{{"handle":"vault:client/reports-db","backend":"file","delivery":"helper","scope":{scope},"guard":"guarded"}}"#
+            )
+        };
+        let scoped =
+            |scope: &str| format!(r#"{{"handle":"vault:client/reports-db","scope":{scope}}}"#);
+        // The data of a kind around a scope.
+        type Data<'a> = &'a dyn Fn(&str) -> String;
+        let kinds: [(&str, Data<'_>); 2] = [("secret.stored", &stored), ("secret.scoped", &scoped)];
+        let all: Vec<usize> = (0..64).collect();
+        let over: Vec<usize> = (0..65).collect();
+        for (kind, data) in kinds {
+            for at in lists {
+                let one = if at == "roles" { role } else { id };
+                let fits = data(&scope(at, &list(one, &all)));
+                round_trip(&text(EVENT, kind, &fits, PERSON, Depth::Installation));
+                for (broken, why) in [
+                    (list(one, &over), "65 named"),
+                    (list(one, &[0, 1, 0]), "one named twice"),
+                ] {
+                    assert_eq!(
+                        read(&text(
+                            EVENT,
+                            kind,
+                            &data(&scope(at, &broken)),
+                            PERSON,
+                            Depth::Installation
+                        ))
+                        .err(),
+                        Some(EventError::Scope),
+                        "{kind} with {why} in the {at} of its scope is read. Keep the check of the scope in src/event/secret.rs and Scope::fits in src/handle/mod.rs"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_secret_is_named_by_its_handle_or_its_pattern_and_never_held() {
