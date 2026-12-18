@@ -64,9 +64,26 @@ test("an element that acts on a click is a link or a button", () => {
   assert.deepEqual(acting.filter((tag) => tag.tag !== "a" && tag.tag !== "button").map((tag) => `${tag.path}: <${tag.tag}>`), []);
 });
 
-test("the page has no shortcut of a single key: a key acts only as Esc, which closes what is open", () => {
+/** The keys that a handler may name on any element: Esc, which closes what is open. */
+const CLOSE_KEYS = new Set(["esc", "escape"]);
+/** The keys that a handler may name on a tree of WAI-ARIA and its items alone, which move within the
+ * tree while it has the focus: Esc, Enter, the four arrows, Home and End. None types a character,
+ * and on no other element are they taken from an input, a link or the scroll of the page. */
+const TREE_KEYS = new Set([...CLOSE_KEYS, "enter", "up", "down", "left", "right", "home", "end"]);
+/** The modifiers of an event that name no key. */
+const EVENT_MODIFIERS = new Set(["prevent", "stop", "self", "exact"]);
+
+/** Whether the modifiers of a handler of a key on a tag with `attributes` name at least one key, and
+ * only keys that the tag may take. */
+function allowed(modifiers: string, attributes: string): boolean {
+  const keys = modifiers.split(".").filter((name) => name !== "" && !EVENT_MODIFIERS.has(name));
+  const may = /(^|\s)role="(tree|treeitem)"/.test(attributes) ? TREE_KEYS : CLOSE_KEYS;
+  return keys.length > 0 && keys.every((name) => may.has(name));
+}
+
+test("the page has no shortcut of a single key: Esc acts anywhere, and the keys that move act on a tree alone", () => {
   const keyed = tags().filter((tag) => /(^|\s)(@key|v-on:key)/.test(tag.attributes));
-  const shortcuts = keyed.filter((tag) => [...tag.attributes.matchAll(/(?:@|v-on:)(key\w+)((?:\.[\w-]+)*)/g)].some((m) => m[2] !== ".esc" && m[2] !== ".escape"));
+  const shortcuts = keyed.filter((tag) => [...tag.attributes.matchAll(/(?:@|v-on:)(key\w+)((?:\.[\w-]+)*)/g)].some((m) => !allowed(m[2]!, tag.attributes)));
   assert.deepEqual(shortcuts.map((tag) => `${tag.path}: <${tag.tag}>`), []);
   assert.deepEqual(holds(/addEventListener\(\s*["']key(down|up|press)["']|\bonkey(down|up|press)\b/, () => false), []);
 });
