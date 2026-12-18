@@ -766,6 +766,12 @@ dependencies = [
 [[package]]
 name = "hive-vault"
 version = "0.0.0"
+dependencies = [
+ "hive-core",
+ "hive-registry",
+ "proptest",
+ "serde_json",
+]
 
 [[package]]
 name = "http"
