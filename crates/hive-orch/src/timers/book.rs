@@ -51,7 +51,7 @@ impl End {
 }
 
 /// The timers of the log, each live from its set to its end.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Book {
     sets: BTreeMap<TimerId, (Entry, [u8; 16])>,
     ends: BTreeMap<TimerId, End>,
