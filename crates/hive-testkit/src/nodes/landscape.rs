@@ -444,6 +444,16 @@ impl Landscape {
                     .to_owned(),
             ));
         }
+        if carrier
+            .org
+            .as_deref()
+            .is_some_and(|org| org.starts_with('-') || org.chars().any(char::is_control))
+        {
+            return Err(NotRead::Form(
+                "the carrier's org starts with - or holds a control character, and the carrier takes it as a word of its command"
+                    .to_owned(),
+            ));
+        }
         let mut nodes: Vec<Node> = Vec::with_capacity(file.node.len());
         for written in file.node {
             let refuse = |why: String| NotRead::Node {
@@ -453,6 +463,11 @@ impl Landscape {
             if written.name.trim().is_empty() || written.name.trim() != written.name {
                 return Err(refuse(
                     "its name is empty, or starts or ends with a space".to_owned(),
+                ));
+            }
+            if written.name.starts_with('-') || written.name.chars().any(char::is_control) {
+                return Err(refuse(
+                    "its name starts with - or holds a control character, and the carrier takes it as a word of its command".to_owned(),
                 ));
             }
             if nodes

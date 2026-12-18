@@ -423,3 +423,53 @@ fn an_empty_user_is_refused() {
         assert!(why.contains("user is empty"), "{user:?}: {why}");
     }
 }
+
+/// A node's name is a word of the carrier's command: a name that starts with `-`, which the
+/// carrier would read as an option, or one that holds a control character, is refused.
+#[test]
+fn a_name_that_the_carrier_would_misread_is_refused() {
+    // Each name as the file writes it, in the escapes of TOML, and as it reads.
+    for (written, name) in [
+        ("-box-e", "-box-e"),
+        ("--org", "--org"),
+        ("box\\te", "box\te"),
+        ("box-e\\u0007", "box-e\u{7}"),
+        ("box\\u001b[0m", "box\u{1b}[0m"),
+    ] {
+        let text =
+            one_node(&full(), "").replace("name = \"box-e\"", &format!("name = \"{written}\""));
+        match Landscape::parse(&text) {
+            Err(NotRead::Node { name: refused, why }) => {
+                assert_eq!(refused, name, "the refusal names its node");
+                assert!(why.contains("control character"), "{name:?}: {why}");
+            }
+            other => panic!("{name:?} was not refused: {other:?}"),
+        }
+    }
+    let text = one_node(&full(), "").replace("name = \"box-e\"", "name = \"box-e-1\"");
+    assert!(
+        Landscape::parse(&text).is_ok(),
+        "a name with - inside it reads"
+    );
+    // The organisation is a word of the carrier's command as well.
+    for written in ["-team", "--org", "team\\u0007", "team\\u001b[0m"] {
+        let text = one_node(&full(), "").replace(
+            "program = \"roomler\"",
+            &format!("program = \"roomler\"\norg = \"{written}\""),
+        );
+        match Landscape::parse(&text) {
+            Err(NotRead::Form(why)) => {
+                assert!(why.contains("org starts with -"), "{written}: {why}");
+            }
+            other => panic!("the org {written} was not refused: {other:?}"),
+        }
+    }
+    let text = one_node(&full(), "").replace(
+        "program = \"roomler\"",
+        "program = \"roomler\"\norg = \"team-a\"",
+    );
+    assert!(
+        Landscape::parse(&text).is_ok(),
+        "an org with - inside it reads"
+    );
+}
