@@ -5,6 +5,12 @@
 //! `KeepAlive` with `SuccessfulExit` false, so launchd starts the daemon again after a failure and
 //! not after a clean stop. It names no output files: the daemon writes the logs of its home.
 //!
+//! Its `ProcessType` is `Interactive`. The daemon answers each hook of a harness within the budget
+//! of the hook, so it is bound by latency. Under `Background` launchd throttles it, and on a hosted
+//! runner of macOS the first hook after a start by launchd found no answer in time and went to the
+//! spool, where a daemon started by hand answered it at once. `Adaptive` follows XPC activity,
+//! which the daemon has none of, and `Standard` leaves the class to the system.
+//!
 //! `install` writes `~/Library/LaunchAgents/<label>.plist` and runs
 //! `launchctl bootstrap gui/<uid> <file>`; `uninstall` runs `launchctl bootout gui/<uid>/<label>`
 //! and removes the file. A bootstrap of a label that is loaded already is taken as done.
@@ -53,7 +59,7 @@ pub fn plist(entry: &Entry) -> String {
     <false/>
   </dict>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Interactive</string>
 </dict>
 </plist>
 "#
@@ -214,6 +220,19 @@ mod tests {
 
     /// The type of the document of a property list, as macOS writes it.
     const DOCTYPE: &str = "http://www.apple.com/DTDs/PropertyList-1.0.dtd";
+
+    #[test]
+    fn the_agent_is_interactive_so_launchd_does_not_throttle_its_answers() {
+        let text = plist(&entry("/usr/local/bin/hive", "/Users/dev/.hive-other"));
+        assert!(
+            text.contains("<key>ProcessType</key>\n  <string>Interactive</string>"),
+            "the agent runs as an interactive process:\n{text}"
+        );
+        assert!(
+            !text.contains("Background"),
+            "the agent is no background process:\n{text}"
+        );
+    }
 
     #[test]
     fn the_agent_starts_at_load_and_again_after_a_failure_only() {
