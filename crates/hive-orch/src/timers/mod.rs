@@ -15,6 +15,7 @@
 //! The module is pure: no I/O, no clock and no thread.
 
 pub mod book;
+pub mod drive;
 pub mod plan;
 pub mod record;
 pub mod seed;
