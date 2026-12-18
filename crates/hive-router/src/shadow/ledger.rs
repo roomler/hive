@@ -13,9 +13,15 @@
 //! `hive_store::contract::Projection`). Where the log holds two events of one fact under two ids,
 //! such as two starts of one session or two starts of one run, the earlier stands, by the time of
 //! each event and then by its id, as the tree takes them. A start that a harness reports again for
-//! a session that it takes up, as at a resume, is such a later start and changes nothing. The
-//! ledger takes no event in place of an earlier one of its id, so `catch_up` rebuilds it where an
-//! event comes again.
+//! a session that it takes up, as at a resume, is such a later start and changes nothing.
+//!
+//! **An event that comes again** in place of the earlier event of its id is taken in place where
+//! the ledger took no facts of that id: it is applied where the ledger reads its kind, and left
+//! where it does not, or where this build cannot read it. So a hook sent again, or a spool drained
+//! twice, rebuilds nothing, as almost every such event is of a kind the ledger does not read. The
+//! ledger keeps the ids of the events whose facts it took to tell them, and an event that comes
+//! again in place of one of those is left to a rebuild (`Projection::replace` says `false`), since
+//! the ledger keeps only the fact that stands of each key and cannot take one back.
 //!
 //! **A subject** is what one decision is for: a session with its own agent, or a worker hosted in
 //! a session with that session. A `placement.decided` is for the agent of its envelope in the
@@ -113,6 +119,10 @@ pub struct Ledger {
     /// [`Ledger::pending`] reads no other. It follows from the maps above, whatever the order of
     /// the events.
     undecided: BTreeSet<Subject>,
+    /// The ids of the events whose facts the ledger took, by their bytes: the read events of the
+    /// kinds it reads. An event that comes again in place of one of them is left to a rebuild
+    /// (the module doc).
+    taken: BTreeSet<[u8; 16]>,
 }
 
 /// Keeps a fact under its key where no fact of an earlier point stands there.
@@ -345,8 +355,22 @@ impl Projection for Ledger {
 
     fn apply(&mut self, event: &Stored) {
         if let ReadEvent::Read(event) = &event.event {
+            self.taken.insert(*event.id.as_bytes());
             self.take(event);
         }
+    }
+
+    /// Takes in place an event that comes again in place of one whose facts the ledger did not
+    /// take, applied where the ledger reads its kind, and leaves any other to a rebuild (the
+    /// module doc).
+    fn replace(&mut self, event: &Stored) -> bool {
+        if self.taken.contains(event.event.id().as_bytes()) {
+            return false;
+        }
+        if self.reads().takes(event) {
+            self.apply(event);
+        }
+        true
     }
 
     fn reset(&mut self) {
@@ -356,11 +380,17 @@ impl Projection for Ledger {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroUsize;
+
     use hive_core::event::placement::Level;
     use hive_core::id::ReportedName;
     use hive_core::placement::Tier;
     use hive_core::spine::AgentRole;
     use hive_store::contract::suite::check_order_of_arrival;
+    use hive_store::contract::{
+        MemoryStore, Projection, Reader, Reads, Scope, Store, Stored, Writer, catch_up, rebuild,
+    };
+    use hive_store::log::follow::Followers;
 
     use hive_core::id::{AgentId, SessionId};
     use hive_core::time::Timestamp;
@@ -368,8 +398,8 @@ mod tests {
     use super::Ledger;
     use crate::shadow::world::{
         agent_id, agent_started, decided, event_id, harness, ledger_of, node_id, project_id, role,
-        run_id, run_started, session_id, session_started, store, time, worker_decided, worker_of,
-        worker_started, workspace_id,
+        run_id, run_started, session_id, session_resumed, session_started, store, store_of, time,
+        worker_decided, worker_of, worker_started, workspace_id,
     };
 
     /// Where the rules of the ledger are stated.
@@ -682,5 +712,214 @@ mod tests {
                 .map(|agent| agent.name.to_string()),
             Some("agent-1".to_owned())
         );
+    }
+
+    /// The text of an event as it comes again from Hive, in place of the one that came from a
+    /// hook: the source of Hive comes first, so the store holds it over the hook's.
+    fn from_hive(text: &str) -> String {
+        assert!(text.contains(r#""source":"hook""#), "a text of a hook");
+        text.replacen(r#""source":"hook""#, r#""source":"hive""#, 1)
+    }
+
+    /// The start of the session 5 of [`unread_start`] in a later version still, which this build
+    /// keeps unread and the store holds over the earlier.
+    fn unread_start_later() -> String {
+        unread_start().replacen(r#""version":2"#, r#""version":3"#, 1)
+    }
+
+    /// The starts of the run 1, its agent 1 and its session 1, which the ledger takes.
+    fn started() -> Vec<String> {
+        vec![
+            run_started(1, 0, 1, 1),
+            agent_started(2, 1, 1, 1, None),
+            session_started(3, 2, (1, 1, 1), "cli", 1),
+        ]
+    }
+
+    /// The events whose facts the ledger never takes: a resume, of a kind it does not read, and a
+    /// start that this build cannot read, beside an event of a kind it does not read whose id a
+    /// start of the session 6 takes later.
+    fn untaken() -> Vec<String> {
+        vec![
+            session_resumed(20, 5, (1, 1, 1)),
+            unread_start(),
+            session_resumed(21, 6, (1, 1, 6)),
+        ]
+    }
+
+    /// Each event of [`untaken`] as it comes again: the resume from Hive, the start in a later
+    /// version, and a start of the session 6 from Hive, of a kind the ledger reads.
+    fn again() -> Vec<String> {
+        vec![
+            from_hive(&session_resumed(20, 5, (1, 1, 1))),
+            unread_start_later(),
+            from_hive(&session_started(21, 6, (1, 1, 6), "cli", 1)),
+        ]
+    }
+
+    /// The ledger of a store that holds the texts, the position it reached, and the events that
+    /// come again after it once the store took `then`.
+    fn came_again(first: &[String], then: &[String]) -> (Ledger, MemoryStore, Vec<Stored>) {
+        let mut store = store_of(first);
+        let mut ledger = Ledger::new();
+        let at = rebuild(&mut ledger, &store.reader()).expect("the store in memory reads");
+        store
+            .append(then.to_vec())
+            .expect("the store in memory appends");
+        let page = store
+            .reader()
+            .read(&Scope::All, at.as_ref(), NonZeroUsize::MAX)
+            .expect("the store in memory reads");
+        let came = page
+            .entries
+            .iter()
+            .filter_map(|entry| entry.event())
+            .filter(|event| event.again)
+            .cloned()
+            .collect();
+        (ledger, store, came)
+    }
+
+    /// The ledger built once from what a store holds.
+    fn built_once(store: &MemoryStore) -> Ledger {
+        let mut ledger = Ledger::new();
+        rebuild(&mut ledger, &store.reader()).expect("the store in memory reads");
+        ledger
+    }
+
+    /// An event that comes again in place of one whose facts the ledger did not take is taken in
+    /// place, applied where the ledger reads its kind and left where it does not or where this
+    /// build cannot read it, and the ledger is the one built once from the log.
+    #[test]
+    fn an_event_that_comes_again_where_the_ledger_took_no_facts_is_taken_in_place() {
+        let first: Vec<_> = started().into_iter().chain(untaken()).collect();
+        for (index, then) in again().into_iter().enumerate() {
+            let (mut ledger, store, came) = came_again(&first, &[then]);
+            assert_eq!(came.len(), 1, "the event {index} comes again");
+            assert!(ledger.replace(&came[0]), "the event {index}: {LEDGER}");
+            assert_eq!(
+                ledger,
+                built_once(&store),
+                "the event {index}, taken in place: {LEDGER}"
+            );
+        }
+        let (mut ledger, store, came) = came_again(&first, &again());
+        assert_eq!(came.len(), 3, "every event comes again");
+        assert_eq!(ledger.start(session_id(6)), None);
+        for event in &came {
+            assert!(ledger.replace(event), "{LEDGER}");
+        }
+        assert_eq!(ledger, built_once(&store), "{LEDGER}");
+        assert_eq!(
+            ledger.start(session_id(6)).map(|start| start.at),
+            Some(time(6)),
+            "a start that comes again in place of a resume is applied: {LEDGER}"
+        );
+    }
+
+    /// An event that comes again in place of one whose facts the ledger took is left to a
+    /// rebuild, of a kind it reads or not, and `catch_up` gives the ledger built once.
+    #[test]
+    fn an_event_that_comes_again_where_the_ledger_took_facts_is_left_to_a_rebuild() {
+        for then in [
+            from_hive(&session_started(3, 2, (1, 1, 1), "other", 2)),
+            from_hive(&session_resumed(3, 2, (1, 1, 1))),
+        ] {
+            let (mut ledger, store, came) = came_again(&started(), &[then]);
+            assert_eq!(came.len(), 1, "the event comes again");
+            assert!(!ledger.replace(&came[0]), "{LEDGER}");
+            let at = rebuild(&mut ledger, &store_of(&started()).reader())
+                .expect("the store in memory reads");
+            catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store in memory reads");
+            assert_eq!(ledger, built_once(&store), "{LEDGER}");
+        }
+    }
+
+    /// The ledger as the followers of the daemon keep it, with the number of its resets: each a
+    /// rebuild from the beginning. A reset keeps the number.
+    #[derive(Debug, Default)]
+    struct Counted {
+        ledger: Ledger,
+        resets: usize,
+    }
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.ledger == other.ledger
+        }
+    }
+
+    impl Projection for Counted {
+        fn name(&self) -> &'static str {
+            self.ledger.name()
+        }
+
+        fn version(&self) -> u32 {
+            self.ledger.version()
+        }
+
+        fn reads(&self) -> Reads {
+            self.ledger.reads()
+        }
+
+        fn apply(&mut self, event: &Stored) {
+            self.ledger.apply(event);
+        }
+
+        fn replace(&mut self, event: &Stored) -> bool {
+            self.ledger.replace(event)
+        }
+
+        fn reset(&mut self) {
+            self.resets += 1;
+            self.ledger.reset();
+        }
+    }
+
+    /// Through the followers of the daemon, events that come again where the ledger took no facts
+    /// rebuild nothing, and one that comes again where it took facts rebuilds it once, alone;
+    /// either way the ledger is the one built once from the log.
+    #[test]
+    fn the_followers_rebuild_the_ledger_only_where_an_event_comes_again_in_place_of_its_facts() {
+        let first: Vec<_> = started().into_iter().chain(untaken()).collect();
+        let mut store = store_of(&first);
+        let mut followers = Followers::new();
+        followers
+            .add(Counted::default())
+            .expect("the ledger is added once");
+        followers
+            .catch_up(&store.reader())
+            .expect("the store in memory reads");
+        let counted = |followers: &Followers| {
+            let counted = followers.get::<Counted>().expect("the ledger is followed");
+            (counted.ledger.clone(), counted.resets)
+        };
+        let (_, rebuilt) = counted(&followers);
+
+        store.append(again()).expect("the store in memory appends");
+        followers
+            .catch_up(&store.reader())
+            .expect("the store in memory reads");
+        let (ledger, resets) = counted(&followers);
+        assert_eq!(
+            resets, rebuilt,
+            "an event that comes again where the ledger took no facts rebuilds nothing: {LEDGER}"
+        );
+        assert_eq!(ledger, built_once(&store), "{LEDGER}");
+
+        let start = from_hive(&session_started(3, 2, (1, 1, 1), "other", 2));
+        store
+            .append(vec![start])
+            .expect("the store in memory appends");
+        followers
+            .catch_up(&store.reader())
+            .expect("the store in memory reads");
+        let (ledger, resets) = counted(&followers);
+        assert_eq!(
+            resets,
+            rebuilt + 1,
+            "an event that comes again where the ledger took facts rebuilds it once: {LEDGER}"
+        );
+        assert_eq!(ledger, built_once(&store), "{LEDGER}");
     }
 }
