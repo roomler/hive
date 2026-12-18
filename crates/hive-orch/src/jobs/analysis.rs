@@ -3,8 +3,13 @@
 //! each run that has ended and that the analyser has not run on, due when the run ended, standing
 //! at the run and keyed by nothing, and when one fires it asks the daemon to run the pass over the
 //! run of its place. A run whose end moves has its timer replaced, and one that the analyser has
-//! run on has its live timer cancelled as unwanted. A timer that fired at the end of its run is
-//! not set again, so a pass that was asked and has not marked its run yet is not asked twice.
+//! run on has its live timer cancelled as unwanted. A run whose pass ran is not asked again, so a
+//! pass that was asked and has not marked its run yet is not asked twice.
+//!
+//! A pass that failed, or that did nothing, as where the daemon answers that the seam of the
+//! analyser is not built, leaves its run without a pass, and the run is asked again: its timer is
+//! due [`AGAIN_MS`] after the last such firing at the run began, twice as long after each such
+//! firing that follows, and at most [`AGAIN_AT_MOST_MS`] after it.
 //!
 //! It reads two projections that the daemon follows: the tree (`hive_store`), for the runs and
 //! their ends, and the runs analysed (`hive_analyse`), the markers of the passes. Where the daemon
@@ -12,7 +17,7 @@
 //! because it cannot see the pass.
 
 use hive_analyse::findings::analysed::Analysed;
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 use hive_store::log::follow::Followers;
 use hive_store::projections::tree::Tree;
 
@@ -20,41 +25,87 @@ use super::{Job, ask};
 use crate::timers::book::Book;
 use crate::timers::drive::{Ask, Run};
 use crate::timers::plan::{Firing, Want, Wish};
-use crate::timers::record::{JobName, Place};
+use crate::timers::record::{JobName, Place, TimerOutcome};
 
 /// The name of the job.
 pub const NAME: &str = "analysis";
+
+/// How long after a pass that failed or did nothing its run is asked again, the first time: a
+/// quarter of an hour.
+pub const AGAIN_MS: u64 = 15 * 60_000;
+
+/// The longest a run without a pass waits to be asked again: a day.
+pub const AGAIN_AT_MOST_MS: u64 = 24 * 60 * 60_000;
 
 /// The job `analysis`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Analysis;
 
 impl Analysis {
-    /// A timer for each run that has ended and that the analyser has not run on, due at its end,
-    /// in the order of the ids of the runs.
-    pub fn wishes(seen: &Followers) -> Vec<Wish> {
+    /// A timer for each run that has ended and that the analyser has not run on, in the order of
+    /// the ids of the runs: due at its end, or again after the passes that failed or did nothing,
+    /// and none where a pass ran.
+    pub fn wishes(book: &Book, seen: &Followers) -> Vec<Wish> {
         let (Some(tree), Some(analysed)) = (seen.get::<Tree>(), seen.get::<Analysed>()) else {
             return Vec::new();
         };
+        let name = Self.name();
+        let fired: Vec<(Place, Timestamp, TimerOutcome)> = book
+            .fired(&name)
+            .into_iter()
+            .filter_map(|(_, fired)| {
+                let entry = book.entry(fired.timer)?;
+                Some((entry.place, fired.began, fired.outcome))
+            })
+            .collect();
         let mut wishes: Vec<Wish> = tree
             .runs()
             .into_iter()
             .filter(|run| !analysed.has(run.id))
             .filter_map(|run| {
+                let place = Place {
+                    run: Some(run.id),
+                    agent: None,
+                    session: None,
+                };
+                let at_run = fired.iter().filter(|(at, _, _)| *at == place);
+                if at_run
+                    .clone()
+                    .any(|(_, _, outcome)| *outcome == TimerOutcome::Ran)
+                {
+                    return None;
+                }
+                let end = run.end.as_ref()?.at;
+                let due = match at_run.map(|(_, began, _)| *began).max() {
+                    None => end,
+                    Some(last) => {
+                        let times = fired.iter().filter(|(at, _, _)| *at == place).count();
+                        last.checked_add(again(times))?
+                    }
+                };
                 Some(Wish {
-                    place: Place {
-                        run: Some(run.id),
-                        agent: None,
-                        session: None,
-                    },
+                    place,
                     key: None,
-                    due: run.end.as_ref()?.at,
+                    due,
                 })
             })
             .collect();
         wishes.sort_unstable_by_key(|wish| wish.place);
         wishes
     }
+}
+
+/// How long after the last of `times` passes that failed or did nothing a run is asked again:
+/// [`AGAIN_MS`] after the first, twice as long after each that follows, and at most
+/// [`AGAIN_AT_MOST_MS`].
+pub fn again(times: usize) -> Duration {
+    let doublings = u32::try_from(times.saturating_sub(1))
+        .unwrap_or(u32::MAX)
+        .min(16);
+    let millis = AGAIN_MS
+        .saturating_mul(1 << doublings)
+        .min(AGAIN_AT_MOST_MS);
+    Duration::from_millis(millis).unwrap_or(Duration::ZERO)
 }
 
 impl Job for Analysis {
@@ -64,8 +115,8 @@ impl Job for Analysis {
     }
 
     fn want(&self, book: &Book, seen: &Followers, now: Timestamp) -> Want {
-        let _ = (book, now);
-        Want::These(Self::wishes(seen))
+        let _ = now;
+        Want::These(Self::wishes(book, seen))
     }
 
     fn run(&mut self, firing: &Firing, seen: &Followers, now: Timestamp) -> Run {

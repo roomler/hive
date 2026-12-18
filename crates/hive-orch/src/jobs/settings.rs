@@ -16,6 +16,10 @@
 //! on = true
 //! idle = "4m"
 //!
+//! [cache]
+//! on = true
+//! keep_warm = false
+//!
 //! [retention]
 //! on = false
 //! at = "03:30"

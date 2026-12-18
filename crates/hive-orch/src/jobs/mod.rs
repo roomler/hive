@@ -14,6 +14,9 @@
 //! wants no timer, so each of its live timers is cancelled as `off` at the next look.
 
 pub mod analysis;
+pub mod cache;
+pub mod handoff;
+pub mod keepalive;
 pub mod limits;
 pub mod retention;
 pub mod settings;
@@ -79,6 +82,12 @@ impl Jobs {
         });
         jobs.add(analysis::NAME, settings.analysis.on, || {
             Ok(analysis::Analysis)
+        });
+        jobs.add(cache::NAME, settings.cache.on, || {
+            Ok(cache::Cache::of(settings))
+        });
+        jobs.add(handoff::NAME, settings.handoff.on, || {
+            handoff::Handoff::of(settings)
         });
         jobs
     }
@@ -158,3 +167,5 @@ pub fn ask(what: Ask) -> Run {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod watch_tests;
