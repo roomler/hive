@@ -125,10 +125,14 @@ pub struct Launch {
     /// The brief. It has passed the door `composed`, where the sanitizer checks what Hive sends
     /// into a harness.
     pub brief: String,
+    /// The id that Hive gives the harness for the brief, the first prompt of the session, where
+    /// the harness takes one. The harness reports the turn that the prompt starts under it, so
+    /// that `session.prompted` is joined to that turn by id and not by its place.
+    pub prompt: Option<ExternalId>,
 }
 
 impl Launch {
-    /// A launch of a session with no harness id given and no role.
+    /// A launch of a session with no harness id given, no role and no id of its first prompt.
     pub fn new(
         session: SessionId,
         placement: Placement,
@@ -144,6 +148,7 @@ impl Launch {
             profile,
             role: None,
             brief,
+            prompt: None,
         }
     }
 }
@@ -191,6 +196,16 @@ pub enum Steer {
     /// A follow-up prompt. It has passed the door `composed`, where the sanitizer checks what Hive
     /// sends into a harness, or the person typed it.
     FollowUp(String),
+    /// A follow-up prompt under the id that Hive gives it, which the harness takes and reports
+    /// again for the turn that the prompt starts, so that `session.prompted` is joined to that
+    /// turn by id. The text has passed the door `composed`, or the person typed it. It needs what
+    /// a follow-up needs.
+    Prompt {
+        /// The prompt.
+        text: String,
+        /// The id that Hive gives the prompt.
+        prompt: ExternalId,
+    },
     /// Interrupt the turn.
     Interrupt,
     /// Answer a permission that the harness asked for, by the harness's id of the request.
@@ -220,7 +235,7 @@ impl Steer {
     /// declaration does not name is refused with [`ControlError::Cannot`].
     pub const fn needs(&self) -> Capability {
         match self {
-            Self::FollowUp(_) => Capability::FollowUp,
+            Self::FollowUp(_) | Self::Prompt { .. } => Capability::FollowUp,
             Self::Interrupt => Capability::Interrupt,
             Self::AnswerPermission { .. } => Capability::AnswerPermission,
             Self::AnswerQuestion { .. } => Capability::AnswerQuestion,
@@ -346,6 +361,7 @@ mod tests {
         assert_eq!(launch.harness_id, None);
         assert_eq!(launch.role, None);
         assert_eq!(launch.brief, "the brief");
+        assert_eq!(launch.prompt, None);
         let id = ExternalId::from_reported("s-1").unwrap_or_else(|error| panic!("{error:?}"));
         let launched = Launched::new(id.clone(), Reach::new(String::from("pid:7")));
         assert_eq!(launched.harness_id, id);
@@ -411,11 +427,28 @@ mod tests {
     /// The words of the page of the harness for a steer: its item of the job Steer.
     fn words_of_steer(steer: &Steer) -> &'static str {
         match steer {
-            Steer::FollowUp(_) => "send a follow-up prompt",
+            Steer::FollowUp(_) | Steer::Prompt { .. } => "send a follow-up prompt",
             Steer::Interrupt => "interrupt",
             Steer::AnswerPermission { .. } => "answer a permission",
             Steer::AnswerQuestion { .. } => "answer a question",
         }
+    }
+
+    /// A prompt under an id that Hive gives it is a follow-up prompt: it needs what a follow-up
+    /// needs, and the page names it as one.
+    #[test]
+    fn a_prompt_under_an_id_needs_what_a_follow_up_needs() {
+        let prompt = Steer::Prompt {
+            text: String::from("go on"),
+            prompt: ExternalId::from_reported("prompt-1")
+                .unwrap_or_else(|error| panic!("{error:?}")),
+        };
+        assert_eq!(prompt.needs(), Capability::FollowUp);
+        assert_eq!(
+            prompt.needs(),
+            Steer::FollowUp(String::from("go on")).needs()
+        );
+        assert_eq!(words_of_steer(&prompt), "send a follow-up prompt");
     }
 
     /// The steers, with a stop, are the items of the job Steer of the page of the harness, in both
