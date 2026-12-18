@@ -12,7 +12,7 @@ export const CARD_WIDTH = 264;
  * the page (B17's D29). */
 export const CARD_WIDTH_LEAST = 224;
 /** The height of an agent card, which a folded card and a card of another kind have too. */
-export const AGENT_HEIGHT = 184;
+export const AGENT_HEIGHT = 208;
 /** The height of the run card, which takes the width of the drawing. */
 export const RUN_HEIGHT = 112;
 /** The room between two cards, across and down. */

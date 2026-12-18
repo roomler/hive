@@ -65,3 +65,16 @@ test("a run folds at its first drawing alone, and keeps the person's folds after
   assert.deepEqual([...folds.of(treeOf(answerOf(fortyCards(), "r2"), []))], [...first], "another run folds at its own first drawing");
   assert.deepEqual([...folds.of(tree)], [agentId(1)]);
 });
+
+test("going to a match unfolds the cards named and keeps the other folds of the run", () => {
+  const folds = new Folds();
+  const tree = treeOf(answerOf(fortyCards()), []);
+  folds.of(tree);
+  folds.toggle("r1", agentId(1));
+  folds.toggle("r1", agentId(2));
+  folds.toggle("r1", agentId(3));
+  const kept = folds.unfold("r1", [agentId(1), agentId(3), agentId(4)]);
+  assert.ok(kept.has(agentId(2)));
+  assert.ok(!kept.has(agentId(1)) && !kept.has(agentId(3)) && !kept.has(agentId(4)));
+  assert.deepEqual([...folds.of(tree)], [...kept]);
+});

@@ -309,6 +309,7 @@ test("the open card says its tokens by class, its generations and what it used",
   assert.match(html, /<li>review: first at 15:10, 3 loads<\/li>/);
   // The drawing is for the eye alone: the table and the lists say it to a reader.
   assert.match(html, /<div class="track" aria-hidden="true">/);
+  assert.match(html, /title="g2, after a rotation for context"/, "the timeline words a rotation as the strip does");
   const hosted = await renderer.render(INSIDE, props({ ...FINISH, agent: { ...FINISH.agent, id: "hosted-1", hosting: "in_session" } }, { tools: [] }, [], null));
   assert.match(hosted, /This agent runs in its parent&#39;s session, and has no session of its own\./);
 });

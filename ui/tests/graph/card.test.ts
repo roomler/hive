@@ -11,6 +11,7 @@ import { agentsOf, type Seen } from "../../src/tabs/cockpit/model/page.ts";
 import type { Loaded } from "../../src/tabs/cockpit/load.ts";
 import { INDENTED_DEPTH_MOST } from "../../src/tabs/graph/layout/sizes.ts";
 import { agentCardOf, type Names, runCardOf, wordsOf } from "../../src/tabs/graph/model/card.ts";
+import { stripOf } from "../../src/tabs/graph/model/strip.ts";
 import { treeOf } from "../../src/tabs/graph/model/tree.ts";
 import { agentId, answerOf, ep7, fortyCards, type Shape } from "./trees.ts";
 
@@ -101,11 +102,16 @@ test("an agent deeper than the indent goes says its level, and an orphan says so
 test("the words that find searches are the card's own, in the order of the card", () => {
   const tree = ep7();
   const finish = cardsOf(tree, tree.run.run.started_at).find((card) => card.name === "finish")!;
-  const words = wordsOf(finish);
+  const words = wordsOf(finish, null);
   assert.equal(words[0], finish.number);
   assert.equal(words[1], "finish");
   assert.ok(words.includes("g10"));
   assert.ok(!words.includes(""));
+  // The strip is a line of the card, so its words are words of the card.
+  const strip = stripOf(tree.sessions, tree.agents.find((one) => one.agent.name === "finish")!.agent.id, tree.run.run.started_at)!;
+  const striped = wordsOf(finish, strip);
+  assert.ok(striped.includes("g10 of 10, 9 rotations"));
+  assert.ok(striped.indexOf("g10 of 10, 9 rotations") < striped.indexOf(finish.state), "the strip stands above the state on the card");
 });
 
 test("an agent in its parent's session says so, and says no generation, cache or context of its own", () => {

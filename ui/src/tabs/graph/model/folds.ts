@@ -25,6 +25,14 @@ export class Folds {
     this.runs.set(run, next);
     return next;
   }
+
+  /** Unfolds `cards` of `run`, those above a card that find goes to, and gives the folds of the run. */
+  unfold(run: string, cards: readonly string[]): ReadonlySet<string> {
+    const next = new Set(this.runs.get(run) ?? []);
+    for (const card of cards) next.delete(card);
+    this.runs.set(run, next);
+    return next;
+  }
 }
 
 /** The folds of this page. */

@@ -89,14 +89,17 @@ function onScroll(): void {
   top = element.value?.scrollTop ?? 0;
 }
 
-/** Moves the focus of the page to the card in focus, where the focus is within the tree. */
+/** Moves the focus of the page to the card in focus, where the focus is within the tree; else, as
+ * when find goes to a card, brings that card into view and leaves the focus where it is. */
 watch(
   () => props.focus,
   async (focus) => {
     await nextTick();
     const root = element.value;
-    if (root === null || focus === null || !root.contains(document.activeElement)) return;
-    root.querySelector<HTMLElement>(`[data-card="${CSS.escape(focus)}"]`)?.focus();
+    if (root === null || focus === null) return;
+    const card = root.querySelector<HTMLElement>(`[data-card="${CSS.escape(focus)}"]`);
+    if (root.contains(document.activeElement)) card?.focus();
+    else card?.scrollIntoView({ block: "nearest" });
   },
 );
 
