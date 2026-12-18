@@ -30,3 +30,6 @@ mod port;
 
 #[cfg(test)]
 mod kill;
+
+#[cfg(test)]
+mod tests;
