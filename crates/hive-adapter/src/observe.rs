@@ -51,9 +51,10 @@ pub trait Adapter: Send + Sync {
     ///   harness stated none.
     /// - A version it was not tested against, or no version, is observed with a warning
     ///   ([`Warning`]), and gives no ask and no token.
-    /// - An input that reported a version that it was tested against may give the token of that
-    ///   version ([`Observed::tested`]), and no input gives a token of any other version. An ask
-    ///   comes only with the token.
+    /// - An input that reported or stated a version that it was tested against may give the token
+    ///   of that version ([`Observed::tested`]), and no input gives a token of any other version.
+    ///   An input states a version where its sender states it beside the input ([`Input::stated`]).
+    ///   An ask comes only with the token.
     /// - Given the same input, the same `cx` and the same resume, it gives the same
     ///   [`Observed`]. A transcript observed in parts, each with the resume of the part before,
     ///   gives the events of one pass.
@@ -87,6 +88,25 @@ pub trait Adapter: Send + Sync {
     /// Launching, steering, carrying over and stopping, where the adapter does them. An adapter
     /// that only observes has none.
     fn control(&self) -> Option<&dyn Control>;
+
+    /// The point of a hook and its token, read from the hook's body alone, without the daemon:
+    /// what the handler of a hook needs to reply for the rule list while the daemon cannot be
+    /// reached. `stated` is the version that the handler was given beside the body
+    /// ([`Input::stated`]).
+    ///
+    /// `Some` only where the body is a hook at a point that the declaration names
+    /// ([`Declaration::points`]), and then with the token that observing the same body with the
+    /// same stated version gives ([`Observed::tested`]), or `None` where it gives none. It reads
+    /// no clock and writes nothing. The default answers `None` for every body: an adapter whose
+    /// handler does not reply without the daemon lets every point go on.
+    fn hooked(
+        &self,
+        bytes: &[u8],
+        stated: Option<&HarnessVersion>,
+    ) -> Option<(Point, Option<Tested>)> {
+        let _ = (bytes, stated);
+        None
+    }
 }
 
 /// One input from one source of a harness.
@@ -101,6 +121,12 @@ pub struct Input<'a> {
     /// Where an import goes on from, as the [`Observed::resume`] of the part before gave it, or
     /// `None` at the start of a transcript and for every other input.
     pub resume: Option<&'a Resume>,
+    /// The version of the harness that the sender of the input stated beside it, or `None`. A
+    /// hook of a session that Hive launched states it through a variable that the launch sets,
+    /// since the body of a hook of some harnesses names no version. It counts as a version that
+    /// the input reported, for the token ([`Observed::tested`]). Every input that came with no such
+    /// statement has `None`.
+    pub stated: Option<&'a HarnessVersion>,
 }
 
 impl<'a> Input<'a> {
@@ -110,6 +136,7 @@ impl<'a> Input<'a> {
             source,
             bytes,
             resume: None,
+            stated: None,
         }
     }
 
@@ -119,7 +146,14 @@ impl<'a> Input<'a> {
             source,
             bytes,
             resume: Some(resume),
+            stated: None,
         }
+    }
+
+    /// The same input, with the version of the harness that its sender stated beside it, or
+    /// `None` where it stated none.
+    pub fn with_stated(self, stated: Option<&'a HarnessVersion>) -> Self {
+        Self { stated, ..self }
     }
 }
 
@@ -415,8 +449,8 @@ pub struct Observed {
     /// what the declaration says the point lets an answer do. An ask comes only with a token
     /// ([`Observed::tested`]).
     pub ask: Option<Ask>,
-    /// The token of the session of this input: `Some` only where the input reported the version of
-    /// its harness and the adapter was tested against that version, and then the token of that
+    /// The token of the session of this input: `Some` only where the input reported or stated the
+    /// version of its harness ([`Input::stated`]) and the adapter was tested against that version, and then the token of that
     /// version, which the adapter takes from its declaration ([`Declaration::tested`]). The daemon
     /// gives it back with the reply to the hook of this input ([`Adapter::reply`]), and keeps it
     /// with the session for the calls that steer the session.
@@ -565,6 +599,19 @@ impl std::error::Error for ObserveError {}
 mod tests {
     use super::*;
 
+    /// An adapter that keeps the default of `hooked` reads no point and no token from any body, so
+    /// its handler lets every point go on while the daemon cannot be reached.
+    #[test]
+    fn an_adapter_that_does_not_reply_without_the_daemon_hooks_nothing() {
+        let toy = crate::suite::toy::make();
+        let version =
+            HarnessVersion::from_reported("2.1").unwrap_or_else(|error| panic!("{error}"));
+        for body in [&b"{}"[..], b"", b"not json"] {
+            assert!(toy.hooked(body, None).is_none());
+            assert!(toy.hooked(body, Some(&version)).is_none());
+        }
+    }
+
     /// A resume holds the letters, digits and signs of its grammar, 1 to 1024 of them, and so no
     /// separator of a path, no path as it is written, and nothing outside ASCII.
     #[test]
@@ -679,6 +726,15 @@ mod tests {
         let input = Input::resumed(&Source::TranscriptImport, b"{}", &resume);
         assert_eq!(input.resume, Some(&resume));
         assert_eq!(Input::new(&Source::Hook, b"{}").resume, None);
+        // An input states no version, unless its sender states one beside it.
+        assert!(Input::new(&Source::Hook, b"{}").stated.is_none());
+        assert!(input.stated.is_none());
+        let version =
+            HarnessVersion::from_reported("2.1").unwrap_or_else(|error| panic!("{error}"));
+        let stated = Input::new(&Source::Hook, b"{}").with_stated(Some(&version));
+        assert!(stated.stated == Some(&version));
+        assert_eq!(stated.resume, None);
+        assert!(stated.with_stated(None).stated.is_none());
         assert_eq!(
             ObserveError::NotMySource.to_string(),
             "the adapter reads nothing of this source"
