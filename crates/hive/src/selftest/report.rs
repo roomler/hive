@@ -246,7 +246,7 @@ pub struct Report {
     pub restart: Option<Restart>,
     /// The watched places.
     pub watched: Watched,
-    /// What could not be removed, by its place.
+    /// What could not be removed, or may outlive the selftest, by its place.
     pub left: Vec<String>,
 }
 
@@ -303,7 +303,9 @@ impl Report {
     }
 
     /// Sets the outcome of the run from its checks, its watched places and what is left: passed
-    /// where no check failed, no watched entry changed and nothing is left.
+    /// where a check passed, setup passed unless it was skipped, no check failed, no watched entry
+    /// changed and nothing is left. A run whose checks were all skipped or not run checked
+    /// nothing, and fails, as does a run whose setup did not run: no other check stood on it.
     pub fn settle(&mut self) {
         if self.outcome == Outcome::Refused {
             return;
@@ -312,7 +314,21 @@ impl Report {
             .checks
             .iter()
             .any(|check| check.outcome == Outcome::Failed);
-        self.outcome = if failed || !self.watched.changed.is_empty() || !self.left.is_empty() {
+        let checked = self
+            .checks
+            .iter()
+            .any(|check| check.outcome == Outcome::Passed);
+        let set_up = self
+            .checks
+            .iter()
+            .filter(|check| check.check == Check::Setup.name())
+            .all(|check| matches!(check.outcome, Outcome::Passed | Outcome::Skipped));
+        self.outcome = if failed
+            || !checked
+            || !set_up
+            || !self.watched.changed.is_empty()
+            || !self.left.is_empty()
+        {
             Outcome::Failed
         } else {
             Outcome::Passed
@@ -982,8 +998,40 @@ mod tests {
         report.settle();
         assert_eq!(
             (report.outcome, report.code()),
+            (Outcome::Failed, Code::Failed),
+            "a run whose checks were all not run or skipped checked nothing"
+        );
+        let ran = |report: &mut Report| {
+            for check in &mut report.checks {
+                if check.outcome == Outcome::NotRun {
+                    check.outcome = Outcome::Passed;
+                }
+            }
+        };
+        ran(&mut report);
+        report.settle();
+        assert_eq!(
+            (report.outcome, report.code()),
             (Outcome::Passed, Code::Passed)
         );
+        report.checks[Check::Setup as usize].outcome = Outcome::NotRun;
+        report.settle();
+        assert_eq!(
+            (report.outcome, report.code()),
+            (Outcome::Failed, Code::Failed),
+            "a run whose setup did not run fails, whatever else passed"
+        );
+        let mut skipped = Report::begun(&asked(), &env);
+        for check in &mut skipped.checks {
+            check.outcome = Outcome::Skipped;
+        }
+        skipped.settle();
+        assert_eq!(
+            (skipped.outcome, skipped.code()),
+            (Outcome::Failed, Code::Failed),
+            "a run whose checks were all skipped, setup too, checked nothing"
+        );
+        report.checks[Check::Setup as usize].outcome = Outcome::Passed;
         report.checks[2].outcome = Outcome::Failed;
         report.settle();
         assert_eq!(
@@ -991,6 +1039,7 @@ mod tests {
             (Outcome::Failed, Code::Failed)
         );
         let mut left = Report::begun(&asked(), &env);
+        ran(&mut left);
         left.left.push("prefix".to_owned());
         left.settle();
         assert_eq!(
@@ -999,6 +1048,7 @@ mod tests {
             "a run that left something fails, and its report names what"
         );
         let mut changed = Report::begun(&asked(), &env);
+        ran(&mut changed);
         changed
             .watched
             .changed
