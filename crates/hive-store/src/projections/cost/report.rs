@@ -8,6 +8,18 @@
 //! a hook, the telemetry, the status line, a transcript import, then any other source by its
 //! name), then by its time, then by its id. So the fact that stands depends on the set of reports
 //! and never on the order in which they came.
+//!
+//! **A report names the session of its event.** Time and cost keep a report under the session that
+//! its envelope names, and forget it with that session when its group of runs folds
+//! (`docs/concepts/storage.md`, retention); the log brings it back with the session. So the writer
+//! of a report names in its envelope the session of the event that the report is about, for every
+//! kind: `session.reported`, `turn.reported`, `tool.reported`, and `model_request.reported` and
+//! `permission.reported`, which no adapter writes yet. A report that named another session would be
+//! kept with that one, and outlive or precede its event. A writer that cannot name the session of
+//! the event, such as an import that finds the report apart from its event, gives the projections
+//! the event's key through `Parted::names` instead (`crate::log::fold`), so that the report brings
+//! the group of its event back. `numbers::fold::every_kind_of_report_names_the_session_of_its_event`
+//! holds the rule against the golden logs.
 
 use hive_core::event::Source;
 use hive_core::time::Timestamp;

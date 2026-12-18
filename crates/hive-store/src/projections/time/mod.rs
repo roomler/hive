@@ -27,8 +27,14 @@
 //! from the run's duration.
 //!
 //! An event that comes again is taken in place of the earlier event of its id: the projection
-//! keeps the session and the point of every event that it holds by its id, takes back what the
-//! earlier event gave, and takes the new one.
+//! keeps the point of every event that it holds by its id in the track of its session, takes back
+//! what the earlier event gave, and takes the new one.
+//!
+//! The projection parts its state by session ([`Parted`]): the points of a session's events and
+//! the reports of a duration in it live in its [`Track`], and a group of runs that folds takes its
+//! sessions with them (`docs/concepts/storage.md`, retention). Every kind of report names a
+//! session, since each sits at the depth of a session or of a turn, so a report is kept with the
+//! session of its envelope, which is the session of the event that it is about.
 
 pub mod split;
 pub mod uses;
@@ -44,8 +50,9 @@ use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
 
 use crate::contract::{Projection, Reads, Stored};
-use crate::projections::cost::Point;
+use crate::log::fold::{Group, Key, Parted};
 use crate::projections::cost::report::{Precedence, precedence};
+use crate::projections::cost::{Kept, Point};
 
 /// A request, as the projection of time keeps it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -124,6 +131,12 @@ pub struct Track {
     pub used: BTreeMap<UseKey, Used>,
     /// The calls that no end took, by their point: the calls less those that `pairs` names.
     open: BTreeSet<Point>,
+    /// The point of each event of the session, by its id: so a report reaches its request or its
+    /// end, and an event that comes again finds the earlier one. It goes with the session.
+    homes: BTreeMap<Uuid, Point>,
+    /// The family and the id of the event that each report of a duration in the session is about,
+    /// by the id of the report.
+    abouts: BTreeMap<Uuid, (Family, Uuid)>,
 }
 
 /// The reports of the duration of the events of one family: by the id of the event that each is
@@ -138,13 +151,9 @@ pub struct Time {
     /// The duration of each request that a source reported, by the id of the request's event.
     request_durations: Durations,
     /// The duration of each tool call's end that a source reported, by the id of the end's event.
+    /// Each report is kept while the session of its envelope stands, and the [`Track`] of that
+    /// session names it.
     call_durations: Durations,
-    /// The session and the point of each event that the projection holds, by its id: so a report
-    /// reaches its request or its end, and an event that comes again finds the earlier one.
-    homes: BTreeMap<Uuid, (SessionId, Point)>,
-    /// The family and the id of the event that each report of a duration is about, by the id of
-    /// the report.
-    abouts: BTreeMap<Uuid, (Family, Uuid)>,
 }
 
 /// The time from one moment to another, nothing where the second is not later.
@@ -383,8 +392,8 @@ impl Time {
     /// end.
     fn take(&mut self, event: &Event, id: Uuid, session: SessionId) {
         let point = (event.at, id);
-        self.homes.insert(id, (session, point));
         let track = self.sessions.entry(session).or_default();
+        track.homes.insert(id, point);
         track.events.insert(point);
         match &event.data {
             Data::ModelRequestCompleted(_) => {
@@ -429,9 +438,11 @@ impl Time {
         track.retime_after(event.at, &self.request_durations);
     }
 
-    /// Takes a report of a duration, of a session or of none: the duration that it says, by its
-    /// precedence among the reports about the same event.
-    fn take_report(&mut self, event: &Event, id: Uuid) {
+    /// Takes a report of a duration in its session: the duration that it says, by its precedence
+    /// among the reports about the same event. Every kind of report names a session, since each
+    /// sits at the depth of a session or of a turn and reading holds an event to its depth, so the
+    /// report is kept with the session of its envelope.
+    fn take_report(&mut self, event: &Event, id: Uuid, session: SessionId) {
         let report = match &event.data {
             Data::ModelRequestReported(data) => match &data.on {
                 model_request::ReportOn::Completed {
@@ -451,19 +462,44 @@ impl Time {
         };
         if let Some((family, about, duration)) = report {
             let about = Uuid::from_bytes(*about.as_bytes());
-            self.abouts.insert(id, (family, about));
+            self.sessions
+                .entry(session)
+                .or_default()
+                .abouts
+                .insert(id, (family, about));
             let key = precedence(&event.source, event.at, id);
-            self.reported(family, about, |durations| {
+            self.reported(family, about, Some(session), |durations| {
                 durations.entry(about).or_default().insert(key, duration);
             });
         }
     }
 
+    /// The session and the point of the event of an id that the projection holds: in the session
+    /// `near` where that one holds it, as the session of a report holds the event it is about,
+    /// else in any session.
+    fn home(&self, id: Uuid, near: Option<SessionId>) -> Option<(SessionId, Point)> {
+        let near = near.and_then(|session| {
+            let point = self.sessions.get(&session)?.homes.get(&id)?;
+            Some((session, *point))
+        });
+        near.or_else(|| {
+            self.sessions
+                .iter()
+                .find_map(|(session, track)| track.homes.get(&id).map(|point| (*session, *point)))
+        })
+    }
+
     /// Changes the reported durations of a family about one event, and works out again what the
     /// duration that stands gives: the model time of a request, or the time of the call that an
-    /// end took.
-    fn reported(&mut self, family: Family, about: Uuid, change: impl FnOnce(&mut Durations)) {
-        let home = self.homes.get(&about).copied();
+    /// end took. The event is looked for first in the session `near`.
+    fn reported(
+        &mut self,
+        family: Family,
+        about: Uuid,
+        near: Option<SessionId>,
+        change: impl FnOnce(&mut Durations),
+    ) {
+        let home = self.home(about, near);
         match family {
             Family::Request => {
                 change(&mut self.request_durations);
@@ -493,24 +529,25 @@ impl Time {
         }
     }
 
-    /// Takes back what the event of an id gave, where the projection holds it.
-    fn take_back(&mut self, id: Uuid) {
-        if let Some((family, about)) = self.abouts.remove(&id) {
-            self.reported(family, about, |durations| {
-                if let Some(reports) = durations.get_mut(&about) {
-                    reports.retain(|key, _| key.3 != id);
-                    if reports.is_empty() {
-                        durations.remove(&about);
-                    }
-                }
-            });
-        }
-        let Some((session, point)) = self.homes.remove(&id) else {
+    /// Takes back what the event of an id gave, where the projection holds it, looking for it
+    /// first in the session `near`.
+    fn take_back(&mut self, id: Uuid, near: Option<SessionId>) {
+        let Some((session, point)) = self.home(id, near) else {
             return;
         };
+        let about = self
+            .sessions
+            .get_mut(&session)
+            .and_then(|track| track.abouts.remove(&id));
+        if let Some((family, about)) = about {
+            self.reported(family, about, Some(session), |durations| {
+                unreport(durations, about, id);
+            });
+        }
         let Some(track) = self.sessions.get_mut(&session) else {
             return;
         };
+        track.homes.remove(&id);
         let at = point.0;
         if track.calls.contains_key(&point) || track.ends.contains_key(&point) {
             track.unpair_from(at, &self.call_durations);
@@ -533,6 +570,52 @@ impl Time {
             self.sessions.remove(&session);
         }
     }
+
+    /// Forgets the sessions of a group that folded, with every event that they hold and every
+    /// report of a duration that they name. A report of a forgotten session about an event of a
+    /// session that stands is taken back from it as the report would be.
+    fn forget_sessions(&mut self, sessions: &BTreeSet<SessionId>) {
+        let gone: Vec<Track> = sessions
+            .iter()
+            .filter_map(|session| self.sessions.remove(session))
+            .collect();
+        for track in &gone {
+            for (id, (family, about)) in &track.abouts {
+                let (id, about) = (*id, *about);
+                if gone.iter().any(|track| track.homes.contains_key(&about)) {
+                    let durations = match family {
+                        Family::Request => &mut self.request_durations,
+                        Family::Call => &mut self.call_durations,
+                    };
+                    unreport(durations, about, id);
+                } else {
+                    self.reported(*family, about, None, |durations| {
+                        unreport(durations, about, id);
+                    });
+                }
+            }
+        }
+    }
+
+    /// How much the projection holds: the sessions, the events by their id, and the reports of a
+    /// duration with the events that they are about.
+    pub fn kept(&self) -> Kept {
+        Kept {
+            sessions: self.sessions.len(),
+            events: self.sessions.values().map(|track| track.homes.len()).sum(),
+            reports: self.request_durations.len() + self.call_durations.len(),
+        }
+    }
+}
+
+/// Takes the report of an id about an event out of the reported durations.
+fn unreport(durations: &mut Durations, about: Uuid, id: Uuid) {
+    if let Some(reports) = durations.get_mut(&about) {
+        reports.retain(|key, _| key.3 != id);
+        if reports.is_empty() {
+            durations.remove(&about);
+        }
+    }
 }
 
 /// The family of the event that a report of a duration is about.
@@ -542,6 +625,23 @@ enum Family {
     Request,
     /// The end of a tool call: the time of the call.
     Call,
+}
+
+impl Parted for Time {
+    /// Forgets the sessions of the group, with the events of each by their id and the reports in
+    /// them.
+    fn forget(&mut self, group: &Group) {
+        self.forget_sessions(&group.sessions);
+    }
+
+    /// Whether it holds a session. It keeps nothing by a run, an agent or a harness id of its own:
+    /// the time of an agent lives in its sessions.
+    fn holds(&self, key: &Key) -> bool {
+        match key {
+            Key::Session(session) => self.sessions.contains_key(session),
+            _ => false,
+        }
+    }
 }
 
 impl Projection for Time {
@@ -562,14 +662,18 @@ impl Projection for Time {
             return;
         };
         let id = stored.event.id();
-        self.take_report(event, id);
         if let Some(session) = event.session {
+            self.take_report(event, id, session);
             self.take(event, id, session);
         }
     }
 
     fn replace(&mut self, stored: &Stored) -> bool {
-        self.take_back(stored.event.id());
+        let near = match &stored.event {
+            ReadEvent::Read(event) => event.session,
+            ReadEvent::Unread(unread) => unread.session(),
+        };
+        self.take_back(stored.event.id(), near);
         self.apply(stored);
         true
     }
@@ -578,8 +682,6 @@ impl Projection for Time {
         self.sessions.clear();
         self.request_durations.clear();
         self.call_durations.clear();
-        self.homes.clear();
-        self.abouts.clear();
     }
 }
 
