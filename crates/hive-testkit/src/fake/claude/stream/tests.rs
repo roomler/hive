@@ -9,8 +9,8 @@ use crate::fake::args::live::{Process, Scratch, the_program};
 use crate::fake::args::{DIALECT, HOME};
 use crate::fake::engine::{Engine, Next};
 use crate::fake::install::{Folder, Install};
-use crate::fake::script::Timed;
 use crate::fake::script::example::{START_MS, script};
+use crate::fake::script::{Awaited, Timed};
 
 /// The flags with which Hive starts a headless session `coordinator`.
 const HEADLESS: &[&str] = &[
@@ -641,4 +641,161 @@ fn a_folder_made_with_a_dialect_starts_its_processes_in_it() {
         native.start(&flags).is_err(),
         "the native dialect took the flags of Claude Code's stream"
     );
+}
+
+#[test]
+fn the_program_takes_the_stream_of_input_and_answers_a_request_at_once() {
+    let script = of_claude(vec![
+        (0, Step::Start { resumed_from: None }),
+        (
+            0,
+            Step::Prompt {
+                text: "Review the change.".into(),
+                nobody: false,
+            },
+        ),
+        (1000, request(100, 20, 800)),
+        (
+            1500,
+            Step::Permission {
+                id: "coordinator.p1".into(),
+                tool: "Bash".into(),
+                input: "git push".into(),
+            },
+        ),
+        (
+            1600,
+            Step::Decided {
+                id: "coordinator.p1".into(),
+                tool: "Bash".into(),
+                verdict: Decision::Allow,
+            },
+        ),
+        (2000, Step::Stop),
+        (3000, Step::Await(Awaited::FollowUp)),
+        (4000, request(120, 30, 800)),
+        (5000, Step::Await(Awaited::Interrupt)),
+        (6000, Step::End { exit: 0 }),
+    ]);
+    let scratch = Scratch::new();
+    let folder = harness(&scratch, &script);
+    let home = folder.installed().folder().as_os_str().to_owned();
+    let vars: Vec<(&str, OsString)> = vec![(HOME, home), (DIALECT, HARNESS.into())];
+    let mut process = Process::start(HEADLESS, &vars);
+    let read = |process: &Process| -> Value {
+        let line = process.line();
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{line:?} is no JSON: {error}"))
+    };
+    let first: Vec<Value> = (0..5).map(|_| read(&process)).collect();
+    assert_eq!(
+        kinds(&first),
+        [
+            "system/init",
+            "user",
+            "assistant",
+            "control_request",
+            "result/success"
+        ]
+    );
+    // An answer to the request of the session is read and taken as nothing, and a request that
+    // the harness does not know is answered with an error at once.
+    let asked = first[3]["request_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the request has no id: {}", first[3]));
+    let allowed = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": asked,
+            "response": { "behavior": "allow", "updatedInput": {} },
+        },
+    });
+    process.send(&allowed.to_string());
+    process.send(r#"{"type":"control_request","request_id":"req-invented-2","request":{"subtype":"set_model"}}"#);
+    let error = read(&process);
+    assert_eq!(
+        (
+            error["type"].as_str(),
+            error["response"]["subtype"].as_str(),
+            error["response"]["request_id"].as_str()
+        ),
+        (
+            Some("control_response"),
+            Some("error"),
+            Some("req-invented-2")
+        ),
+        "the request was not answered at once: look at read_input in crates/hive-testkit/src/fake/program.rs"
+    );
+    process.send(
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Add the tests."}]}}"#,
+    );
+    let turn: Vec<Value> = (0..2).map(|_| read(&process)).collect();
+    assert_eq!(
+        (kinds(&turn), turn[0]["message"]["content"].as_str()),
+        (
+            vec!["user".to_owned(), "assistant".into()],
+            Some("Add the tests.")
+        ),
+        "the user message was not the follow-up that the session waited for: look at takes in crates/hive-testkit/src/fake/claude/stream/input.rs"
+    );
+    process.send(r#"{"type":"control_request","request_id":"req-invented-3","request":{"subtype":"interrupt"}}"#);
+    let (rest, code) = process.rest();
+    let rest: Vec<Value> = rest
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("a line of the stream is JSON"))
+        .collect();
+    assert_eq!(
+        (rest, code),
+        (
+            vec![json!({
+                "type": "control_response",
+                "response": { "subtype": "success", "request_id": "req-invented-3", "response": {} },
+            })],
+            0
+        ),
+        "the interrupt was not answered, or not taken: the session should answer it and end"
+    );
+}
+
+#[test]
+fn the_program_ends_a_session_with_1_at_a_line_of_its_input_that_it_cannot_read() {
+    let script = of_claude(vec![
+        (0, Step::Start { resumed_from: None }),
+        (
+            0,
+            Step::Prompt {
+                text: "Review the change.".into(),
+                nobody: false,
+            },
+        ),
+        (1000, request(100, 20, 800)),
+        (2000, Step::Stop),
+        (3000, Step::Await(Awaited::FollowUp)),
+        (4000, Step::End { exit: 0 }),
+    ]);
+    let answer_to_nothing = r#"{"type":"control_response","response":{"subtype":"success","request_id":"req-invented-1","response":{"behavior":"allow","updatedInput":{}}}}"#;
+    for (line, says) in [
+        ("not json", "no JSON object"),
+        (answer_to_nothing, "no request of the session"),
+    ] {
+        let scratch = Scratch::new();
+        let folder = harness(&scratch, &script);
+        let home = folder.installed().folder().as_os_str().to_owned();
+        let vars: Vec<(&str, OsString)> = vec![(HOME, home), (DIALECT, HARNESS.into())];
+        let mut process = Process::start(HEADLESS, &vars);
+        process.send(line);
+        let (written, code) = process.rest();
+        assert_eq!(
+            (written.len(), code),
+            (4, 1),
+            "the session did not end with 1 after its turn: look at read_input in crates/hive-testkit/src/fake/program.rs"
+        );
+        let errors: Vec<String> = std::iter::from_fn(|| process.error_line_or_end()).collect();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains(&format!("{line:?}")) && error.contains(says)),
+            "the session did not say which line it could not read, and why: {errors:?}"
+        );
+    }
 }
