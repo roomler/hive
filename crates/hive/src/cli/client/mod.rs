@@ -54,21 +54,33 @@
 //! the answer of the second ask carries no proof either, the answer comes from a server that is not
 //! the daemon of the home ([`NotTheDaemon`]), such as a program that took the port after the
 //! daemon ended and left its `api.json` behind: nothing of it is taken.
+//!
+//! # A command
+//!
+//! [`Client::command`] sends a command as the API document says (`hive_api::contract::command`):
+//! a `POST` with the header [`COMMAND`], a UUID of version 7 that it draws once for the command
+//! from the clock and the randomness of the system. It reads `202` as [`Accepted`], `409` as a
+//! conflict and `422` as a refusal, each with its problem, and gives any other answer as it came.
+//! Where the connection broke before an answer, after the request may have reached the daemon, it
+//! sends the same command once more, under the same id and within the same deadline: the daemon
+//! keeps the answer of each id, so the command is done once and the second answer is that of the
+//! first. A request whose time is gone, or a port where nothing listens, is not sent again.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use hive_api::contract::command::{Accepted, COMMAND};
 use hive_api::contract::door::ApiFile;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF};
-use hive_core::clock::Clock;
+use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::time::Timestamp;
 
 use crate::daemon::home::read_api_file;
 use crate::daemon::lock::HomeLock;
-use crate::daemon::sources::{SystemClock, nonce_bytes, pause};
+use crate::daemon::sources::{SystemClock, SystemEntropy, nonce_bytes, pause};
 
 /// The most bytes of an answer that a command reads.
 pub const ANSWER_MOST: u64 = 16 * 1024 * 1024;
@@ -106,6 +118,32 @@ enum Again {
     /// Where its answer does not carry that proof, or the daemon refused its token, whatever port
     /// the file read again names, as a look asks ([`Api::get`]).
     OrRefused,
+}
+
+/// What the daemon answered to a command ([`Client::command`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Commanded {
+    /// `202`: the daemon took the command, and the event that records it.
+    Accepted(Accepted),
+    /// `409`: the id of the command was sent before with another body.
+    Conflict(Problem),
+    /// `422`: a check before writing refused the command, with the rule in the message.
+    Refused(Problem),
+    /// Any other answer, as it came: `501 not_built` where the daemon does not serve the
+    /// resource, a refused token, or a body that did not read.
+    Other(Answered),
+}
+
+/// Whether a request ended because its connection broke before an answer: the daemon may have
+/// read it, so a command is sent once more under the same id (the module doc, A command).
+fn broke(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
 /// One answer of the daemon.
@@ -352,7 +390,75 @@ impl Client {
         wait: Duration,
     ) -> io::Result<Answered> {
         let deadline = Deadline::after(clock, wait);
-        let (answered, used) = self.ask_once(&deadline, wait, method, target, body)?;
+        self.ask_within(&deadline, again, method, target, body, wait, None)
+    }
+
+    /// Sends the command `body` to `target` (the module doc, A command): a `POST` under an id
+    /// that it draws once, and once more under the same id where the connection broke before an
+    /// answer, the whole within `wait` from now by the clock of the system. An answer of the daemon
+    /// is never an error: a `202` whose body does not read as [`Accepted`] is given as
+    /// [`Commanded::Other`]. The errors are those of [`Client::ask`], and that of a system that
+    /// gives no randomness.
+    pub fn command(&self, target: &str, body: &[u8], wait: Duration) -> io::Result<Commanded> {
+        self.command_by(&SystemClock, &SystemEntropy, target, body, wait)
+    }
+
+    /// [`Client::command`], its deadline and its id drawn through `clock` and `entropy`.
+    fn command_by(
+        &self,
+        clock: &dyn Clock,
+        entropy: &dyn Entropy,
+        target: &str,
+        body: &[u8],
+        wait: Duration,
+    ) -> io::Result<Commanded> {
+        let deadline = Deadline::after(clock, wait);
+        let id = draw(clock, entropy).map_err(io::Error::other)?.uuid();
+        let id = id.hyphenated().to_string();
+        let ask = || {
+            self.ask_within(
+                &deadline,
+                Again::OrRefused,
+                "POST",
+                target,
+                body,
+                wait,
+                Some(&id),
+            )
+        };
+        let answered = match ask() {
+            Err(error) if broke(&error) => ask()?,
+            answered => answered?,
+        };
+        let problem = || serde_json::from_slice::<Problem>(&answered.body).ok();
+        Ok(match answered.status {
+            202 => serde_json::from_slice::<Accepted>(&answered.body)
+                .ok()
+                .map(Commanded::Accepted),
+            409 => problem().map(Commanded::Conflict),
+            422 => problem().map(Commanded::Refused),
+            _ => None,
+        }
+        .unwrap_or(Commanded::Other(answered)))
+    }
+
+    /// [`Client::ask`] within `deadline`, with the header [`COMMAND`] where `command` names an
+    /// id, and asked once more where `again` says.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one request and its bounds"
+    )]
+    fn ask_within(
+        &self,
+        deadline: &Deadline<'_>,
+        again: Again,
+        method: &str,
+        target: &str,
+        body: &[u8],
+        wait: Duration,
+        command: Option<&str>,
+    ) -> io::Result<Answered> {
+        let (answered, used) = self.ask_once(deadline, wait, method, target, body, command)?;
         let asks_again = answered.as_ref().is_none_or(|answered| {
             again == Again::OrRefused && answered.status == 401 && refused_token(&answered.body)
         });
@@ -372,7 +478,7 @@ impl Client {
                 file,
                 home: self.home.clone(),
             }
-            .ask_once(&deadline, wait, method, target, body)?,
+            .ask_once(deadline, wait, method, target, body, command)?,
             None => (answered, used),
         };
         answered.ok_or_else(|| {
@@ -390,6 +496,7 @@ impl Client {
         method: &str,
         target: &str,
         body: &[u8],
+        command: Option<&str>,
     ) -> io::Result<(Option<Answered>, ApiFile)> {
         let nonce = Nonce::from_bytes(nonce_bytes().map_err(io::Error::other)?);
         let (mut stream, file) = self.connect(deadline, wait)?;
@@ -397,10 +504,11 @@ impl Client {
         let silent = || io::Error::new(io::ErrorKind::TimedOut, Silent { port, wait });
         let head = format!(
             "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n\
-             {NONCE}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             {NONCE}: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n",
             file.token.as_str(),
             nonce.text(),
+            command.map_or_else(String::new, |id| format!("{COMMAND}: {id}\r\n")),
             body.len()
         );
         for bytes in [head.as_bytes(), body] {
@@ -637,9 +745,10 @@ mod tests {
     use std::thread;
 
     use hive_api::contract::MAJOR;
+    use hive_api::contract::command::command_id;
     use hive_api::contract::door::Token;
     use hive_api::contract::proof::ProofKey;
-    use hive_core::clock::SimulatedClock;
+    use hive_core::clock::{SeededEntropy, SimulatedClock};
     use hive_testkit::runner::home::Home;
 
     use super::*;
@@ -1501,5 +1610,175 @@ mod tests {
         ] {
             assert_eq!(read_answer(answer.as_bytes()), None, "{case}: {answer:?}");
         }
+    }
+
+    /// The event and the cursor of an accepted command of a test.
+    const EVENT_AND_CURSOR: &str =
+        r#""event":"019af463-8f9b-7007-8203-040506070809","cursor":"m1.ab.9""#;
+
+    /// A daemon of a test that takes commands: for each of `answers` it reads one request whole
+    /// and sends its header [`COMMAND`] and its body, then answers it with the proof of its nonce
+    /// under the key of `key`, or closes the connection with no answer where the answer is `None`.
+    /// A `202` accepts the command under the id that it read, and any other status gives a problem.
+    fn serve_commands(
+        listener: TcpListener,
+        key: u8,
+        answers: Vec<Option<u16>>,
+    ) -> mpsc::Receiver<(String, String)> {
+        let (heard, hears) = mpsc::channel();
+        thread::spawn(move || {
+            for status in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let field = |name: &str| {
+                    head.split("\r\n")
+                        .filter_map(|line| line.split_once(": "))
+                        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.to_owned())
+                };
+                let length = field("Content-Length")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                let _ = stream.read_exact(&mut body);
+                let id = field(COMMAND).unwrap_or_default();
+                let _ = heard.send((id.clone(), String::from_utf8_lossy(&body).into_owned()));
+                let Some(status) = status else {
+                    continue;
+                };
+                let proof = field(NONCE)
+                    .and_then(|nonce| Nonce::read(&nonce))
+                    .map(|nonce| ProofKey::from_bytes([key; 32]).prove(&nonce))
+                    .unwrap_or_default();
+                let body = if status == 202 {
+                    format!(r#"{{"command":"{id}",{EVENT_AND_CURSOR}}}"#)
+                } else {
+                    format!(
+                        r#"{{"error":"error_{status}","message":"No.","parameter":null,"cursor":null}}"#
+                    )
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        hears
+    }
+
+    /// Sends one command of a test to a client of `port`, with the key of [`client`], its id drawn
+    /// from `seed`.
+    fn command(port: u16, seed: u64) -> io::Result<Commanded> {
+        client(port).command_by(
+            &SimulatedClock::new(at(0)),
+            &SeededEntropy::new(seed),
+            "/v1/secrets",
+            br#"{"handle":"vault:invented/one"}"#,
+            WAIT,
+        )
+    }
+
+    #[test]
+    fn a_command_carries_an_id_of_version_7_and_a_202_reads_as_accepted() {
+        let (listener, port) = bound();
+        let hears = serve_commands(listener, 8, vec![Some(202)]);
+        let commanded = command(port, 1).expect("the daemon answers");
+        let (id, body) = hears
+            .recv_timeout(WAIT)
+            .expect("the daemon heard the command");
+        let read = command_id(&id).unwrap_or_else(|| panic!("{id:?} is no id of a command"));
+        assert_eq!(body, r#"{"handle":"vault:invented/one"}"#);
+        let Commanded::Accepted(accepted) = commanded else {
+            panic!("a 202 is accepted: {commanded:?}");
+        };
+        assert_eq!(
+            accepted.command, read,
+            "the answer names the command that was sent"
+        );
+    }
+
+    #[test]
+    fn each_command_draws_an_id_of_its_own() {
+        let (listener, port) = bound();
+        let hears = serve_commands(listener, 8, vec![Some(202), Some(202)]);
+        let entropy = SeededEntropy::new(2);
+        let clock = SimulatedClock::new(at(0));
+        for _ in 0..2 {
+            client(port)
+                .command_by(&clock, &entropy, "/v1/secrets", b"{}", WAIT)
+                .expect("the daemon answers");
+        }
+        let first = hears.recv_timeout(WAIT).expect("the first command").0;
+        let second = hears.recv_timeout(WAIT).expect("the second command").0;
+        assert_ne!(first, second, "two commands share an id");
+    }
+
+    #[test]
+    fn a_command_whose_connection_broke_before_an_answer_is_sent_once_more_under_its_id() {
+        let (listener, port) = bound();
+        let hears = serve_commands(listener, 8, vec![None, Some(202)]);
+        let commanded = command(port, 3).expect("the second send is answered");
+        let first = hears.recv_timeout(WAIT).expect("the first send");
+        let second = hears.recv_timeout(WAIT).expect("the second send");
+        assert_eq!(
+            first, second,
+            "the second send is the same command under the same id"
+        );
+        assert!(matches!(commanded, Commanded::Accepted(_)), "{commanded:?}");
+    }
+
+    #[test]
+    fn a_command_is_sent_twice_at_most() {
+        let (listener, port) = bound();
+        let hears = serve_commands(listener, 8, vec![None, None, Some(202)]);
+        let error = command(port, 4).expect_err("both sends broke");
+        assert!(broke(&error), "{error:?}");
+        for send in ["first", "second"] {
+            hears
+                .recv_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("the {send} send"));
+        }
+        assert!(
+            hears.recv_timeout(GIVES_UP_WITHIN).is_err(),
+            "a third send reached the daemon"
+        );
+    }
+
+    #[test]
+    fn a_conflict_and_a_refusal_read_with_their_problem_and_another_answer_as_it_came() {
+        let (listener, port) = bound();
+        let _hears = serve_commands(listener, 8, vec![Some(409), Some(422), Some(501)]);
+        let conflict = command(port, 5).expect("the daemon answers 409");
+        assert!(
+            matches!(&conflict, Commanded::Conflict(problem) if problem.message == "No."),
+            "{conflict:?}"
+        );
+        let refused = command(port, 6).expect("the daemon answers 422");
+        assert!(
+            matches!(&refused, Commanded::Refused(problem) if problem.message == "No."),
+            "{refused:?}"
+        );
+        let other = command(port, 7).expect("the daemon answers 501");
+        assert!(
+            matches!(&other, Commanded::Other(answered) if answered.status == 501),
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_to_a_port_where_nothing_listens_is_not_sent_again() {
+        let (listener, port) = bound();
+        drop(listener);
+        let error = command(port, 8).expect_err("nothing listens");
+        assert!(!broke(&error), "{error:?}");
     }
 }
