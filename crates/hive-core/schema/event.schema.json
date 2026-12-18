@@ -1208,13 +1208,31 @@
     {
       "properties": {
         "data": {
-          "$ref": "#/$defs/secret.denied"
+          "$ref": "#/$defs/secret.denied.v1"
         },
         "kind": {
           "const": "secret.denied"
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/secret.denied"
+        },
+        "kind": {
+          "const": "secret.denied"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -3535,7 +3553,7 @@
       ]
     },
     "DenyReason": {
-      "description": "Why the vault refused a handle.\n\nSerialised with its kind: `{\"kind\":\"project\"}`, `{\"kind\":\"role\"}`, `{\"kind\":\"node\"}`,\n`{\"kind\":\"unknown\"}` or `{\"kind\":\"person\",\"item\":\"<id>\"}`. A kind without fields is an empty\nstruct variant, so that it refuses an unknown field as the others do.",
+      "description": "Why the vault refused a handle, in the first version of `secret.denied`: every reason but a\ngrant's. The schema names it `DenyReason`, as it did before the second version came, and the\ntype of the crate, [`DenyReason`], adds the reasons of a grant.",
       "oneOf": [
         {
           "description": "The handle's scope does not cover the project of the use.",
@@ -4316,6 +4334,39 @@
       "maxLength": 32768,
       "minLength": 1,
       "pattern": "^[^\\u{0}]+$"
+    },
+    "GrantDenyReason": {
+      "description": "The schema of the reason of the second version of `secret.denied`, which this build writes for\na reason of a grant alone: a grant that was revoked, or one that does not name the handle.",
+      "oneOf": [
+        {
+          "description": "The use named a grant of the vault that was revoked.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "grant_revoked"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "The use named a grant of the vault that does not name the handle asked for.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "grant_unnamed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
     },
     "Guard": {
       "description": "Whether the sanitizer guards the value of a handle (`docs/concepts/sanitizer.md`, known values).\n\nSerialised as `\"guarded\"` or `\"too_short\"`.",
@@ -9207,7 +9258,7 @@
       ]
     },
     "secret.denied": {
-      "description": "`secret.denied`: the vault refused a handle for a use (`docs/concepts/vault.md`, scope and\naudit).\n\nThe handle is outside its scope for the project, the role or the node of the use, no handle of\nthat name exists, or the person said no to the item that asked for a yes. The actor is none, a\nperson, a schedule or a rule: who asked, as for `secret.used`, never the agent of the use, which\nis the envelope's, and none where Hive asked at a session's start. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"reason\":{\"kind\":\"node\"}}`.",
+      "description": "`secret.denied`: the vault refused a handle for a use (`docs/concepts/vault.md`, scope and\naudit).\n\nThe handle is outside its scope for the project, the role or the node of the use, no handle of\nthat name exists, the person said no to the item that asked for a yes, or the use named a grant\nthat was revoked or that does not name the handle. The actor is none, a person, a schedule or a\nrule: who asked, as for `secret.used`, never the agent of the use, which is the envelope's, and\nnone where Hive asked at a session's start.\n\nThe second version adds the reasons of a grant. A denial is written in the lowest version that\nholds it: one for any other reason in the first, byte for byte as before the second version,\nand one of a grant in the second. The reader reads both, and refuses a text of the second\nversion that the first holds. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"reason\":{\"kind\":\"node\"}}`, and in the second version as\n`{\"handle\":\"vault:client/reports-db\",\"reason\":{\"kind\":\"grant_revoked\"}}`.",
       "type": "object",
       "properties": {
         "handle": {
@@ -9215,7 +9266,26 @@
           "$ref": "#/$defs/Handle"
         },
         "reason": {
-          "description": "Why the vault refused it.",
+          "description": "Why the vault refused it. The schema of the second version names the reasons of a grant\nalone, as this build writes that version for those reasons alone.",
+          "$ref": "#/$defs/GrantDenyReason"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "handle",
+        "reason"
+      ]
+    },
+    "secret.denied.v1": {
+      "description": "The first version of `secret.denied`, which this build writes for every reason but a grant's\nand reads through the upcast of the second. Serialised as\n`{\"handle\":\"vault:client/reports-db\",\"reason\":{\"kind\":\"node\"}}`.",
+      "type": "object",
+      "properties": {
+        "handle": {
+          "description": "The handle that was asked for.",
+          "$ref": "#/$defs/Handle"
+        },
+        "reason": {
+          "description": "Why the vault refused it: every reason but a grant's.",
           "$ref": "#/$defs/DenyReason"
         }
       },

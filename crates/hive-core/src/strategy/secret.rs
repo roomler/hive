@@ -32,6 +32,8 @@ pub fn deny_reason() -> impl Strategy<Value = DenyReason> {
         Just(DenyReason::Node {}),
         Just(DenyReason::Unknown {}),
         id(NeedsYouId::new).prop_map(|item| DenyReason::Person { item }),
+        Just(DenyReason::GrantRevoked {}),
+        Just(DenyReason::GrantUnnamed {}),
     ]
 }
 

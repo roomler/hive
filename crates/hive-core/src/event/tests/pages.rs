@@ -549,7 +549,7 @@ const LISTS: &[List] = &[
         page: "docs/concepts/event.md",
         place: "the row of secret, column Carries",
         form: Form::Text(
-            "outside its scope for the `project`, the `role` or the `node`, `unknown`, or the `person`",
+            "outside its scope for the `project`, the `role` or the `node`, `unknown`, the `person` said no on an item, or the use named a grant that was revoked, `grant_revoked`, or that does not name the handle, `grant_unnamed`",
         ),
         words: &[
             ("`project`", "project"),
@@ -557,6 +557,8 @@ const LISTS: &[List] = &[
             ("`node`", "node"),
             ("`unknown`", "unknown"),
             ("`person`", "person"),
+            ("`grant_revoked`", "grant_revoked"),
+            ("`grant_unnamed`", "grant_unnamed"),
         ],
         of: "DenyReason",
         values: values::<crate::event::secret::DenyReason>,
@@ -1632,6 +1634,18 @@ const IN_PROSE: &[Said] = &[
         value: "history",
         page: "docs/concepts/planner.md",
         words: "cost and time, from earlier runs of the same definition",
+    },
+    Said {
+        of: "GrantDenyReason",
+        value: "grant_revoked",
+        page: "docs/concepts/event.md",
+        words: "the use named a grant that was revoked, `grant_revoked`",
+    },
+    Said {
+        of: "GrantDenyReason",
+        value: "grant_unnamed",
+        page: "docs/concepts/event.md",
+        words: "or that does not name the handle, `grant_unnamed`",
     },
     Said {
         of: "LimitWindow",
