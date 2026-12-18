@@ -1276,6 +1276,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (1000, tool("coordinator.t1", "cargo test")),
@@ -1367,6 +1368,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (1000, tool("coordinator.t1", "cargo test")),
@@ -1419,6 +1421,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (1000, Step::Status),
@@ -1505,6 +1508,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (2000, request()),
@@ -1670,6 +1674,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (2000, request()),
@@ -1693,7 +1698,8 @@ mod tests {
             (prompt.step, prompt.count, prompt.turn),
             (
                 Step::Prompt {
-                    text: "Add the tests.".into()
+                    text: "Add the tests.".into(),
+                    nobody: false
                 },
                 4,
                 Some(4)
@@ -1734,6 +1740,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (2000, request()),
@@ -1791,6 +1798,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (2000, request()),
@@ -1832,6 +1840,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (2000, request()),
@@ -1846,6 +1855,7 @@ mod tests {
                 60_000,
                 Step::Prompt {
                     text: "Go on.".into(),
+                    nobody: false,
                 },
             ),
             (61_000, request()),
@@ -2124,6 +2134,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (60_000, Step::Await(Awaited::FollowUp)),
@@ -2187,6 +2198,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (60_000, Step::Await(Awaited::FollowUp)),
@@ -2538,6 +2550,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "x".repeat(PAST_ANY_PIPE),
+                    nobody: false,
                 },
             ),
             (61_000, Step::End { exit: 0 }),
@@ -2623,6 +2636,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "x".repeat(PAST_ANY_PIPE),
+                    nobody: false,
                 },
             ),
         ])
@@ -2768,6 +2782,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (1000, Step::Await(Awaited::FollowUp)),

@@ -10,11 +10,14 @@
 //!
 //! | Surface | States |
 //! |---|---|
-//! | a hook, HTTP or command | every step but the status and a limit, a tool call twice: before it runs and after it ended |
+//! | a hook, HTTP or command | every step but the status and a limit, a tool call twice: before it runs and after it ended, and a prompt that nobody typed twice: before it begins its turn and after |
 //! | the status line | the status and a limit |
 //! | the stream | every step but the status |
 //! | the transcript | the conversation: every step but the status, a limit and the end of the process |
 //! | telemetry | a model request, a tool call and a limit |
+//!
+//! The harness asks its hooks before a prompt that Hive, an agent, a schedule or a replay put in,
+//! and takes a prompt that the person typed at once, as it always did.
 //!
 //! A wait says nothing. The interrupt that ends one is said as that wait, as the end of its turn,
 //! and a follow-up as the prompt of the turn that it begins. A hook and the status line wait for
@@ -128,8 +131,20 @@ impl Line {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     GoOn,
-    Refused { why: String },
-    Rewritten { input: String },
+    Refused {
+        why: String,
+    },
+    Rewritten {
+        input: String,
+    },
+    /// What was asked for waits for the person, who never answers in a fake session.
+    Held {
+        why: String,
+    },
+    /// It goes on with these texts for its model.
+    Context {
+        texts: Vec<String>,
+    },
 }
 
 impl Reply {
@@ -215,7 +230,7 @@ fn states(surface: Surface, moment: Moment, step: &Step) -> bool {
     let own = matches!(step, Step::Status | Step::Limit { .. });
     match (moment, surface) {
         (Moment::Before, Surface::HookHttp | Surface::HookCommand) => {
-            matches!(step, Step::Tool { .. })
+            matches!(step, Step::Tool { .. } | Step::Prompt { nobody: true, .. })
         }
         (Moment::Before, _) => false,
         (Moment::After, Surface::HookHttp | Surface::HookCommand) => !own,
@@ -273,6 +288,8 @@ impl Dialect for Native {
                     Ok(Reply::GoOn) => Verdict::GoOn,
                     Ok(Reply::Refused { why }) => Verdict::Refused(why),
                     Ok(Reply::Rewritten { input }) => Verdict::Rewritten(input),
+                    Ok(Reply::Held { why }) => Verdict::Held(why),
+                    Ok(Reply::Context { texts }) => Verdict::Context(texts),
                     Err(_) => Verdict::Unread,
                 }
             }

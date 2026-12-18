@@ -11,10 +11,16 @@
 //!   and gives the answer of each answered one back with [`Engine::answered`] before it carries
 //!   the next.
 //! - A tool call is said twice where a surface states it before it runs: first before, and the
-//!   answers decide what runs. The first answer that refuses it keeps it from running: it is said
-//!   after as a call that never ran, which took no time. Otherwise the last answer that rewrites
-//!   its input gives the input that runs. An answer that does not read, and a hook that gives no
-//!   answer, let it run as its script says. The answer to anything else changes nothing.
+//!   answers decide what runs. The first answer that refuses it or holds it keeps it from running:
+//!   it is said after as a call that never ran, which took no time, refused with the reason of
+//!   that answer. Otherwise the last answer that rewrites its input gives the input that runs. An
+//!   answer that does not read, one that adds context, and a hook that gives no answer, let it run
+//!   as its script says.
+//! - A prompt is said twice where a surface states it before it begins its turn, and the answers
+//!   decide whether it does. The first answer that refuses it or holds it keeps it out: it is said
+//!   on no surface after, begins no turn, and the session goes on with the step after it. Any
+//!   other answer lets it in, and it is said after as its script says. The answer to anything else
+//!   changes nothing.
 //! - A step that waits says nothing until what it waits for came. What came is said at the time
 //!   and the count of that step: a follow-up as the prompt of the turn that it begins, and an
 //!   interrupt as the wait itself, which ends its turn. The end of the workers and a stop are
@@ -133,10 +139,10 @@ impl Came {
     }
 }
 
-/// The answers so far to a tool call that was said before it runs.
+/// The answers so far to a tool call or a prompt that was said before it happens.
 #[derive(Default)]
 struct Asked {
-    /// The reason of the first answer that refused it.
+    /// The reason of the first answer that refused it or held it.
     refused: Option<String>,
     /// The input of the last answer that rewrote it.
     input: Option<String>,
@@ -152,7 +158,8 @@ pub struct Engine {
     turn: Option<u64>,
     /// What came from outside before the step that takes it, in the order it came.
     kept: VecDeque<Came>,
-    /// The tool call at `at` was said before it runs, and these are its answers so far.
+    /// The tool call or the prompt at `at` was said before it happens, and these are its answers
+    /// so far.
     asked: Option<Asked>,
     /// The exit code, once the session is done.
     ended: Option<i32>,
@@ -232,7 +239,10 @@ impl Engine {
         };
         match step {
             Step::Await(awaited) => match self.take(awaited) {
-                Some(Came::FollowUp(text)) => self.said(Step::Prompt { text }),
+                Some(Came::FollowUp(text)) => self.said(Step::Prompt {
+                    text,
+                    nobody: false,
+                }),
                 Some(Came::Interrupt) => self.said(Step::Await(Awaited::Interrupt)),
                 Some(Came::Stop | Came::WorkersEnded) => {
                     self.at += 1;
@@ -253,6 +263,22 @@ impl Engine {
                 let asked = self.asked.take().unwrap_or_default();
                 self.ran(step, asked)
             }
+            Step::Prompt { .. } if self.asked.is_none() => {
+                let before = self.say(&step, Moment::Before);
+                if before.is_empty() {
+                    self.said(step)
+                } else {
+                    self.asked = Some(Asked::default());
+                    Next::Say(before)
+                }
+            }
+            Step::Prompt { .. } => match self.asked.take().unwrap_or_default().refused {
+                Some(_) => {
+                    self.at += 1;
+                    Next::Say(Vec::new())
+                }
+                None => self.said(step),
+            },
             step => self.said(step),
         }
     }
@@ -262,11 +288,11 @@ impl Engine {
         let verdict = self.dialect.reads(surface, answer);
         if let Some(asked) = &mut self.asked {
             match &verdict {
-                Verdict::Refused(why) => {
+                Verdict::Refused(why) | Verdict::Held(why) => {
                     asked.refused.get_or_insert_with(|| why.clone());
                 }
                 Verdict::Rewritten(input) => asked.input = Some(input.clone()),
-                Verdict::GoOn | Verdict::Unread => {}
+                Verdict::GoOn | Verdict::Context(_) | Verdict::Unread => {}
             }
         }
         verdict
@@ -579,6 +605,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Clean up.".into(),
+                    nobody: false,
                 },
             ),
             (1000, tool("coordinator.t1", "cargo test")),
@@ -702,6 +729,152 @@ mod tests {
         }
     }
 
+    /// A hold on either hook keeps the call from running as a refusal does, with the reason of the
+    /// first answer that refused or held it, since nobody answers a hold in a fake session. An
+    /// answer that adds context lets it run as its script says.
+    #[test]
+    fn a_held_tool_is_not_run_and_context_lets_it_run() {
+        let hold = Reply::Held {
+            why: "waits for the person".into(),
+        }
+        .bytes();
+        let refuse = Reply::Refused {
+            why: "not on this branch".into(),
+        }
+        .bytes();
+        let context = Reply::Context {
+            texts: vec!["the tests are slow".into()],
+        }
+        .bytes();
+        let stopped = |why: &str| Step::Tool {
+            id: "coordinator.t1".into(),
+            name: "Bash".into(),
+            input: "cargo test".into(),
+            takes_ms: 0,
+            ends: ToolEnd::Refused { text: why.into() },
+        };
+        for (answers, ends) in [
+            (
+                [hold.clone(), Reply::GoOn.bytes()],
+                stopped("waits for the person"),
+            ),
+            (
+                [context.clone(), hold.clone()],
+                stopped("waits for the person"),
+            ),
+            (
+                [hold.clone(), refuse.clone()],
+                stopped("waits for the person"),
+            ),
+            (
+                [refuse.clone(), hold.clone()],
+                stopped("not on this branch"),
+            ),
+            (
+                [context.clone(), context.clone()],
+                tool("coordinator.t1", "cargo test"),
+            ),
+        ] {
+            assert_eq!(
+                ran(&tool_play(answers)),
+                ends,
+                "a held call ran, or a call with context did not run as its script says: look at Engine::answered and Engine::ran in crates/hive-testkit/src/fake/engine.rs"
+            );
+        }
+    }
+
+    /// A prompt that nobody typed is said on each hook before it begins its turn. A refusal or a
+    /// hold on either hook keeps it out: it is said on no surface after, begins no turn, and the
+    /// session goes on with the step after it. Any other answer lets it in. A prompt that the
+    /// person typed is asked nothing before.
+    #[test]
+    fn a_prompt_that_nobody_typed_is_asked_before_and_a_hold_keeps_it_out() {
+        let prompt = |nobody: bool| {
+            script(vec![
+                (0, Step::Start { resumed_from: None }),
+                (
+                    0,
+                    Step::Prompt {
+                        text: "Warm the cache.".into(),
+                        nobody,
+                    },
+                ),
+                (1000, Step::End { exit: 0 }),
+            ])
+        };
+        let hold = Reply::Held {
+            why: "the session is cold".into(),
+        }
+        .bytes();
+        let refuse = Reply::Refused { why: "no".into() }.bytes();
+        let context = Reply::Context {
+            texts: vec!["the cache is cold".into()],
+        }
+        .bytes();
+        let play = |nobody: bool, answers: [Vec<u8>; 2]| -> Vec<Line> {
+            played(&mut engine(prompt(nobody), all()), |one| {
+                match (line(one).moment, one.surface) {
+                    (Moment::Before, Surface::HookHttp) => Some(answers[0].clone()),
+                    (Moment::Before, Surface::HookCommand) => Some(answers[1].clone()),
+                    _ => go_on(one),
+                }
+            })
+            .iter()
+            .flatten()
+            .map(line)
+            .collect()
+        };
+        let before = |lines: &[Line]| {
+            lines
+                .iter()
+                .filter(|line| line.moment == Moment::Before)
+                .count()
+        };
+        let turns = |lines: &[Line]| {
+            lines
+                .iter()
+                .filter(|line| line.moment == Moment::After)
+                .filter(|line| matches!(line.step, Step::Prompt { .. }))
+                .count()
+        };
+        for answers in [
+            [hold.clone(), Reply::GoOn.bytes()],
+            [Reply::GoOn.bytes(), hold.clone()],
+            [context.clone(), refuse.clone()],
+        ] {
+            let lines = play(true, answers);
+            assert_eq!(
+                (before(&lines), turns(&lines)),
+                (2, 0),
+                "a prompt that nobody typed was not asked on both hooks, or a hold or a refusal let it in: look at Engine::step in crates/hive-testkit/src/fake/engine.rs"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.moment == Moment::After)
+                    .all(|line| line.turn.is_none()),
+                "a prompt that was kept out began a turn"
+            );
+        }
+        for answers in [
+            [Reply::GoOn.bytes(), Reply::GoOn.bytes()],
+            [context.clone(), context.clone()],
+        ] {
+            let lines = play(true, answers);
+            assert_eq!(
+                (before(&lines), turns(&lines)),
+                (2, 4),
+                "a prompt that nobody typed and that the answers let in was not said after on the four surfaces that state it"
+            );
+        }
+        let typed = play(false, [hold.clone(), hold]);
+        assert_eq!(
+            (before(&typed), turns(&typed)),
+            (0, 4),
+            "a prompt that the person typed was asked before, or was kept out"
+        );
+    }
+
     /// An answer that is no reply of the dialect, and a hook that gives no answer, let the harness
     /// go on: the play is the play of answers that go on, byte for byte.
     #[test]
@@ -751,6 +924,7 @@ mod tests {
                     0,
                     Step::Prompt {
                         text: "Deliver the ticket.".into(),
+                        nobody: false,
                     },
                 ),
                 (5000, Step::Await(Awaited::Interrupt)),
@@ -822,7 +996,8 @@ mod tests {
                 Some(3),
                 9000,
                 Step::Prompt {
-                    text: "Go on.".into()
+                    text: "Go on.".into(),
+                    nobody: false
                 }
             )],
             "a follow-up that came before its wait is not said as the prompt of a turn, at the time and the count of its wait"

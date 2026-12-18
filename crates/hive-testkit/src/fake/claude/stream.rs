@@ -245,7 +245,7 @@ impl Stream {
         };
         let asks = self.started.prompt_tool.is_some();
         match said.step {
-            Step::Prompt { text } if self.started.replay => {
+            Step::Prompt { text, .. } if self.started.replay => {
                 lines.push(line("user", 0, user(json!(text))));
             }
             Step::Request(usage) => {

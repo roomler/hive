@@ -1344,7 +1344,10 @@ mod tests {
             "the answer to the request"
         );
         let lines: Vec<Line> = played.caught.iter().map(line).collect();
-        let prompt = |text: &str| Step::Prompt { text: text.into() };
+        let prompt = |text: &str| Step::Prompt {
+            text: text.into(),
+            nobody: false,
+        };
         let again = lines
             .iter()
             .position(|line| line.step == prompt("Again."))

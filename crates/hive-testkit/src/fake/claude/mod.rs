@@ -41,8 +41,26 @@
 //! paths, the scratch folder, the id of a prompt and the effort are invented. A sub-agent ends
 //! with its last message, and with no task in the background and no schedule of its session.
 //!
-//! The answer to each of the four points lets the harness go on: an empty answer or any object of
-//! JSON. None of the four takes a refusal or a rewrite that the engine acts on.
+//! # The replies that it reads
+//!
+//! A hook's answer is read as Claude Code reads the reply of a hook that waits, in the forms of the
+//! page "Hooks reference": an empty answer or an object of JSON reads, and anything else does not.
+//! Of an object, the first of these that it holds gives the verdict:
+//!
+//! | The reply holds | Verdict |
+//! |---|---|
+//! | `decision` `block`, with its `reason` | refused |
+//! | `hookSpecificOutput.permissionDecision` `deny`, with its `permissionDecisionReason` | refused |
+//! | `hookSpecificOutput.decision.behavior` `deny`, with its `message` | refused |
+//! | `hookSpecificOutput.permissionDecision` `ask`, with its `permissionDecisionReason` | held |
+//! | `hookSpecificOutput.updatedInput` or `hookSpecificOutput.updatedToolOutput` | rewritten, to the text where it is a text of JSON and to its JSON otherwise |
+//! | `hookSpecificOutput.additionalContext` | context, the one text |
+//! | anything else | it goes on |
+//!
+//! A held prompt (`UserPromptSubmit`) has the reply of a refused one, `decision` `block`, as Claude
+//! Code has no hold of a prompt of its own: so it reads as refused, and either keeps the prompt out.
+//! A hold of a permission asked for is the empty reply, with which Claude Code asks the person, and
+//! it reads as going on. The four points of a script take no answer that the engine acts on.
 //!
 //! # Flags and standard input
 //!
@@ -74,6 +92,37 @@ use super::dialect::{Dialect, Moment, Said, Started, Verdict};
 use super::engine::{Came, Emitted, Surface, Surfaces};
 use super::native::Native;
 use super::script::{Script, Step};
+
+/// The verdict of the reply of a hook, as the module doc lists the forms that Claude Code reads.
+fn verdict_of(reply: &Map<String, Value>) -> Verdict {
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).unwrap_or_default().to_owned();
+    let specific = reply.get("hookSpecificOutput");
+    let at = |key: &str| specific.and_then(|specific| specific.get(key));
+    let decision = at("permissionDecision").and_then(Value::as_str);
+    let reason = || text(at("permissionDecisionReason"));
+    let behavior = at("decision").and_then(|decision| decision.get("behavior"));
+    if reply.get("decision").and_then(Value::as_str) == Some("block") {
+        Verdict::Refused(text(reply.get("reason")))
+    } else if decision == Some("deny") {
+        Verdict::Refused(reason())
+    } else if behavior.and_then(Value::as_str) == Some("deny") {
+        Verdict::Refused(text(
+            at("decision").and_then(|decision| decision.get("message")),
+        ))
+    } else if decision == Some("ask") {
+        Verdict::Held(reason())
+    } else if let Some(rewritten) = at("updatedInput").or_else(|| at("updatedToolOutput")) {
+        Verdict::Rewritten(
+            rewritten
+                .as_str()
+                .map_or_else(|| rewritten.to_string(), str::to_owned),
+        )
+    } else if let Some(context) = at("additionalContext") {
+        Verdict::Context(vec![text(Some(context))])
+    } else {
+        Verdict::GoOn
+    }
+}
 
 /// The name of the harness, which its adapter declares.
 pub const HARNESS: &str = "claude-code";
@@ -185,13 +234,15 @@ impl Dialect for Claude {
     }
 
     fn reads(&self, surface: Surface, answer: &[u8]) -> Verdict {
-        let hook = matches!(surface, Surface::HookHttp | Surface::HookCommand);
-        let reads = answer.trim_ascii().is_empty()
-            || serde_json::from_slice::<Map<String, Value>>(answer).is_ok();
-        if hook && reads {
-            Verdict::GoOn
-        } else {
-            Verdict::Unread
+        if !matches!(surface, Surface::HookHttp | Surface::HookCommand) {
+            return Verdict::Unread;
+        }
+        if answer.trim_ascii().is_empty() {
+            return Verdict::GoOn;
+        }
+        match serde_json::from_slice::<Map<String, Value>>(answer) {
+            Ok(reply) => verdict_of(&reply),
+            Err(_) => Verdict::Unread,
         }
     }
 
@@ -302,6 +353,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Review the change.".into(),
+                    nobody: false,
                 },
             ),
             (
@@ -471,6 +523,65 @@ mod tests {
         )]);
         let said = played(resumed, &Surfaces(vec![Surface::HookCommand]));
         assert_eq!(said[0].1["source"], "resume");
+    }
+
+    /// Each form of a reply that Claude Code reads gives its verdict, a refusal before a hold, a
+    /// hold before a rewrite, and a rewrite before context.
+    #[test]
+    fn each_reply_of_a_hook_reads_as_claude_code_reads_it() {
+        let cases: [(&str, Verdict); 9] = [
+            (
+                r#"{"decision":"block","reason":"not here"}"#,
+                Verdict::Refused("not here".into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"no push"}}"#,
+                Verdict::Refused("no push".into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"no"}}}"#,
+                Verdict::Refused("no".into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"ask the person"}}"#,
+                Verdict::Held("ask the person".into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":"ls -a"}}"#,
+                Verdict::Rewritten("ls -a".into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"ls"}}}"#,
+                Verdict::Rewritten(r#"{"command":"ls"}"#.into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedToolOutput":"short"}}"#,
+                Verdict::Rewritten("short".into()),
+            ),
+            (
+                r#"{"hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"the cache is cold"}}"#,
+                Verdict::Context(vec!["the cache is cold".into()]),
+            ),
+            (
+                r#"{"decision":"block","reason":"first","hookSpecificOutput":{"permissionDecision":"ask","additionalContext":"later"}}"#,
+                Verdict::Refused("first".into()),
+            ),
+        ];
+        for (reply, verdict) in cases {
+            for surface in [Surface::HookCommand, Surface::HookHttp] {
+                assert_eq!(Claude.reads(surface, reply.as_bytes()), verdict, "{reply}");
+            }
+        }
+        let held_or_rewritten = r#"{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"wait","updatedInput":"ls"}}"#;
+        assert_eq!(
+            Claude.reads(Surface::HookHttp, held_or_rewritten.as_bytes()),
+            Verdict::Held("wait".into())
+        );
+        let allowed = r#"{"hookSpecificOutput":{"permissionDecision":"allow"}}"#;
+        assert_eq!(
+            Claude.reads(Surface::HookHttp, allowed.as_bytes()),
+            Verdict::GoOn
+        );
     }
 
     #[test]

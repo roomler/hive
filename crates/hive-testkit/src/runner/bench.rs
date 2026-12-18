@@ -6,7 +6,9 @@
 //!   bytes. A carrier of the same process ([`Direct`]) hands them to the adapter of that harness as
 //!   the input of their surface's source, and the events of the adapter go into the log. An ask of the adapter
 //!   is answered as the rules answer where no rule matches, [`Answer::go_on`], through the reply of
-//!   the adapter, and the reply goes back to the engine: no list of rules runs on the bench.
+//!   the adapter, and the reply goes back to the engine: no list of rules runs on the bench. The ask
+//!   before a prompt that the plan holds ([`Plan::held`]) is answered with a hold instead, by the
+//!   rule [`HOLDS`], as the cache guard holds a prompt that nobody typed.
 //! - **An event that Hive writes itself** is written as the scenario states it (the module doc of
 //!   [`crate::scenario`], "What Hive writes"). Its text is read by `ReadEvent::from_text`, and the
 //!   event is made again by `Event::new`: an entry that does not read in full as its kind fails the
@@ -81,7 +83,7 @@ use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, Rai
 use hive_core::placement::DialSetting;
 use hive_core::spine::{EndCause, Hosting, Project, ProjectFields, RotationCause, Trigger};
 use hive_core::time::{Duration, Timestamp};
-use hive_rules::contract::Answer;
+use hive_rules::contract::{Answer, Go, Point};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -96,6 +98,23 @@ use crate::golden::format::{Checkpoint, GoldenLog, InstallationFacts, LogError, 
 use crate::golden::standing::{Standing, Stated};
 use crate::scenario::HiveSays;
 use crate::scenario::expand::{Place, Plan, Steered};
+
+/// The rule in whose name the bench holds a prompt that the plan holds.
+pub const HOLDS: &str = "scenario-holds";
+
+/// The answer to the ask before a prompt that the plan holds.
+fn hold() -> Answer {
+    Answer {
+        go: Go::Held {
+            by: HOLDS
+                .parse()
+                .unwrap_or_else(|error| unreachable!("{HOLDS} is the name of a rule: {error:?}")),
+            reason: "the scenario holds this prompt".to_owned(),
+            item: None,
+        },
+        ..Answer::go_on()
+    }
+}
 
 /// Why a play on the bench did not give a log.
 #[derive(Debug)]
@@ -896,9 +915,15 @@ impl<'p> Recorder<'p> {
             }
             self.push(event)?;
         }
-        Ok(observed
-            .ask
-            .map(|ask| adapter.reply(ask.point, &Answer::go_on(), observed.tested.as_ref())))
+        let held = self.plan.held.contains(&self.place);
+        Ok(observed.ask.map(|ask| {
+            let answer = if held && ask.point == Point::PromptSubmitted {
+                hold()
+            } else {
+                Answer::go_on()
+            };
+            adapter.reply(ask.point, &answer, observed.tested.as_ref())
+        }))
     }
 
     /// The node that a session of the file runs on: the node of the world that it names, else the
@@ -2404,6 +2429,29 @@ hive:
             at("model_request.completed"),
             ["2030-01-07T08:11:00.000Z"],
             "the request after the follow-up runs from the time of the drive, and completes where it ends, the minute that it takes later"
+        );
+    }
+
+    /// A prompt that nobody typed is asked about before its turn, in a session of a version that
+    /// its adapter was tested against. One that the plan holds is answered with a hold and begins
+    /// no turn, and one that it lets in begins its turn.
+    #[test]
+    fn a_prompt_that_the_plan_holds_begins_no_turn() {
+        let text = format!(
+            "{HEAD}sessions:\n  - id: one\n    version: \"1.0\"\n    plays:\n      - prompt: \"Go.\"\n      - stop\n      - pause: 6m\n      - put: {{ text: \"Warm the cache.\", answer: held }}\n      - pause: 1m\n      - put: {{ text: \"Go on.\" }}\n      - usage: {{ input: 10, takes: 1m }}\n      - stop\n      - end\nhive:\n  - when: \"+0s\"\n    kind: run.started\n"
+        );
+        let plan = plan_of(&text);
+        assert_eq!(plan.held.len(), 1, "the plan holds the one prompt held");
+        let log = plays(&text).unwrap_or_else(|why| panic!("the scenario plays: {why}"));
+        let turns: Vec<String> = values(&log)
+            .iter()
+            .filter(|event| event["kind"] == "turn.started" && event["source"] == "hook")
+            .map(|event| event["at"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(
+            turns,
+            ["2030-01-07T08:00:00.000Z", "2030-01-07T08:07:00.000Z"],
+            "the prompt that the plan holds began a turn, or the one that it lets in did not: look at the reply in Recorder::observe of crates/hive-testkit/src/runner/bench.rs"
         );
     }
 

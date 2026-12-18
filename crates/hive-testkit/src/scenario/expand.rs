@@ -10,6 +10,7 @@
 //! |---|---|
 //! | the start | `start`, at `starts`, and for each further session of a `count`, `every` later |
 //! | `prompt`, `spawn`, `question`, `compact`, `status`, `stop`, `end` | the step of that name |
+//! | `put` | a prompt that nobody typed. The harness asks its hooks before it, where its dialect does. With `answer: held` its hook holds it, so it begins no turn (the bench answers the hook with a hold, which reaches a session of a version that its adapter was tested against): until the next `prompt`, `put`, `wait`, `rotate` or `end`, only a `pause` may follow it, and anything else is refused |
 //! | `usage` | one request, which takes its `takes` |
 //! | `tool` | one call, which takes its `takes`. Without a `result` it gives three invented words |
 //! | `permission` | one ask. Where it is `decided`, the decision, after the person's answer, and where it is allowed, the call that it asked for, under the id of the ask, which takes its `takes` and gives its `result`, or three invented words |
@@ -89,7 +90,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde_json::Value;
 
-use super::{Drive, HiveSays, Play, RotateOf, RunOf, Scenario, SessionOf, Span, World};
+use super::{Drive, HiveSays, Play, PutAnswer, RotateOf, RunOf, Scenario, SessionOf, Span, World};
 use crate::fake::engine::{Surface, Surfaces};
 use crate::fake::native::HARNESS;
 use crate::fake::script::{Awaited, Decision, SCRIPT, Script, Step, Timed, ToolEnd, Usage};
@@ -136,6 +137,9 @@ pub struct Plan {
     pub moves: Vec<(Place, Moved)>,
     /// The last place.
     pub last: u64,
+    /// The places of the prompts that nobody typed and that their hook holds (`answer: held`):
+    /// whoever plays the plan answers the ask before each with a hold.
+    pub held: BTreeSet<u64>,
 }
 
 impl Plan {
@@ -229,6 +233,7 @@ fn share(of: u64, among: u64, at: u64) -> u64 {
 fn play_name(play: &Play) -> &'static str {
     match play {
         Play::Prompt(_) => "prompt",
+        Play::Put(_) => "put",
         Play::Spawn(_) => "spawn",
         Play::Usage(_) => "usage",
         Play::Tool(_) => "tool",
@@ -299,7 +304,11 @@ enum Awaits {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Draft {
     Start,
-    Prompt(String),
+    Prompt {
+        text: String,
+        nobody: bool,
+        held: bool,
+    },
     Spawn(usize),
     Request {
         input: u64,
@@ -437,6 +446,25 @@ impl<'s> Plays<'s> {
                 ));
             }
             let name = play_name(play);
+            let held = self.draws[script]
+                .steps
+                .last()
+                .is_some_and(|step| matches!(step.draft, Draft::Prompt { held: true, .. }));
+            let outside = !matches!(
+                play,
+                Play::Prompt(_)
+                    | Play::Put(_)
+                    | Play::Wait(_)
+                    | Play::Rotate(_)
+                    | Play::End
+                    | Play::Pause(_)
+                    | Play::Part(_)
+            );
+            if held && outside {
+                return refuse(format!(
+                    "the session {id} plays `{name}` after a prompt that its hook holds, which begins no turn"
+                ));
+            }
             let at = self.play(entry, play, pause, depth)?;
             self.named.entry((entry, name)).or_default().push(at);
             last = at.or(last);
@@ -455,7 +483,22 @@ impl<'s> Plays<'s> {
         let id = self.entries[entry].id.clone();
         let name = play_name(play);
         let step = match play {
-            Play::Prompt(text) => self.push(Draft::Prompt(text.clone()), 0, pause, name),
+            Play::Prompt(text) => {
+                let draft = Draft::Prompt {
+                    text: text.clone(),
+                    nobody: false,
+                    held: false,
+                };
+                self.push(draft, 0, pause, name)
+            }
+            Play::Put(put) => {
+                let draft = Draft::Prompt {
+                    text: put.text.clone(),
+                    nobody: true,
+                    held: put.answer == Some(PutAnswer::Held),
+                };
+                self.push(draft, 0, pause, name)
+            }
             Play::Spawn(worker) => {
                 let Some(spawned) = self.entry_of(worker) else {
                     return refuse(format!(
@@ -1762,6 +1805,7 @@ impl Made {
         let places = &self.ordered.places;
         let mut scripts = Vec::new();
         let mut sessions = Vec::new();
+        let mut held = BTreeSet::new();
         for (script, draw) in plays.draws.iter().enumerate() {
             let entry = &plays.entries[draw.entry];
             let session = if draw.generation == 1 {
@@ -1783,9 +1827,15 @@ impl Made {
                 .enumerate()
                 .map(|(index, pending)| {
                     let (turn_of, at_ms) = places[&Node::Step((script, index))];
+                    if let Draft::Prompt { held: true, .. } = pending.draft {
+                        held.insert(turn_of);
+                    }
                     let step = match &pending.draft {
                         Draft::Start => Step::Start { resumed_from: None },
-                        Draft::Prompt(text) => Step::Prompt { text: text.clone() },
+                        Draft::Prompt { text, nobody, .. } => Step::Prompt {
+                            text: text.clone(),
+                            nobody: *nobody,
+                        },
                         Draft::Spawn(worker) => Step::Spawn {
                             session: plays.entries[*worker].id.clone(),
                             role: None,
@@ -1952,6 +2002,7 @@ impl Made {
             checkpoints: points,
             moves: moved,
             last,
+            held,
         }
     }
 }
@@ -2046,7 +2097,8 @@ mod tests {
             [
                 &Step::Start { resumed_from: None },
                 &Step::Prompt {
-                    text: "Deliver the ticket.".to_owned()
+                    text: "Deliver the ticket.".to_owned(),
+                    nobody: false
                 },
                 &Step::Spawn {
                     session: "developer".to_owned(),
@@ -2354,6 +2406,7 @@ mod tests {
         };
         let prompt = Step::Prompt {
             text: "a text".to_owned(),
+            nobody: false,
         };
         let limit = |at: u64| Step::Limit {
             window: "five_hour".to_owned(),
@@ -2611,6 +2664,64 @@ mod tests {
                 .contains("the session one ends its plays with 1m of pause that no step follows"),
             "{trailing}"
         );
+    }
+
+    /// A prompt that nobody typed is put in as a prompt of its script that says so, and a prompt
+    /// that the person typed as one that does not. One that its hook holds begins no turn: only a
+    /// pause, a prompt, a wait, a rotation or the end may follow it.
+    #[test]
+    fn a_prompt_that_nobody_typed_is_put_and_one_held_begins_no_turn() {
+        let text = format!(
+            "{HEAD}sessions:\n  - id: one\n    plays:\n      - prompt: Begin.\n      - stop\n      - pause: 6m\n      - put: {{ text: Warm the cache., answer: held }}\n      - pause: 1m\n      - put: {{ text: Go on. }}\n      - tool: {{ name: Bash, input: ls }}\n      - stop\n      - end\n"
+        );
+        let plan = planned(&text);
+        let prompts: Vec<(&str, bool)> = steps(script(&plan, "one"))
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::Prompt { text, nobody } => Some((text.as_str(), *nobody)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            prompts,
+            [
+                ("Begin.", false),
+                ("Warm the cache.", true),
+                ("Go on.", true)
+            ]
+        );
+        for after in [
+            "      - tool: { name: Bash, input: pwd }\n",
+            "      - stop\n",
+            "      - usage: { input: 1 }\n",
+        ] {
+            let refusal = refused(&text.replace(
+                "      - pause: 1m\n",
+                &format!("      - pause: 1m\n{after}"),
+            ));
+            assert!(
+                refusal.contains("after a prompt that its hook holds, which begins no turn"),
+                "{refusal}"
+            );
+        }
+        let waits = format!(
+            "{}drive:\n  - when: \"+10m\"\n    steer: stop\n    session: one\n",
+            text.replace(
+                "      - pause: 1m\n",
+                "      - pause: 1m\n      - wait: stop\n"
+            )
+        );
+        planned(&waits);
+        let unknown = scenario_refused(&text.replace("answer: held", "answer: refused"));
+        assert!(unknown.contains("refused"), "{unknown}");
+    }
+
+    /// The refusal of the reader of a scenario.
+    fn scenario_refused(text: &str) -> String {
+        match read(Path::new("test.yaml"), text) {
+            Ok(scenario) => panic!("the scenario reads: {scenario:?}"),
+            Err(why) => why.to_string(),
+        }
     }
 
     /// The index of the script of a session, by its id, in a plan.
