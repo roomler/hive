@@ -24,6 +24,15 @@
 // of its build: so a raise of the revision, which every change that adds to the contract makes,
 // changes no fixture, and the check holds the rest of every answer as the mock gave it. The tests
 // that replay a fixture read the revision from the document of the API (`revision`).
+//
+// A fixture holds, in the same answer, what the installation serves, what it reserves and the
+// version of its build as the placeholders `$serves`, `$reserved` and `$build` (`SERVES`,
+// `RESERVED`, `BUILD`): so a resource that a change adds to what the mock serves, a resource of a
+// later phase that a change builds and a raise of the version change no fixture, as a raise of the
+// revision changes none. The tests that replay a fixture read the three from one source, the
+// example of the mock for that route (`installed`),
+// `crates/hive-testkit/src/mock_api/examples/installation.get.json`, which the check of the mock
+// holds to what the mock answers, and which holds the build as `$build` itself.
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -99,8 +108,61 @@ export function path(log: string, after: number, narrowed: boolean): string {
  * /v1/installation`. */
 export const REVISION = "$revision";
 
-/** The target whose answer names the revision of the API. */
+/** What a fixture holds in place of what the installation serves, in the answer of `GET
+ * /v1/installation`. */
+export const SERVES = "$serves";
+
+/** What a fixture holds in place of what the installation reserves, in the same answer. */
+export const RESERVED = "$reserved";
+
+/** What a fixture holds in place of the version of the build of the installation, in the same
+ * answer, as the examples of the mock hold it. */
+export const BUILD = "$build";
+
+/** The target whose answer names the revision of the API, what the installation serves and
+ * reserves, and its build. */
 const INSTALLATION = "/v1/installation";
+
+/** The example of the mock for `GET /v1/installation`, which the check of the mock holds to what
+ * the mock answers. */
+export const EXAMPLE = join(UI, "..", "crates", "hive-testkit", "src", "mock_api", "examples", "installation.get.json");
+
+/** What the installation serves and reserves, and the version of its build. */
+export type Installed = { serves: string[]; reserved: string[]; build: string };
+
+/** What the mock serves and reserves and the version of its build, as its example of `GET
+ * /v1/installation` names them. */
+export function installed(example: string = EXAMPLE): Installed {
+  const body = (JSON.parse(readFileSync(example, "utf8")) as { answer?: { body?: Record<string, unknown> } }).answer?.body ?? {};
+  const { serves, reserved, build } = body;
+  if (!names(serves)) throw new Error(`the example ${example} names ${JSON.stringify(serves ?? null)} as what the mock serves, which is no list of names`);
+  if (!names(reserved)) throw new Error(`the example ${example} names ${JSON.stringify(reserved ?? null)} as what the mock reserves, which is no list of names`);
+  if (!built(build)) throw new Error(`the example ${example} names ${JSON.stringify(build ?? null)} as the build of the mock, which is no text`);
+  return { serves, reserved, build };
+}
+
+/** Whether `value` is a revision of the API as the mock answers it: a whole number. */
+function whole(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/** Whether `value` is a list of names, as the mock answers what it serves and what it reserves. */
+function names(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((one) => typeof one === "string");
+}
+
+/** Whether `value` is a build as the mock answers it: text that is not empty. */
+function built(value: unknown): value is string {
+  return typeof value === "string" && value !== "";
+}
+
+/** The members of the installation that a fixture holds as placeholders, each with its
+ * placeholder and whether a value of the answer is of the form that the placeholder stands for. */
+const MEMBERS: readonly (readonly [keyof Installed, string, (value: unknown) => boolean])[] = [
+  ["serves", SERVES, names],
+  ["reserved", RESERVED, names],
+  ["build", BUILD, built],
+];
 
 /** The revision of the API that the document of this checkout describes: the document's
  * `info.version` is `<major>.<revision>.0`. */
@@ -111,33 +173,71 @@ export function revision(document: string = DOCUMENT): number {
   return Number(parts[1]);
 }
 
-/** The answer of `GET /v1/installation` with `by` in place of the revision of the API where it
- * holds one that `is` takes, and any other answer as it is. */
-function replaced(asked: string, answer: unknown, is: (value: unknown) => boolean, by: unknown): unknown {
+/** The answer of `GET /v1/installation` with its revision of the API and each of its members of
+ * `MEMBERS`, where it holds them, as `revision` and `member` give it from the value that the
+ * answer holds, and any other answer as it is. */
+function replaced(
+  asked: string,
+  answer: unknown,
+  revision: (value: unknown) => unknown,
+  member: (name: keyof Installed, value: unknown) => unknown,
+): unknown {
   if (asked !== INSTALLATION || typeof answer !== "object" || answer === null) return answer;
-  const api = (answer as { api?: unknown }).api;
-  if (typeof api !== "object" || api === null || !is((api as { revision?: unknown }).revision)) return answer;
-  return { ...answer, api: { ...api, revision: by } };
+  let given = answer as Record<string, unknown>;
+  const api = given.api;
+  if (typeof api === "object" && api !== null && "revision" in api) {
+    given = { ...given, api: { ...api, revision: revision((api as { revision: unknown }).revision) } };
+  }
+  for (const [name] of MEMBERS) if (name in given) given = { ...given, [name]: member(name, given[name]) };
+  return given;
 }
 
-/** An answer as a fixture holds it: a revision that is a whole number becomes the placeholder,
- * and anything else stays as the mock gave it, so that the check finds it. */
+/** An answer as a fixture holds it: a revision that is a whole number, a list of names served, a
+ * list of names reserved and a build that is text become their placeholders, and anything else
+ * stays as the mock gave it, so that the check finds it. */
 export function held(asked: string, answer: unknown): unknown {
-  return replaced(asked, answer, (value) => Number.isSafeInteger(value) && (value as number) >= 0, REVISION);
+  return replaced(
+    asked,
+    answer,
+    (value) => (whole(value) ? REVISION : value),
+    (name, value) => {
+      const [, placeholder, is] = MEMBERS.find(([one]) => one === name) as (typeof MEMBERS)[number];
+      return is(value) ? placeholder : value;
+    },
+  );
 }
 
-/** An answer as a fixture is replayed: the placeholder becomes the revision `number`. */
-export function filled(asked: string, answer: unknown, number: number): unknown {
-  return replaced(asked, answer, (value) => value === REVISION, number);
+/** An answer as a fixture is replayed: the placeholders become the revision `number` and the
+ * members of `given`. */
+export function filled(asked: string, answer: unknown, number: number, given: Installed): unknown {
+  return replaced(
+    asked,
+    answer,
+    (value) => (value === REVISION ? number : value),
+    (name, value) => {
+      const [, placeholder] = MEMBERS.find(([one]) => one === name) as (typeof MEMBERS)[number];
+      if (value !== placeholder) return value;
+      const member = given[name];
+      return Array.isArray(member) ? [...member] : member;
+    },
+  );
 }
 
 /** The fixtures of one sample run at one checkpoint, whole and narrowed, each answer with the
- * revision of the document of the API in place of the placeholder. */
+ * revision of the document of the API, and what the mock's example serves and reserves and its
+ * build, in place of the placeholders. */
 export function fixtures(log: string, after: number): Recorded[] {
   const number = revision();
+  const example = installed();
   return [false, true].flatMap((narrowed) => {
     const file = JSON.parse(readFileSync(path(log, after, narrowed), "utf8")) as File;
-    return file.answers.map(({ asked, answer }) => ({ log, after, asked, narrowed, answer: filled(asked, answer, number) }));
+    return file.answers.map(({ asked, answer }) => ({
+      log,
+      after,
+      asked,
+      narrowed,
+      answer: filled(asked, answer, number, example),
+    }));
   });
 }
 
