@@ -107,6 +107,14 @@ impl Book {
         self.ends.get(&timer)
     }
 
+    /// Every timer that the book knows, set or ended, in the order of their ids.
+    pub fn timers(&self) -> Vec<TimerId> {
+        let mut all: Vec<TimerId> = self.sets.keys().chain(self.ends.keys()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
     /// The firings of a job, each with the time of its event, the latest first.
     pub fn fired(&self, job: &JobName) -> Vec<(Timestamp, &Fired)> {
         let mut fired: Vec<_> = self

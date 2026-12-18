@@ -21,3 +21,12 @@ pub mod record;
 pub mod seed;
 pub mod when;
 pub mod write;
+
+#[cfg(test)]
+mod points;
+
+#[cfg(test)]
+mod port;
+
+#[cfg(test)]
+mod kill;
