@@ -24,10 +24,20 @@ use super::{Answer as Answered, Check, Whole, cursor_of};
 /// The codes that no request of a client provokes from a server without faults, each with the
 /// reason. Every other code of [`ErrorCode::ALL`] is asked by a case of the check, and a test of
 /// the check holds it so.
-pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[(
-    ErrorCode::Internal,
-    "a fault of the server, which no request provokes from a server without faults",
-)];
+pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[
+    (
+        ErrorCode::CommandConflict,
+        "no route of this revision runs a command: the first that does names it among its errors, and a case of the check asks it",
+    ),
+    (
+        ErrorCode::CommandRefused,
+        "no route of this revision runs a command: the first that does names it among its errors, and a case of the check asks it",
+    ),
+    (
+        ErrorCode::Internal,
+        "a fault of the server, which no request provokes from a server without faults",
+    ),
+];
 
 /// An id of the form of every id of the API that the seed log holds nowhere.
 const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";

@@ -98,6 +98,10 @@ pub enum Answer {
     Json(SchemaFn),
     /// `201` with a JSON body of this schema.
     Created(SchemaFn),
+    /// `202` with a JSON body of [`Accepted`](crate::contract::command::Accepted): a command that
+    /// the server took, answered once what it wrote is kept. Every command answers with that body,
+    /// so the variant names no schema of its own.
+    Accepted,
     /// `200` with the frames of `text/event-stream`, the data of each of these kinds a JSON body
     /// of its schema ([`crate::contract::live`]).
     Stream(&'static [FrameKind]),
@@ -109,6 +113,7 @@ impl Answer {
         match self {
             Self::Json(_) | Self::Stream(_) => 200,
             Self::Created(_) => 201,
+            Self::Accepted => 202,
         }
     }
 
@@ -116,6 +121,7 @@ impl Answer {
     pub fn schemas(self) -> Vec<SchemaFn> {
         match self {
             Self::Json(schema) | Self::Created(schema) => vec![schema],
+            Self::Accepted => vec![schema::<crate::contract::command::Accepted>],
             Self::Stream(frames) => frames.iter().map(|frame| frame.data).collect(),
         }
     }
@@ -223,7 +229,7 @@ impl Route {
     }
 }
 
-fn schema<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
+pub(super) fn schema<T: JsonSchema>(generator: &mut SchemaGenerator) -> Schema {
     generator.subschema_for::<T>()
 }
 
@@ -1026,11 +1032,32 @@ mod tests {
         );
     }
 
+    /// A command is answered `202` with the body of `Accepted`, whichever route runs it.
+    #[test]
+    fn an_accepted_command_is_202_with_the_body_of_accepted() {
+        assert_eq!(Answer::Accepted.status(), 202);
+        let made = |schemas: Vec<SchemaFn>| {
+            let mut generator = SchemaGenerator::default();
+            schemas
+                .into_iter()
+                .map(|schema| schema(&mut generator))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            made(Answer::Accepted.schemas()),
+            made(vec![schema::<crate::contract::command::Accepted>])
+        );
+        assert_ne!(
+            made(Answer::Accepted.schemas()),
+            made(vec![schema::<Problem>])
+        );
+    }
+
     #[test]
     fn every_answer_is_a_success() {
         for route in ROUTES {
             assert!(
-                matches!(route.answer.status(), 200 | 201),
+                matches!(route.answer.status(), 200..=202),
                 "{} answers with {}",
                 route.id,
                 route.answer.status()

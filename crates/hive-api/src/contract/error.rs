@@ -45,6 +45,12 @@ pub enum ErrorCode {
     /// A cursor of another store, or of a position this store does not have. `410`. On the live
     /// stream the same case is a `reset` frame instead.
     CursorUnknown,
+    /// A command whose id the server took before with another path or body, or that was checked
+    /// against a state that another command has changed since. `409`.
+    CommandConflict,
+    /// A command that a check before writing refuses, such as an answer that does not fit its
+    /// question: the message names the rule. `422`.
+    CommandRefused,
     /// A route of a reserved resource, or a route of a resource that the server does not serve
     /// yet: `GET /v1/installation` names under `serves` the resources that it serves. `501`.
     NotBuilt,
@@ -59,7 +65,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every code of this build. [`ErrorCode::Other`] is none of them.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::HostRefused,
         Self::OriginRefused,
         Self::TokenMissing,
@@ -73,6 +79,8 @@ impl ErrorCode {
         Self::BadBody,
         Self::BodyTooLarge,
         Self::CursorUnknown,
+        Self::CommandConflict,
+        Self::CommandRefused,
         Self::NotBuilt,
         Self::Busy,
         Self::Internal,
@@ -89,6 +97,8 @@ impl ErrorCode {
             Self::BadParameter | Self::CursorMalformed | Self::BadBody => 400,
             Self::BodyTooLarge => 413,
             Self::CursorUnknown => 410,
+            Self::CommandConflict => 409,
+            Self::CommandRefused => 422,
             Self::NotBuilt => 501,
             Self::Busy => 503,
             Self::Internal | Self::Other => 500,
@@ -111,6 +121,8 @@ impl ErrorCode {
             Self::BadBody => "bad_body",
             Self::BodyTooLarge => "body_too_large",
             Self::CursorUnknown => "cursor_unknown",
+            Self::CommandConflict => "command_conflict",
+            Self::CommandRefused => "command_refused",
             Self::NotBuilt => "not_built",
             Self::Busy => "busy",
             Self::Internal => "internal",
@@ -179,6 +191,8 @@ mod tests {
             | ErrorCode::BadBody
             | ErrorCode::BodyTooLarge
             | ErrorCode::CursorUnknown
+            | ErrorCode::CommandConflict
+            | ErrorCode::CommandRefused
             | ErrorCode::NotBuilt
             | ErrorCode::Busy
             | ErrorCode::Internal => true,
@@ -215,9 +229,20 @@ mod tests {
     }
 
     #[test]
+    fn a_command_in_conflict_is_409_and_one_refused_is_422() {
+        assert_eq!(ErrorCode::CommandConflict.status(), 409);
+        assert_eq!(ErrorCode::CommandRefused.status(), 422);
+        let problem: Problem = serde_json::from_str(
+            r#"{"error":"command_refused","message":"m","parameter":null,"cursor":null}"#,
+        )
+        .expect("the JSON of the test reads as its type");
+        assert_eq!(problem.error, ErrorCode::CommandRefused);
+    }
+
+    #[test]
     fn a_code_of_a_later_revision_is_read_as_other() {
         let problem: Problem = serde_json::from_str(
-            r#"{"error":"command_conflict","message":"m","parameter":null,"cursor":null,"later":1}"#,
+            r#"{"error":"a_later_code","message":"m","parameter":null,"cursor":null,"later":1}"#,
         )
         .expect("the JSON of the test reads as its type");
         assert_eq!(problem.error, ErrorCode::Other);

@@ -37,6 +37,7 @@
 use schemars::{Schema, SchemaGenerator};
 use serde_json::{Map, Value, json};
 
+use super::command::Accepted;
 use super::cursor::Cursor;
 use super::door::{self, BODY_MOST};
 use super::error::{ErrorCode, Problem};
@@ -46,7 +47,7 @@ use super::live::{
 use super::proof::{NONCE, NONCE_ABOUT, NONCE_PATTERN, PROOF, PROOF_ABOUT, PROOF_PATTERN};
 use super::query::Default;
 use super::resource::Resource;
-use super::routes::{Answer, Method, ROUTES, Route, SchemaFn, Takes};
+use super::routes::{Answer, Method, ROUTES, Route, SchemaFn, Takes, schema};
 use super::{MAJOR, REVISION};
 
 /// The file of the document, from the root of the repository.
@@ -211,15 +212,21 @@ fn refused(route: &Route, problem: &Value) -> Map<String, Value> {
     by_status
 }
 
+/// The answer of a route with a JSON body of `schema`.
+fn body(route: &Route, generator: &mut SchemaGenerator, schema: SchemaFn) -> Value {
+    json!({
+        "description": route.summary,
+        "headers": answer_headers(route.answer.status()),
+        "content": { "application/json": { "schema": made(generator, schema) } },
+    })
+}
+
 /// The answer of a route that does not refuse.
 fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
     let status = route.answer.status().to_string();
     let answer = match route.answer {
-        Answer::Json(schema) | Answer::Created(schema) => json!({
-            "description": route.summary,
-            "headers": answer_headers(route.answer.status()),
-            "content": { "application/json": { "schema": made(generator, schema) } },
-        }),
+        Answer::Json(schema) | Answer::Created(schema) => body(route, generator, schema),
+        Answer::Accepted => body(route, generator, schema::<Accepted>),
         Answer::Stream(frames) => {
             let frames: Vec<Value> = frames
                 .iter()
