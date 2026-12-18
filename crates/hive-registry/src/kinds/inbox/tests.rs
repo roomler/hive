@@ -10,10 +10,26 @@ use crate::registry::load;
 /// The id of the project of the repository of a test.
 const SHOP: &str = "0193a5b2-7c00-7abc-8def-0123456789ab";
 
+/// The id of the project that the home keeps, `other`, beside the project of the repository.
+const OTHER: &str = "0193a5b2-7c00-7abc-8def-0123456789ac";
+
 /// The snapshot of an inbox file in the home, and of one in a repository whose project is `shop`,
-/// where each is given.
+/// where each is given. The home also keeps the project `other`, without an inbox file.
 fn loaded(home: Option<&str>, repository: Option<&str>) -> Snapshot {
+    loaded_with(home, repository, None)
+}
+
+/// As [`loaded`], with an inbox file in the folder of the kept project `other`, where given.
+fn loaded_with(home: Option<&str>, repository: Option<&str>, kept: Option<&str>) -> Snapshot {
     let memory = Memory::new();
+    let other = Path::new("home").join("projects").join("other");
+    memory.write(
+        &other.join("project.toml"),
+        format!("id = \"{OTHER}\"\n").as_bytes(),
+    );
+    if let Some(text) = kept {
+        memory.write(&other.join("inbox.toml"), text.as_bytes());
+    }
     if let Some(text) = home {
         memory.write(&Path::new("home").join("inbox.toml"), text.as_bytes());
     }
@@ -64,6 +80,10 @@ fn pattern(text: &str) -> Pattern {
 
 fn shop() -> ProjectId {
     SHOP.parse().unwrap_or_else(|_| panic!("an id"))
+}
+
+fn other() -> ProjectId {
+    OTHER.parse().unwrap_or_else(|_| panic!("an id"))
 }
 
 /// The example of the module doc.
@@ -125,6 +145,14 @@ fn a_project_file_may_only_ask() {
         let snapshot = loaded(None, Some(answers));
         assert_eq!(said(&snapshot), [(1, 1, Code::WrongValue)], "{answers}");
         assert!(in_force(&snapshot).is_empty());
+        // The folder of a project that the home keeps holds a project's file too.
+        let snapshot = loaded_with(None, None, Some(answers));
+        assert_eq!(
+            said(&snapshot),
+            [(1, 1, Code::WrongValue)],
+            "kept: {answers}"
+        );
+        assert!(in_force(&snapshot).is_empty());
     }
     let asks = "[[rule]]\nname = \"pushes\"\nask = { classes = [\"execute\"], patterns = [\"git push*\"] }\n";
     let snapshot = loaded(None, Some(asks));
@@ -135,11 +163,29 @@ fn a_project_file_may_only_ask() {
     assert_eq!(rules[0].scope, Scope::Projects(vec![shop()]));
     let names = "[[rule]]\nname = \"pushes\"\nprojects = [\"shop\"]\nask = {}\n";
     assert_eq!(said(&loaded(None, Some(names))), [(3, 1, Code::WrongValue)]);
+    assert_eq!(
+        said(&loaded_with(None, None, Some(names))),
+        [(3, 1, Code::WrongValue)]
+    );
+    let snapshot = loaded_with(None, None, Some(asks));
+    assert_eq!(said(&snapshot), []);
+    let rules = in_force(&snapshot);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].project, Some(other()));
+    assert_eq!(rules[0].scope, Scope::Projects(vec![other()]));
 }
 
 #[test]
 fn an_execute_rule_names_its_commands() {
-    for class in ["execute", "write", "network", "connector:tracker"] {
+    // A mixed list names its patterns where any one class does.
+    for class in [
+        "execute",
+        "write",
+        "network",
+        "connector:tracker",
+        "read\", \"execute",
+        "browser\", \"delegate\", \"write",
+    ] {
         let text = format!("[[rule]]\nname = \"all\"\nyes = {{ classes = [\"{class}\"] }}\n");
         let snapshot = loaded(Some(&text), None);
         assert_eq!(said(&snapshot), [(3, 1, Code::MissingKey)], "{class}");
@@ -255,6 +301,7 @@ fn the_rules_in_force_find_their_projects_and_a_path_of_no_project_is_a_warning(
     assert_eq!(
         found,
         [
+            // The kept project `other` is in the snapshot too, and the rule does not name it.
             ("tests", None, &Scope::Projects(vec![shop()])),
             ("all", None, &Scope::Everywhere),
             ("own", Some(shop()), &Scope::Projects(vec![shop()])),

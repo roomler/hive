@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 hive-analyse = { path = "../hive-analyse" }
 hive-core = { path = "../hive-core" }
+hive-registry = { path = "../hive-registry" }
 hive-store = { path = "../hive-store" }
 jiff.workspace = true
 serde.workspace = true

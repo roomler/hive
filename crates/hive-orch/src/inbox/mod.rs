@@ -18,6 +18,7 @@ pub mod item;
 pub mod note;
 pub mod rank;
 pub mod record;
+pub mod rules;
 pub mod source;
 
 #[cfg(test)]
