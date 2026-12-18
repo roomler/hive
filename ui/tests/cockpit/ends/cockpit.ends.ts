@@ -176,6 +176,10 @@ const box = (project: string): string => `#filter-list label[data-id="${project}
 /** The button of the filter. */
 const FILTER = ".head .filter > button.named";
 
+/** The links of the tabs that are built, and the link of the Cockpit among them. */
+const TAB_LINKS = "nav.tabs a";
+const COCKPIT_LINK = 'nav.tabs a[href^="/ui/cockpit"]';
+
 test("each panel shows the numbers of the API for every sample run at every checkpoint, and for the caches", async () => {
   // The cache log holds checkpoints between two whole minutes, at which the page makes its figures
   // at the time of its answers and not at the minute below it.
@@ -322,10 +326,11 @@ test("the filter holds across the tabs and going back restores the choice before
     await tab.waitAddress(`/ui/cockpit?project=${internal},${website}`);
     await shows(tab, running, [internal, website]);
     await tab.press("Escape");
-    // The link of a tab keeps the choice: the Cockpit is the one tab that is built.
-    assert.deepEqual(await tab.texts("nav.tabs a"), ["Cockpit"]);
-    assert.equal(await tab.attribute("nav.tabs a", "href"), `/ui/cockpit?project=${internal},${website}`);
-    await tab.click("nav.tabs a");
+    // The link of a tab keeps the choice. The Cockpit is the first of the tabs that are built,
+    // and each other tab is the block's own that builds it.
+    assert.equal((await tab.texts(TAB_LINKS))[0], "Cockpit");
+    assert.equal(await tab.attribute(COCKPIT_LINK, "href"), `/ui/cockpit?project=${internal},${website}`);
+    await tab.click(COCKPIT_LINK);
     await tab.waitAddress(`/ui/cockpit?project=${internal},${website}`);
     await shows(tab, running, [internal, website]);
     await tab.back();
@@ -354,8 +359,8 @@ test("where within a tab the address is stands through the door, the filter, a r
     await tab.reload();
     assert.equal(await tab.address(), `${inside}?project=${billing}`);
     await shows(tab, running, [billing]);
-    assert.equal(await tab.attribute("nav.tabs a", "href"), `/ui/cockpit?project=${billing}`);
-    await tab.click("nav.tabs a");
+    assert.equal(await tab.attribute(COCKPIT_LINK, "href"), `/ui/cockpit?project=${billing}`);
+    await tab.click(COCKPIT_LINK);
     await tab.waitAddress(`/ui/cockpit?project=${billing}`);
     await shows(tab, running, [billing]);
     await tab.back();
@@ -436,7 +441,9 @@ test("every control is reached with the keyboard in the order of the page, with 
     assert.ok(expected.ended.length > 0, "the checkpoint holds an ended run, whose button the walk reaches");
     const names = (await running.ask("/v1/runs?ended=true&limit=50")) as { items: { run: { id: string; name: string } }[] };
     const ended = expected.ended.map((id) => `button ${names.items.find((view) => view.run.id === id)!.run.name}`);
-    const controls = ["link Skip to the tab", "button projects: all", "link Cockpit", ...ended];
+    const links = (await tab.texts(TAB_LINKS)).map((name) => `link ${name}`);
+    assert.equal(links[0], "link Cockpit");
+    const controls = ["link Skip to the tab", "button projects: all", ...links, ...ended];
     // WebKit walks the buttons and the boxes alone, as Safari does where the person did not ask
     // for every item: its walk holds every control of the page but the links.
     const want = browser.walksLinks ? controls : controls.filter((control) => !control.startsWith("link "));
