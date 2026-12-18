@@ -104,10 +104,29 @@
 //! with every call of a tool. Any other skip is said each time. The hook is answered all the
 //! same: a harness goes on whatever Hive could not read, and the person sees what Hive did not
 //! take.
+//!
+//! # The scheduler
+//!
+//! The hub owns the scheduler of the timers and of Hive's own jobs (`crate::scheduler`), which the
+//! start opens over the home ([`Hub::schedule`]), and the book of the timers is one of the
+//! projections that it follows. The socket looks on the clock on a tick of its own (`listen.rs`):
+//! it waits for what [`Hub::schedule_wait`] says, and the look ([`Hub::look_on_the_clock`]) reads
+//! the clock once and hands each batch of the scheduler to the writer, in its order, as every
+//! write of the hub goes. The asks of the jobs run on tasks of their own through the seams of the
+//! scheduler, and their answers end their firings ([`Hub::fired_outside`]). What the writer
+//! answers of each batch goes back to the scheduler ([`Hub::timers_written`]). The hub does not
+//! look while its projections do not follow the log, since the book then stands empty and the
+//! scheduler would set again what the log holds. An answer that is no commit stops the
+//! scheduler, as the outcome of a failed commit is unknown, and the next look opens it again over
+//! the book that the projections read from the log, with `jobs.toml` read again. The tick waits
+//! at least [`LEAST_WAIT`] between two looks, since a timer that is due stands in the book while
+//! the ask of its firing is outside, and [`LOOK_EVERY`] while the scheduler stands stopped, so
+//! that a store that keeps refusing is not asked again on every turn.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
@@ -131,6 +150,9 @@ use hive_core::event::{Data, Event, Source};
 use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
+use hive_orch::timers::book::Book;
+use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
+use hive_orch::timers::plan::LOOK_EVERY;
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
 use hive_store::contract::{
     Appended, Position, ReadError, Reader, Scope, Stale, Store, StoreError, catch_up,
@@ -166,6 +188,7 @@ use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
 use super::watch::{HARNESS_PROCESS, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
+use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
 /// before the error (the module doc, A fold that fails).
@@ -183,6 +206,10 @@ const UNREBUILT: &str = "hive daemon: a rebuild of the projections failed, as th
 
 /// The path under which a hook is posted, before the name of its harness.
 pub use super::paths::HOOKS;
+
+/// The least the tick of the scheduler waits between two looks: below the time within which a
+/// firing is on time (`ON_TIME_MS`), so that a timer stays on time (the module doc, The scheduler).
+pub const LEAST_WAIT: core::time::Duration = core::time::Duration::from_millis(250);
 
 /// The most bytes of the input of a hook that the daemon reads.
 pub const HOOK_MOST: usize = 8 * 1024 * 1024;
@@ -280,6 +307,34 @@ pub struct Hub<S: Store> {
     /// What each command was answered with, by its id (`served.rs`), which the jobs of the
     /// commands read and keep on the thread of the keeper.
     commands: Arc<Mutex<Ledger>>,
+    /// The scheduler of the timers and of Hive's own jobs, once the start opened it
+    /// ([`Hub::schedule`]).
+    scheduling: Option<Scheduling>,
+}
+
+/// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
+/// it stopped (the module doc, The scheduler).
+struct Scheduling {
+    scheduler: Scheduler,
+    /// The home, whose `jobs.toml` switches the jobs on.
+    home: PathBuf,
+    /// When the daemon opened, before which a timer that came due fired late by cause `down`.
+    opened: Timestamp,
+    /// The seams through which the jobs ask outside the process.
+    seams: Arc<dyn Seams>,
+}
+
+/// What a look of the scheduler gave ([`Hub::look_on_the_clock`]): the waits for its batches, in
+/// their order, and the firings whose jobs ask outside the process, with the seams that answer
+/// them.
+pub struct Looking {
+    /// The waits for the batches, each of which the caller hands back to [`Hub::timers_written`].
+    pub waits: Vec<Waiting>,
+    /// The firings whose jobs ask outside, each of which the caller answers through the seams and
+    /// hands back to [`Hub::fired_outside`].
+    pub outside: Vec<Outside>,
+    /// The seams of the scheduler.
+    pub seams: Arc<dyn Seams>,
 }
 
 /// What the daemon gives its hub beside the parts of the walking skeleton, which a test of block
@@ -470,6 +525,9 @@ enum Took {
     Command { id: AnyUuid, decided: Decided },
     /// The write of a part ([`Hub::write`]).
     Written,
+    /// A batch of the scheduler, with what the store answered of each of its texts
+    /// ([`Hub::look_on_the_clock`]).
+    Timers(Vec<Appended>),
 }
 
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
@@ -525,6 +583,7 @@ impl std::fmt::Debug for Took {
             Self::Command { .. } => "Command",
             Self::Written => "Written",
             Self::Lost => "Lost",
+            Self::Timers(_) => "Timers",
         })
     }
 }
@@ -868,6 +927,7 @@ where
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
             serves: parts::serves(),
             commands: Arc::default(),
+            scheduling: None,
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -2310,6 +2370,176 @@ where
         }
     }
 
+    /// Opens the scheduler of a daemon that opened at `opened`, with the jobs that `jobs.toml` in
+    /// `home` switches on, whose asks go to `seams` (the module doc, The scheduler). Where the file
+    /// does not read, every job is off, and the daemon says why.
+    pub fn schedule(&mut self, home: &Path, opened: Timestamp, seams: Arc<dyn Seams>) {
+        let scheduler = Scheduler::open(home, opened, self.installation.node);
+        if let Some(unread) = scheduler.unread() {
+            self.diagnostics.say(format!("hive daemon: {unread}"));
+        }
+        self.scheduling = Some(Scheduling {
+            scheduler,
+            home: home.to_path_buf(),
+            opened,
+            seams,
+        });
+    }
+
+    /// How long the tick of the scheduler waits before its next look: until the next timer is
+    /// due, at least [`LEAST_WAIT`] and never more than [`LOOK_EVERY`], and [`LOOK_EVERY`] while
+    /// the scheduler stands stopped (the module doc, The scheduler).
+    pub fn schedule_wait(&self) -> core::time::Duration {
+        let Some(scheduling) = &self.scheduling else {
+            return LOOK_EVERY;
+        };
+        if scheduling.scheduler.stopped() {
+            return LOOK_EVERY;
+        }
+        let followers = self.projections();
+        followers.get::<Book>().map_or(LOOK_EVERY, |book| {
+            scheduling
+                .scheduler
+                .wait(book, self.clock.now())
+                .max(LEAST_WAIT)
+        })
+    }
+
+    /// The look of the scheduler at the time of the clock, read once: each batch is handed to the
+    /// writer in its order, and the firings whose jobs ask outside are given back, with the seams
+    /// that answer them (the module doc, The scheduler). It looks at nothing where the hub has no
+    /// scheduler, or where its projections do not follow the log. A scheduler that stopped is
+    /// opened again first, over the book that the projections read from the log and with
+    /// `jobs.toml` read again, and where that file does not read the daemon says why.
+    pub fn look_on_the_clock(&mut self) -> Looking {
+        let Some(scheduling) = &self.scheduling else {
+            return Looking {
+                waits: Vec::new(),
+                outside: Vec::new(),
+                seams: Arc::new(scheduler::NotJoined),
+            };
+        };
+        let mut looking = Looking {
+            waits: Vec::new(),
+            outside: Vec::new(),
+            seams: Arc::clone(&scheduling.seams),
+        };
+        if scheduling.scheduler.stopped() {
+            self.catch_up();
+        }
+        if self.unfolded.is_some() {
+            return looking;
+        }
+        let node = self.installation.node;
+        let now = self.clock.now();
+        let looked = {
+            let Some(scheduling) = self.scheduling.as_mut() else {
+                return looking;
+            };
+            if scheduling.scheduler.stopped() {
+                scheduling.scheduler = Scheduler::open(&scheduling.home, scheduling.opened, node);
+                if let Some(unread) = scheduling.scheduler.unread() {
+                    self.diagnostics.say(format!("hive daemon: {unread}"));
+                }
+            }
+            let followers = lock(&self.followers);
+            let Some(book) = followers.get::<Book>() else {
+                return looking;
+            };
+            scheduling.scheduler.look(
+                book,
+                &followers,
+                now,
+                (self.clock.as_ref(), self.entropy.as_ref()),
+            )
+        };
+        match looked {
+            Ok(looked) => {
+                for pending in looked.batches {
+                    looking.waits.extend(self.hand_timers(pending));
+                }
+                looking.outside = looked.outside;
+            }
+            Err(stopped) => self.say_stopped(&stopped),
+        }
+        looking
+    }
+
+    /// Ends a firing whose job asked outside, with what its seam answered, at the time of the
+    /// clock: the wait for its batch, which the caller hands back to [`Hub::timers_written`], or
+    /// `None` where the hub has no scheduler, or the scheduler stopped or the writer took no job.
+    pub fn fired_outside(&mut self, outside: Outside, answer: JobAnswer) -> Option<Waiting> {
+        let now = self.clock.now();
+        let finished = {
+            let scheduling = self.scheduling.as_mut()?;
+            let followers = lock(&self.followers);
+            scheduling
+                .scheduler
+                .finish(outside, answer, &followers, now)
+        };
+        match finished {
+            Ok(pending) => self.hand_timers(pending),
+            Err(stopped) => {
+                self.say_stopped(&stopped);
+                None
+            }
+        }
+    }
+
+    /// Gives the scheduler what the writer answered of one of its batches, and brings the
+    /// projections up to it where it was kept. An answer that is no commit stops the scheduler
+    /// until the next look (the module doc, The scheduler).
+    pub fn timers_written(&mut self, kept: Kept) {
+        let answer = match kept.0 {
+            Ok(Took::Timers(appended)) => Ok(appended),
+            Ok(other) => Err(StoreError::new(format!(
+                "the job of a batch of the timers gave {other:?}"
+            ))),
+            Err(NotWritten::Store(error)) => Err(error),
+            Err(not) => Err(StoreError::new(not.to_string())),
+        };
+        if answer.is_ok() {
+            self.catch_up();
+        }
+        let Some(scheduling) = self.scheduling.as_mut() else {
+            return;
+        };
+        if let Err(stopped) = scheduling.scheduler.written(answer) {
+            self.say_stopped(&stopped);
+        }
+    }
+
+    /// Hands a batch of the scheduler to the writer, and gives the wait for it. Where the writer
+    /// takes no job, nothing was written, and the scheduler stops as at any answer that is no
+    /// commit.
+    fn hand_timers(&mut self, pending: Pending) -> Option<Waiting> {
+        let texts = pending.batch.texts;
+        let handed = self.hand_off(move |writer: &mut S, _view: Viewing<S>| {
+            writer.append(texts).map(Took::Timers)
+        });
+        match handed {
+            Ok(waiting) => Some(waiting),
+            Err(not) => {
+                self.timers_written(Kept(Err(not), None));
+                None
+            }
+        }
+    }
+
+    /// Says why the scheduler stopped, once: a scheduler that had stopped before says nothing
+    /// more.
+    fn say_stopped(&self, stopped: &Stopped) {
+        let why = match stopped {
+            Stopped::Before => return,
+            Stopped::Store(error) => error.to_string(),
+            Stopped::Refused(refusal) => format!("{refusal:?}"),
+            Stopped::NotMade(not) => format!("{not:?}"),
+        };
+        self.diagnostics.say(format!(
+            "hive daemon: the scheduler stopped, as a batch of its timers is not known to be kept, and the next look opens it again over the log: {why}"
+        ));
+    }
+
     /// Brings the projections up to the close of runs that the tick asked for, once its job is
     /// kept, and says why where it was not: the next tick asks again.
     pub fn closed(&mut self, kept: Kept) {
@@ -2396,6 +2626,10 @@ where
                 Decided::Refused(answer) => answer,
             },
             Took::Written => refused(ErrorCode::Internal, "A write of a part answers no request."),
+            Took::Timers(_) => refused(
+                ErrorCode::Internal,
+                "A batch of the scheduler answers no request.",
+            ),
             Took::Lost => refused(
                 ErrorCode::Internal,
                 "An end of the sessions whose harness is gone answers no request.",
@@ -2491,7 +2725,8 @@ fn no_prices() -> PriceTable {
 
 /// The projections of the daemon, before the first event: the tree, the activity and every decision
 /// of a placement, cost, time, limits and tasks, what stands open in each session and the ends of
-/// its turns. Cost counts its days in the zone of the installation, or in UTC where that is no zone it
+/// its turns, and those of the scheduler (`scheduler::follow`): the book of the timers and what its
+/// jobs read. Cost counts its days in the zone of the installation, or in UTC where that is no zone it
 /// knows, and prices with `prices`, or with a table that prices nothing where there is none: every
 /// request stays unpriced.
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
@@ -2506,7 +2741,8 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Time::default())?;
         followers.add(Limits::default())?;
         followers.add(Tasks::default())?;
-        followers.add(Outstanding::default())
+        followers.add(Outstanding::default())?;
+        scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
     followers
@@ -3179,6 +3415,9 @@ pub(crate) mod closer;
 
 #[cfg(test)]
 mod late;
+
+#[cfg(test)]
+mod timers;
 
 #[cfg(test)]
 mod tests {

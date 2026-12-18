@@ -308,6 +308,7 @@ B14 = [
   "crates/hive/src/daemon/**",
   "crates/hive/tests/daemon/**",
   "crates/hive/tests/server/**",
+  "crates/hive/tests/timers.rs",
 ]
 
 # The commands of the binary are under crates/hive/src/cli/. A command that a task of a block names is
