@@ -459,6 +459,8 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
                 .collect::<BTreeMap<_, _>>(),
             identity: Some(Identity::User),
+            nodes: Vec::new(),
+            short_homes: Vec::new(),
         }
     }
 
