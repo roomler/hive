@@ -22,8 +22,23 @@ export const PLACES = 6;
  * @returns {bigint}
  */
 export function microsPerMillion(dollars) {
-  void dollars;
-  throw new Error("to do: microsPerMillion");
+  if (typeof dollars === "bigint") {
+    if (dollars < 0n) throw new RangeError(`a price is never negative: ${dollars}`);
+    return dollars * 1_000_000n;
+  }
+  if (typeof dollars === "number") {
+    if (!Number.isSafeInteger(dollars)) throw new RangeError(`a price that is a number is a whole one: ${dollars}`);
+    return microsPerMillion(BigInt(dollars));
+  }
+  if (typeof dollars !== "string") throw new TypeError(`a price is a decimal text: ${String(dollars)}`);
+  const plain = /^(\d+)(?:\.(\d+))?$/.exec(dollars);
+  if (plain === null) {
+    const negative = /^-\d/.test(dollars);
+    throw new RangeError(negative ? `a price is never negative: ${dollars}` : `a price is a plain decimal: "${dollars}"`);
+  }
+  const places = plain[2] ?? "";
+  if (places.length > PLACES) throw new RangeError(`a price has at most ${PLACES} places: "${dollars}"`);
+  return BigInt(plain[1]) * 1_000_000n + BigInt(places.padEnd(PLACES, "0"));
 }
 
 /**
@@ -42,7 +57,14 @@ export function roundOnce(millionths) {
  * @returns {string}
  */
 export function dollars(micros, places = 2) {
-  void micros;
-  void places;
-  throw new Error("to do: dollars");
+  if (!Number.isInteger(places) || places < 0 || places > PLACES) throw new RangeError(`places from 0 to ${PLACES}: ${places}`);
+  const sign = micros < 0n ? "-" : "";
+  const size = micros < 0n ? -micros : micros;
+  const step = 10n ** BigInt(PLACES - places);
+  const kept = (size + step / 2n) / step;
+  if (places === 0) return `${sign}${kept}`;
+  const unit = 10n ** BigInt(places);
+  const whole = kept / unit;
+  const part = String(kept % unit).padStart(places, "0");
+  return `${sign}${whole}.${part}`;
 }
