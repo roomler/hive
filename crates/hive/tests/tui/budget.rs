@@ -6,6 +6,13 @@
 //! frames, on each change: its first frame cuts the names, and the frames after it keep the cuts.
 //! Each is held by the timeout of a channel, and no test reads the clock: a thread does the work
 //! and sends when it is done, and the test waits for that within the bound.
+//!
+//! The answers are those of `hive daemon` of this build over a home whose store holds the golden
+//! log `export-214` ([`crate::served::daemon`]). The first frame is measured from the start of the
+//! cockpit, wired as the binary wires it, to its first frame on the daemon's answers. The frames of
+//! forty and of a thousand cards are drawn from the answers that the daemon gave, with the cards
+//! made after its last worker, and no server takes part in a frame that is measured: those two
+//! budgets hold the drawing, and the daemon gives what they draw.
 
 use std::sync::mpsc;
 use std::time::Duration as Wait;
@@ -16,7 +23,6 @@ use hive_api::contract::views::AgentView;
 use hive_core::id::AgentId;
 use hive_core::time::Duration;
 use hive_testkit::golden::samples::Sample;
-use hive_testkit::runner::home::Home;
 use hive_tui::cockpit::{Cockpit, FRAME_BUDGET_MS, Input, RELOAD_GAP_MS, START_BUDGET_MS};
 use hive_tui::draw::{Screen, Shown, TextScreen};
 use hive_tui::load::{self, Loaded, Stale};
@@ -25,7 +31,10 @@ use hive_tui::page::zone::Zone;
 use hive_tui::view::keys::Key;
 use hive_tui::view::{Selected, View};
 
-use crate::ends::{Open, mock_of, start};
+use hive_testkit::runner::server::Server as _;
+
+use crate::ends::{Open, start};
+use crate::served;
 
 /// How many times its size a budget is held on each change.
 const TIMES: u64 = 5;
@@ -36,12 +45,15 @@ const CARDS: usize = 40;
 /// The bound of the work that is not measured, as the load of the answers.
 const UNMEASURED: Wait = Wait::from_secs(30);
 
+/// The most that a test waits for the daemon to serve: a bound for a debug build on a loaded
+/// machine, which only a failure reaches, and which is not measured.
+const SERVES_WITHIN: Wait = Wait::from_secs(90);
+
 #[test]
 fn the_first_frame_is_drawn_within_200_ms_of_the_start() {
-    let home = Home::new("tui-budget-start").expect("a home");
-    let _server = mock_of(&Sample::Export214.folder(), home.folder(), false);
+    let server = served::daemon(&Sample::Export214.folder(), SERVES_WITHIN);
     let bound = Wait::from_millis(START_BUDGET_MS * TIMES);
-    let open = Open::start(home.folder(), start());
+    let open = Open::start(server.home(), start());
     let first = open.frames.recv_timeout(bound).unwrap_or_else(|_| {
         panic!(
             "no frame within {bound:?} of the start of the cockpit, {TIMES} times its budget of {START_BUDGET_MS} ms"
@@ -54,24 +66,23 @@ fn the_first_frame_is_drawn_within_200_ms_of_the_start() {
     open.quit();
 }
 
-/// The answers of the last checkpoint of `export-214`, a coordinator and four workers, with
-/// workers made after the last until the tree holds [`CARDS`] cards.
+/// The answers of the daemon over `export-214`, a coordinator and four workers, with workers made
+/// after the last until the tree holds [`CARDS`] cards.
 fn forty_cards() -> Loaded {
-    made_cards("tui-budget-frame", CARDS, |n| format!("worker-{n}"))
+    made_cards(CARDS, |n| format!("worker-{n}"))
 }
 
-/// The answers of the last checkpoint of `export-214`, with workers made after the last until the
-/// tree holds `count` cards, the worker made `n`th named `name(n)`.
-fn made_cards(home: &str, count: usize, name: impl Fn(usize) -> String) -> Loaded {
-    let home = Home::new(home).expect("a home");
-    let _server = mock_of(&Sample::Export214.folder(), home.folder(), false);
+/// The answers of the daemon over `export-214`, with workers made after the last until the tree
+/// holds `count` cards, the worker made `n`th named `name(n)`.
+fn made_cards(count: usize, name: impl Fn(usize) -> String) -> Loaded {
+    let server = served::daemon(&Sample::Export214.folder(), SERVES_WITHIN);
     let mut loaded = load::load(
-        &mut Asker::new(home.folder()),
+        &mut Asker::new(server.home()),
         &Default::default(),
         &Stale::all(),
         None,
     )
-    .expect("the mock server answers");
+    .expect("the daemon answers");
     let tree = loaded
         .trees
         .values_mut()
@@ -172,7 +183,7 @@ enum Step {
 
 #[test]
 fn a_frame_of_a_thousand_cards_with_long_shared_names_is_drawn_within_the_live_frame() {
-    let loaded = made_cards("tui-budget-many", MANY, shared);
+    let loaded = made_cards(MANY, shared);
     let (go, gone) = mpsc::channel::<Step>();
     let (done, drawn) = mpsc::channel();
     let drawer = std::thread::spawn(move || {
