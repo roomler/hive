@@ -118,7 +118,9 @@
 //! the time of its stamp (`budget`): the hook is not refused for the jobs that its own handing
 //! queued. A read of a file of the spool that the system refuses now, as while a program that
 //! scans files holds it, may be of a hook of the session, and is tried again within the budget. No
-//! file is read once the budget has passed.
+//! file is read once the budget has passed, and no segment either: a segment whose lock writers
+//! hold inside their write is asked for again within the budget, and one that they hold past it
+//! ends the handing (the module doc of `spool.rs`, Before a hook that ends a turn or a session).
 //!
 //! A file that the system never lets the daemon read gives no session, and would hold every end for
 //! its budget. So the passes mark a file that they did not read in each of `MISSES` passes in a row
@@ -165,19 +167,18 @@
 //! its shim spools it and a pass takes it again after that one, in the order of their stamps; so
 //! too where a hook of its session that another handed stays for a pass, or is not settled within
 //! the budget of the hook. A hook refused for what it holds is moved aside, and holds no hook back.
-//! The files of the hooks handed ahead are removed after the answer, on a thread that may block,
-//! and the count of the spool is made again there (`Ahead`). The harness waits for the answer at
-//! these points, and each of its hooks has a budget of its own, so the answer waits for no write of
-//! the spool.
+//! The files of the hooks handed ahead are removed after the answer, on a thread that may block
+//! (`Ahead`). The harness waits for the answer at these points, and each of its hooks has a budget
+//! of its own, so the answer waits for no write of the spool.
 //!
-//! A hook is answered once its job is written, before the store syncs it (`hub.rs`), so the file
-//! of a hook of the spool that a job took, of a pass or handed ahead, goes only once the store is
-//! synced to the disk through that job (`Hub::once_synced`), and those that wait for the file
-//! learn what became of its hook before: a loss of power never takes a hook out of the spool and
-//! out of the log at once. That holds where the job took nothing, as for a hook that the shim
-//! spooled after the daemon took it: the take before it may not be synced yet. The close of the
-//! store syncs it and lets the wait go on, and only where a sync failed does the file stay for a
-//! later pass or start.
+//! A hook is answered once its job is written, before the store syncs it (`hub.rs`), so a hook of
+//! the spool that a job took, of a pass or handed ahead, leaves its file or its segment only once
+//! the store is synced to the disk through that job (`Hub::once_synced`), a pass waiting once for
+//! each batch, and those that wait for its file learn what became of it before: a loss of power
+//! never takes a hook out of the spool and out of the log at once. That holds where the job took
+//! nothing, as for a hook that the shim spooled after the daemon took it: the take before it may
+//! not be synced yet. The close of the store syncs it and lets the wait go on, and only where a
+//! sync failed does the hook stay for a later pass or start.
 //!
 //! A read of the API, a `GET` of a route, comes after every hook that the spool holds: a hook that
 //! its shim spooled was fired before the read, as the harness went on only once the shim ended, so
@@ -359,7 +360,7 @@ use hive_registry::file::Disk as FilesOnDisk;
 use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::ingest::Ingest;
 use hive_store::ingest::places::Disk;
-use hive_store::log::writer::{Log, Running};
+use hive_store::log::writer::{GROUP_MOST, Log, Running};
 use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::{OpenError, Opened, SqliteStore};
 use serde_json::value::RawValue;
@@ -1388,11 +1389,18 @@ impl Drain {
             .is_some_and(|passes| *passes >= MISSES)
     }
 
-    /// One pass of the drain: takes what the spool holds ([`Drain::take`]), and then reads once
-    /// the session of each hook of Claude Code that it left and the drain does not know yet
+    /// One pass of the drain: takes what the spool holds ([`Drain::give`], [`Drain::kept`]), whose
+    /// batches it settles once the store is synced through them ([`once_synced`]), and then reads
+    /// once the session of each hook of Claude Code that it left and the drain does not know yet
     /// ([`Drain::learn`]). A pass that ended before the last hook gives what it did with its error.
     fn pass(&self) -> Result<Drained, Cut> {
-        let drained = spool::drain_holding(&self.home, |hook, body| self.take(hook, body));
+        let drained = spool::drain_batched(
+            &self.home,
+            BATCH_MOST,
+            |hook, body| self.give(hook, body),
+            |waiting, flying| self.kept(waiting, flying),
+            |taken| once_synced(&self.hub, taken),
+        );
         self.learn();
         drained
     }
@@ -1479,10 +1487,10 @@ impl Drain {
         if let Some(outcome) = flight.get(&hook.file) {
             return Ok(Hand::Flying(outcome.clone()));
         }
-        // The file of a hook whose job was queued leaves the spool only in flight, once it is
-        // settled, so one that is neither in flight nor in the spool was settled by another since
-        // this one read it (the module doc, The serving).
-        if matches!(hook.file.try_exists(), Ok(false)) {
+        // A hook whose job was queued leaves the spool only in flight, once it is settled, so one
+        // that is neither in flight nor in the spool was settled by another since this one read it
+        // (the module doc, The serving).
+        if !spool::there(hook) {
             return Ok(Hand::Flying(watch::channel(Some(true)).1));
         }
         let served = hub.serve(&Request {
@@ -1511,44 +1519,55 @@ impl Drain {
         }
     }
 
-    /// Takes one hook of the spool in a pass: keeps its session ([`Drain::learned`]), hands it to
-    /// the hub ([`Drain::hand`]) and waits for its job on this thread, outside the lock of the hub,
-    /// as the job of a posted hook is waited for, so that the drain holds no request back while the
-    /// store commits. What became of it is told to those that wait for its file once its job
-    /// ended, and the file stays in flight in what this gives beside it, until the pass settled
-    /// it ([`spool::drain_holding`]). A hook whose file is in flight is left to the one that handed
-    /// it ([`spool::flying`]), and a busy keeper ends the pass.
-    fn take(&self, hook: &Spooled, body: &[u8]) -> (io::Result<()>, Flying) {
+    /// Gives one hook of the spool to the hub in a pass: keeps its session ([`Drain::learned`]) and
+    /// hands it to the hub ([`Drain::hand`]), without waiting for its job: the pass hands the
+    /// hooks of a batch so, and then waits for each ([`Drain::kept`]), so that the keeper commits
+    /// them together (the module doc, The start). The file stays in flight in what this gives
+    /// beside it, until the pass settled it ([`spool::drain_batched`]). A hook whose file is in
+    /// flight is left to the one that handed it ([`spool::flying`]), and a busy keeper ends the
+    /// pass.
+    fn give(&self, hook: &Spooled, body: &[u8]) -> (spool::Taking<Waiting>, Flying) {
         self.learned(hook, body);
         let mut flying = Flying::of(&self.flight);
         let handed = match self.hand(hook, body, &mut flying) {
             Ok(handed) => handed,
-            Err(error) => return (Err(error), flying),
+            Err(error) => return (spool::Taking::Now(Err(error)), flying),
         };
         let answer = match handed {
             Hand::Given(served) => match *served {
-                Served::Waits(waiting) => {
-                    let kept = waiting.kept_now();
-                    self.hub
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .answer_kept(kept)
-                }
+                Served::Waits(waiting) => return (spool::Taking::Later(waiting), flying),
                 Served::Whole(answer) | Served::Stop(answer) => answer,
                 Served::Asset(_) | Served::Stream(_) | Served::List(_) => {
                     server::refuse(ErrorCode::Internal)
                 }
             },
-            Hand::Busy(answer) => answer,
-            Hand::Flying(_) => return (Err(spool::flying()), flying),
+            // A queue of the keeper with no room for the hook: the batch handed before makes room.
+            Hand::Busy(answer) => {
+                let taken = taken(&answer);
+                flying.tell([settles(&taken)]);
+                return (spool::Taking::Full(taken), flying);
+            }
+            Hand::Flying(_) => return (spool::Taking::Now(Err(spool::flying())), flying),
         };
-        let mut taken = [taken(&answer)];
-        flying.tell(taken.iter().map(settles));
-        // Those that wait for the file learned what became of its hook, and it goes once the store
-        // is synced through its take (the module doc, The serving).
-        once_synced(&self.hub, &mut taken);
-        let [taken] = taken;
-        (taken, flying)
+        let taken = taken(&answer);
+        flying.tell([settles(&taken)]);
+        (spool::Taking::Now(taken), flying)
+    }
+
+    /// Waits on this thread for the job of a hook that [`Drain::give`] handed, `waiting`, outside
+    /// the lock of the hub, as the job of a posted hook is waited for, so that the drain holds no
+    /// request back while the store commits, and gives what became of it, which is told to those
+    /// that wait for its file through `flying`.
+    fn kept(&self, waiting: Waiting, flying: &mut Flying) -> io::Result<()> {
+        let kept = waiting.kept_now();
+        let answer = self
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .answer_kept(kept);
+        let taken = taken(&answer);
+        flying.tell([settles(&taken)]);
+        taken
     }
 
     /// Hands the hooks of the spool of the session of `end`, a hook that ends a turn or a session,
@@ -1683,6 +1702,20 @@ impl spool::Handing<Served> for HandsAhead<'_> {
         Ok(true)
     }
 
+    fn segment(&mut self, _: &Path, held: bool) -> io::Result<()> {
+        // No segment is read past the budget. One whose lock writers hold is asked for again after
+        // a pause, within the budget: a writer holds its lock for one write, and one that stopped
+        // inside it holds the end no longer than its budget.
+        if self.left(held.then_some(LOCK_AGAIN_AFTER)) {
+            return Ok(());
+        }
+        Err(io::Error::other(if held {
+            "writers held a segment of the spool past the budget of a hook that ends a turn or a session"
+        } else {
+            "the budget of a hook that ends a turn or a session ran out before the segments of the spool ahead of it were read"
+        }))
+    }
+
     fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<Served>> {
         // The hooks of other sessions need not come before an end, and wait for the passes.
         let session = self.drain.learned(hook, body);
@@ -1714,6 +1747,11 @@ impl spool::Handing<Served> for HandsAhead<'_> {
 /// How long the handing ahead of a hook that ends a turn or a session waits before it asks the
 /// keeper again for room in its queue (the module doc, The serving).
 const ROOM_AFTER: Duration = Duration::from_millis(5);
+
+/// How long the handing ahead of a hook that ends a turn or a session waits before it asks again
+/// for the lock of a segment of the spool that writers held through the asks of the drain (the
+/// module doc, The serving).
+const LOCK_AGAIN_AFTER: Duration = Duration::from_millis(5);
 
 /// How long the handing ahead of a hook that ends a turn or a session waits before it reads again a
 /// file of the spool whose read the system refused now (the module doc, The serving).
@@ -2069,6 +2107,21 @@ fn passes(
     }
 }
 
+/// The most hooks that a pass hands to the keeper before it waits for their jobs, which the
+/// keeper then commits together: within the most jobs that the writer of the store commits in one
+/// group ([`GROUP_MOST`]), and far below it, so that a hook posted while the daemon drains a
+/// large spool waits behind no more than this many jobs. Under WSL, in a build for tests, a pass
+/// took about 15 ms a hook one at a time, about 5 ms a hook in batches of 32 or of 256, and a hook
+/// posted meanwhile waited up to 0.15 s behind batches of 32 and up to 1.6 s behind batches of
+/// 256: the commit is shared at 32 nearly as well as at 256. Where the queue of the keeper has no
+/// room for the next hook of a batch, the pass waits for the hooks that it handed, and hands that
+/// hook again.
+const BATCH_MOST: usize = 32;
+const _: () = assert!(
+    BATCH_MOST <= GROUP_MOST,
+    "a batch fits one group of the writer"
+);
+
 /// The passes in a row in which the system did not let the drain read a file of the spool, after
 /// which the daemon says it once, and the handing ahead of an end passes over the file until a pass
 /// reads it (the module doc, The start and The serving).
@@ -2268,7 +2321,7 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
             spool.display()
         )),
         Ok(Drained { taken, unread, .. }) => Some(format!(
-            "hive daemon: took {taken} hooks from the spool {}, and moved {unread} files that do not read into {UNREAD}/ beside them",
+            "hive daemon: took {taken} hooks from the spool {}, and set {unread} hooks and torn bytes that do not read aside into {UNREAD}/ beside them",
             spool.display()
         )),
         Err(error) => Some(format!(
@@ -5519,27 +5572,18 @@ mod tests {
         running.stop().expect("the keeper stops");
     }
 
-    /// Keeps `input` in the spool of a test under `stamp`, as [`spooled_at`] does, and gives its
-    /// file.
-    fn spooled_file(home: &TestHome, stamp: &Stamp, input: &str) -> PathBuf {
-        match spool::keep(
-            home.folder(),
-            "claude-code",
-            stamp,
-            input.as_bytes(),
-            &spool::BOUND,
-        ) {
-            Ok(spool::Kept::File(file)) => file,
-            kept => panic!("the hook is not kept in the spool: {kept:?}"),
-        }
+    /// Whether the spool of a test holds the hook of `stamp`, in a segment or in a file.
+    fn spooled(home: &TestHome, stamp: &Stamp) -> bool {
+        spool::waiting(home.folder())
+            .is_ok_and(|hooks| hooks.iter().any(|hook| hook.stamp == *stamp))
     }
 
-    /// Over the store on SQLite, whose syncs the test holds: the file of a hook that a pass of the
-    /// drain took, and that of a hook handed ahead of an end, stay in the spool while the sync of
-    /// the store is held, go once it is synced, and stay where the sync fails, for a later pass or
-    /// start (the module doc, The serving). The end is answered meanwhile.
+    /// Over the store on SQLite, whose syncs the test holds: a hook that a pass of the drain took,
+    /// and one handed ahead of an end, stay in the spool while the sync of the store is held, go
+    /// once it is synced, and stay where the sync fails, for a later pass or start (the module doc,
+    /// The serving). The end is answered meanwhile.
     #[test]
-    fn the_drain_removes_a_file_that_it_took_only_once_the_store_is_synced() {
+    fn the_drain_settles_a_hook_that_it_took_only_once_the_store_is_synced() {
         let home = TestHome::new("held-syncs").expect("a home of the test");
         let mut held = None;
         let started = started_reading_kept(&home, Arc::new(ClaudeCode::observing()), |store| {
@@ -5553,7 +5597,8 @@ mod tests {
         // A pass, synced and then failed.
         for (n, synced) in [(1, true), (2, false)] {
             let session = format!("passed{n}");
-            let file = spooled_file(&home, &stamp_at(n), &session_start(&session));
+            let stamp = stamp_at(n);
+            spooled_at(&home, &stamp, &session_start(&session));
             let pass = {
                 let drain = Arc::clone(&drain);
                 thread::spawn(move || drain.pass())
@@ -5563,8 +5608,8 @@ mod tests {
                 "the pass waits for the sync of the store"
             );
             assert!(
-                file.exists() && !pass.is_finished(),
-                "the file stays while the sync is held"
+                spooled(&home, &stamp) && !pass.is_finished(),
+                "the hook stays while the sync is held"
             );
             if synced {
                 holding.sync();
@@ -5577,13 +5622,19 @@ mod tests {
                     passed.as_ref().is_ok_and(|passed| passed.taken == 1),
                     "{passed:?}"
                 );
-                assert!(!file.exists(), "the file goes once the store is synced");
+                assert!(
+                    !spooled(&home, &stamp),
+                    "the hook goes once the store is synced"
+                );
             } else {
                 assert!(
                     passed.as_ref().is_err_and(|cut| cut.drained.taken == 0),
                     "{passed:?}"
                 );
-                assert!(file.exists(), "the file stays where the sync failed");
+                assert!(
+                    spooled(&home, &stamp),
+                    "the hook stays where the sync failed"
+                );
             }
         }
         // An end, with one hook of its session handed ahead of it, synced and then failed.
@@ -5594,9 +5645,10 @@ mod tests {
             .expect("a runtime of the test");
         for (n, synced) in [(3, true), (5, false)] {
             let worker = format!("w{n}");
-            let file = spooled_file(
+            let stamp = stamp_at(n);
+            spooled_at(
                 &home,
-                &stamp_at(n),
+                &stamp,
                 &of_worker_named("SubagentStart", "ended", &worker),
             );
             let end = hook_of(&started, &stamp_at(n + 1), turn_end("ended"));
@@ -5609,8 +5661,8 @@ mod tests {
                 "the settling of the hook handed ahead waits for the sync of the store"
             );
             assert!(
-                file.exists() && in_flight(&drain) == 1,
-                "the file stays in flight while the sync is held"
+                spooled(&home, &stamp) && in_flight(&drain) == 1,
+                "the hook stays in flight while the sync is held"
             );
             if synced {
                 holding.sync();
@@ -5619,9 +5671,9 @@ mod tests {
             }
             assert!(
                 comes(|| in_flight(&drain) == 0),
-                "the file is settled once the sync ends"
+                "the hook is settled once the sync ends"
             );
-            assert_eq!(file.exists(), !synced, "synced: {synced}");
+            assert_eq!(spooled(&home, &stamp), !synced, "synced: {synced}");
         }
         drop(runtime);
         closed(started.running).expect("the store of the test closes");
@@ -7679,6 +7731,10 @@ mod tests {
             self.hands.look(hook, refused)
         }
 
+        fn segment(&mut self, segment: &Path, held: bool) -> io::Result<()> {
+            self.hands.segment(segment, held)
+        }
+
         fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<Served>> {
             if self.passed.is_none() {
                 self.passed = Some(self.hands.drain.pass());
@@ -8952,5 +9008,97 @@ mod tests {
             );
             drop(client);
         });
+    }
+
+    /// The handing ahead of an end goes on to a segment of the spool only within the budget of the
+    /// end (the review of #463, L2 and L3): with its budget passed it reads no segment, and a
+    /// segment whose lock a writer holds through its budget ends it. Either way it is cut and hands
+    /// nothing, so that the end waits behind the hooks of the spool, and every hook stays for a
+    /// pass.
+    #[test]
+    fn the_handing_ahead_of_an_end_reads_no_segment_past_its_budget_and_waits_for_no_writer() {
+        let home = TestHome::new("segment-budget").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        spooled_at(
+            &home,
+            &stamp_at(1),
+            &of_worker_named("SubagentStart", "s", "w1"),
+        );
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let end = End {
+            stamp: stamp_at(2),
+            whose: Whose::Session(Some("s".to_owned())),
+            budget: WAIT,
+        };
+        // A budget that has passed is one whose deadline was seen to pass.
+        let handed = |budget: Duration, passed: bool| {
+            // The deadline in an array: a future that gives a future is a mistake that clippy
+            // names, and this one is meant.
+            let [mut within] = runtime.block_on(async {
+                let mut within = Deadline::after(budget);
+                if passed {
+                    (&mut within).await;
+                }
+                [within]
+            });
+            let _entered = runtime.enter();
+            let mut hands = HandsAhead {
+                drain: &drain,
+                end: &end,
+                within: &mut within,
+                runtime: Some(runtime.handle().clone()),
+                flying: Flying::of(&drain.flight),
+                waits: Vec::new(),
+            };
+            spool::hand_until(home.folder(), &end.stamp, &mut hands)
+                .map(|(handed, given)| (handed.cut(), given.len()))
+                .map_err(|error| error.to_string())
+        };
+        let locks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        spool::testing::on_segment_locked(Some(Box::new({
+            let locks = Arc::clone(&locks);
+            move |_: &Path| {
+                locks.fetch_add(1, Ordering::SeqCst);
+            }
+        })));
+        let passed = handed(Duration::ZERO, true);
+        spool::testing::on_segment_locked(None);
+        assert_eq!(
+            (passed, locks.load(Ordering::SeqCst)),
+            (Ok((true, 0)), 0),
+            "with its budget passed, the handing locks and reads no segment"
+        );
+        let folder = home.folder().join(spool::SPOOL).join("claude-code");
+        let segment = fs::read_dir(&folder)
+            .expect("the folder lists")
+            .map(|file| file.expect("a file").path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|ending| ending == spool::SEGMENT)
+            })
+            .expect("the handing renamed open.log to a segment");
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(&segment)
+            .expect("a writer opens the segment");
+        assert!(spool::locked(&writer, spool::Lock::Shared, true).expect("the writer locks"));
+        assert_eq!(
+            handed(Duration::from_millis(50), false),
+            Ok((true, 0)),
+            "a writer that holds a segment through the budget ends the handing"
+        );
+        drop(writer);
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(1),
+            "the hook stays for a pass"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
     }
 }

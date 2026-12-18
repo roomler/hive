@@ -629,6 +629,80 @@ fn tally(held: &BTreeMap<String, usize>, posted: &BTreeMap<String, usize>) -> St
     )
 }
 
+/// What the hooks of the run posted, as [`Held`] counts what the log holds of them.
+fn hooks_posted() -> Held {
+    let mut posted = Held::default();
+    for connection in 0..CONNECTIONS {
+        for n in 0..EACH {
+            match Hook::of(connection, n) {
+                Hook::Start(session) => count(&mut posted.sessions, session),
+                Hook::Worker(_, worker) => count(&mut posted.workers, worker),
+                Hook::Stop(_, worker) => count(&mut posted.stops, worker),
+                Hook::End(_) => posted.ends += 1,
+            }
+        }
+    }
+    posted
+}
+
+/// What the log of the daemon holds of the hooks of the run, read through its API, with the place
+/// in the log of the end of each session, by the harness's id of the session, and of the stop of
+/// each worker, by its own, and the runs of the log, which the export sends.
+struct Logged {
+    held: Held,
+    ended_at: BTreeMap<String, usize>,
+    stopped_at: BTreeMap<String, usize>,
+    runs: BTreeSet<String>,
+}
+
+/// Reads [`Logged`] from the daemon.
+fn logged(daemon: &impl Server) -> Logged {
+    let mut held = Held::default();
+    // The runs of the log, which the export sends.
+    let mut runs = BTreeSet::new();
+    // The harness's id of each session by the id of the session in the envelope.
+    let (mut ended_at, mut stopped_at, mut harness_ids) =
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (at, item) in every_event_in_order(daemon).iter().enumerate() {
+        let event = &item["event"];
+        let worker = event["data"]["worker"]["harness_id"]
+            .as_str()
+            .map(str::to_owned);
+        match (event["kind"].as_str(), worker) {
+            (Some("run.started"), _) => {
+                if let Some(run) = event["run"].as_str() {
+                    runs.insert(run.to_owned());
+                }
+            }
+            (Some("session.started"), _) => {
+                let session = event["data"]["harness_id"].as_str().unwrap_or_default();
+                count(&mut held.sessions, session.to_owned());
+                if let Some(id) = event["session"].as_str() {
+                    harness_ids.insert(id.to_owned(), session.to_owned());
+                }
+            }
+            (Some("session.ended"), _) => {
+                held.ends += 1;
+                // The envelope names the session of an end, whose `harness_id` names its prompt.
+                let session = event["session"].as_str().and_then(|id| harness_ids.get(id));
+                ended_at.insert(session.cloned().unwrap_or_default(), at);
+            }
+            (Some("agent.started"), Some(worker)) => count(&mut held.workers, worker),
+            (Some("agent.finished"), Some(worker)) => {
+                stopped_at.insert(worker.clone(), at);
+                count(&mut held.stops, worker);
+            }
+            _ => {}
+        }
+    }
+    Logged {
+        held,
+        ended_at,
+        stopped_at,
+        runs,
+    }
+}
+
 /// What one connection saw of the floor: the time of each answer, and the statuses that were not
 /// `200`.
 struct Floored {
@@ -932,72 +1006,26 @@ fn load(daemon: &Daemon) -> Loaded {
     );
     // The ends answered 503 wait in the spool for a pass of the drain, as may the hooks that an end
     // handed and whose files it settles after its answer: the log holds every hook of the run once
-    // the passes have emptied the spool.
-    let emptied = Deadline::after(WAIT);
-    let left = loop {
-        let left = spool::waiting(daemon.home()).map(|hooks| hooks.len());
-        if matches!(left, Ok(0)) || emptied.passed() {
-            break left;
+    // the passes have taken them. The test asks the daemon through its API, and does not read the
+    // spool while the daemon drains it: on Windows a listing that a pass renames a file beside may
+    // name it under neither name (the module doc of the spool).
+    let posted = hooks_posted();
+    let taken = Deadline::after(WAIT);
+    let Logged {
+        held,
+        ended_at,
+        stopped_at,
+        runs,
+    } = loop {
+        let logged = logged(daemon);
+        if logged.held == posted || taken.passed() {
+            break logged;
         }
-        pause(Duration::from_millis(20));
+        pause(Duration::from_millis(100));
     };
     assert!(
-        matches!(left, Ok(0)),
-        "the passes of the drain empty the spool within {WAIT:?}: {left:?} hooks left; {numbers}"
-    );
-    let mut held = Held::default();
-    // The runs of the log, which the export sends.
-    let mut runs = BTreeSet::new();
-    // The place in the log of the end of each session, and of the stop of each worker, and the
-    // harness's id of each session by the id of the session in the envelope.
-    let (mut ended_at, mut stopped_at, mut harness_ids) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for (at, item) in every_event_in_order(daemon).iter().enumerate() {
-        let event = &item["event"];
-        let worker = event["data"]["worker"]["harness_id"]
-            .as_str()
-            .map(str::to_owned);
-        match (event["kind"].as_str(), worker) {
-            (Some("run.started"), _) => {
-                if let Some(run) = event["run"].as_str() {
-                    runs.insert(run.to_owned());
-                }
-            }
-            (Some("session.started"), _) => {
-                let session = event["data"]["harness_id"].as_str().unwrap_or_default();
-                count(&mut held.sessions, session.to_owned());
-                if let Some(id) = event["session"].as_str() {
-                    harness_ids.insert(id.to_owned(), session.to_owned());
-                }
-            }
-            (Some("session.ended"), _) => {
-                held.ends += 1;
-                // The envelope names the session of an end, whose `harness_id` names its prompt.
-                let session = event["session"].as_str().and_then(|id| harness_ids.get(id));
-                ended_at.insert(session.cloned().unwrap_or_default(), at);
-            }
-            (Some("agent.started"), Some(worker)) => count(&mut held.workers, worker),
-            (Some("agent.finished"), Some(worker)) => {
-                stopped_at.insert(worker.clone(), at);
-                count(&mut held.stops, worker);
-            }
-            _ => {}
-        }
-    }
-    let mut posted = Held::default();
-    for connection in 0..CONNECTIONS {
-        for n in 0..EACH {
-            match Hook::of(connection, n) {
-                Hook::Start(session) => count(&mut posted.sessions, session),
-                Hook::Worker(_, worker) => count(&mut posted.workers, worker),
-                Hook::Stop(_, worker) => count(&mut posted.stops, worker),
-                Hook::End(_) => posted.ends += 1,
-            }
-        }
-    }
-    assert!(
         held == posted,
-        "every hook is in the log once: starts of sessions {}; starts of workers {}; stops of workers {}; {} of {} ends of sessions; {numbers}",
+        "every hook is in the log once within {WAIT:?}: starts of sessions {}; starts of workers {}; stops of workers {}; {} of {} ends of sessions; {numbers}",
         tally(&held.sessions, &posted.sessions),
         tally(&held.workers, &posted.workers),
         tally(&held.stops, &posted.stops),
