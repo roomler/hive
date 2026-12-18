@@ -1,1 +1,299 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! Launching Claude Code: a session that Hive starts headless, with the stream of JSON in and out,
+//! from a placement, a brief and the person's definitions.
+//!
+//! A launch runs the vendor's own program, unmodified, under the configuration folder of the
+//! profile that the placement chose (`CLAUDE_CONFIG_DIR`), in the workspace, with:
+//!
+//! - the model and the effort of the placement, each set in one place, the flags `--model` and
+//!   `--effort`, and every variable that would override either removed from the environment of
+//!   the launched process only ([`env::OVERRIDES`]);
+//! - the login of the placement's account: the person's own login of the profile, or the key of an
+//!   API account in `ANTHROPIC_API_KEY` alone ([`env::Login`]);
+//! - the folder of Anthropic profiles (`ANTHROPIC_CONFIG_DIR`) set to the session's own, which holds
+//!   no profile, so that no active profile of the machine ranks above that login
+//!   ([`env::make_anthropic_folder`]);
+//! - the session's id, which Hive gives (`--session-id`), so that the session's id in Hive is the
+//!   one derived from it before the harness says anything;
+//! - the permission mode `default`, and every call that asks answered through Hive
+//!   (`--permission-prompt-tool stdio`);
+//! - the role, rendered into the JSON text of an agent definition (`--agents`, `--agent`), where
+//!   the launch has one;
+//! - no flag that widens what the session may do, unless the person's definition asks for it
+//!   ([`args::render`]).
+//!
+//! [`plan`] decides all of it before anything starts, and refuses a launch that would break one of
+//! these rules ([`Refused`]).
+
+pub mod args;
+pub mod env;
+pub mod profile;
+pub mod spawn;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use hive_adapter::Launch;
+use hive_core::id::ExternalId;
+use hive_core::placement::{Placement, PlacementFields};
+
+use self::args::{Arg, Asked, Definition, Mode, Widening};
+use self::env::Login;
+use self::profile::{Settings, Where};
+use self::spawn::Plan;
+use crate::render;
+
+/// How a process of a session starts: a new session, a session that goes on, or a fork of one.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Start {
+    /// A new session, under the id that Hive gives it.
+    New(ExternalId),
+    /// The session goes on under its own id. A resume names no id of its own.
+    Resume(ExternalId),
+    /// A new session that goes on from another, which stays as it was.
+    Fork {
+        /// The session that it goes on from.
+        from: ExternalId,
+        /// The id that Hive gives the new session.
+        id: ExternalId,
+    },
+}
+
+impl Start {
+    /// The harness's id of the session that the process runs.
+    pub fn session(&self) -> &ExternalId {
+        match self {
+            Self::New(id) | Self::Resume(id) | Self::Fork { id, .. } => id,
+        }
+    }
+
+    /// The flags that say which session the process runs.
+    fn args(&self) -> Vec<Arg> {
+        match self {
+            Self::New(id) => vec![Arg::SessionId(id.clone())],
+            Self::Resume(from) => vec![Arg::Resume(from.clone())],
+            Self::Fork { from, id } => vec![
+                Arg::Resume(from.clone()),
+                Arg::ForkSession,
+                Arg::SessionId(id.clone()),
+            ],
+        }
+    }
+
+    /// Every id that the start names.
+    fn ids(&self) -> Vec<&ExternalId> {
+        match self {
+            Self::New(id) | Self::Resume(id) => vec![id],
+            Self::Fork { from, id } => vec![from, id],
+        }
+    }
+}
+
+/// Why a launch was refused before anything started.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The program of the harness is a script that needs a shell to run, such as a `.cmd` shim of
+    /// Windows. Hive starts no shell: the native binary is asked for.
+    Shim,
+    /// The program of the harness is not named by an absolute path, so the folder the process
+    /// starts in could choose it.
+    NotAbsolute,
+    /// An id of a session is not the UUID that the harness takes, so it names no session and no
+    /// folder of one.
+    Id,
+    /// The role that the definition renders is not the launch's.
+    Role,
+    /// The profile has not been set up for Hive (B12's setup), so its hooks would not report.
+    NotSetUp,
+    /// This settings file is there and does not read as JSON.
+    Unread(Where),
+    /// This settings file sets this variable, which overrides what Hive sets in one place.
+    Overridden(Where, &'static str),
+    /// A flag widens what the session may do in a way that no definition of the person asked for.
+    Widens(Widening),
+    /// The value of this flag is empty, is not text, or begins with `-`, and could be read as
+    /// another flag.
+    Value(&'static str),
+    /// The command line would be this many characters long, past what Windows starts
+    /// ([`COMMAND_LINE_MOST`]): the role's definition is too long to pass as a flag.
+    TooLong(usize),
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Shim => f.write_str(
+                "the program of the harness needs a shell to run: give the native binary of Claude Code",
+            ),
+            Self::NotAbsolute => {
+                f.write_str("the program of the harness is not named by an absolute path")
+            }
+            Self::Id => f.write_str("an id of a session is not a UUID"),
+            Self::Role => f.write_str("the definition renders another role than the launch's"),
+            Self::NotSetUp => {
+                f.write_str("the profile is not set up for Hive: run `hive setup claude` on it first")
+            }
+            Self::Unread(at) => write!(f, "{at} does not read as JSON"),
+            Self::Overridden(at, name) => write!(
+                f,
+                "{at} sets {name} in its `env`, which overrides what Hive sets for the session in one place: move it out"
+            ),
+            Self::Widens(widening) => write!(
+                f,
+                "the launch would widen what the session may do ({widening:?}), and no definition of the person asks for it"
+            ),
+            Self::Value(flag) => write!(
+                f,
+                "the value of {flag} is empty, is not text, or begins with `-`"
+            ),
+            Self::TooLong(length) => write!(
+                f,
+                "the command line of the launch would be {length} characters long, past the {COMMAND_LINE_MOST} that Windows starts: shorten the role's definition"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The most characters of a command line that Windows starts, without its terminating null: the
+/// bound of `CreateProcessW` is 32,767 with it. A launch is held to it on every system, so that a
+/// role that starts on one starts on all three.
+pub const COMMAND_LINE_MOST: usize = 32_766;
+
+/// The length of the command line that the standard library of Rust builds on Windows from a
+/// program and its words, in UTF-16 units: the program in quotes, and each word after a space,
+/// in quotes where it is empty or holds a space or a tab, with a backslash before each quote and
+/// the backslashes before a quote, or before the closing quote, doubled.
+pub fn command_line_length(program: &Path, words: &[String]) -> usize {
+    let program = program.to_string_lossy();
+    let mut length = 2 + program.encode_utf16().count();
+    for word in words {
+        let quoted = word.is_empty() || word.contains([' ', '\t']);
+        let mut backslashes = 0;
+        length += 1;
+        for each in word.chars() {
+            if each == '\\' {
+                backslashes += 1;
+            } else {
+                if each == '"' {
+                    length += backslashes + 1;
+                }
+                backslashes = 0;
+            }
+            length += each.len_utf16();
+        }
+        if quoted {
+            length += backslashes + 2;
+        }
+    }
+    length
+}
+
+/// The extensions of a program that runs only through a shell, in lower case.
+const SHIMS: &[&str] = &["cmd", "bat", "ps1"];
+
+/// The flags of the model and the effort of a placement: the one place where a launch sets them.
+pub fn dials(placement: &Placement) -> Vec<Arg> {
+    let (model, effort) = match &**placement {
+        PlacementFields::Chosen { model, effort, .. } => (Some(model.clone()), effort.clone()),
+        PlacementFields::Observed { model, effort, .. } => (model.clone(), effort.clone()),
+    };
+    model
+        .map(Arg::Model)
+        .into_iter()
+        .chain(effort.map(Arg::Effort))
+        .collect()
+}
+
+/// Whether a text is a UUID in its usual form: 32 hexadecimal digits in groups of 8, 4, 4, 4 and
+/// 12, split by `-`.
+pub fn is_uuid(text: &str) -> bool {
+    let groups: Vec<&str> = text.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8, 4, 4, 4, 12])
+            .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The session's own folder under the folder of the launched sessions, named by its id, which
+/// [`plan`] has checked to be a UUID.
+pub fn folder(sessions: &Path, session: &ExternalId) -> PathBuf {
+    sessions.join(session.as_str())
+}
+
+/// What a launch, a resume or a fork starts: the flags, the environment, the folders and the id,
+/// where every flag that widens was asked for by the person's definition.
+///
+/// It checks, in this order, and refuses at the first that fails: that the program is a native
+/// binary named by an absolute path; that every id is a UUID; that the definition renders the
+/// launch's role; that the profile's settings are there, that every settings file that is there
+/// reads, that Hive's setup stands in the profile's, and that none sets an override
+/// ([`profile::check`]); that every flag renders ([`args::render`]);
+/// and that the command line stays within what Windows starts ([`COMMAND_LINE_MOST`]).
+pub fn plan(
+    launch: &Launch,
+    start: &Start,
+    definition: &Definition,
+    login: &Login,
+    settings: &Settings,
+    program: &Path,
+    sessions: &Path,
+) -> Result<Plan, Refused> {
+    // Windows drops the dots and the spaces at the end of a file name, and so does the standard
+    // library before it decides to run a file through `cmd.exe`: `claude.cmd. ` is `claude.cmd`.
+    let name = program
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let shim = name
+        .trim_end_matches(['.', ' '])
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| {
+            SHIMS
+                .iter()
+                .any(|shim| extension.eq_ignore_ascii_case(shim))
+        });
+    if shim {
+        return Err(Refused::Shim);
+    }
+    if !program.is_absolute() {
+        return Err(Refused::NotAbsolute);
+    }
+    if !start.ids().iter().all(|id| is_uuid(id.as_str())) {
+        return Err(Refused::Id);
+    }
+    if definition.role.as_ref().map(|role| &role.name) != launch.role.as_ref() {
+        return Err(Refused::Role);
+    }
+    profile::check(settings)?;
+    let folder = folder(sessions, start.session());
+    let mut args = vec![
+        Arg::Print,
+        Arg::InputStreamJson,
+        Arg::OutputStreamJson,
+        Arg::Verbose,
+        Arg::ReplayUserMessages,
+    ];
+    args.extend(start.args());
+    args.extend(dials(&launch.placement));
+    args.push(Arg::PermissionMode(Mode::Default));
+    args.push(Arg::PermissionPromptStdio);
+    if let Some(role) = &definition.role {
+        args.push(Arg::Agents(render::agents(role)));
+        args.push(Arg::Agent(role.name.clone()));
+    }
+    let words = args::render(&args, &Asked::by(definition))?;
+    let length = command_line_length(program, &words);
+    if length > COMMAND_LINE_MOST {
+        return Err(Refused::TooLong(length));
+    }
+    Ok(Plan {
+        program: program.to_path_buf(),
+        args: words,
+        env: env::plan(&launch.profile, &env::anthropic_folder(&folder), login),
+        dir: launch.workspace.clone(),
+        folder,
+        session: start.session().clone(),
+    })
+}
