@@ -1,0 +1,275 @@
+//! The tests of the inbox file.
+
+use std::path::Path;
+
+use super::*;
+use crate::file::{FilePath, Memory};
+use crate::kind::Kinds;
+use crate::registry::load;
+
+/// The id of the project of the repository of a test.
+const SHOP: &str = "0193a5b2-7c00-7abc-8def-0123456789ab";
+
+/// The snapshot of an inbox file in the home, and of one in a repository whose project is `shop`,
+/// where each is given.
+fn loaded(home: Option<&str>, repository: Option<&str>) -> Snapshot {
+    let memory = Memory::new();
+    if let Some(text) = home {
+        memory.write(&Path::new("home").join("inbox.toml"), text.as_bytes());
+    }
+    let hive = Path::new("repo").join(".hive");
+    memory.write(
+        &hive.join("project.toml"),
+        format!("id = \"{SHOP}\"\nname = \"shop\"\n").as_bytes(),
+    );
+    if let Some(text) = repository {
+        memory.write(&hive.join("inbox.toml"), text.as_bytes());
+    }
+    load(
+        &Kinds::new().with(ProjectKind).with(InboxKind),
+        &[
+            Root::Home(Path::new("home").to_owned()),
+            Root::Repository(Path::new("repo").to_owned()),
+        ],
+        &memory,
+    )
+}
+
+/// The line, the column and the code of each problem.
+fn said(snapshot: &Snapshot) -> Vec<(u32, u32, Code)> {
+    snapshot
+        .problems()
+        .iter()
+        .map(|problem| (problem.line, problem.column, problem.code))
+        .collect()
+}
+
+/// The rules of the home's file.
+fn rules(snapshot: &Snapshot) -> Vec<RuleDefinition> {
+    let origin = Origin::Root(Root::Home(Path::new("home").to_owned()));
+    let path = FilePath::new("inbox.toml").unwrap_or_else(|| panic!("a path"));
+    match snapshot.find::<InboxKind>(&origin, &path) {
+        Some(loaded) => loaded.definition.rules.clone(),
+        None => panic!("the file did not load: {:?}", snapshot.problems()),
+    }
+}
+
+fn class(text: &str) -> ToolClass {
+    ToolClass::try_from(text.to_owned()).unwrap_or_else(|_| panic!("a class"))
+}
+
+fn pattern(text: &str) -> Pattern {
+    Pattern::new(text).unwrap_or_else(|| panic!("a pattern"))
+}
+
+fn shop() -> ProjectId {
+    SHOP.parse().unwrap_or_else(|_| panic!("an id"))
+}
+
+/// The example of the module doc.
+const EXAMPLE: &str = "[[rule]]\nname = \"tests\"\nprojects = [\"shop\"]\nyes = { classes = [\"execute\"], patterns = [\"cargo test*\", \"cargo nextest run*\"] }\n\n[[rule]]\nname = \"questions-after-half-an-hour\"\nrecommended = { kinds = [\"question\"], after = \"30m\" }\n\n[[rule]]\nname = \"never-quietly\"\nask = { consequences = [\"publishes\", \"merges\", \"deletes\"] }\n";
+
+#[test]
+fn a_rules_file_reads_its_three_forms() {
+    let snapshot = loaded(Some(EXAMPLE), None);
+    assert_eq!(said(&snapshot), []);
+    let rules = rules(&snapshot);
+    let names: Vec<&str> = rules.iter().map(|rule| rule.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["tests", "questions-after-half-an-hour", "never-quietly"]
+    );
+    assert_eq!(
+        rules[0].form,
+        Form::Yes {
+            classes: vec![class("execute")],
+            patterns: vec![pattern("cargo test*"), pattern("cargo nextest run*")],
+            also: Vec::new(),
+        }
+    );
+    assert_eq!(
+        rules[1].form,
+        Form::Recommended {
+            kinds: vec!["question".to_owned()],
+            after: Duration::from_millis(1_800_000).unwrap_or_else(|_| panic!("a wait")),
+        }
+    );
+    assert_eq!(
+        rules[2].form,
+        Form::Ask {
+            classes: Vec::new(),
+            patterns: Vec::new(),
+            consequences: vec![
+                Consequence::Publishes,
+                Consequence::Merges,
+                Consequence::Deletes
+            ],
+        }
+    );
+}
+
+#[test]
+fn a_rules_file_with_crlf_reads() {
+    let crlf = EXAMPLE.replace('\n', "\r\n");
+    let snapshot = loaded(Some(&crlf), None);
+    assert_eq!(said(&snapshot), []);
+    assert_eq!(rules(&snapshot), rules(&loaded(Some(EXAMPLE), None)));
+}
+
+#[test]
+fn a_project_file_may_only_ask() {
+    for answers in [
+        "[[rule]]\nname = \"all\"\nyes = { classes = [\"read\"] }\n",
+        "[[rule]]\nname = \"all\"\nrecommended = { kinds = [\"question\"], after = \"1m\" }\n",
+    ] {
+        let snapshot = loaded(None, Some(answers));
+        assert_eq!(said(&snapshot), [(1, 1, Code::WrongValue)], "{answers}");
+        assert!(in_force(&snapshot).is_empty());
+    }
+    let asks = "[[rule]]\nname = \"pushes\"\nask = { classes = [\"execute\"], patterns = [\"git push*\"] }\n";
+    let snapshot = loaded(None, Some(asks));
+    assert_eq!(said(&snapshot), []);
+    let rules = in_force(&snapshot);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].project, Some(shop()));
+    assert_eq!(rules[0].scope, Scope::Projects(vec![shop()]));
+    let names = "[[rule]]\nname = \"pushes\"\nprojects = [\"shop\"]\nask = {}\n";
+    assert_eq!(said(&loaded(None, Some(names))), [(3, 1, Code::WrongValue)]);
+}
+
+#[test]
+fn an_execute_rule_names_its_commands() {
+    for class in ["execute", "write", "network", "connector:tracker"] {
+        let text = format!("[[rule]]\nname = \"all\"\nyes = {{ classes = [\"{class}\"] }}\n");
+        let snapshot = loaded(Some(&text), None);
+        assert_eq!(said(&snapshot), [(3, 1, Code::MissingKey)], "{class}");
+    }
+    for class in ["read", "browser", "delegate"] {
+        let text = format!("[[rule]]\nname = \"all\"\nyes = {{ classes = [\"{class}\"] }}\n");
+        assert_eq!(said(&loaded(Some(&text), None)), [], "{class}");
+    }
+}
+
+#[test]
+fn a_rule_has_one_form_a_name_of_its_own_and_classes_and_patterns_that_read() {
+    let text = "[[rule]]\nname = \"a\"\nask = {}\nyes = { classes = [\"read\"] }\n\n[[rule]]\nname = \"b\"\n\n[[rule]]\nname = \"a\"\nask = {}\n\n[[rule]]\nname = \"c\"\nask = { classes = [\"shell\"], patterns = [\"\"] }\n";
+    assert_eq!(
+        said(&loaded(Some(text), None)),
+        [
+            (1, 1, Code::WrongValue),
+            (6, 1, Code::MissingKey),
+            (10, 1, Code::DuplicateName),
+            (15, 20, Code::WrongValue),
+            (15, 42, Code::BadPattern),
+        ]
+    );
+}
+
+#[test]
+fn a_recommended_rule_takes_only_the_kinds_a_rule_may_answer_after_a_wait_that_reads() {
+    for kind in [
+        "permission",
+        "plan",
+        "gate",
+        "done",
+        "review",
+        "budget",
+        "secret",
+        "handle",
+    ] {
+        let text = format!(
+            "[[rule]]\nname = \"a\"\nrecommended = {{ kinds = [\"{kind}\"], after = \"1m\" }}\n"
+        );
+        assert_eq!(
+            said(&loaded(Some(&text), None)),
+            [(3, 26, Code::WrongValue)],
+            "{kind}"
+        );
+    }
+    for kind in RECOMMENDED_KINDS {
+        let text = format!(
+            "[[rule]]\nname = \"a\"\nrecommended = {{ kinds = [\"{kind}\"], after = \"1m\" }}\n"
+        );
+        assert_eq!(said(&loaded(Some(&text), None)), [], "{kind}");
+    }
+    for after in [
+        "",
+        "m",
+        "0s",
+        "1w",
+        "-1m",
+        "31d",
+        "1.5h",
+        "99999999999999999999d",
+    ] {
+        assert_eq!(wait(after), None, "{after}");
+    }
+    for (after, millis) in [
+        ("1s", 1_000),
+        ("30m", 1_800_000),
+        ("2h", 7_200_000),
+        ("30d", LONGEST_WAIT),
+    ] {
+        assert_eq!(wait(after).map(u64::from), Some(millis), "{after}");
+    }
+}
+
+#[test]
+fn a_pattern_matches_the_whole_of_what_is_asked() {
+    let cases = [
+        ("cargo test*", "cargo test", true),
+        ("cargo test*", "cargo test -p hive", true),
+        ("cargo test*", "xcargo test", false),
+        ("cargo test", "cargo test -p hive", false),
+        ("*.rs", "src/main.rs", true),
+        ("*.rs", "src/main.rs.bak", false),
+        ("src/*/mod.rs", "src/a/b/mod.rs", true),
+        ("a*a", "a", false),
+        ("a*a", "aa", true),
+        ("*", "", true),
+        ("git *--dry-run*", "git push --dry-run origin", true),
+    ];
+    for (text, asked, matches) in cases {
+        assert_eq!(pattern(text).matches(asked), matches, "{text} {asked}");
+    }
+    assert!(Pattern::new("").is_none());
+    assert!(Pattern::new("a\nb").is_none());
+    assert!(Pattern::new(&"a".repeat(257)).is_none());
+    assert!(Pattern::new(&"a".repeat(256)).is_some());
+}
+
+#[test]
+fn the_rules_in_force_find_their_projects_and_a_path_of_no_project_is_a_warning() {
+    let text = "[[rule]]\nname = \"tests\"\nprojects = [\"shop\", \"elsewhere\"]\nyes = { classes = [\"read\"] }\n\n[[rule]]\nname = \"all\"\nask = {}\n";
+    let snapshot = loaded(Some(text), Some("[[rule]]\nname = \"own\"\nask = {}\n"));
+    assert_eq!(said(&snapshot), [(3, 21, Code::WrongValue)]);
+    assert_eq!(
+        snapshot.problems()[0].severity,
+        crate::problem::Severity::Warning
+    );
+    let rules = in_force(&snapshot);
+    let found: Vec<(&str, Option<ProjectId>, &Scope)> = rules
+        .iter()
+        .map(|rule| (rule.name.as_str(), rule.project, &rule.scope))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("tests", None, &Scope::Projects(vec![shop()])),
+            ("all", None, &Scope::Everywhere),
+            ("own", Some(shop()), &Scope::Projects(vec![shop()])),
+        ]
+    );
+}
+
+#[test]
+fn a_rule_taken_out_of_the_file_is_in_force_no_longer() {
+    let before = in_force(&loaded(Some(EXAMPLE), None));
+    assert_eq!(before.len(), 3);
+    let without = EXAMPLE.replace(
+        "[[rule]]\nname = \"tests\"\nprojects = [\"shop\"]\nyes = { classes = [\"execute\"], patterns = [\"cargo test*\", \"cargo nextest run*\"] }\n\n",
+        "",
+    );
+    let after = in_force(&loaded(Some(&without), None));
+    assert_eq!(after, before[1..]);
+}
