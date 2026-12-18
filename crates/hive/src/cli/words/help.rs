@@ -4,9 +4,10 @@
 //! The list of the commands shows each command that is no shim, by name and its line, in the order
 //! of the table. The help of one command shows its line, its usage made from its words, each word
 //! with its line and the values that it takes, the commands under it, and the words that clash. A
-//! [`Run::Passed`] command shows the words that its table entry declares, and says that its block
-//! reads them. Every line fits [`WIDTH`] columns, every character is ASCII, and no line ends with
-//! a space: a line that would not fit is wrapped at a space, under the column that it starts in.
+//! [`Run::Passed`] command shows the words that its table entry declares and the commands under
+//! it, and says that its block reads its words. Every line fits [`WIDTH`] columns, every character
+//! is ASCII, and no line ends with a space: a line that would not fit is wrapped at a space, under
+//! the column that it starts in.
 
 use super::{ABOUT_MOST, Command, Run, Value, Word};
 use crate::cli::out::text::{WIDTH, width_of};

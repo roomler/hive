@@ -11,6 +11,8 @@
 //! - A [`Run::Passed`] command reads its own words, as the commands of blocks that landed before
 //!   this table do. The parser takes its name and passes every later word to it unread. Its
 //!   [`Command::words`] say what the help and the completions offer, and its own parser decides.
+//!   Where it has [`Command::subcommands`], a word after its name that names one of them leads to
+//!   that command, as under a group, and every other word is its own.
 //! - A [`Run::Parsed`] command gets a [`Parsed`]: the engine has read every word against the
 //!   table, and refused what the table does not hold with [`Wrong`] and the code 2.
 //!
@@ -532,8 +534,9 @@ pub fn find(table: &'static [Command], name: &str) -> Option<&'static Command> {
     table.iter().find(|command| command.name == name)
 }
 
-/// The commands that the first of `words` name: a command of `table`, then for each group the
-/// command under it that the next word names. Empty where the first word names no command.
+/// The commands that the first of `words` name: a command of `table`, then for each group, and
+/// for each command that reads its own words and has commands under it, the command under it that
+/// the next word names. Empty where the first word names no command.
 pub fn path_of(table: &'static [Command], words: &[&str]) -> Vec<&'static Command> {
     let mut path: Vec<&'static Command> = Vec::new();
     let mut under = table;
@@ -542,7 +545,7 @@ pub fn path_of(table: &'static [Command], words: &[&str]) -> Vec<&'static Comman
             break;
         };
         path.push(command);
-        if !matches!(command.run, Run::Group) {
+        if !matches!(command.run, Run::Group | Run::Passed(_)) {
             break;
         }
         under = command.subcommands;
