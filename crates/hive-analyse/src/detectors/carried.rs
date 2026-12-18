@@ -1,8 +1,9 @@
 //! The detector of what was carried: tools, servers of tools and skills that a session was given
 //! and never used. Its findings go to the optimizer (block B37).
 //!
-//! What a session was given has no kind yet: an adapter block adds it. Until then the seam
-//! [`Facts::given`] is empty, and the detector says nothing.
+//! What a session was given comes through the seam [`Facts::given`], which
+//! [`super::given::GivenReports`] fills from the reports `session.given`. Where the seam is
+//! empty, the detector says nothing.
 
 use std::collections::BTreeSet;
 
@@ -63,8 +64,8 @@ impl Used {
 /// `skill.loaded` of it in the session. Each counts up to the time of the facts.
 ///
 /// Numbers: `unused`, `given` (each thing once), `sessions` (those that were given something). Agent: the agent.
-/// Subject: the one thing unused, where only one is. Events: the starts of the sessions and, once
-/// the kind is there, the events that say what they were given.
+/// Subject: the one thing unused, where only one is. Events: the starts of the sessions that were
+/// given something, and the reports `session.given` in them.
 pub struct GivenUnused;
 
 impl GivenUnused {
@@ -119,13 +120,15 @@ impl Detector for GivenUnused {
                 };
                 sessions += 1;
                 gifts.extend(of_session);
-                points.extend(
-                    facts
-                        .index
-                        .in_session("session.started", of.session.id)
-                        .filter(|seen| seen.point.0 <= facts.at)
-                        .map(|seen| seen.point),
-                );
+                for kind in ["session.started", "session.given"] {
+                    points.extend(
+                        facts
+                            .index
+                            .in_session(kind, of.session.id)
+                            .filter(|seen| seen.point.0 <= facts.at)
+                            .map(|seen| seen.point),
+                    );
+                }
             }
             let unused: Vec<&Gift> = gifts.iter().filter(|gift| !used.uses(gift)).collect();
             if unused.len() < UNUSED_AT_LEAST || points.is_empty() {
