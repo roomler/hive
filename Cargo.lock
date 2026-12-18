@@ -664,6 +664,7 @@ version = "0.0.0"
 dependencies = [
  "hive-core",
  "hive-store",
+ "jiff",
  "proptest",
  "serde",
  "serde_json",
