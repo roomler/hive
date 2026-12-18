@@ -703,6 +703,51 @@ impl<R> Opening<R> {
             Err(_) => Err(NotWritten::Lost),
         }
     }
+
+    /// Waits for the reader on the thread that calls it, outside the runtime and outside the lock
+    /// of the hub: a part of the daemon opens its reader so at its start (`parts.rs`).
+    pub fn waited(self) -> Result<R, NotWritten> {
+        match self.0.blocking_recv() {
+            Ok(Ok(reader)) => Ok(reader),
+            Ok(Err(error)) => Err(NotWritten::Store(error)),
+            Err(_) => Err(NotWritten::Lost),
+        }
+    }
+}
+
+/// The log of the hub as a part of the daemon reads it (`parts.rs`): a reader of its own, opened as
+/// that of a live stream is, the watch of the growth of the log, and what the hub knows of its
+/// installation when the part asks.
+impl<S> parts::Log for Mutex<Hub<S>>
+where
+    S: OwnReader,
+    S::Reader: Reader + Send + Sync,
+    Hub<S>: Send,
+{
+    fn reader(&self) -> io::Result<Box<dyn Reader>> {
+        let opening = self
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open_reader()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let reader = opening
+            .waited()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Box::new(reader))
+    }
+
+    fn watch(&self) -> Watch {
+        self.lock().unwrap_or_else(PoisonError::into_inner).watch()
+    }
+
+    fn known(&self) -> parts::Known {
+        let hub = self.lock().unwrap_or_else(PoisonError::into_inner);
+        parts::Known {
+            zone: hub.installation.zone.clone(),
+            prices: hub.priced.clone(),
+            world: hub.world.clone(),
+        }
+    }
 }
 
 /// Why a job of the hub on the writer of the store gave nothing: a write that was not kept, or a
