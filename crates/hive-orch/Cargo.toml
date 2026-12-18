@@ -23,4 +23,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
+hive-store = { path = "../hive-store", features = ["suite"] }
 proptest.workspace = true
