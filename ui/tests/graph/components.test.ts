@@ -1,0 +1,85 @@
+// The run card and the agent card as the server renders them from the words of `card.ts`: every
+// line that the card names, a word that may be cut keeping its whole in its title, the name as the
+// button that opens the card, a state that needs the person said by its words and its weight, and
+// no size of a box set by a card.
+
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+
+import { agentCardOf, type AgentCardWords, runCardOf } from "../../src/tabs/graph/model/card.ts";
+import { treeOf } from "../../src/tabs/graph/model/tree.ts";
+import { Renderer } from "../kit/render.ts";
+import { ep7 } from "./trees.ts";
+
+const AGENT = "/src/tabs/graph/parts/AgentCard.vue";
+const RUN = "/src/tabs/graph/parts/RunCard.vue";
+let renderer: Renderer;
+
+before(async () => {
+  renderer = await Renderer.start();
+});
+after(async () => {
+  await renderer.close();
+});
+
+/** The card of the agent of ep-7 named `name`, at the start of the run. */
+function cardOf(name: string): AgentCardWords {
+  const tree = ep7();
+  const cards = treeOf(tree, []);
+  const view = tree.agents.find((agent) => agent.agent.name === name)!;
+  return agentCardOf(tree, view, cards.cards.get(view.agent.id)!, { nodes: [], accounts: [] }, tree.run.run.started_at, false);
+}
+
+/** The text of a page, read in one walk: a tag is a space, a comment, as Vue's marks of a fragment,
+ * is nothing, the three marks of HTML that the renderer writes are read, and the spaces are joined. */
+function text(html: string): string {
+  let said = "";
+  let start = -1;
+  for (let at = 0; at < html.length; at += 1) {
+    const char = html[at]!;
+    if (start < 0 && char === "<") start = at;
+    else if (start < 0) said += char;
+    else if (char === ">") {
+      if (!html.startsWith("<!--", start)) said += " ";
+      start = -1;
+    }
+  }
+  return said.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replace(/\s+/g, " ").trim();
+}
+
+test("an agent card says its lines, and its name is the button that opens it", async () => {
+  const words = cardOf("finish");
+  const html = await renderer.render(AGENT, { words, open: true, onOpen: () => {} });
+  assert.match(html, new RegExp(`<button type="button" class="name" tabindex="-1" aria-pressed="true" title="${words.number} finish"[^>]*>${words.number} finish</button>`));
+  const said = text(html);
+  for (const word of [words.hosting, words.generation, words.state, words.duration, "model 1h14m", "tools 1h26m", "waiting <1m", words.requests, words.cost]) assert.ok(said.includes(word), word);
+  assert.doesNotMatch(html, /below/, "a leaf has no line below");
+});
+
+test("a card with children says what is below it, and a word that may be cut keeps its whole in its title", async () => {
+  const words = { ...cardOf("coordinator"), role: "a role of a length that no card holds whole" };
+  const html = await renderer.render(AGENT, { words, open: false, onOpen: () => {} });
+  assert.match(html, /<p class="below"[^>]*><span[^>]*>15 agents below<\/span>/);
+  assert.match(html, /<span class="word" title="a role of a length that no card holds whole"/);
+  assert.match(html, /aria-pressed="false"/);
+});
+
+test("a state that needs the person is said by its words and its weight, and a card sets no size of its box", async () => {
+  const words: AgentCardWords = { ...cardOf("render-1"), state: "WAITING 12m", ink: "alarm", orphan: "started by an agent that is not in this answer", level: "level 9" };
+  const html = await renderer.render(AGENT, { words, open: false, onOpen: () => {} });
+  assert.match(html, /<article class="agent alarm"/);
+  assert.match(html, /<span class="state"[^>]*>WAITING 12m<\/span>/);
+  assert.match(text(html), /level 9 started by an agent that is not in this answer/);
+  assert.doesNotMatch(html, /style=/);
+});
+
+test("the run card says its run time beside its agent time, and what started it", async () => {
+  const words = runCardOf(ep7().run);
+  const html = await renderer.render(RUN, { words, open: false, onOpen: () => {} });
+  const said = text(html);
+  assert.ok(said.startsWith(`ep-7 ${words.state}`), said);
+  assert.ok(said.includes("12h25m 24h09m of agent time"), said);
+  assert.ok(said.includes(`${words.requests} 16 agents`), said);
+  assert.match(html, /<button type="button" class="name" tabindex="-1" aria-pressed="false" title="ep-7"/);
+  assert.doesNotMatch(html, /style=/);
+});

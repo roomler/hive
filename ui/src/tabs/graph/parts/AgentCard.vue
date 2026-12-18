@@ -1,0 +1,106 @@
+<!-- The card of an agent: its lines as `docs/concepts/run.md` names them, each word of which is
+`../model/card.ts`'s. A word that does not fit is cut with the mark and keeps its whole in its
+title; a figure is never cut. The box of the card is the canvas's, so no line of it sets a size,
+and a card holds its lines at any figure. Its title is the button that opens it. A state that needs
+the person is said by its words and its weight, never by colour alone. -->
+<script setup lang="ts">
+import { computed } from "vue";
+
+import type { AgentCardWords } from "../model/card.ts";
+
+const props = defineProps<{ words: AgentCardWords; open: boolean; onOpen: () => void }>();
+
+/** The words of where the agent runs, each keyed by its place on the line, since two of them, as an
+ * account and a node of one name, may read alike. */
+const placed = computed(() => [
+  ["harness", props.words.harness],
+  ["tier", props.words.tier],
+  ["account", props.words.account],
+  ["node", props.words.node],
+] as const);
+</script>
+
+<template>
+  <article class="agent" :class="words.ink" :data-id="words.id">
+    <p class="head">
+      <button type="button" class="name" tabindex="-1" :aria-pressed="open" :title="`${words.number} ${words.name}`" @click="onOpen">{{ words.number }} {{ words.name }}</button>
+      <span v-if="words.role !== ''" class="word" :title="words.role">{{ words.role }}</span>
+    </p>
+    <p v-if="words.orphan !== null || words.level !== null" class="note">
+      <span v-if="words.level !== null">{{ words.level }}</span>
+      <span v-if="words.orphan !== null" class="word" :title="words.orphan">{{ words.orphan }}</span>
+    </p>
+    <p class="line">
+      <span class="word" :title="words.hosting">{{ words.hosting }}</span>
+      <template v-for="[place, word] in placed" :key="place"><span v-if="word !== ''" class="word" :title="word">{{ word }}</span></template>
+    </p>
+    <p v-if="words.generation !== '' || words.cache !== null || words.context !== null" class="line">
+      <span v-if="words.generation !== ''">{{ words.generation }}</span>
+      <span v-if="words.cache !== null">{{ words.cache }}</span>
+      <span v-if="words.context !== null">{{ words.context }}</span>
+    </p>
+    <p class="line">
+      <span class="state">{{ words.state }}</span>
+      <span v-if="words.tasks !== ''">tasks {{ words.tasks }}</span>
+    </p>
+    <p class="line">
+      <span>{{ words.duration }}</span>
+      <span>{{ words.model }}</span>
+      <span>{{ words.tools }}</span>
+      <span>{{ words.waiting }}</span>
+    </p>
+    <p class="line">
+      <span>{{ words.requests }}</span>
+      <span>{{ words.cost }}</span>
+    </p>
+    <p v-if="words.below !== null" class="below">
+      <span>{{ words.below.agents }}</span>
+      <span>{{ words.below.cost }}</span>
+      <span class="state">{{ words.below.state }}</span>
+    </p>
+  </article>
+</template>
+
+<style scoped>
+.agent {
+  padding: 0.375rem 0.5rem;
+  font-size: 0.8125rem;
+  line-height: 1.25;
+}
+p {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.5rem;
+  margin: 0 0 0.125rem;
+  white-space: nowrap;
+}
+.word,
+.name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.name {
+  font-weight: 600;
+}
+.line span,
+.below span,
+.note span {
+  flex: none;
+}
+.line .word,
+.note .word {
+  flex: 0 1 auto;
+}
+.below {
+  border-block-start: 1px solid var(--line);
+  padding-block-start: 0.125rem;
+}
+.alarm .state {
+  color: var(--alarm-text);
+  font-weight: 600;
+}
+.dim .state {
+  color: var(--muted);
+}
+</style>

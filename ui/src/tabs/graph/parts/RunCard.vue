@@ -1,0 +1,66 @@
+<!-- The run card: the run's name, its project, its trigger, its shape and its ticket, its state, its
+run time beside its agent time, its requests, its agents, its tasks and its cost, each word of which
+is `../model/card.ts`'s. It takes the width of the drawing and the canvas's height for it. Its name
+is the button that opens it. -->
+<script setup lang="ts">
+import type { RunCardWords } from "../model/card.ts";
+
+defineProps<{ words: RunCardWords; open: boolean; onOpen: () => void }>();
+</script>
+
+<template>
+  <article class="run" :class="words.tone" :data-id="words.id">
+    <p class="head">
+      <button type="button" class="name" tabindex="-1" :aria-pressed="open" :title="words.name" @click="onOpen">{{ words.name }}</button>
+      <span class="state">{{ words.state }}</span>
+    </p>
+    <p class="line">
+      <span class="word" :title="words.project">{{ words.project }}</span>
+      <span>{{ words.trigger }}</span>
+      <span v-if="words.shape !== ''" class="word" :title="words.shape">{{ words.shape }}</span>
+      <span v-if="words.ticket !== ''">{{ words.ticket }}</span>
+    </p>
+    <p class="line">
+      <span>{{ words.duration }}</span>
+      <span>{{ words.agentTime }}</span>
+    </p>
+    <p class="line">
+      <span>{{ words.requests }}</span>
+      <span>{{ words.agents }}</span>
+      <span v-if="words.tasks !== ''">tasks {{ words.tasks }}</span>
+      <span>{{ words.cost }}</span>
+    </p>
+  </article>
+</template>
+
+<style scoped>
+.run {
+  padding: 0.375rem 0.5rem;
+  font-size: 0.875rem;
+  line-height: 1.3;
+}
+p {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 0.75rem;
+  margin: 0 0 0.125rem;
+  white-space: nowrap;
+}
+span {
+  flex: none;
+}
+.word,
+.name {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.name {
+  font-weight: 600;
+}
+.needs .state {
+  color: var(--alarm-text);
+  font-weight: 600;
+}
+</style>
