@@ -396,6 +396,7 @@ B28 = [
   "crates/hive-registry/src/kinds/rules/**",
   "crates/hive-registry/schemas/hive-rules.schema.json",
   "crates/hive-claude/src/reply/**",
+  "crates/hive-claude/fixtures/replies/**",
 ]
 
 B29 = [
