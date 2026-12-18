@@ -257,4 +257,44 @@ mod tests {
             "the names that the marker keeps are in the one order"
         );
     }
+
+    #[test]
+    fn the_cells_of_the_test_kit_name_the_checks_of_the_selftest() {
+        use hive_testkit::nodes::cells::{By, CELLS, DAILY_ONE};
+        let names: Vec<&str> = Check::ALL
+            .iter()
+            .filter(|check| **check != Check::Load)
+            .map(|check| check.name())
+            .collect();
+        assert_eq!(
+            DAILY_ONE,
+            names.as_slice(),
+            "the cell of a node in daily use runs every check of the selftest but load, in its order"
+        );
+        assert!(
+            CELLS
+                .iter()
+                .all(|cell| !matches!(cell.by, By::Selftest(checks) if checks.contains(&"load"))),
+            "no cell asks for load, which the nightly lane of budgets asks for"
+        );
+        let mut read_any = false;
+        for cell in CELLS {
+            if let By::Selftest(checks) = cell.by {
+                let read = Checks::read(&checks.join(",")).unwrap_or_else(|why| {
+                    panic!(
+                        "the checks of the cell {:?} are words of --checks: {why}",
+                        cell.kind
+                    )
+                });
+                assert_eq!(
+                    read.names(),
+                    *checks,
+                    "the cell {:?} names setup and undo and keeps the one order",
+                    cell.kind
+                );
+                read_any = true;
+            }
+        }
+        assert!(read_any, "at least one cell is checked by the selftest");
+    }
 }
