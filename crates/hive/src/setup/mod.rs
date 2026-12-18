@@ -15,6 +15,8 @@
 //! - [`harness`]: the profiles of Claude Code, which setup reads and hands to `hive setup claude`
 //!   (block B12), which alone writes one.
 //! - [`guard`]: refuses to put an older binary over a database that a newer Hive wrote.
+//! - [`steps`]: the plan of setup and of undo as a list of steps, and the one runner of a step,
+//!   which writes the record before and after each step and stops at the first that fails.
 //! - [`joins`]: what setup takes from blocks B12 and B14, in one place.
 //!
 //! The modules named `claude` and `toolbelt` are folders that `plan/owners.toml` gives to blocks
@@ -35,3 +37,4 @@ pub mod registry;
 #[cfg(windows)]
 pub mod remove;
 pub mod session;
+pub mod steps;
