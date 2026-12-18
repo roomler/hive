@@ -57,7 +57,16 @@ fn a_home_without_jobs_toml_runs_no_job() {
     let mut book = Book::new();
     let wants = jobs.wants(&book, &seen, at(0));
     let off = |name: &str| (name.parse::<JobName>().unwrap(), Want::Off);
-    assert_eq!(wants, [off("limits"), off("retention"), off("analysis")]);
+    assert_eq!(
+        wants,
+        [
+            off("limits"),
+            off("retention"),
+            off("analysis"),
+            off("cache"),
+            off("handoff")
+        ]
+    );
     let set = Record::Set(Set {
         timer: firing().timer,
         job: limits(),
@@ -462,4 +471,116 @@ fn analysis_wants_one_timer_for_each_ended_run_without_a_pass() {
         jobs.wants(&Book::new(), &tree_alone, end)[0],
         (name, Want::These(Vec::new()))
     );
+}
+
+/// The book after the timers of `fired` fired at the run of a place, each with its outcome, a
+/// timer of its own each, beginning at the time given.
+fn fired_at_run(name: &JobName, place: Place, fired: &[(i64, Timestamp, TimerOutcome)]) -> Book {
+    let mut book = Book::new();
+    for (n, (millis, due, outcome)) in fired.iter().enumerate() {
+        let n = u8::try_from(n).unwrap();
+        let timer = TimerId::new(at(0), random(50, n));
+        let set = Record::Set(Set {
+            timer,
+            job: name.clone(),
+            key: None,
+            due: *due,
+        });
+        book.take(*due, place, [n; 16], set);
+        let fired = Record::Fired(crate::timers::record::Fired {
+            timer,
+            job: name.clone(),
+            due: *due,
+            began: at(*millis),
+            late: None,
+            outcome: *outcome,
+        });
+        book.take(at(*millis), place, [n.saturating_add(100); 16], fired);
+    }
+    book
+}
+
+#[test]
+fn a_pass_that_failed_or_did_nothing_is_asked_again_later_and_one_that_ran_is_not() {
+    let seen = seen_of(
+        Sample::NightlyImport
+            .read()
+            .expect("the sample reads")
+            .texts,
+        |seen| {
+            seen.add(Tree::default()).expect("one tree");
+            seen.add(Analysed::default())
+                .expect("one projection of the runs analysed");
+        },
+    );
+    let tree = seen.get::<Tree>().expect("the tree is followed");
+    let run = tree.runs()[0];
+    let end = run.end.as_ref().expect("the run of nightly-import ends").at;
+    let name: JobName = analysis::NAME.parse().unwrap();
+    let place = Place {
+        run: Some(run.id),
+        agent: None,
+        session: None,
+    };
+    let wish_at = |due| {
+        Want::These(vec![Wish {
+            place,
+            key: None,
+            due,
+        }])
+    };
+    let job = analysis::Analysis;
+    let base = end.unix_millis();
+    let after = |millis: i64, again: u64| {
+        at(millis)
+            .checked_add(Duration::from_millis(again).unwrap())
+            .unwrap()
+    };
+    // Never fired: due at the end of the run.
+    assert_eq!(job.want(&Book::new(), &seen, end), wish_at(end));
+    // A pass that failed: asked again a quarter of an hour after its firing began.
+    let failed = fired_at_run(&name, place, &[(base + 5, end, TimerOutcome::Failed)]);
+    let again = after(base + 5, analysis::AGAIN_MS);
+    assert_eq!(job.want(&failed, &seen, end), wish_at(again));
+    // That timer replaces nothing: the look sets it, since none fired at that due time.
+    let steps = look(
+        &failed,
+        &[(name.clone(), job.want(&failed, &seen, end))],
+        Look {
+            now: end,
+            opened: end,
+        },
+    );
+    assert!(
+        matches!(&steps[..], [Step::Set { wish, .. }] if wish.due == again),
+        "{steps:?}"
+    );
+    // A pass that did nothing, as one whose seam is not built, the second time: twice as long.
+    let twice = fired_at_run(
+        &name,
+        place,
+        &[
+            (base + 5, end, TimerOutcome::Failed),
+            (base + 10, again, TimerOutcome::Idle),
+        ],
+    );
+    assert_eq!(
+        job.want(&twice, &seen, end),
+        wish_at(after(base + 10, 2 * analysis::AGAIN_MS))
+    );
+    // Never more than a day.
+    assert_eq!(
+        analysis::again(40),
+        Duration::from_millis(analysis::AGAIN_AT_MOST_MS).unwrap()
+    );
+    // A pass that ran is not asked again, whatever failed before it.
+    let ran = fired_at_run(
+        &name,
+        place,
+        &[
+            (base + 5, end, TimerOutcome::Failed),
+            (base + 10, again, TimerOutcome::Ran),
+        ],
+    );
+    assert_eq!(job.want(&ran, &seen, end), Want::These(Vec::new()));
 }
