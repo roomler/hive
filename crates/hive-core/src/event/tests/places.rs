@@ -612,6 +612,19 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/profile",
         Join(&[("session.status_read", "/profile")]),
     ),
+    // A prompt names the id that Hive gave the harness for it, which the turn that it starts names,
+    // and its text as a body. What a session was given names tools, skills, servers and a mode
+    // as the harness names them.
+    (
+        "session.prompted",
+        "/prompt",
+        Join(&[("turn.started", "/harness_id")]),
+    ),
+    ("session.prompted", "/body", Label),
+    ("session.given", "/on(started)/tools/#", CALL_TOOL),
+    ("session.given", "/on(started)/servers/#", Label),
+    ("session.given", "/on(started)/skills/#", SKILL),
+    ("session.given", "/on(started)/permission_mode", Label),
     ("skill.loaded", "/harness_id", CALL),
     ("skill.loaded", "/skill", SKILL),
     // The progress of an import names its harness, and the transcript by the ids of its harness,

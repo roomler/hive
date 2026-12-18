@@ -322,3 +322,10 @@ timer.fired /job JobName definition of a job of Hive's own, which the build defi
 timer.fired /timer TimerId
 timer.cancelled /job JobName definition of a job of Hive's own, which the build defines
 timer.cancelled /timer TimerId
+session.prompted /body BodyRef label
+session.prompted /prompt ExternalId join turn.started /harness_id
+session.given /about EventId
+session.given /on(started)/permission_mode ExternalId label
+session.given /on(started)/servers/# ExternalId label
+session.given /on(started)/skills/# ExternalId definition of a skill, by the name under which its harness knows it
+session.given /on(started)/tools/# ExternalId join tool.called /tool

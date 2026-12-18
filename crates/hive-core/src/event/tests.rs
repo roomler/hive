@@ -1138,6 +1138,43 @@ pub(crate) const TABLE: &[Row] = &[
         Keying::Unkeyed,
         &[By::Nobody],
     ),
+    (
+        "session.prompted",
+        Depth::Session,
+        Depth::Session,
+        Who::Either,
+        Keying::Unkeyed,
+        &[
+            By::Nobody,
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.interrupted",
+        Depth::Session,
+        Depth::Turn,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[
+            By::Person,
+            By::OwnAgent,
+            By::OtherAgent,
+            By::Schedule,
+            By::Rule,
+        ],
+    ),
+    (
+        "session.given",
+        Depth::Session,
+        Depth::Session,
+        Who::Absent,
+        Keying::Report,
+        &[By::Nobody],
+    ),
 ];
 
 /// A case where a field of a kind's data narrows its actor: the kind, the field, the values it

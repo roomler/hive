@@ -106,6 +106,12 @@ fn spine_kinds() -> Vec<Generator> {
         kind(compacted),
         kind(resumed),
         kind(
+            (proptest::option::of(external_id()), super::body::body_ref())
+                .prop_map(|(prompt, body)| session::Prompted { prompt, body }),
+        ),
+        kind(Just(session::Interrupted {})),
+        kind(session_given()),
+        kind(
             proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
         ),
         kind(every().prop_map(|cause| turn::Ended { cause })),
@@ -115,6 +121,35 @@ fn spine_kinds() -> Vec<Generator> {
         })),
         kind(placement_decided()),
     ]
+}
+
+/// What a session was given: a report on a start, with lists that name each thing once, or that
+/// are absent.
+fn session_given() -> impl Strategy<Value = session::Given> {
+    let list = || {
+        proptest::option::of(
+            proptest::collection::btree_set(external_id(), 0..3)
+                .prop_map(|set| set.into_iter().collect::<Vec<_>>()),
+        )
+    };
+    (
+        event_id(),
+        list(),
+        list(),
+        list(),
+        proptest::option::of(external_id()),
+    )
+        .prop_map(
+            |(about, tools, servers, skills, permission_mode)| session::Given {
+                about,
+                on: session::GivenOn::Started {
+                    tools,
+                    servers,
+                    skills,
+                    permission_mode,
+                },
+            },
+        )
 }
 
 /// Any tool class.
@@ -732,7 +767,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import and the events of a timer alone hold their
 /// source in their own checks.
-pub const ONLY_HIVE: [&str; 34] = [
+pub const ONLY_HIVE: [&str; 36] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -767,6 +802,8 @@ pub const ONLY_HIVE: [&str; 34] = [
     "timer.set",
     "timer.fired",
     "timer.cancelled",
+    "session.prompted",
+    "session.interrupted",
 ];
 
 /// The named sources of a harness: every named source but Hive.

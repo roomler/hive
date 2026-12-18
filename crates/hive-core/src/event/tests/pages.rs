@@ -876,6 +876,16 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of session, column Carries",
+        form: Form::Text(
+            "Given is each source's report `about` (in reported and given) a start, `on` (in reported and given) which",
+        ),
+        words: &[("a start", "started")],
+        of: "SessionGivenOn",
+        values: values::<crate::event::session::GivenOn>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of turn, column Carries",
         form: Form::Text("or by a source's report `about` a start, `on` which"),
         words: &[("a start", "started")],
@@ -1240,9 +1250,9 @@ const NOT_YET_SAID: &[NotYetSaid] = &[
         words: "Prompt text, model output and the input and output of a tool are bodies",
     },
     NotYetSaid {
-        thing: "What a session was given",
+        thing: "The layers of the opening block of a session",
         page: "docs/concepts/run.md",
-        words: "What a session was given, its tools, its MCP servers, the skills offered and the layers of its opening block with their versions",
+        words: "The layers of the opening block of a session with their versions are recorded by an event of a kind",
     },
     NotYetSaid {
         thing: "A hook script that the harness ran",

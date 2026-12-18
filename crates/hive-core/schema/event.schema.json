@@ -2110,6 +2110,109 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.prompted"
+        },
+        "kind": {
+          "const": "session.prompted"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.interrupted"
+        },
+        "kind": {
+          "const": "session.interrupted"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.given"
+        },
+        "kind": {
+          "const": "session.given"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
     }
   ],
   "required": [
@@ -6114,6 +6217,69 @@
         }
       ]
     },
+    "SessionGivenOn": {
+      "description": "The kind of the event of the session family that a report of what a session was given is\nabout, by the second word of its name, with what the session was given. A session's start is\nthe one kind reported on. Serialised as\n`{\"kind\":\"started\",\"tools\":null,\"servers\":null,\"skills\":null,\"permission_mode\":null}`.",
+      "oneOf": [
+        {
+          "description": "A `session.started`.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "started"
+            },
+            "permission_mode": {
+              "description": "The mode of the session's permissions at its start, as the harness names it.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExternalId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "servers": {
+              "description": "The servers of the Model Context Protocol that the session was given, by the names\nunder which the harness knows them.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/ExternalId"
+              },
+              "uniqueItems": true
+            },
+            "skills": {
+              "description": "The skills offered to the session, by the names under which the harness knows them.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/ExternalId"
+              },
+              "uniqueItems": true
+            },
+            "tools": {
+              "description": "The tools that the session was given, as the harness names them, such as `Bash` or\nthe name of a tool of a server.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/ExternalId"
+              },
+              "uniqueItems": true
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
     "SessionId": {
       "description": "Hive's id of a session: one conversation of one agent in one harness. The harness's own id\nof the session is an [`ExternalId`] beside it.",
       "type": "string",
@@ -8854,6 +9020,30 @@
         "cause"
       ]
     },
+    "session.given": {
+      "description": "`session.given`: what a session was given at its start, a source's report on the start.\n\nIt names the start that it adds to by that event's id, and under the kind of that event says\nwhat the harness offered the session as it started: its tools, its servers of the Model\nContext Protocol, its skills and the mode of its permissions, each as the harness names it.\nWhat the session used is in the calls of its tools and the loads of its skills, so a reader\ncompares the two. Every fact is optional, and an absent fact means that this source does not\nsay; a list names each thing once, in the order of the harness. Serialised as\n`{\"about\":\"<id>\",\"on\":{\"kind\":\"started\",\"tools\":[\"Bash\",\"Read\"],\"servers\":[\"tracker\"],\"skills\":[\"review\"],\"permission_mode\":\"default\"}}`.",
+      "type": "object",
+      "properties": {
+        "about": {
+          "description": "The id of the start that this report adds to.",
+          "$ref": "#/$defs/EventId"
+        },
+        "on": {
+          "description": "The kind of that event, with what the session was given.",
+          "$ref": "#/$defs/SessionGivenOn"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "about",
+        "on"
+      ]
+    },
+    "session.interrupted": {
+      "description": "`session.interrupted`: Hive interrupted the turn of a live session, a kind that only Hive\nwrites.\n\nThe actor is a person, an agent, a schedule or a rule: who asked for the interrupt. The\nsession goes on and waits for its next prompt, so an interrupt is no end. A stop interrupts the\nturn as well, and is written as the end `stopped` and not as this kind. The kind has no key and\na made id. Serialised as `{}`.",
+      "type": "object",
+      "additionalProperties": false
+    },
     "session.launched": {
       "description": "`session.launched`: Hive launched a session, a kind that only Hive writes.\n\nHive writes it for every session that it launches, the first generation included, beside the\nsession's start. The actor is none, a person, an agent, a schedule or a rule: who asked for the\nlaunch or for the rotation, as a coordinator may send `rotate`, and none where a step of a\nworkflow or the run itself launched the first generation. A later generation names the cause of\nthe rotation that started it, how the state was carried into it, a handoff or a pack, with that\nbody, and the session it continues: the three are there exactly when the generation is not the\nfirst, and then the actor is there. A session continues another, never itself. The end `rotated`\nof the session before names the same actor, since one command writes both.\n\nWhat the router chose is `placement.decided`'s, at the same session, and is not repeated here.\nThat the first generation did not keep the account of a generation before it, and that a\ngeneration after one that crashed, was killed or was lost names the cause `loss`, are rules\nbetween records, which the projection reports and this event does not check. The kind has no\nkey and a made id. Serialised as\n`{\"rotation\":\"context\",\"carry\":{\"how\":\"handoff\",\"body\":\"sha256:...\"},\"continues\":\"<id>\"}`.",
       "type": "object",
@@ -8893,6 +9083,31 @@
         }
       },
       "additionalProperties": false
+    },
+    "session.prompted": {
+      "description": "`session.prompted`: Hive gave a live session a prompt, a kind that only Hive writes.\n\nHive writes it for every prompt that it sends into a session, the brief of a launch and each\nfollow-up, before it sends it. The actor is none, a person, an agent, a schedule or a rule:\nwho prompted, and none where a step of a workflow or the run itself gave the brief of a first\ngeneration. The prompt names the id that Hive gave the harness for it, where the harness takes\none, and the harness reports the turn that the prompt starts under that id, so that a reader\njoins the turn to its prompt by id and never by its place. The text is a body, which passed the\ndoor of the sanitizer for what Hive sends into a harness, or the person typed it. The kind has\nno key and a made id. Serialised as `{\"prompt\":\"prompt-01\",\"body\":\"sha256:...\"}`.",
+      "type": "object",
+      "properties": {
+        "body": {
+          "description": "The prompt, as a body.",
+          "$ref": "#/$defs/BodyRef"
+        },
+        "prompt": {
+          "description": "The id that Hive gave the harness for the prompt, or `None` where the harness takes no id\nof a prompt.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "body"
+      ]
     },
     "session.reported": {
       "description": "`session.reported`: what a source saw of a session's start that the start does not say, a\nsource's report.\n\nIt names the event that it adds to by that event's id, and the kind of that event, a start,\nunder which its facts sit. Every fact is optional, and an absent fact means that this source\ndoes not say. A report whose kind differs from the kind of its event is a difference that a\nprojection counts; no rule between two events is checked here. A projection that needs one\nvalue of a fact that several sources report picks it by a precedence that the projection states.\nSerialised as\n`{\"about\":\"<id>\",\"on\":{\"kind\":\"started\",\"model\":\"claude-opus-4-5\",\"effort\":\"high\",\"account\":null,\"derived_from\":[]}}`.",

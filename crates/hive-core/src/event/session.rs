@@ -565,6 +565,129 @@ impl StatusRead {
     }
 }
 
+/// `session.prompted`: Hive gave a live session a prompt, a kind that only Hive writes.
+///
+/// Hive writes it for every prompt that it sends into a session, the brief of a launch and each
+/// follow-up, before it sends it. The actor is none, a person, an agent, a schedule or a rule:
+/// who prompted, and none where a step of a workflow or the run itself gave the brief of a first
+/// generation. The prompt names the id that Hive gave the harness for it, where the harness takes
+/// one, and the harness reports the turn that the prompt starts under that id, so that a reader
+/// joins the turn to its prompt by id and never by its place. The text is a body, which passed the
+/// door of the sanitizer for what Hive sends into a harness, or the person typed it. The kind has
+/// no key and a made id. Serialised as `{"prompt":"prompt-01","body":"sha256:..."}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Prompted {
+    /// The id that Hive gave the harness for the prompt, or `None` where the harness takes no id
+    /// of a prompt.
+    pub prompt: Option<ExternalId>,
+    /// The prompt, as a body.
+    pub body: BodyRef,
+}
+
+impl Kind for Prompted {
+    const NAME: &'static str = "session.prompted";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Either;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `session.interrupted`: Hive interrupted the turn of a live session, a kind that only Hive
+/// writes.
+///
+/// The actor is a person, an agent, a schedule or a rule: who asked for the interrupt. The
+/// session goes on and waits for its next prompt, so an interrupt is no end. A stop interrupts the
+/// turn as well, and is written as the end `stopped` and not as this kind. The kind has no key and
+/// a made id. Serialised as `{}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Interrupted {}
+
+impl Kind for Interrupted {
+    const NAME: &'static str = "session.interrupted";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Turn);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `session.given`: what a session was given at its start, a source's report on the start.
+///
+/// It names the start that it adds to by that event's id, and under the kind of that event says
+/// what the harness offered the session as it started: its tools, its servers of the Model
+/// Context Protocol, its skills and the mode of its permissions, each as the harness names it.
+/// What the session used is in the calls of its tools and the loads of its skills, so a reader
+/// compares the two. Every fact is optional, and an absent fact means that this source does not
+/// say; a list names each thing once, in the order of the harness. Serialised as
+/// `{"about":"<id>","on":{"kind":"started","tools":["Bash","Read"],"servers":["tracker"],"skills":["review"],"permission_mode":"default"}}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Given {
+    /// The id of the start that this report adds to.
+    pub about: EventId,
+    /// The kind of that event, with what the session was given.
+    pub on: GivenOn,
+}
+
+/// The kind of the event of the session family that a report of what a session was given is
+/// about, by the second word of its name, with what the session was given. A session's start is
+/// the one kind reported on. Serialised as
+/// `{"kind":"started","tools":null,"servers":null,"skills":null,"permission_mode":null}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "SessionGivenOn")]
+pub enum GivenOn {
+    /// A `session.started`.
+    Started {
+        /// The tools that the session was given, as the harness names them, such as `Bash` or
+        /// the name of a tool of a server.
+        #[schemars(extend("uniqueItems" = true))]
+        tools: Option<Vec<ExternalId>>,
+        /// The servers of the Model Context Protocol that the session was given, by the names
+        /// under which the harness knows them.
+        #[schemars(extend("uniqueItems" = true))]
+        servers: Option<Vec<ExternalId>>,
+        /// The skills offered to the session, by the names under which the harness knows them.
+        #[schemars(extend("uniqueItems" = true))]
+        skills: Option<Vec<ExternalId>>,
+        /// The mode of the session's permissions at its start, as the harness names it.
+        permission_mode: Option<ExternalId>,
+    },
+}
+
+impl Kind for Given {
+    const NAME: &'static str = "session.given";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Report;
+
+    /// Each list names each thing once.
+    fn check(&self, _event: &EventFields) -> Result<(), EventError> {
+        let GivenOn::Started {
+            tools,
+            servers,
+            skills,
+            ..
+        } = &self.on;
+        let once = |list: &Option<Vec<ExternalId>>| {
+            let mut sorted: Vec<&ExternalId> = list.iter().flatten().collect();
+            sorted.sort();
+            sorted.windows(2).all(|pair| pair[0] != pair[1])
+        };
+        if [tools, servers, skills].into_iter().all(once) {
+            Ok(())
+        } else {
+            Err(EventError::Duplicate)
+        }
+    }
+
+    fn about(&self) -> Option<EventId> {
+        Some(self.about)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +718,70 @@ mod tests {
         format!(
             r#"{{"about":"{EVENT}","on":{{"kind":"started","model":"claude-opus-4-5","effort":null,"account":null,"derived_from":{derived}}}}}"#
         )
+    }
+
+    /// A prompt is written with its id or none, by whoever prompted or by nobody, and an interrupt
+    /// with who asked for it, at the session or at its turn; one with nobody is refused.
+    #[test]
+    fn a_prompt_and_an_interrupt_are_written_with_who_gave_them() {
+        let body = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        for prompt in [r#""prompt-01""#, "null"] {
+            for actor in ["null", PERSON] {
+                round_trip(&text(
+                    EVENT,
+                    "session.prompted",
+                    &format!(r#"{{"prompt":{prompt},"body":"{body}"}}"#),
+                    actor,
+                    Depth::Session,
+                ));
+            }
+        }
+        for depth in [Depth::Session, Depth::Turn] {
+            round_trip(&text(EVENT, "session.interrupted", "{}", PERSON, depth));
+        }
+        let nobody = read(&text(
+            EVENT,
+            "session.interrupted",
+            "{}",
+            "null",
+            Depth::Session,
+        ));
+        assert_eq!(nobody.unwrap_err(), EventError::NoActor);
+    }
+
+    /// What a session was given is a report on its start, by no actor, in which a list names each
+    /// thing once and an absent list says nothing.
+    #[test]
+    fn what_a_session_was_given_names_each_thing_once() {
+        let given = |tools: &str, actor| {
+            read(&text(
+                EVENT,
+                "session.given",
+                &format!(
+                    r#"{{"about":"{EVENT}","on":{{"kind":"started","tools":{tools},"servers":["tracker"],"skills":null,"permission_mode":"default"}}}}"#
+                ),
+                actor,
+                Depth::Session,
+            ))
+            .map(|_| ())
+        };
+        for tools in ["null", "[]", r#"["Read","Bash"]"#] {
+            assert_eq!(given(tools, "null"), Ok(()), "{tools}");
+        }
+        round_trip(&text(
+            EVENT,
+            "session.given",
+            &format!(
+                r#"{{"about":"{EVENT}","on":{{"kind":"started","tools":["Read","Bash"],"servers":null,"skills":["review"],"permission_mode":null}}}}"#
+            ),
+            "null",
+            Depth::Session,
+        ));
+        assert_eq!(
+            given(r#"["Bash","Read","Bash"]"#, "null"),
+            Err(EventError::Duplicate)
+        );
+        assert_eq!(given("null", PERSON), Err(EventError::Actor));
     }
 
     #[test]
