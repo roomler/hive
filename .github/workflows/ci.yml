@@ -217,8 +217,13 @@ jobs:
     # The one job of macOS builds and tests the whole workspace in one shard. In two of three tries
     # of the change of the analyser of block B20 its build took 26 and 22 minutes, where it took 10
     # to 11 otherwise, and a limit of 30 minutes left no time for the tests. Until the cause is
-    # found, the job of macOS has 60 minutes, which still stops a run that hangs.
-    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 60 || 30 }}
+    # found, the job of macOS has 60 minutes, which still stops a run that hangs. A shard of Linux
+    # or Windows has 45: the first shard of Windows runs half the tests and then the examples in
+    # the documentation, and took 24 to 29 minutes in the runs of 2026-12-19. In four runs of the
+    # merge queue it passed every test and was then stopped at 30 minutes in the step of the
+    # examples. Running the examples in a job of their own is the cure at the root, and is a later
+    # change. A limit of 45 minutes still stops a run that hangs.
+    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 60 || 45 }}
     steps:
       - name: Check out the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
