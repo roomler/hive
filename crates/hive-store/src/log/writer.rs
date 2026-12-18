@@ -18,14 +18,22 @@
 //! without a call, which a oneshot channel reports as a sender that went away. A `done` that
 //! panics stops neither the thread nor the answers after it.
 //!
-//! A job is handed with what it asks before it is answered. [`Log::run`] and [`Log::try_run`]
-//! hand it as [`Durability::Synced`]: its group commits under `synchronous=FULL`, one sync of the
-//! journal for the group where it changed a row, and it is answered after it. [`Log::run_as`] and [`Log::try_run_as`]
-//! may hand it as [`Durability::Written`]: a group of such jobs alone commits without a sync and
-//! is answered at once, and the syncer of the store syncs the journal behind it
-//! (`crate::sqlite::syncer`). The thread wakes the syncer once its queue is empty, and at least
-//! once every [`EVERY`](crate::sqlite::syncer::EVERY) groups of a stream that never empties it. [`Log::syncs`] says how far the
-//! store is synced.
+//! A job is handed with what it asks before it is answered. [`Log::run`] and [`Log::try_run`] hand
+//! it as [`Durability::Synced`]: its group commits under `synchronous=FULL`, one sync of the
+//! journal for the group, and it is answered once the store is synced through its commit, so that
+//! an answer that decides never rests on what a loss of power may still take. A group that changed
+//! no row writes no frame, and its commit syncs nothing, under `FULL` too: where the commit before
+//! it is not synced yet, the thread wakes the syncer at once, goes on with the next group, and the
+//! syncer answers the jobs of the group once its pass covered the commit ([`Syncs::once_covered`]).
+//! Where that sync fails, or the syncer ends without it, they are answered with an error. Where a
+//! sync failed before, every group commits under `FULL`, and a group that changed no row is
+//! answered where the commit before it synced the journal, and otherwise with an error: no pass of
+//! the syncer covers it any more. [`Log::run_as`] and [`Log::try_run_as`] may hand it as
+//! [`Durability::Written`]: a group of such jobs alone commits without a sync and is answered at
+//! once, and the syncer of the store syncs the journal behind it (`crate::sqlite::syncer`). The
+//! thread wakes the syncer once its queue is empty, and at least once every
+//! [`EVERY`](crate::sqlite::syncer::EVERY) groups of a stream that never empties it. [`Log::syncs`]
+//! says how far the store is synced.
 //!
 //! No commit copies the journal into the database file. Once the jobs of a group are answered, the
 //! thread wakes the checkpointer of the store each time that the journal grew by its bound, and
@@ -67,6 +75,34 @@ macro_rules! reached {
 
 /// The answer of a job: called with the end of its group, `Ok` where the group committed.
 type Finish = Box<dyn FnOnce(Result<(), &StoreError>) + Send>;
+
+/// The answers of a group whose jobs asked for a sync: given once its commit is covered by a sync
+/// that passed ([`Deferred::synced`]), at once where it is, and with an error where the syncs of
+/// the store drop them, as where a sync failed before the commit is covered.
+struct Deferred(Vec<Finish>);
+
+impl Deferred {
+    /// Answers each job of the group, in its order: the store is synced through its commit.
+    fn synced(mut self) {
+        for finish in core::mem::take(&mut self.0) {
+            // A `done` that panics fails its caller alone.
+            let _ = catch_unwind(AssertUnwindSafe(|| finish(Ok(()))));
+        }
+    }
+}
+
+impl Drop for Deferred {
+    /// Answers each job that the syncer did not answer with an error: its group committed, and the
+    /// store is not synced through the commit.
+    fn drop(&mut self) {
+        let error = StoreError::new(
+            "the group of the job committed, and a sync of the store failed before the store was synced through it",
+        );
+        for finish in core::mem::take(&mut self.0) {
+            let _ = catch_unwind(AssertUnwindSafe(|| finish(Err(&error))));
+        }
+    }
+}
 
 /// A job as the thread runs it, given the writer, or given nothing where it does not run because
 /// its group failed before it: whether to keep what it wrote, and its answer.
@@ -186,9 +222,10 @@ impl Log {
 }
 
 impl Running {
-    /// Stops the thread once the jobs queued before run and are answered, and gives the store
-    /// back. A job that a clone of the log queues after it is dropped with its `done`, and every
-    /// later call of a clone is refused as [`Refused::Stopped`].
+    /// Stops the thread once the jobs queued before run and are answered, but for those that the
+    /// syncer answers (the module doc), which it answers as the store closes at the latest, and
+    /// gives the store back. A job that a clone of the log queues after it is dropped with its
+    /// `done`, and every later call of a clone is refused as [`Refused::Stopped`].
     pub fn stop(self) -> Result<SqliteStore, StoreError> {
         let Self { thread, log } = self;
         // The end goes behind every job queued before it, and waits for room in a full queue.
@@ -337,9 +374,21 @@ fn run_group(store: &mut SqliteStore, jobs: Vec<Job>, durability: Durability) {
             Err(error)
         }
     };
-    for finish in answers {
-        // A `done` that panics fails its caller alone.
-        let _ = catch_unwind(AssertUnwindSafe(|| finish(ended.as_ref().map(|_| ()))));
+    // A group that asked for a sync is answered once its commit is covered: at once where its
+    // commit synced, and otherwise by the syncer, which the thread wakes at once, or with an error
+    // where a sync failed (the module doc). Whether a sync failed is read with the rest, under the
+    // lock of the syncs, so a failure that comes after the commit is never missed.
+    if ended.is_ok() && durability == Durability::Synced {
+        let syncs = store.syncs();
+        let deferred = Deferred(answers);
+        if syncs.once_covered(syncs.committed(), move || deferred.synced()) {
+            store.sync_behind(true);
+        }
+    } else {
+        for finish in answers {
+            // A `done` that panics fails its caller alone.
+            let _ = catch_unwind(AssertUnwindSafe(|| finish(ended.as_ref().map(|_| ()))));
+        }
     }
     reached!(Answered);
     // Once its callers are answered: the journal, which the checkpointer copies beside the writer.

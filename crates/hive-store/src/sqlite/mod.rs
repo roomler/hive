@@ -657,8 +657,9 @@ impl SqliteStore {
         } = self;
         // The checkpointer ends after the pass that it is in, and its connection and those that
         // readers let go close first, so that the writer's is the last: its checkpoint below then
-        // finds the lock of the checkpoint free. The syncer ends after one last pass and closes its
-        // handle of the journal, which SQLite removes as the writer's connection closes.
+        // finds the lock of the checkpoint free. The syncer ends once it is synced through the last
+        // commit, or a sync failed, and closes its handle of the journal, which SQLite removes as
+        // the writer's connection closes.
         drop(checkpoints);
         drop(syncer);
         drop(idle);
@@ -804,9 +805,13 @@ impl SqliteStore {
     /// A commit that ended is counted, and one that synced the journal moves what the store is
     /// synced through to it ([`Syncs`]): a commit under `FULL` of a group that changed a row. A
     /// group that changed none, as of a job that only reads, writes no frame, so SQLite's commit
-    /// returns at once and syncs nothing, under `FULL` too. A row
-    /// changed and rolled back to the savepoint of its job leaves its pages written all the same,
-    /// so its commit writes and syncs the journal. A commit whose sync of the journal failed,
+    /// returns at once and syncs nothing, under `FULL` too: under `FULL` it moves what the store is
+    /// synced through to it where the store is synced through the commit before it, and the
+    /// writer answers the jobs of the group that asked for a sync once the store is synced through
+    /// it (`crate::log::writer`). A change of the schema writes frames that `total_changes` does not
+    /// count, and under `FULL` syncs them, so it is counted so too. A
+    /// row changed and rolled back to the savepoint of its job leaves its pages written all the
+    /// same, so its commit writes and syncs the journal. A commit whose sync of the journal failed,
     /// under `FULL` or at the head of a journal that starts again, is a sync that failed: the
     /// store commits every group under `FULL` from then on, and is never synced through more.
     pub(crate) fn commit_group(&mut self) -> Result<(), StoreError> {
@@ -821,8 +826,10 @@ impl SqliteStore {
         match committed {
             Ok(()) => {
                 let changed = self.connection.total_changes();
-                self.syncer
-                    .committed(group.is_some_and(|group| group.syncs && changed > group.changes));
+                self.syncer.committed(
+                    group.is_some_and(|group| group.syncs),
+                    group.is_some_and(|group| changed > group.changes),
+                );
                 point!(Committed);
                 bodies::settle(&self.connection, &mut self.blobs);
                 Ok(())
