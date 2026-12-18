@@ -1,0 +1,85 @@
+
+File: hive
+Format: elf64-x86-64
+Arch: x86_64
+AddressSize: 64bit
+LoadName: <Not found>
+VersionSymbols [
+  Symbol {
+    Version: 0
+    Name:
+  }
+  Symbol {
+    Version: 2
+    Name: free@GLIBC_2.2.5
+  }
+  Symbol {
+    Version: 3
+    Name: __cxa_thread_atexit_impl@GLIBC_2.18
+  }
+  Symbol {
+    Version: 4
+    Name: pthread_getattr_np@GLIBC_2.32
+  }
+  Symbol {
+    Version: 5
+    Name: __libc_start_main@GLIBC_2.34
+  }
+  Symbol {
+    Version: 6
+    Name: _Unwind_Resume@GCC_3.0
+  }
+]
+VersionDefinitions [
+]
+VersionRequirements [
+  Dependency {
+    Version: 1
+    Count: 1
+    FileName: libgcc_s.so.1
+    Entries [
+      Entry {
+        Hash: 0xB792650
+        Flags [ (0x0)
+        ]
+        Index: 6
+        Name: GCC_3.0
+      }
+    ]
+  }
+  Dependency {
+    Version: 1
+    Count: 4
+    FileName: libc.so.6
+    Entries [
+      Entry {
+        Hash: 0x9691A75
+        Flags [ (0x0)
+        ]
+        Index: 2
+        Name: GLIBC_2.2.5
+      }
+      Entry {
+        Hash: 0x963CF85
+        Flags [ (0x0)
+        ]
+        Index: 3
+        Name: GLIBC_2.18
+      }
+      Entry {
+        Hash: 0x9691972
+        Flags [ (0x0)
+        ]
+        Index: 4
+        Name: GLIBC_2.32
+      }
+      Entry {
+        Hash: 0x9691974
+        Flags [ (0x0)
+        ]
+        Index: 5
+        Name: GLIBC_2.34
+      }
+    ]
+  }
+]

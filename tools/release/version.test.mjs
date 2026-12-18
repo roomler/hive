@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { DEV, before, checked, of, parse, stamp, tagOfRun } from "./version.mjs";
 
 test("parses a release and a candidate tag", () => {
@@ -109,4 +114,61 @@ test("stamp refuses a version that is no version of a tag, and files that it can
   assert.throws(() => stamp(MANIFEST, LOCK, "0.0.1-dev"), /is no tag of a release/);
   assert.throws(() => stamp(MANIFEST.replace("[workspace.package]\nversion", "[workspace.package]\nversions"), LOCK, "0.1.0"), /no line `version` under \[workspace\.package\]/);
   assert.throws(() => stamp(MANIFEST, LOCK.replace(/name = "hive(-core)?"/g, 'name = "other$1"'), "0.1.0"), /holds no crate of the Cargo workspace/);
+});
+
+// A checkout of its own for the command line: the script and what it imports, the two files that
+// the stamp writes, and a repository with the tags of two releases.
+const checkout = (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hive-version-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  for (const [from, to] of [["version.mjs", "tools/release/version.mjs"], ["../ci/main.mjs", "tools/ci/main.mjs"]]) {
+    fs.mkdirSync(path.dirname(path.join(root, to)), { recursive: true });
+    fs.copyFileSync(path.join(here, from), path.join(root, to));
+  }
+  fs.writeFileSync(path.join(root, "Cargo.toml"), MANIFEST);
+  fs.writeFileSync(path.join(root, "Cargo.lock"), LOCK);
+  const git = (...words) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", "-c", "core.hooksPath=", ...words], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "one");
+  for (const tag of ["v0.1.0-rc.1", "v0.1.0", "nightly"]) git("tag", tag);
+  const run = (words, env = {}) => {
+    const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GITHUB_")));
+    return spawnSync(process.execPath, [path.join(root, "tools/release/version.mjs"), ...words], { cwd: root, encoding: "utf8", env: { ...clean, ...env } });
+  };
+  return { root, run };
+};
+
+test("the command writes the version, the candidate and the tag before into the output of the step", (t) => {
+  const { root, run } = checkout(t);
+  const output = path.join(root, "output.txt");
+  const want = "version=0.2.0-rc.1\ncandidate=true\nbefore=v0.1.0\n";
+  // The tag of the run, as the release workflow calls it with no word.
+  const ran = run([], { GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v0.2.0-rc.1", GITHUB_OUTPUT: output });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout, want);
+  assert.equal(fs.readFileSync(output, "utf8"), want);
+  // A tag given as a word, and a run without a tag, which is a build of the checkout.
+  assert.equal(run(["v0.1.0"]).stdout, "version=0.1.0\ncandidate=false\nbefore=v0.1.0-rc.1\n");
+  assert.equal(run([], { GITHUB_REF_TYPE: "branch", GITHUB_REF_NAME: "main" }).stdout, `version=${DEV}\ncandidate=false\nbefore=v0.1.0\n`);
+});
+
+test("the command refuses words that it does not take, and a tag that is no tag of a release", (t) => {
+  const { root, run } = checkout(t);
+  for (const words of [["v0.1.0", "v0.2.0"], ["--tag"], ["--stamp"], ["--stamp", "0.1.0", "0.2.0"], ["nightly"]]) {
+    const ran = run(words, { GITHUB_OUTPUT: path.join(root, "output.txt") });
+    assert.equal(ran.status, 1, JSON.stringify(words));
+    assert.match(ran.stderr, /^version: /, JSON.stringify(words));
+  }
+  assert.equal(fs.existsSync(path.join(root, "output.txt")), false);
+  assert.equal(fs.readFileSync(path.join(root, "Cargo.toml"), "utf8"), MANIFEST);
+});
+
+test("the command stamps the manifest and the lock file of the checkout", (t) => {
+  const { root, run } = checkout(t);
+  const ran = run(["--stamp", "0.1.0-rc.2"]);
+  assert.equal(ran.status, 0, ran.stderr);
+  const want = stamp(MANIFEST, LOCK, "0.1.0-rc.2");
+  assert.equal(fs.readFileSync(path.join(root, "Cargo.toml"), "utf8"), want.manifest);
+  assert.equal(fs.readFileSync(path.join(root, "Cargo.lock"), "utf8"), want.lock);
 });

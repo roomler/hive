@@ -1,0 +1,12 @@
+
+File: hive
+Format: Mach-O arm64
+Arch: aarch64
+AddressSize: 64bit
+MinVersion {
+  Cmd: LC_BUILD_VERSION
+  Size: 32
+  Platform: macos
+  Version: 14.0
+  SDK: 15.5
+}

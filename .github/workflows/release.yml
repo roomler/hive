@@ -1,0 +1,215 @@
+# The release: the builds of the three systems from a tag, their archives, their checksums and the
+# attestation of their provenance. The checks of a release on clean runners, and the release on the
+# forge, come with the jobs that follow these: until they stand, a tag builds and attests and
+# publishes no release, and the archives, attested, are artifacts of the run that no install has
+# been checked on.
+#
+# A tag v<major>.<minor>.<patch>-rc.<n> is a candidate, and a tag v<major>.<minor>.<patch> a
+# release. A tag of another form builds nothing. A run by hand builds and checks the ref that it
+# names, as the version 0.0.0-dev on a branch and as the version of the tag on a tag, and attests
+# nothing. The job that publishes, which comes later, runs only on the push of a tag: it reads
+# github.event_name, never the version.
+#
+# The tag decides the version: the build stamps it into its own checkout, and the manifests of the
+# Cargo workspace stay at 0.0.0. Each target is built on the oldest hosted image of its system, so
+# that the binary runs on the oldest version that the release names, and the inspection holds it
+# to that: glibc 2.35 on Linux, Windows 10 22H2 with the C runtime linked in, macOS 14.
+#
+# The builds of phase 1 are not signed (the person's decision on ticket #22). The notes of each
+# release say what the person sees on each system, and the step that block B60 fills when signing
+# comes is named below.
+#
+# The workflow keeps no cache: a release is built from the lock file alone. A step of the build calls
+# a recipe of the justfile, so the same command runs on a person's machine, or an action pinned by
+# its commit. The workflow reads no secret: the forge's own token of the run is all that it uses.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Every step runs under bash, on Windows as well, where the default would be another shell.
+defaults:
+  run:
+    shell: bash
+
+env:
+  NODE: "24"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  version:
+    name: version and notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the tag, with the history and the tags before it
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      candidate: ${{ steps.version.outputs.candidate }}
+      before: ${{ steps.version.outputs.before }}
+    steps:
+      - name: Check out the tag, with the history to the tag before
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The action would keep the packages of npm between runs where a manifest names npm as its
+      # package manager, and a release keeps nothing.
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+          package-manager-cache: false
+      - name: Install just
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      # The script takes the tag from the run, and writes the version, whether it is a candidate
+      # and the tag before where the later jobs read them.
+      - name: The version of the tag, and the tag before
+        id: version
+        run: just release-version
+      - name: The notes of the release
+        run: just release-notes dist/notes.md
+      - name: Keep the notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: dist/notes.md
+          if-no-files-found: error
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: version
+    strategy:
+      fail-fast: true
+      matrix:
+        # The oldest hosted image of each system: its glibc is the floor of Linux, 2.35.
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2022 }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read # to check out the tag
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+          package-manager-cache: false
+      - name: Install just
+        if: runner.os != 'Windows'
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      # The action unpacks the zip of just with an unzip that the Windows images lack since
+      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
+      - name: Install the Rust toolchain that rust-toolchain.toml names, and llvm-readobj for the inspection
+        run: |
+          rustup toolchain install
+          rustup component add llvm-tools
+      - name: Stamp the version of the tag into the manifests and the lock file
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: just release-stamp "$VERSION"
+      - name: Build the web UI and the binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: just release-build "$TARGET"
+      # Block B60: sign the binary here (Windows: signtool or Trusted Signing; macOS: codesign
+      # with the hardened runtime, then notarytool), from the environment `release`. Until then
+      # the binary of macOS carries the ad hoc signature of its linker, which the inspection
+      # verifies, and the notes say per system what a build without a signature meets.
+      - name: Hold the binary to what a release is
+        env:
+          TARGET: ${{ matrix.target }}
+        run: just release-inspect "$TARGET"
+      - name: Pack the archive
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: just release-archive "$TARGET" "$VERSION"
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  sums:
+    name: checksums
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # to check out the tag
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+          package-manager-cache: false
+      - name: Install just
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      - name: Fetch the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: build-*
+          path: dist/
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        run: just release-sums dist
+      - name: Keep the checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sums
+          path: dist/SHA256SUMS
+          if-no-files-found: error
+
+  # The rights to sign reach only this job, which runs no step but the two actions below: no
+  # checkout, no Node, no just. A run by hand attests nothing: its archives are no release.
+  attest:
+    name: provenance
+    needs: sums
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write # to sign the attestation with the identity of this run
+      attestations: write # to keep the attestation on the forge
+    steps:
+      - name: Fetch the checksums
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sums
+          path: dist/
+      - name: Attest the provenance of the archives
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
