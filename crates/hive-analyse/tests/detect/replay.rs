@@ -31,10 +31,25 @@ use super::world::{Log, cases, every_case, folded_log, passed, passes};
 /// the router is filled from the log (`detectors::shadow`), and `shadow-tier` has its row.
 const SEAMED: &[&str] = &["given-unused"];
 
-/// The samples whose snapshots stand in the folder of the cases before the sample is in the kit:
-/// a change of the kit adds a sample after its snapshot, so that the change that adds it finds it
-/// held. A name leaves the list once its sample is in the kit.
-const AWAITED: &[&str] = &[];
+/// The samples whose snapshots stand in the folder of the cases before the sample is in the kit,
+/// each with the version of a scenario in which it is written: a change of the kit adds a sample
+/// after its snapshot, so that the change that adds it finds it held. A sample is awaited while the
+/// kit reads scenarios of an earlier version than its own ([`awaited`]), and the test of the
+/// strays fails while an awaited sample is in the kit. Once the kit reads its version, which the
+/// guard of the contract freeze never lowers, the entry says nothing: the snapshot is that of a
+/// sample of the kit, or a stray, as if the sample were not named, and the entry leaves the list at
+/// the next change of this file.
+const AWAITED: &[(&str, u32)] = &[("findings", 2)];
+
+/// The samples that are [`AWAITED`] while the kit reads scenarios of an earlier version than
+/// theirs.
+fn awaited() -> Vec<&'static str> {
+    AWAITED
+        .iter()
+        .filter(|(_, version)| hive_testkit::scenario::VERSION < *version)
+        .map(|(sample, _)| *sample)
+        .collect()
+}
 
 /// The file of the snapshot of the findings of a log.
 fn snapshot_of(log: Log) -> PathBuf {
@@ -298,7 +313,8 @@ fn the_other_samples_give_only_the_findings_their_snapshots_hold() {
 fn every_snapshot_names_a_case_or_a_sample() {
     let case_names = every_case();
     let samples: Vec<&str> = Sample::ALL.iter().map(|sample| sample.name()).collect();
-    for awaited in AWAITED {
+    let awaited = awaited();
+    for awaited in &awaited {
         assert!(
             !samples.contains(awaited),
             "{awaited} is a sample of the kit now, so it leaves AWAITED"
@@ -330,7 +346,7 @@ fn every_snapshot_names_a_case_or_a_sample() {
         }
         let files = if case_names.contains(&name) {
             vec!["events.jsonl", "findings.txt"]
-        } else if samples.contains(&name.as_str()) || AWAITED.contains(&name.as_str()) {
+        } else if samples.contains(&name.as_str()) || awaited.contains(&name.as_str()) {
             vec!["findings.txt"]
         } else {
             strays.push(name);
