@@ -1,6 +1,7 @@
 <!-- What one agent used and what it was given (`../model/inside.ts`): its tools by class with
-the sums of each class, the MCP servers that it called, and the skills that it loaded. What it was
-given is said as not recorded, and never as an empty list. -->
+the sums of each class, the MCP servers that it called, and the skills that it loaded. What each
+session was given is said from the reports `session.given` on its start, and a session of no report
+is named; where no session has one it is said as not recorded, and never as an empty list. -->
 <script setup lang="ts">
 import { GIVEN_NOT_RECORDED, type Lists } from "../model/inside.ts";
 
@@ -54,6 +55,14 @@ defineProps<{ lists: Lists }>();
   </section>
   <section class="given" aria-labelledby="inside-given">
     <h4 id="inside-given">What it was given</h4>
-    <p class="not-recorded">{{ GIVEN_NOT_RECORDED }}</p>
+    <ul v-if="lists.given !== null" class="given-lines">
+      <li v-for="(line, place) in lists.given" :key="place">
+        {{ line.session }}, reported at {{ line.at }}: tools {{ line.tools }}; MCP servers {{ line.servers }}; skills {{ line.skills }}; permission mode {{ line.mode }}
+      </li>
+    </ul>
+    <p v-else class="not-recorded">{{ GIVEN_NOT_RECORDED }}</p>
+    <p v-if="lists.given !== null && lists.unreported.length > 0" class="unreported">
+      No report says what {{ lists.unreported.join(", ") }} {{ lists.unreported.length === 1 ? "was" : "were" }} given.
+    </p>
   </section>
 </template>
