@@ -42,5 +42,5 @@ test("the open card says what it loaded", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", "a2", [], null, null, all(), () => 0);
   const html = await renderer.render(VIEW, { loaded, card: "a2" });
   assert.match(html, /worker-a2: 0 tools used, 0 compactions and loaded skills\./);
-  assert.match(html, /aria-pressed="true"[^>]*>worker-a2</);
+  assert.match(html, /aria-pressed="true"[^>]*>2 worker-a2</);
 });
