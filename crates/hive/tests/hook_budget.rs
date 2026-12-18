@@ -820,8 +820,9 @@ fn a_session_played_in_the_form_http_reaches_the_log_as_the_adapter_reads_it() {
 
 /// With the daemon stopped between two sessions of a profile in the form `http`, the second plays
 /// to its end: each hook of that form finds no daemon and fails as an error that does not block,
-/// which the debug file of the fake harness counts, and the start, which stays a command, keeps its
-/// input in the spool of the home. What the lost hooks said comes back with the import of the
+/// which the debug file of the fake harness counts, and the start and the points that a rule can
+/// close, which stay commands, keep their inputs in the spool of the home, but for a command in the
+/// background that the teardown of the headless session cancels. What the lost hooks said comes back with the import of the
 /// transcript (block B13).
 #[test]
 fn with_the_daemon_stopped_a_session_in_the_form_http_finishes_and_its_hooks_are_lost() {
@@ -872,12 +873,41 @@ fn with_the_daemon_stopped_a_session_in_the_form_http_finishes_and_its_hooks_are
         lost, of_http,
         "each hook of the form http is lost and counted, and no other: {debug}"
     );
-    assert_eq!(
-        spool::waiting(daemon.home())
-            .map(|spooled| spooled.len())
-            .ok(),
-        Some(of_command),
-        "the start of the session waits in the spool: {debug}"
+    // A command in the background that still runs at the teardown of the headless session ends
+    // cancelled, and may not have kept its input: each other command keeps it, in its own time.
+    let cancelled = debug
+        .lines()
+        .filter(|line| line.starts_with("Hooks: ") && line.ends_with(" cancelled"))
+        .count();
+    // A command of the first session in the background may still run as the daemon stops, and
+    // keep its input in the spool then: the hooks of the second session alone are counted.
+    let waiting = || {
+        spool::waiting(daemon.home()).map(|spooled| {
+            spooled
+                .iter()
+                .filter(|hook| {
+                    spool::read(hook).is_ok_and(|body| {
+                        serde_json::from_slice::<Value>(&body)
+                            .is_ok_and(|input| input["session_id"] == second.as_str())
+                    })
+                })
+                .count()
+        })
+    };
+    until(|| {
+        waiting()
+            .is_ok_and(|n| n + cancelled >= of_command)
+            .then_some(())
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "within {WAIT:?} the spool holds {:?} of {of_command} commands, {cancelled} of them cancelled: the start of the session and the points that a rule can close wait in the spool: {debug}",
+            waiting().ok()
+        )
+    });
+    assert!(
+        waiting().is_ok_and(|n| n <= of_command),
+        "the spool holds no more than the commands of the second session: {debug}"
     );
 }
 
@@ -1637,13 +1667,14 @@ mod load {
 
     /// The round trip of a hook of the form `http`, which the harness posts itself with no process
     /// and so with no start of a process beneath it: within [`BUDGET`] at the 99th percentile over
-    /// a hundred calls with the daemon up, and at the ends of a turn and of a call with the hooks
-    /// of the points beside them, each round trip within [`HANG`]. On a runner of Windows that
-    /// GitHub hosts the 99th percentile is printed and not held, and on every other runner it is
-    /// held, those of Linux and macOS that GitHub hosts included: it is the daemon's own path of an
-    /// answer (the doc of the module). Each call posts the input of a point of a case of the fake
-    /// harness to the URL that the settings name, with the headers of its handler and so the key of
-    /// the daemon, as the fake harness posts it.
+    /// a hundred calls with the daemon up, and at the ends of a turn and of a call the hooks of
+    /// that form of the points fired together there, each round trip within [`HANG`]. The end of
+    /// a turn itself is a command, as every point that a rule can close is. On a runner of Windows
+    /// that GitHub hosts the 99th percentile is printed and not held, and on every other runner it
+    /// is held, those of Linux and macOS that GitHub hosts included: it is the daemon's own path
+    /// of an answer (the doc of the module). Each call posts the input of a point of a case of the
+    /// fake harness to the URL that the settings name, with the headers of its handler and so the
+    /// key of the daemon, as the fake harness posts it.
     #[test]
     fn the_round_trip_of_a_hook_of_the_form_http_stays_within_fifty_ms_at_p99_over_100_calls() {
         let _turn = turn();
@@ -1663,25 +1694,28 @@ mod load {
         let up: Vec<Duration> = (0..CALLS)
             .map(|n| posted(&settings, &points[n % points.len()]))
             .collect();
-        let ends: Vec<Vec<Fired>> = Case::all()
+        let ends: Vec<(bool, Vec<Fired>)> = Case::all()
             .flat_map(|case| case.beats(&run))
             .filter_map(|beat| match beat {
                 Beat::Together { fired, .. } => Some(fired),
                 _ => None,
             })
+            .filter(|fired| fired.len() > 1 && fired.iter().any(|one| waits(one.point)))
             .map(|fired| {
-                fired
+                let of_a_turn = fired.iter().any(|one| one.point == "Stop");
+                let posted: Vec<Fired> = fired
                     .into_iter()
                     .filter(|one| http_of(&settings, one).is_some())
-                    .collect::<Vec<_>>()
+                    .collect();
+                (of_a_turn, posted)
             })
-            .filter(|fired| fired.len() > 1 && fired.iter().any(|one| waits(one.point)))
+            .filter(|(_, posted)| !posted.is_empty())
             .collect();
         assert!(
-            ends.iter()
-                .any(|beat| beat.iter().any(|one| one.point == "Stop")),
-            "an end of a turn with hooks beside it: {ends:#?}"
+            ends.iter().any(|(of_a_turn, _)| *of_a_turn),
+            "an end of a turn with hooks of the form http beside it: {ends:#?}"
         );
+        let ends: Vec<Vec<Fired>> = ends.into_iter().map(|(_, posted)| posted).collect();
         let at_ends: Vec<Duration> = (0..CALLS)
             .map(|n| together(&settings, &ends[n % ends.len()]))
             .collect();

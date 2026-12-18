@@ -25,13 +25,16 @@ fn http() -> Entries {
     }
 }
 
-/// In the form `http` each point but the start gets a hook of the type `http` with the key in its
-/// header and no `async`, with a timeout of one second but at the points that hand the spool
-/// ahead, and none at the end of a session; the start and the status line stay commands.
+/// In the form `http` each point but the start and the points that a rule can close gets a hook of
+/// the type `http` with the key in its header and no `async`, with a timeout of one second but at
+/// the points that hand the spool ahead, and none at the end of a session; the start, the points
+/// that a rule can close and the status line stay commands.
 #[test]
-fn the_form_http_posts_at_every_point_but_the_start_and_the_status_line_stays_a_command() {
+fn the_form_http_posts_where_no_rule_can_close_and_the_start_and_the_status_line_stay_commands() {
     let planned = plan(None, &http()).expect("setup plans on no file");
     let after: Value = serde_json::from_slice(&planned.after).expect("JSON");
+    let command: Value =
+        serde_json::from_slice(&plan(None, &entries()).expect("setup plans").after).expect("JSON");
     for point in HookPoint::READ {
         let handlers = &after[HOOKS][point.name()][0]["hooks"];
         assert_eq!(
@@ -46,6 +49,15 @@ fn the_form_http_posts_at_every_point_but_the_start_and_the_status_line_stays_a_
             assert_eq!(handler["command"], BINARY);
             continue;
         }
+        if point.closable() {
+            assert_eq!(
+                handler,
+                &command[HOOKS][point.name()][0]["hooks"][0],
+                "{}: a point that a rule can close stays the command: look at handler in crates/hive-claude/src/setup/mod.rs",
+                point.name()
+            );
+            continue;
+        }
         let mut expected = serde_json::json!({
             "type": "http",
             "url": "http://127.0.0.1:4317/hooks/claude-code",
@@ -53,7 +65,7 @@ fn the_form_http_posts_at_every_point_but_the_start_and_the_status_line_stays_a_
         });
         match point {
             HookPoint::SessionEnd => {}
-            HookPoint::Stop | HookPoint::StopFailure | HookPoint::Interrupt => {
+            HookPoint::StopFailure | HookPoint::Interrupt => {
                 expected["timeout"] = Value::from(TIMEOUT);
             }
             _ => expected["timeout"] = Value::from(HTTP_TIMEOUT),
@@ -90,6 +102,58 @@ fn the_form_http_posts_at_every_point_but_the_start_and_the_status_line_stays_a_
         "undo without a record finds the hooks of the form http: {}",
         text(&found)
     );
+}
+
+/// A point that a rule can close is a command that runs the binary of Hive in every form, with and
+/// without a home, so that no hook of the type `http` stands where a rule can close: such a hook
+/// fails open with the daemon down. Such a command is `async` where the harness does not wait,
+/// as in the form `command`.
+#[test]
+fn every_point_that_a_rule_can_close_is_a_command_of_hive_in_every_form() {
+    let closable: Vec<HookPoint> = HookPoint::READ
+        .iter()
+        .copied()
+        .filter(|point| point.closable())
+        .collect();
+    assert!(!closable.is_empty());
+    for (form, entries) in [
+        ("command", entries()),
+        ("http", http()),
+        ("command with a home", homed()),
+        (
+            "http with a home",
+            Entries {
+                form: http().form,
+                ..homed()
+            },
+        ),
+    ] {
+        let after: Value =
+            serde_json::from_slice(&plan(None, &entries).expect("setup plans").after)
+                .expect("JSON");
+        for point in &closable {
+            let handler = &after[HOOKS][point.name()][0]["hooks"][0];
+            assert_eq!(
+                handler["type"],
+                "command",
+                "{form}, {}: a point that a rule can close is never of the type http: look at handler in crates/hive-claude/src/setup/mod.rs",
+                point.name()
+            );
+            assert_eq!(handler["command"], BINARY, "{form}, {}", point.name());
+            let mut args = serde_json::json!(["hook", "claude-code"]);
+            if let Some(home) = &entries.home {
+                args = serde_json::json!(["hook", "claude-code", HOME_WORD, home]);
+            }
+            assert_eq!(handler["args"], args, "{form}, {}", point.name());
+            assert_eq!(
+                handler.get("async"),
+                (!point.waits()).then_some(&Value::Bool(true)),
+                "{form}, {}",
+                point.name()
+            );
+            assert!(is_hive_handler(handler), "{form}, {}", point.name());
+        }
+    }
 }
 
 /// A settings file of the person's, for the form `http`.
