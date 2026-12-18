@@ -11,15 +11,18 @@
 //!   route. The door reads no header that names an actor.
 //! - A command carries the header [`COMMAND`]: a UUID of version 7 that the client makes once per
 //!   command ([`command_id`]). The server keeps the answer of each for at least
-//!   [`KEPT_HOURS`]. The same id again gives the same answer, and the same id with another body is
-//!   `409 command_conflict`. So a client that lost an answer sends the command again and nothing
+//!   [`KEPT_HOURS`]. The same id again gives the same answer. The same id with another path or body,
+//!   or a command checked against a state that another command has changed since, is
+//!   `409 command_conflict` ([`ErrorCode::CommandConflict`](crate::contract::error::ErrorCode::CommandConflict)). So a client that lost an answer sends the command again and nothing
 //!   happens twice.
 //! - A command that the server takes is answered `202` with [`Accepted`]: the event that records
 //!   it, and the cursor after which that event appears on the live stream. A command that a check
 //!   before writing refuses, such as an answer that does not fit its question, is
 //!   `422 command_refused`, with the rule in the message.
-//! - The codes `command_conflict` and `command_refused` join the list of errors with the first
-//!   command, which a client of an earlier revision reads as `other`.
+//! - The codes `command_conflict` and `command_refused` and the answer `202`
+//!   ([`Answer::Accepted`](crate::contract::routes::Answer::Accepted)) join the contract in
+//!   revision 9, ahead of the first command. A client of an earlier revision reads the codes as
+//!   `other`.
 //! - In phase 1 the two routes of the door are the only ones that take a `POST`. Every other
 //!   `POST` is `405`, or `501` under a reserved resource
 //!   ([`crate::contract::door::Reached::Refused`]).

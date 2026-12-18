@@ -1959,6 +1959,16 @@
             "type": "string"
           },
           {
+            "const": "command_conflict",
+            "description": "A command whose id the server took before with another path or body, or that was checked\nagainst a state that another command has changed since. `409`.",
+            "type": "string"
+          },
+          {
+            "const": "command_refused",
+            "description": "A command that a check before writing refuses, such as an answer that does not fit its\nquestion: the message names the rule. `422`.",
+            "type": "string"
+          },
+          {
             "const": "not_built",
             "description": "A route of a reserved resource, or a route of a resource that the server does not serve\nyet: `GET /v1/installation` names under `serves` the resources that it serves. `501`.",
             "type": "string"
@@ -6093,7 +6103,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.8.0"
+    "version": "1.9.0"
   },
   "openapi": "3.1.1",
   "paths": {
