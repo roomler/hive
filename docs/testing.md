@@ -330,6 +330,8 @@ A cell is a kind of node against a check. Each acceptance block names the cells 
 | **a node nobody is logged into** | `hive doctor` on a server with no desktop | | | the service mode of its system runs a launched session after a restart | |
 | **a throwaway virtual machine** | install, upgrade and undo leave nothing behind | | a schedule catches up after sleep and wake | an update of home and node in the middle of a run ends no session | |
 
+The test kit holds this table as code, `hive_testkit::nodes::cells`, and a test holds the two to each other word for word. A node is of the kinds that its tags say, and may be of more than one. In phase 1 the selftest will tick three cells, with the checks that `hive_testkit::nodes::cells` names for each. Each other cell names the block that brings its checks.
+
 A cell that no node of the person can provide is listed as untested, on this page, when its phase is accepted.
 
 What the blocks ask a real node to tick:

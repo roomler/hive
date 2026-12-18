@@ -3,6 +3,7 @@
 //!
 //! No test reaches a real carrier or a real node.
 
+mod cells;
 mod landscape;
 
 use std::path::{Path, PathBuf};
