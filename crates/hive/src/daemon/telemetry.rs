@@ -159,10 +159,12 @@ mod tests {
     use hive_core::spine::EndCause;
     use hive_core::time::Timestamp;
     use hive_store::contract::StoreError;
+    use hive_store::sqlite::Durability;
 
     use super::*;
     use crate::daemon::hub::testing::{Hubbed, code, hub_with};
     use crate::daemon::hub::{Given, Hub};
+    use crate::daemon::keep::testing::Holding;
     use crate::daemon::keep::{InMemory, Keeper as _};
 
     /// The harness of the receiver of the tests.
@@ -498,5 +500,46 @@ mod tests {
             (503, Some("1"), 503, Some(ErrorCode::Busy)),
             "a keeper that stopped answers both as a full queue does"
         );
+    }
+
+    /// The job of a hook asks only that what it wrote be written, so that its answer waits for no
+    /// sync of the disk (`hub.rs`), while the job of a body of telemetry asks that what it wrote
+    /// be synced: the keeper of the test notes what each job asked. Its store in memory answers
+    /// every job at once, whatever it asked, so the test holds what each job asks and not when it
+    /// is answered, which the store on SQLite decides. Neither answer is held behind what waits
+    /// for a sync of the store (`Hub::once_synced`).
+    #[test]
+    fn a_hook_is_answered_once_written_and_telemetry_once_synced() {
+        let mut hubbed = hub();
+        let (holding, running) = hubbed
+            .hub
+            .hand_over(|store| {
+                let (holding, running) = Holding::start(store)?;
+                Ok((holding.clone(), (holding, running)))
+            })
+            .expect("the keeper of the test starts");
+        let token = hubbed.token.clone();
+        let hooked = hubbed.ask("POST", "/hooks/claude-code", &token, &[], &logs(0));
+        assert_eq!(hooked.status, 200, "the hook is answered");
+        assert_eq!(
+            holding.asked(),
+            [Durability::Written],
+            "the job of a hook asks only that what it wrote be written"
+        );
+        let path = format!("/telemetry/{HARNESS}/v1/logs");
+        let told = hubbed.ask("POST", &path, &token, &[JSON], &logs(0));
+        assert_eq!(told.status, 200, "the body of telemetry is answered");
+        assert_eq!(
+            holding.asked(),
+            [Durability::Written, Durability::Synced],
+            "the job of a body of telemetry asks for a sync"
+        );
+        assert_eq!(
+            holding.waiting(),
+            0,
+            "neither answer waits for what waits for a sync of the store"
+        );
+        assert!(!hubbed.texts().is_empty(), "their events are in the log");
+        running.stop().expect("the keeper stops");
     }
 }

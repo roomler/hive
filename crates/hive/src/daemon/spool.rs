@@ -12,9 +12,10 @@
 //! long as it serves ([`drain`] is one pass), in the order of the stamps, so that new hooks are
 //! not held behind old ones: the ingest takes events whatever the order in which they come. A hook
 //! is taken through the keeper as a posted hook is, and its file is removed once its batch is
-//! kept. A daemon that ends between the two finds the file again at its next start, and the record
-//! of the hooks taken keeps the hook from being taken twice (`taken.rs`). A file that does not read
-//! is moved to `<home>/spool/<harness>/unread/` and said once, never taken again and never lost.
+//! kept and the store is synced through it (`listen.rs`, The serving). A daemon that ends between
+//! the two finds the file again at its next start, and the record of the hooks taken keeps the hook
+//! from being taken twice (`taken.rs`). A file that does not read is moved to
+//! `<home>/spool/<harness>/unread/` and said once, never taken again and never lost.
 //!
 //! A file does not read where its name holds no stamp, or where what it holds does not read as the
 //! user's own file (an error of the kind `InvalidData`, the module doc of `home.rs`). A read that
