@@ -180,7 +180,8 @@ pub struct Options {
     /// The resources that it does not serve, as a server that is not built that far: it leaves
     /// them out of `serves` of `GET /v1/installation` and answers each of their routes
     /// `501 not_built` after the door, before its query and its body. None, unless a test of the
-    /// check names some.
+    /// check names some. A resource of a later phase whose routes are built, `secrets`, is never
+    /// served: the mock is a server with the switch of phase 2 off.
     pub without: Vec<Resource>,
 }
 
@@ -1050,7 +1051,7 @@ impl Shared {
         let cursor = self.cursor(checkpoint.after);
         let now = checkpoint.at;
         let views = &checkpoint.views;
-        if self.without.contains(&ask.route.resource) {
+        if self.without.contains(&ask.route.resource) || ask.route.resource.phase() != Some(1) {
             return Err(Problem::new(
                 ErrorCode::NotBuilt,
                 format!(
@@ -1078,7 +1079,7 @@ impl Shared {
                         serves: Resource::ALL
                             .into_iter()
                             .filter(|resource| {
-                                !resource.reserved() && !self.without.contains(resource)
+                                resource.phase() == Some(1) && !self.without.contains(resource)
                             })
                             .collect(),
                         reserved: Resource::ALL

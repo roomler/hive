@@ -90,9 +90,11 @@
 //!
 //! So a server is checked from the day it serves the resources that the check reads it by,
 //! `installation`, `events`, `codes` and `open`, and each other resource joins the check when the
-//! server names it. The mock serves every resource that is not reserved, and leaves out those of
+//! server names it. The mock serves every resource of phase 1, and leaves out those of
 //! `Options::without`, by which a test of this module shows the check a server that is not built
-//! that far.
+//! that far. It serves no resource of a later phase whose routes are built behind the switch of
+//! their phase, `secrets`, as a server with that switch off, so the check holds those routes to
+//! `501 not_built` on it.
 //!
 //! A server that leaves a resource out passes the check, so the check alone does not hold that a
 //! server serves what it is built to serve. It says what it left out: [`Asked::unserved`] names
@@ -230,6 +232,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use hive_api::contract::command::Accepted;
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -242,6 +245,7 @@ use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
+use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
@@ -264,7 +268,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 8_941;
+pub const RUN_CONNECTIONS_MOST: u64 = 9_315;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -2722,9 +2726,21 @@ fn filled(value: &Value) -> Value {
 
 /// Holds the answer of an example to the type of its route: the body, its placeholders filled,
 /// read as that type and written back, is the same value. The frames of the stream are each read
-/// as a frame and written back.
+/// as a frame and written back. The example of a route of a resource that the server does not
+/// serve, `501 not_built`, is held to the body of a problem.
 pub fn held_to_route(example: &Example) -> Result<(), String> {
     let body = filled(&example.answer.body);
+    if example.answer.status == 501 {
+        let again = through::<Problem>(&body)?;
+        return if again == body {
+            Ok(())
+        } else {
+            Err(format!(
+                "the answer 501 of the example of {} is not what a problem writes back: {again}",
+                example.route
+            ))
+        };
+    }
     let again = match example.route.as_str() {
         "installation.get" => through::<Installation>(&body),
         "actor.get" => through::<ActorView>(&body),
@@ -2746,6 +2762,10 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "accounts.list" => through::<AccountPage>(&body),
         "nodes.list" => through::<NodePage>(&body),
         "cost.get" => through::<CostTable>(&body),
+        "secrets.list" => through::<SecretPage>(&body),
+        "secrets.get" => through::<SecretOne>(&body),
+        "secrets.store" | "secrets.rotated" | "secrets.scope" | "secrets.remove"
+        | "secrets.use" => through::<Accepted>(&body),
         "codes.make" => through::<CodeView>(&body),
         "open.redeem" => through::<Credential>(&body),
         "events.live" => {
@@ -2856,6 +2876,13 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             })
         })
         .unwrap_or_default();
+    // A handle of the vault, percent-encoded as one segment, and a scope that lets every one use it.
+    let handle = "vault%3Aclient%2Freports-db";
+    let every_scope = serde_json::json!({
+        "projects": { "kind": "every" },
+        "roles": { "kind": "every" },
+        "nodes": { "kind": "every" },
+    });
     let get = |target: String| ExampleRequest {
         method: "GET".to_owned(),
         target,
@@ -2941,6 +2968,48 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         // The tasks of the run ep-7, as the details of a card ask them. The seed log holds no
         // task, so the page is empty.
         ("tasks.list", get(format!("/v1/tasks?run={}", run("ep-7")))),
+        // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
+        // example is 501 not_built.
+        ("secrets.list", get("/v1/secrets".to_owned())),
+        ("secrets.get", get(format!("/v1/secrets/{handle}"))),
+        (
+            "secrets.store",
+            post(
+                "/v1/secrets",
+                Some(serde_json::json!({
+                    "handle": "vault:client/reports-db",
+                    "backend": "file",
+                    "delivery": "helper",
+                    "scope": every_scope.clone(),
+                    "guard": "guarded",
+                })),
+            ),
+        ),
+        (
+            "secrets.rotated",
+            post(
+                &format!("/v1/secrets/{handle}/rotated"),
+                Some(serde_json::json!({ "guard": "guarded" })),
+            ),
+        ),
+        (
+            "secrets.scope",
+            post(
+                &format!("/v1/secrets/{handle}/scope"),
+                Some(serde_json::json!({ "scope": every_scope })),
+            ),
+        ),
+        (
+            "secrets.remove",
+            post(&format!("/v1/secrets/{handle}/remove"), None),
+        ),
+        (
+            "secrets.use",
+            post(
+                &format!("/v1/secrets/{handle}/use"),
+                Some(serde_json::json!({ "grant": "invented-grant" })),
+            ),
+        ),
         ("codes.make", post("/v1/codes", None)),
         (
             "open.redeem",
@@ -3169,10 +3238,14 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        assert!(
-            asked.unserved.is_empty(),
-            "the check left out {:?}, which the mock does not name under serves: the mock serves every resource that is not reserved, and leaves one out only where a test starts it with Options::without (mock_api/serve.rs)",
-            asked.unserved
+        let switched_off: BTreeSet<&str> = Resource::ALL
+            .into_iter()
+            .filter(|resource| resource.built() && resource.phase() != Some(1))
+            .map(Resource::name)
+            .collect();
+        assert_eq!(
+            asked.unserved, switched_off,
+            "the check left out resources that the mock does not name under serves: the mock serves every resource of phase 1, and leaves one out only where a test starts it with Options::without, and those of a later phase that are built behind its switch (mock_api/serve.rs)"
         );
         every_code_that_a_client_can_provoke_is_asked_by_a_case(&asked);
         every_parameter_of_every_route_is_asked_by_a_case(&asked);
@@ -3290,7 +3363,7 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["router"]),
+            BTreeSet::from(["router", "secrets"]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
     }
@@ -3781,10 +3854,17 @@ mod tests {
                 "{}: an example asks by the method of its route",
                 shown(&file)
             );
+            // The mock serves no resource of a later phase, so the example of such a route is the
+            // 501 of a server with the switch of that phase off.
+            let shown_status = if route.resource.phase() == Some(1) {
+                route.answer.status()
+            } else {
+                501
+            };
             assert_eq!(
                 example.answer.status,
-                route.answer.status(),
-                "{}: an example shows the success of its route",
+                shown_status,
+                "{}: an example shows the success of its route, or 501 for a route of a later phase",
                 shown(&file)
             );
         }
