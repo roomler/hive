@@ -1,0 +1,233 @@
+//! A busy simulated week of hooks, for the soak of a real daemon.
+//!
+//! The week is made of the cases of the fake harness ([`crate::fake::claude::case`]), so what the
+//! soak posts is what the harness says in each case the kit knows, and a case that a later block
+//! adds to the fake enters the week with no change here. Each step of the week is ten minutes of the
+//! clock of the stamps from [`FROM_MS`], and each step plays a share of the cases, each as a session
+//! of its own, in a folder of one of [`FOLDERS`] invented projects. A hook carries the time of its
+//! step and a seed drawn from its place in the week, as a shim stamps it, so a week played twice
+//! gives the same events under the same ids.
+//!
+//! The scale says how many sessions a step starts. At scale 1 the week is 1,008 steps of one
+//! session, measured to post 8,664 hooks that the store keeps as 12,442 events. The night plays
+//! [`NIGHT`], the least scale whose week holds a million events: 11,664 sessions a day, measured on
+//! hosted runners to post 702,612 hooks that the store keeps as 1,007,735 events. The lane of the
+//! week plays [`WEEK`], twice that. A test reads its scale with [`scale`], from [`SCALE_VAR`], so
+//! that the test that runs on a change plays scale 1 in seconds.
+
+use crate::fake::claude::case::{Case, Run, Start};
+
+/// The variable of the environment that names the scale of the week.
+pub const SCALE_VAR: &str = "HIVE_SOAK_SCALE";
+
+/// The scale of the night.
+pub const NIGHT: u32 = 81;
+
+/// The scale of the lane of the week.
+pub const WEEK: u32 = 162;
+
+/// The steps of a week: one every ten minutes for seven days.
+pub const STEPS: u32 = 7 * 24 * 6;
+
+/// The steps of a day.
+pub const DAY: u32 = 24 * 6;
+
+/// The time between two steps, in milliseconds of the clock of the stamps.
+pub const STEP_MS: i64 = 10 * 60 * 1000;
+
+/// The first time of the week: 2030-01-01T00:00:00.000Z, past every time that the kit plays.
+pub const FROM_MS: i64 = 1_893_456_000_000;
+
+/// How many invented projects the sessions of the week work in.
+pub const FOLDERS: usize = 12;
+
+/// The invented projects, each a folder under `/work`.
+const PROJECTS: [&str; FOLDERS] = [
+    "atlas", "beacon", "cedar", "delta", "ember", "fjord", "garnet", "harbour", "iris", "juniper",
+    "kestrel", "lumen",
+];
+
+/// The configuration folder of the harness that the week names in the paths of its sessions: no
+/// file is made there.
+const CONFIG: &str = "/home/soak/.claude";
+
+/// The last four bytes of every seed of the week, so that no seed of the week is one that another
+/// test of the kit draws from its own counts.
+const SEED_TAG: [u8; 4] = *b"week";
+
+/// One hook of the week, as a shim posts it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Hook {
+    /// The session of its step that fires it, from 0 to the scale: the soak posts the hooks of one
+    /// session over one connection, in order.
+    pub session: u32,
+    /// The case that its session plays.
+    pub case: Case,
+    /// The time of the stamp, in unix milliseconds.
+    pub at_ms: i64,
+    /// The seed of the stamp.
+    pub seed: [u8; 16],
+    /// The input of the hook, one line of JSON.
+    pub input: String,
+}
+
+/// A simulated week at a scale.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Week {
+    /// How many sessions a step starts.
+    pub scale: u32,
+}
+
+impl Week {
+    /// The week at `scale`, at least 1.
+    pub fn at(scale: u32) -> Self {
+        Self {
+            scale: scale.max(1),
+        }
+    }
+
+    /// The harness's id of the session `session` of the step `step`.
+    pub fn session_of(step: u32, session: u32) -> String {
+        format!("week-{step}-{session}")
+    }
+
+    /// The hooks of the step `step`, in the order in which they are posted: the sessions of the
+    /// step one after the other, each with the points of its case in the order in which they
+    /// arrive. The `n`th hook of the step is stamped `n` milliseconds after the start of the step.
+    pub fn step(&self, step: u32) -> Vec<Hook> {
+        let cases: Vec<Case> = Case::all().collect();
+        let mut hooks = Vec::new();
+        let mut n: u32 = 0;
+        for session in 0..self.scale {
+            let place = u64::from(step) * u64::from(self.scale) + u64::from(session);
+            let case = cases[usize::try_from(place % cases.len() as u64).expect("a place")];
+            let project = PROJECTS[usize::try_from(place % FOLDERS as u64).expect("a place")];
+            let run = Run::at(
+                &Self::session_of(step, session),
+                Start::New,
+                false,
+                &format!("/work/{project}"),
+                CONFIG,
+            );
+            for fired in case.points(&run) {
+                let mut seed = [0; 16];
+                seed[..4].copy_from_slice(&step.to_be_bytes());
+                seed[4..8].copy_from_slice(&session.to_be_bytes());
+                seed[8..12].copy_from_slice(&n.to_be_bytes());
+                seed[12..].copy_from_slice(&SEED_TAG);
+                hooks.push(Hook {
+                    session,
+                    case,
+                    at_ms: FROM_MS + i64::from(step) * STEP_MS + i64::from(n),
+                    seed,
+                    input: fired.input,
+                });
+                n += 1;
+            }
+        }
+        hooks
+    }
+
+    /// Whether `step` is the last step of a day: the soak measures there.
+    pub fn ends_a_day(step: u32) -> bool {
+        (step + 1).is_multiple_of(DAY)
+    }
+}
+
+/// The scale that [`SCALE_VAR`] names, or 1 where it names none.
+pub fn scale() -> u32 {
+    scale_of(std::env::var(SCALE_VAR).ok().as_deref())
+}
+
+/// The scale of a value of [`SCALE_VAR`]: a whole number from 1, and 1 for anything else.
+fn scale_of(named: Option<&str>) -> u32 {
+    named
+        .and_then(|named| named.trim().parse().ok())
+        .filter(|scale| *scale >= 1)
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{DAY, STEP_MS, STEPS, Week, scale_of};
+    use crate::fake::claude::case::Case;
+
+    #[test]
+    fn a_week_played_twice_is_the_same_hooks() {
+        let (first, again) = (Week::at(3), Week::at(3));
+        for step in [0, 1, DAY - 1, DAY, STEPS - 1] {
+            assert_eq!(first.step(step), again.step(step), "the step {step}");
+        }
+        assert_ne!(first.step(0), first.step(1), "two steps play two sessions");
+    }
+
+    #[test]
+    fn every_case_of_the_fake_is_played_in_a_day() {
+        let week = Week::at(1);
+        let played: BTreeSet<&str> = (0..DAY)
+            .flat_map(|step| week.step(step))
+            .map(|hook| hook.case.name())
+            .collect();
+        let every: BTreeSet<&str> = Case::all().map(Case::name).collect();
+        assert_eq!(played, every);
+    }
+
+    #[test]
+    fn no_two_hooks_of_a_week_share_a_seed() {
+        let week = Week::at(2);
+        let mut seeds = BTreeSet::new();
+        let mut stamps = BTreeSet::new();
+        let mut hooks = 0;
+        for step in 0..STEPS {
+            for hook in week.step(step) {
+                hooks += 1;
+                assert!(seeds.insert(hook.seed), "a seed given twice: {hook:?}");
+                assert!(stamps.insert(hook.at_ms), "a time given twice: {hook:?}");
+            }
+        }
+        assert!(
+            hooks > STEPS as usize * 2,
+            "every session fires hooks: {hooks}"
+        );
+    }
+
+    #[test]
+    fn the_scale_multiplies_the_sessions_and_not_the_steps() {
+        for scale in [1, 3] {
+            let week = Week::at(scale);
+            let mut sessions = BTreeSet::new();
+            for step in 0..DAY {
+                let hooks = week.step(step);
+                let first = super::FROM_MS + i64::from(step) * STEP_MS;
+                assert!(
+                    hooks
+                        .iter()
+                        .all(|hook| (first..first + STEP_MS).contains(&hook.at_ms)),
+                    "the hooks of a step lie within its ten minutes"
+                );
+                sessions.extend(hooks.iter().map(|hook| (step, hook.session)));
+                for hook in &hooks {
+                    let id = Week::session_of(step, hook.session);
+                    assert!(hook.input.contains(&id), "{id} fires {}", hook.input);
+                }
+            }
+            assert_eq!(sessions.len(), (DAY * scale) as usize, "at scale {scale}");
+        }
+        assert_eq!(
+            Week::at(0),
+            Week::at(1),
+            "a week has a session a step at least"
+        );
+    }
+
+    #[test]
+    fn the_scale_is_a_whole_number_from_one() {
+        assert_eq!(scale_of(None), 1);
+        assert_eq!(scale_of(Some("16")), 16);
+        assert_eq!(scale_of(Some(" 64 ")), 64);
+        assert_eq!(scale_of(Some("0")), 1);
+        assert_eq!(scale_of(Some("many")), 1);
+    }
+}

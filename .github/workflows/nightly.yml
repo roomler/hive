@@ -138,6 +138,9 @@ jobs:
 
   # The performance budgets five times and the soak once, on one build for release. The record
   # judges what they measured; a real node holds a budget itself, and never in this workflow.
+  # On hosted Windows, the slowest system, the build took 25 minutes, the budgets 4 and the week
+  # of the soak at the scale of the night 61, which nextest stops after two hours
+  # (.config/nextest.toml): the job is given 180 minutes.
   measure:
     name: budgets and soak (${{ matrix.system }})
     needs: plan
@@ -151,7 +154,7 @@ jobs:
           - { system: windows-x86_64, runner: windows-2025 }
           - { system: macos-arm64, runner: macos-26 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Check out the branch of the run
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

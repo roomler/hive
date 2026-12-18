@@ -1,5 +1,7 @@
 //! What the tests of every crate need for the lanes of the night (block B23): the line in which a
-//! test says what it measured, and the seeds of a fuzz target, played on every change ([`seeds`]).
+//! test says what it measured ([`budget`]), the seeds of a fuzz target, played on every change
+//! ([`seeds`]), and for a soak the usage of a process ([`usage`]) and a busy simulated week of
+//! hooks ([`week`]).
 //!
 //! # The rule of folders
 //!
@@ -28,3 +30,5 @@
 
 pub mod budget;
 pub mod seeds;
+pub mod usage;
+pub mod week;
