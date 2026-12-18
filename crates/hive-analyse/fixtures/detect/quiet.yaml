@@ -8,7 +8,8 @@
 # so the tree is never idle; no request follows a pause with a short answer, so none polls; no
 # task stands blocked; no request fails or is retried, and no tool fails; every session ends in its
 # first generation, and no agent has two sessions. The log holds no earlier run of its project, so
-# no norm stands, and no seam is joined.
+# no norm stands. No placement is decided and no report says what a session was given, so the
+# seams to the router and to what a session was given have nothing to read.
 scenario: 1
 name: a coordinator and two workers do a short run in which no detector finds anything
 clock: simulated

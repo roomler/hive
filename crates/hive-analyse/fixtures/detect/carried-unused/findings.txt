@@ -1,0 +1,6 @@
+The findings on carried-unused, run by run.
+
+run unused, ended
+  given-unused · agent worker
+    given-unused: unused 3, given 5, sessions 1
+    rests on 2 events, names 2

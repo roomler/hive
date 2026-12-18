@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use hive_analyse::detectors::given::GivenReports;
 use hive_analyse::findings::pass::Passed;
 use hive_core::clock::Draw;
 use hive_core::event::ReadEvent;
@@ -37,6 +38,7 @@ const LOGS: &[Log] = &[
     Log::Case("unreliable-build"),
     Log::Case("time-person"),
     Log::Case("cost-heavy"),
+    Log::Case("carried-unused"),
     Log::Sample(Sample::Cache),
 ];
 
@@ -158,6 +160,7 @@ proptest! {
         let mut cost = Following::new(Cost::new(prices(), played.zone.clone()));
         let mut time = Following::new(Time::default());
         let mut ledger = Following::new(Ledger::new());
+        let mut given = Following::new(GivenReports::new());
         for batch in cuts.windows(2) {
             store
                 .append(played.texts[batch[0]..batch[1]].to_vec())
@@ -168,6 +171,7 @@ proptest! {
             cost.follow(&store);
             time.follow(&store);
             ledger.follow(&store);
+            given.follow(&store);
         }
         let folded = Folded {
             store,
@@ -177,6 +181,7 @@ proptest! {
             cost: cost.projection,
             time: time.projection,
             ledger: ledger.projection,
+            given: given.projection,
         };
         prop_assert_eq!(&passes_of(&folded), &played.passes, "{}", LOGS[at].name());
     }

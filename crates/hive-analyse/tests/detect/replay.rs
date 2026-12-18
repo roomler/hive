@@ -25,12 +25,6 @@ use hive_testkit::golden::samples::Sample;
 use super::cases::all_cases;
 use super::world::{Log, cases, every_case, folded_log, passed, passes};
 
-/// The detectors whose facts come through a seam that no log fills in phase 1: what a session was
-/// given, which waits on a kind that holds it. They are silent on every log, have no row in the
-/// case table, and are held by the tests of their modules with a double of the seam. The seam to
-/// the router is filled from the log (`detectors::shadow`), and `shadow-tier` has its row.
-const SEAMED: &[&str] = &["given-unused"];
-
 /// The samples whose snapshots stand in the folder of the cases before the sample is in the kit:
 /// a change of the kit adds a sample after its snapshot, so that the change that adds it finds it
 /// held. A name leaves the list once its sample is in the kit.
@@ -128,14 +122,8 @@ fn each_detector_fires_on_its_cases_and_not_on_its_counter_example() {
     for detector in all() {
         let name = detector.name();
         assert!(
-            rows.iter().any(|row| row.detector == name) || SEAMED.contains(&name),
-            "{name} has no row in the case table and no seam that keeps it silent"
-        );
-    }
-    for name in SEAMED {
-        assert!(
-            rows.iter().all(|row| row.detector != *name),
-            "{name} is silent on every log while its seam is empty"
+            rows.iter().any(|row| row.detector == name),
+            "{name} has no row in the case table"
         );
     }
     let mut played: BTreeMap<&str, Vec<(Run, Passed)>> = BTreeMap::new();

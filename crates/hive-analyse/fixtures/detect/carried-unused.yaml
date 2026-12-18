@@ -1,0 +1,73 @@
+# The case `carried-unused` of the detector `given-unused`: a worker given three tools, a server of
+# tools and a skill calls two of the tools, and its coordinator calls the one tool it was given.
+#
+# What `given-unused` finds here, with the seam that reads the reports `session.given`:
+# - lead: given Bash, which it calls: nothing unused;
+# - worker: given Bash, Read and Edit, the server `tracker` and the skill `deploy`; it calls Bash
+#   and Read, so Edit, the server and the skill are unused: 3 of 5 things, in 1 session.
+#
+# Each report names the start of its session in `about`, by the id that the bench gives that start.
+#
+# What the other detectors do not find: the coordinator costs less than its worker; no first
+# request of the worker comes near 50,000 tokens; no request writes to the cache; some session runs
+# at every moment; no request follows a pause with a short answer; no task stands blocked; no
+# request fails and no tool fails; every session ends in its first generation; the log holds no
+# earlier run of its project, so no norm stands; no placement is decided.
+scenario: 1
+name: a worker is given tools, a server and a skill that it never uses
+clock: simulated
+seed: 24
+start: 2030-02-14T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: unused
+    project: shop
+    goal: Rename the field of the cart in the code and in its tests.
+    trigger: prompt
+sessions:
+  - id: lead
+    run: unused
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Rename the field of the cart in the code and in its tests."
+      - work: { requests: 6, tools: 6, usage: { input: 8000, output: 1800 }, over: 6m }
+      - stop
+      - end
+  - id: worker
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Rename the field in the tests."
+      - work: { requests: 6, tools: 6, usage: { input: 24000, output: 3000 }, over: 3m }
+      - tool: { name: Read, input: "cart.rs", takes: 1s }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: unused
+  - when: lead.prompt#1
+    kind: session.given
+    session: lead
+    data:
+      about: "01b9bf4b-e680-7b89-a0a0-fe72ac7a461e"
+      on: { kind: started, tools: [Bash], servers: null, skills: null, permission_mode: default }
+  - when: worker.prompt#1
+    kind: session.given
+    session: worker
+    data:
+      about: "01b9bf4c-d0e0-7612-ad71-3a9d388c9ec2"
+      on: { kind: started, tools: [Bash, Read, Edit], servers: [tracker], skills: [deploy], permission_mode: default }
+  - when: lead.end
+    kind: run.ended
+    run: unused
+    data: { outcome: met }
+expect:
+  events: carried-unused                       # the golden log, in carried-unused/ beside this file
+  inbox: empty

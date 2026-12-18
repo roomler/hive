@@ -2,10 +2,10 @@
 //!
 //! The projections keep the ids of the requests, the calls and their ends, by their points. The
 //! index keeps the rest that a detector names as its evidence: the ends of turns, the needs-you
-//! items, the starts and ends of sessions, the retries and failures of requests, the updates of
-//! tasks and the skills loaded. It keeps each event that this build reads, of the kinds of
-//! [`KINDS`], once, under the text that the store holds for its id. An event that this build does
-//! not read is counted and kept out.
+//! items, the starts and ends of sessions, the reports of what a session was given, the retries
+//! and failures of requests, the updates of tasks and the skills loaded. It keeps each event that
+//! this build reads, of the kinds of [`KINDS`], once, under the text that the store holds for its
+//! id. An event that this build does not read is counted and kept out.
 //!
 //! The events of a run are those that name it and those that name a run the tree absorbed into
 //! it ([`runs_of`]): a session that the person resumed by hand names the run that Hive opened
@@ -37,6 +37,7 @@ pub const KINDS: &[&str] = &[
     "agent.started",
     "agent.finished",
     "session.started",
+    "session.given",
     "session.ended",
     "session.resumed",
     "turn.started",

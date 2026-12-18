@@ -1,0 +1,90 @@
+# The case `carried-near` of the detector `given-unused`, its near miss: each session that a report
+# says was given something used all of it, and one session's report states no list.
+#
+# What `given-unused` reads here, with the seam that reads the reports `session.given`:
+# - lead: given Bash, which it calls;
+# - worker-a: given Bash and Read, and calls both;
+# - worker-b: a report that names the mode of its permissions alone, which says nothing of what it
+#   was given, so the session counts as given nothing;
+# so nothing unused, and no finding.
+#
+# Each report names the start of its session in `about`, by the id that the bench gives that start.
+#
+# What the other detectors do not find: the coordinator costs less than either worker; no first
+# request of a worker comes near 50,000 tokens; no request writes to the cache; some session runs
+# at every moment; no request follows a pause with a short answer; no task stands blocked; no
+# request fails and no tool fails; every session ends in its first generation; the log holds no
+# earlier run of its project, so no norm stands; no placement is decided.
+scenario: 1
+name: sessions use everything that they were given
+clock: simulated
+seed: 26
+start: 2030-02-16T09:00:00Z
+world:
+  node: desk
+  person: dev
+  zone: UTC
+  projects:
+    - name: shop
+runs:
+  - id: near
+    project: shop
+    goal: Rename the field of the stock in the code and in its tests.
+    trigger: prompt
+sessions:
+  - id: lead
+    run: near
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Rename the field of the stock in the code and in its tests."
+      - work: { requests: 6, tools: 6, usage: { input: 8000, output: 1800 }, over: 6m }
+      - stop
+      - end
+  - id: worker-a
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Rename the field in the code."
+      - work: { requests: 6, tools: 6, usage: { input: 24000, output: 3000 }, over: 3m }
+      - tool: { name: Read, input: "stock.rs", takes: 1s }
+      - stop
+      - end
+  - id: worker-b
+    parent: lead
+    surfaces: [hook_http]
+    starts: 1m
+    plays:
+      - prompt: "Rename the field in the tests."
+      - work: { requests: 6, tools: 6, usage: { input: 24000, output: 3000 }, over: 3m }
+      - stop
+      - end
+hive:
+  - when: "+0s"
+    kind: run.started
+    run: near
+  - when: lead.prompt#1
+    kind: session.given
+    session: lead
+    data:
+      about: "01b9c998-9e80-7610-b5f0-cac18ee6897b"
+      on: { kind: started, tools: [Bash], servers: null, skills: null, permission_mode: default }
+  - when: worker-a.prompt#1
+    kind: session.given
+    session: worker-a
+    data:
+      about: "01b9c999-88e0-75a0-bbe1-a3c2ea92c580"
+      on: { kind: started, tools: [Bash, Read], servers: null, skills: null, permission_mode: default }
+  - when: worker-b.prompt#1
+    kind: session.given
+    session: worker-b
+    data:
+      about: "01b9c999-88e0-79e1-bb32-ae6a0b66371c"
+      on: { kind: started, tools: null, servers: null, skills: null, permission_mode: default }
+  - when: lead.end
+    kind: run.ended
+    run: near
+    data: { outcome: met }
+expect:
+  events: carried-near                         # the golden log, in carried-near/ beside this file
+  inbox: empty
