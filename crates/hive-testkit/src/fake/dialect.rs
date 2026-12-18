@@ -70,6 +70,26 @@ pub struct Started {
     pub prompt: Option<String>,
     /// Whether the harness was asked for its version and nothing else.
     pub version_only: bool,
+    /// Whether the session is headless: `-p` or `--print`.
+    pub print: bool,
+    /// The form of the standard input, where a flag named one.
+    pub input_format: Option<String>,
+    /// The form of the standard output, where a flag named one.
+    pub output_format: Option<String>,
+    /// Whether the stream of output says everything: `--verbose`.
+    pub verbose: bool,
+    /// Whether each prompt comes back on the stream of output: `--replay-user-messages`.
+    pub replay: bool,
+    /// The tool that answers a call that asks, where a flag named one.
+    pub prompt_tool: Option<String>,
+    /// The mode of the permissions, where a flag named one.
+    pub permission_mode: Option<String>,
+    /// The effort, where a flag named one.
+    pub effort: Option<String>,
+    /// The roles that the session may take, as the JSON text that a flag gave.
+    pub agents: Option<String>,
+    /// The role that the session takes, where a flag named one.
+    pub agent: Option<String>,
 }
 
 impl Started {

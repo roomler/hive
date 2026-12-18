@@ -98,6 +98,7 @@ use std::time::Duration;
 
 use hive_testkit::fake::args::{self, Role};
 use hive_testkit::fake::carry::{self, Carry, Commands, Wire};
+use hive_testkit::fake::claude::stream::KeySource;
 use hive_testkit::fake::claude::{self, Claude};
 use hive_testkit::fake::dialect::Dialect;
 use hive_testkit::fake::engine::{Came, Engine, Next, Surface};
@@ -271,6 +272,15 @@ fn session(flags: &[String]) -> i32 {
     } else {
         0
     };
+    // A headless start of Claude Code whose output is the stream plays in the dialect that writes
+    // it, with the source of its key read here, so that no dialect reads the environment.
+    let dialect: Box<dyn Dialect> =
+        if dialect.harness() == claude::HARNESS && claude::stream::speaks(&started) {
+            let key = KeySource::of(std::env::var_os(claude::stream::KEY).as_deref());
+            Box::new(claude::stream::Stream::new(started, key))
+        } else {
+            dialect
+        };
     let mut engine = Engine::new(script, dialect, surfaces).going_on_at(going_on);
     let running = Arc::new(Running {
         installed: installed.clone(),

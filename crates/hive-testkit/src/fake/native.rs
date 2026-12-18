@@ -424,6 +424,7 @@ mod tests {
                             model,
                             prompt,
                             version_only,
+                            ..Started::default()
                         }
                     };
                     prop_assert_eq!(Native.started(&flags(&started)), Ok(started));

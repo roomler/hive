@@ -50,6 +50,7 @@ use hive_adapter::suite::StandIn;
 
 use super::args;
 use super::catch;
+use super::claude::{self, Claude};
 use super::dialect::Dialect;
 use super::engine::{Came, Engine, Next, Surface, Surfaces};
 use super::native::{self, HARNESS, Native, Reply};
@@ -147,9 +148,10 @@ fn refused(kind: io::ErrorKind, why: String) -> io::Error {
     io::Error::new(kind, why)
 }
 
-/// The harness's id of the session that the flags of a start name, as the program reads them.
-fn session_of(flags: &[String]) -> io::Result<(String, bool)> {
-    let started = Native
+/// The harness's id of the session that the flags of a start name, as the program reads them in
+/// this dialect.
+fn session_of(dialect: &dyn Dialect, flags: &[String]) -> io::Result<(String, bool)> {
+    let started = dialect
         .started(flags)
         .map_err(|why| refused(io::ErrorKind::InvalidInput, why))?;
     if started.version_only {
@@ -482,7 +484,7 @@ impl Install for Memory {
     }
 
     fn start(&self, flags: &[String]) -> io::Result<Reached> {
-        let (session, goes_on) = session_of(flags)?;
+        let (session, goes_on) = session_of(&Native, flags)?;
         let mut state = self.state();
         if state.processes.contains_key(&session) {
             return Err(refused(
@@ -554,8 +556,8 @@ impl Install for Memory {
 
 /// An installed fake harness kept in a folder, whose sessions are processes of the program.
 ///
-/// Each process is started with the variables of the folder and of the native dialect, with none
-/// of the variables of the fake harness that the test inherited, and with a conductor of its own
+/// Each process is started with the variables of the folder and of its dialect, the native one
+/// where [`Folder::with_dialect`] names no other, with none of the variables of the fake harness that the test inherited, and with a conductor of its own
 /// on the loopback that grants each place as the session asks for it. So it plays freely, and it
 /// ends with the process of the test that started it, since a session whose conductor is gone
 /// ends. Its standard output, the stream, is read to its end and kept nowhere. A process that is
@@ -563,6 +565,8 @@ impl Install for Memory {
 pub struct Folder {
     folder: PathBuf,
     program: PathBuf,
+    /// The dialect that its processes speak, as `HIVE_FAKE_DIALECT` names it.
+    dialect: String,
     processes: Mutex<BTreeMap<String, Spawned>>,
 }
 
@@ -614,6 +618,12 @@ enum Heard {
 impl Folder {
     /// An installed fake harness in this folder, which is made empty, that starts this program.
     pub fn new(folder: PathBuf, program: PathBuf) -> std::io::Result<Self> {
+        Self::with_dialect(folder, program, "native")
+    }
+
+    /// An installed fake harness in this folder, which is made empty, that starts this program
+    /// in this dialect: `native`, or the name of a harness whose dialect the program speaks.
+    pub fn with_dialect(folder: PathBuf, program: PathBuf, dialect: &str) -> std::io::Result<Self> {
         if folder.exists() {
             fs::remove_dir_all(&folder)?;
         }
@@ -623,6 +633,7 @@ impl Folder {
         Ok(Self {
             folder,
             program,
+            dialect: dialect.to_owned(),
             processes: Mutex::new(BTreeMap::new()),
         })
     }
@@ -643,8 +654,17 @@ impl Folder {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The program, with the variables of this folder and of the native dialect and none of the
-    /// variables of the fake harness that the process of the test inherited.
+    /// The dialect that its processes speak, which reads the flags of a start.
+    fn speaks(&self) -> Box<dyn Dialect> {
+        if self.dialect == claude::HARNESS {
+            Box::new(Claude)
+        } else {
+            Box::new(Native)
+        }
+    }
+
+    /// The program, with the variables of this folder and of its dialect and none of the variables
+    /// of the fake harness that the process of the test inherited.
     fn command(&self) -> Command {
         let mut command = Command::new(&self.program);
         for name in args::VARIABLES {
@@ -652,7 +672,7 @@ impl Folder {
         }
         command
             .env(args::HOME, &self.folder)
-            .env(args::DIALECT, "native");
+            .env(args::DIALECT, &self.dialect);
         command
     }
 
@@ -850,7 +870,7 @@ impl Install for Folder {
     /// started, since no other process of the session starts while one runs. An older start of
     /// the session never stands in for it.
     fn start(&self, flags: &[String]) -> io::Result<Reached> {
-        let (session, _) = session_of(flags)?;
+        let (session, _) = session_of(self.speaks().as_ref(), flags)?;
         let mut processes = self.processes();
         if let Some(spawned) = processes.get_mut(&session) {
             if spawned.runs() {
