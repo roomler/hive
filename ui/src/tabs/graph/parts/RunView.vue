@@ -16,6 +16,7 @@ import { layout } from "../layout/layout.ts";
 import type { RunLoaded } from "../load.ts";
 import { folds } from "../model/folds.ts";
 import { shown, treeOf } from "../model/tree.ts";
+import Inside from "./Inside.vue";
 import NameCard from "./NameCard.vue";
 
 const props = defineProps<{ loaded: RunLoaded; card: string | null }>();
@@ -120,7 +121,7 @@ function size(across: number, down: number): void {
       @zoom="zoom = $event"
     />
     <section v-if="openAgent !== null && loaded.inside !== null" class="inside" :aria-label="`Inside ${openAgent.agent.name}`">
-      <p>{{ openAgent.agent.name }}: {{ loaded.inside.uses.item.tools.length }} tools used, {{ loaded.inside.events.items.length }} compactions and loaded skills.</p>
+      <Inside :loaded="loaded" :inside="loaded.inside" :view="openAgent" @close="emit('open', null)" />
     </section>
   </section>
 </template>

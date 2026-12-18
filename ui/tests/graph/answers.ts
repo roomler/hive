@@ -50,7 +50,7 @@ const AGENT = (id: string, parent: string | null) => ({
   project: "p1",
   requests: 0,
   time: { model: 0, tools: 0, waiting: 0 },
-  tokens: {},
+  tokens: { input: 0, output: 0, cache_read: 0, cache_write: [] },
 });
 
 /** The answers of one run. */
