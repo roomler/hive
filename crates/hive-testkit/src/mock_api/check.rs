@@ -141,7 +141,7 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 8,666 requests and streams of the mock, 1,948 of them on the path of the stream. It
+//! A run asks 8,815 requests and streams of the mock, 1,948 of them on the path of the stream. It
 //! asks its requests over a connection that it keeps while the server keeps it (the module doc of
 //! `client.rs`, The connection that a check keeps), and opens a connection of its own for each
 //! stream, for each request whose case frames its body itself, for its first request, and for the
@@ -162,20 +162,21 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 1,905, of which 1,876 ask the path of the
+//! stream that it asks again. Against the mock it opens 1,906, of which 1,876 ask the path of the
 //! stream.
 //!
-//! Each bound stands a route above its count. The first, 8,792, stands 126 above 8,666: a list that
+//! Each bound stands a route above its count. The first, 8,941, stands 126 above 8,815: a list that
 //! pages and narrows asks about as many as the route of the router, which asks 126 by a count of
 //! the requests of a run on its path and on the paths near it, 21 of them pages of the walks of its
-//! narrowed lists. The second, 2,031, stands the same 126 above 1,905: a route opens at most one
+//! narrowed lists. The second, 2,032, stands the same 126 above 1,906: a route opens at most one
 //! connection for each request that it asks, where each of its answers ends its connection, though
 //! the route of the router opens 1 against the mock. The route of the findings asks 111 and opens
-//! 1, by what it adds to the counts of a run, on a seed log that holds no finding, so that its
-//! walks are of one page. So the check can gain one such route before the test of the mock meets a
-//! bound, and the change that gives the check a route raises each bound by what that route asks and
-//! opens, so that it keeps its margin. A change that makes the seed log longer raises them in the
-//! same way, by what the follower and the walks of the check ask and open more on the longer log.
+//! 1, and the route of the tasks asks 149 and opens 1, by what each adds to the counts of a run, on
+//! a seed log that holds no finding and no task, so that their walks are of one page. So the check
+//! can gain one such route before the test of the mock meets a bound, and the change that gives the
+//! check a route raises each bound by what that route asks and opens, so that it keeps its margin.
+//! A change that makes the seed log longer raises them in the same way, by what the follower and
+//! the walks of the check ask and open more on the longer log.
 //!
 //! # The place of an ended stream
 //!
@@ -241,6 +242,7 @@ use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Method, ROUTES, Route};
+use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -262,14 +264,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 8_792;
+pub const RUN_CONNECTIONS_MOST: u64 = 8_941;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_031;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_032;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -1887,6 +1889,7 @@ impl Check {
             "placements.list",
             "router.sessions",
             "findings.list",
+            "tasks.list",
         ] {
             if !self.serves(route) {
                 continue;
@@ -1901,7 +1904,8 @@ impl Check {
                     self.walk::<hive_api::contract::views::PlacementView>("/v1/placements");
                 }
                 "router.sessions" => self.walk::<RouterSessionView>("/v1/router/sessions"),
-                _ => self.walk::<FindingView>("/v1/findings"),
+                "findings.list" => self.walk::<FindingView>("/v1/findings"),
+                _ => self.walk::<TaskView>("/v1/tasks"),
             }
         }
     }
@@ -2737,6 +2741,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "events.get" => through::<One<EventItem>>(&body),
         "placements.list" => through::<PlacementPage>(&body),
         "router.sessions" => through::<RouterSessionPage>(&body),
+        "tasks.list" => through::<TaskPage>(&body),
         "findings.list" => through::<FindingPage>(&body),
         "accounts.list" => through::<AccountPage>(&body),
         "nodes.list" => through::<NodePage>(&body),
@@ -2933,6 +2938,9 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
             "findings.list",
             get(format!("/v1/findings?run={}", run("ep-7"))),
         ),
+        // The tasks of the run ep-7, as the details of a card ask them. The seed log holds no
+        // task, so the page is empty.
+        ("tasks.list", get(format!("/v1/tasks?run={}", run("ep-7")))),
         ("codes.make", post("/v1/codes", None)),
         (
             "open.redeem",

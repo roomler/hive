@@ -50,6 +50,8 @@ pub enum Resource {
     /// The findings of the analyser: what its detectors found about each run, in the words of each
     /// detector.
     Findings,
+    /// The tasks of the runs: those that Hive keeps, and those mirrored from a harness's own list.
+    Tasks,
     /// Reserved: the inbox of needs-you items, with answers (phase 2).
     Inbox,
     /// Reserved: schedules (phase 3).
@@ -69,7 +71,7 @@ pub enum Resource {
 impl Resource {
     /// Every resource that this build knows, served and reserved. [`Resource::Other`] is none of
     /// them.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Installation,
         Self::Actor,
         Self::Projects,
@@ -85,6 +87,7 @@ impl Resource {
         Self::Open,
         Self::Router,
         Self::Findings,
+        Self::Tasks,
         Self::Inbox,
         Self::Schedules,
         Self::Proposals,
@@ -110,6 +113,7 @@ impl Resource {
             Self::Open => "open",
             Self::Router => "router",
             Self::Findings => "findings",
+            Self::Tasks => "tasks",
             Self::Inbox => "inbox",
             Self::Schedules => "schedules",
             Self::Proposals => "proposals",
@@ -167,6 +171,7 @@ mod tests {
             | Resource::Open
             | Resource::Router
             | Resource::Findings
+            | Resource::Tasks
             | Resource::Inbox
             | Resource::Schedules
             | Resource::Proposals
