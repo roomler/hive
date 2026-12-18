@@ -12,13 +12,22 @@
 import { isMain } from "../ci/main.mjs";
 
 /** The lanes that the plan turns on and off, each a job of the nightly workflow. */
-export const LANES = ["measure", "tests"];
+export const LANES = ["measure", "tests", "fuzz"];
 
 /**
  * The systems on which the lanes that run on each system run, as the matrix of their jobs names
  * them. The record of the night reads a lane as failed on a system that left no result.
  */
 export const SYSTEMS = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64"];
+
+/** The lanes that run on fewer systems: libFuzzer runs on Linux x86_64 alone. */
+export const ONLY_ON = { fuzz: ["linux-x86_64"] };
+
+/**
+ * The systems of a lane, on which the record reads its results.
+ * @param {string} lane
+ */
+export const systemsOf = (lane) => /** @type {Record<string, string[]>} */ (ONLY_ON)[lane] ?? SYSTEMS;
 
 /** The scale of the simulated week of the soak on a night, and in the week. */
 export const NIGHT_SCALE = 16;

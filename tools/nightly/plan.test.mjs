@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flagsOf, LANES, linesOf, NIGHT_SCALE, outputsOf, SYSTEMS, WEEK_SCALE } from "./plan.mjs";
+import { flagsOf, LANES, linesOf, NIGHT_SCALE, outputsOf, SYSTEMS, systemsOf, WEEK_SCALE } from "./plan.mjs";
 import { TICKETS } from "./record.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -45,8 +45,8 @@ test("each lane of the plan is a job of the workflow on each system of the plan,
     assert.ok(body, `the nightly workflow has a job \`${lane}\``);
     assert.match(body, new RegExp(`^ {4}if: contains\\(fromJSON\\(needs\\.plan\\.outputs\\.lanes\\), '${lane}'\\)$`, "m"), `the job \`${lane}\` runs where the plan names it`);
     const systems = [...body.matchAll(/^ {10}- \{ system: ([\w-]+), runner: [\w.-]+ \}$/gm)].map((m) => m[1]);
-    assert.deepEqual(systems, SYSTEMS, `the job \`${lane}\` runs on the systems of the plan, which the record reads a result of`);
-    assert.match(body, new RegExp(`node tools/nightly/lane\\.mjs ${lane} `), `the job \`${lane}\` runs its lane`);
+    assert.deepEqual(systems, systemsOf(lane), `the job \`${lane}\` runs on the systems of the plan, which the record reads a result of`);
+    assert.match(body, new RegExp(`node tools/nightly/(?:lane\\.mjs ${lane}|${lane}\\.mjs run) `), `the job \`${lane}\` runs its lane`);
     assert.ok(Object.hasOwn(TICKETS, lane), `the record knows the tickets of the lane ${lane}`);
   }
   assert.deepEqual(Object.keys(TICKETS), LANES, "the record knows the lanes of the plan and no other");

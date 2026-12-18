@@ -24,11 +24,11 @@ import { acceptsOf, judgeNight, MEASURED, nightsOf, tableOf, trendOf } from "../
 import { isMain } from "../ci/main.mjs";
 import { flakyOf, MARKS } from "./flaky.mjs";
 import { addToHistory, ghHistory, linesOf, NIGHTS } from "./history.mjs";
-import { flagsOf, LANES, SYSTEMS } from "./plan.mjs";
+import { flagsOf, LANES, systemsOf } from "./plan.mjs";
 import { ghForge, keepTickets, LABEL, laneOf } from "./tickets.mjs";
 
 /** The tickets of each lane: a lane may report to more than one. */
-export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests"] };
+export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests"], fuzz: ["fuzz"] };
 
 /**
  * The results that the lanes wrote, read from every file `<ticket>-<system>.json` under a folder,
@@ -68,7 +68,7 @@ export function outcomesOf(results, { lanes, jobs }) {
         continue;
       }
       const failures = [];
-      for (const system of SYSTEMS) {
+      for (const system of systemsOf(lane)) {
         const found = results.filter((r) => r.lane === ticket && r.system === system);
         if (found.length === 0) failures.push(`${system}: the job of the lane ended before the lane wrote its result`);
         for (const r of found) failures.push(...(r.passed && r.failures.length === 0 ? [] : r.failures.length ? r.failures : [`${system}: the lane failed and named no failure`]));

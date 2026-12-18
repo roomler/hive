@@ -14,3 +14,7 @@ node_modules/
 
 # What the lanes of the night write: the results and the reports of each lane (tools/nightly/lane.mjs)
 /nightly-out/
+
+# What the lane fuzz of the night writes: its package, its corpus (tools/nightly/fuzz.mjs)
+/fuzz/made/
+/fuzz/corpus/

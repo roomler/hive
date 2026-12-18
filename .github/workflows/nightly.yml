@@ -3,13 +3,13 @@
 # Everything that `just ci` checks, built plainly and without coverage on each system, and the
 # advisories against the dependencies (block B02). Then the lanes of block B23, each a job of its
 # own that writes its results to nightly-out/ and fails where its lane fails: the performance
-# budgets and the soak on each system, and every test once more under the profile that tries a
-# failed test again. The job `record` takes in every result, adds the night to the history of the
-# nights on the branch nightly-history, and keeps one ticket for each lane that fails. A run on a
-# Sunday is the week, in which the soak plays a larger week. A block adds a test to a lane by a
-# file or a module of the lane's name, never by a line here. docs/testing.md says what the night
-# holds and how a failing lane reports. No lane calls a model, and none runs in the checks of a
-# pull request.
+# budgets and the soak on each system, every test once more under the profile that tries a failed
+# test again, and every fuzz target under libFuzzer on Linux x86_64. The job `record` takes in
+# every result, adds the night to the history of the nights on the branch nightly-history, and
+# keeps one ticket for each lane that fails. A run on a Sunday is the week, in which the soak plays
+# a larger week and the fuzz targets run longer. A block adds a test to a lane by a file or a module
+# of the lane's name, never by a line here. docs/testing.md says what the night holds and how a
+# failing lane reports. No lane calls a model, and none runs in the checks of a pull request.
 
 name: nightly
 
@@ -23,7 +23,7 @@ on:
         type: boolean
         default: false
       lanes:
-        description: "The lanes of block B23 to run, by name (measure, tests), or all"
+        description: "The lanes of block B23 to run, by name (measure, tests, fuzz), or all"
         type: string
         default: all
 
@@ -227,12 +227,74 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # Every fuzz target under libFuzzer, on Linux x86_64 alone, for its share of the night, from the
+  # corpus that the last night on the schedule kept and the seeds beside the target. A crash fails
+  # the lane and its result names the input. The package is written at run time (fuzz.mjs make).
+  fuzz:
+    name: fuzzing (${{ matrix.system }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.lanes), 'fuzz')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the branch of the run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - name: The corpus of the last night on the schedule, which a run by hand does without
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/nightly/fuzz.mjs corpus fuzz/corpus
+      - name: The package of the targets
+        run: node tools/nightly/fuzz.mjs make fuzz/made
+      - name: Every target for its share of the night
+        env:
+          SYSTEM: ${{ matrix.system }}
+          NIGHT: ${{ needs.plan.outputs.night }}
+          WEEK: ${{ needs.plan.outputs.week }}
+        run: node tools/nightly/fuzz.mjs run --system "$SYSTEM" --night "$NIGHT" --week "$WEEK"
+      - name: Keep the result and what crashed
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-fuzz-${{ matrix.system }}
+          path: |
+            nightly-out/
+            fuzz/made/artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Keep the corpus for the next night
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-corpus
+          path: fuzz/corpus/
+          if-no-files-found: ignore
+          retention-days: 30
+
   # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
   # each lane that fails. Only a run on the schedule on the main branch writes the history and the
   # tickets; any other run writes what it would do to its summary.
   record:
     name: record of the night
-    needs: [plan, measure, tests]
+    needs: [plan, measure, tests, fuzz]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
