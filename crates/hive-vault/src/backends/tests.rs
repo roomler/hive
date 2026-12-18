@@ -319,6 +319,35 @@ fn the_backends_take_the_file_where_the_system_has_no_store() {
     );
 }
 
+#[test]
+fn a_store_that_refused_at_the_opening_is_never_traded_for_the_file() {
+    let scratch = Scratch::new("refused");
+    let refused = BackendError::Failed("the credential store answered the error 5".to_owned());
+    let backends = Backends {
+        system: Err(refused.clone()),
+        file: Box::new(file_store(&scratch, Arc::new(PlainFiles))),
+    };
+    assert_eq!(backends.default_kind(), BackendKind::System);
+    assert_eq!(
+        backends.of(backends.default_kind()).err(),
+        Some(refused.clone())
+    );
+    let keys = SeededKeys::new(61);
+    assert_eq!(
+        backends.matcher_key(&vault(), &keys, true).err(),
+        Some(refused.clone())
+    );
+    assert_eq!(
+        backends.matcher_key(&vault(), &keys, false).err(),
+        Some(refused)
+    );
+    assert!(
+        !scratch.folder().files().exists(),
+        "nothing went to the file"
+    );
+    assert!(!scratch.folder().file_key().exists());
+}
+
 /// The bytes of a value, to compare.
 fn bytes(value: &Secret) -> Vec<u8> {
     value.expose(<[u8]>::to_vec)
