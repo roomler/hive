@@ -104,29 +104,44 @@ const GITHUB_HOSTED: &str = "github-hosted";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Holds {
     /// Hive's share within the budget and the round trip within [`HANG`]: a person's machine, a
-    /// node, a runner that a person hosts, and a runner of Linux or macOS that GitHub hosts.
+    /// node and a runner that a person hosts, for a hook of either form, and a runner of Linux or
+    /// macOS that GitHub hosts for a hook of the form `http`.
     Share,
-    /// The round trip within [`HANG`] alone, with the share printed: a runner of Windows that
-    /// GitHub hosts.
+    /// The round trip within [`HANG`] alone, with the share printed: a runner that GitHub hosts,
+    /// of any system, for a hook of the form `command`, and a runner of Windows that GitHub hosts
+    /// for a hook of the form `http`.
     Bound,
 }
 
+/// The form of a hook of the budget, as the settings of the harness name it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Hooked {
+    /// The harness starts a process for each hook: the shim, which posts to the daemon or keeps
+    /// the hook in the spool.
+    Command,
+    /// The harness posts the hook to the daemon itself, with no process.
+    Http,
+}
+
 impl Holds {
-    /// What the test holds under the value of [`RUNNER_ENVIRONMENT`], `runner`, where the
-    /// variable is set, on Windows where `windows` is true.
-    fn on(runner: Option<&str>, windows: bool) -> Self {
-        if windows && runner == Some(GITHUB_HOSTED) {
-            Self::Bound
-        } else {
-            Self::Share
+    /// What the test holds of a hook of the form `form` under the value of
+    /// [`RUNNER_ENVIRONMENT`], `runner`, where the variable is set, on Windows where `windows`
+    /// is true.
+    fn on(runner: Option<&str>, windows: bool, form: Hooked) -> Self {
+        let hosted = runner == Some(GITHUB_HOSTED);
+        match form {
+            Hooked::Command if hosted => Self::Bound,
+            Hooked::Http if hosted && windows => Self::Bound,
+            Hooked::Command | Hooked::Http => Self::Share,
         }
     }
 
-    /// What the test holds on the machine that runs it.
-    fn here() -> Self {
+    /// What the test holds of a hook of the form `form` on the machine that runs it.
+    fn here(form: Hooked) -> Self {
         Self::on(
             std::env::var(RUNNER_ENVIRONMENT).ok().as_deref(),
             cfg!(windows),
+            form,
         )
     }
 }
@@ -1265,24 +1280,34 @@ fn the_budget_holds_the_share_of_hive_and_not_the_start_of_a_process() {
     }
 }
 
-/// The share is held everywhere but on a runner of Windows that GitHub hosts: where the variable
-/// is not set, as on a person's machine, where it names a runner that GitHub does not host, and on
-/// a runner of Linux or macOS that GitHub hosts.
+/// The share of a hook of the form `command` is held everywhere but on a runner that GitHub
+/// hosts, of any system, and the round trip of a hook of the form `http` everywhere but on a
+/// runner of Windows that GitHub hosts: both are held where the variable is not set, as on a
+/// person's machine, and where it names a runner that GitHub does not host.
 #[test]
-fn the_share_is_held_everywhere_but_on_a_runner_of_windows_hosted_by_github() {
-    for (runner, windows, holds) in [
-        (Some("github-hosted"), true, Holds::Bound),
-        (Some("github-hosted"), false, Holds::Share),
-        (None, true, Holds::Share),
-        (None, false, Holds::Share),
-        (Some("self-hosted"), true, Holds::Share),
-        (Some(""), true, Holds::Share),
-        (Some("GitHub-hosted"), true, Holds::Share),
+fn the_share_is_held_everywhere_but_on_a_runner_hosted_by_github() {
+    use Hooked::{Command, Http};
+    for (runner, windows, form, holds) in [
+        (Some("github-hosted"), true, Command, Holds::Bound),
+        (Some("github-hosted"), false, Command, Holds::Bound),
+        (Some("github-hosted"), true, Http, Holds::Bound),
+        (Some("github-hosted"), false, Http, Holds::Share),
+        (None, true, Command, Holds::Share),
+        (None, false, Command, Holds::Share),
+        (None, true, Http, Holds::Share),
+        (None, false, Http, Holds::Share),
+        (Some("self-hosted"), true, Command, Holds::Share),
+        (Some("self-hosted"), false, Command, Holds::Share),
+        (Some("self-hosted"), true, Http, Holds::Share),
+        (Some("self-hosted"), false, Http, Holds::Share),
+        (Some(""), false, Command, Holds::Share),
+        (Some("GitHub-hosted"), false, Command, Holds::Share),
+        (Some("GitHub-hosted"), true, Http, Holds::Share),
     ] {
         assert_eq!(
-            Holds::on(runner, windows),
+            Holds::on(runner, windows, form),
             holds,
-            "the test under {RUNNER_ENVIRONMENT} {runner:?}, on Windows {windows}"
+            "a hook of the form {form:?} under {RUNNER_ENVIRONMENT} {runner:?}, on Windows {windows}"
         );
     }
 }
@@ -1291,33 +1316,46 @@ fn the_share_is_held_everywhere_but_on_a_runner_of_windows_hosted_by_github() {
 ///
 /// # Where the share is not held
 ///
-/// On a runner of Windows that GitHub hosts, the test of the budget prints Hive's share and holds
-/// the round trip within [`HANG`] alone ([`Holds`]). There the start of an empty process stayed
-/// steady, about 7 ms at the 99th percentile, while the hook took 61 to 106 ms more than it at the
-/// 99th percentile over three tries of one run, with about 15 ms at the median. That tail lies in
-/// the disk syncs of the hook: the commit of the daemon's store and the keep of the spool, on the
-/// disk of the runner, which other workloads share. The share is held there by the nightly lane of
-/// budgets (block B23) and on the real nodes (block B25). On the runners of Linux that GitHub
-/// hosts the share was 2 to 4 ms, so it is held there, as on a person's machine, a node and every
-/// runner that a person hosts. The test knows such a runner by the variable
-/// `RUNNER_ENVIRONMENT`, which GitHub sets to `github-hosted` on a runner that it hosts, as the
-/// load test of the daemon does.
+/// On a runner that GitHub hosts, of any system, the test of a hook of the form `command` prints
+/// Hive's share and holds the round trip within [`HANG`] alone ([`Holds`]), as the load test of the
+/// daemon holds no budget on such a runner. On a runner of Windows that GitHub hosts the start of
+/// an empty process stayed steady, about 7 ms at the 99th percentile, while the hook took 61 to 106
+/// ms more than it at the 99th percentile over three tries of one run, with about 15 ms at the
+/// median. On three runners of Linux that GitHub hosts (ubuntu-24.04), a sync of 4 KiB took 0.2 to
+/// 0.3 ms at the median and 2 to 210 ms at the 99th percentile, at most 173 to 284 ms, and over six
+/// rounds on each, three of them beside a stream of synced writes, where an empty process took
+/// about 1 ms and no answer of the daemon waited for a sync (block B14), the hook went past the
+/// budget at the 99th percentile in 6 rounds of 18 with the daemon up, in 6 at an end with hooks
+/// beside it, and in 11 with no daemon. That tail follows the syncs of the disk of the runner,
+/// which other workloads share: with no daemon the shim keeps each hook in the spool with four
+/// syncs, and with the daemon up it does so for a hook that the daemon does not answer within its
+/// wait. The share is held on a person's machine, a node and every runner that a person hosts, and
+/// on a node with endpoint protection by the line of block B12 for the real nodes. On the runners
+/// that GitHub hosts the nightly lane of budgets (block B23) keeps the share that this test prints
+/// and does not hold it: this test prints no line `hive-budget`, so the trend of the budgets judges
+/// nothing of it. The test knows a runner that GitHub hosts by the variable `RUNNER_ENVIRONMENT`,
+/// which GitHub sets to `github-hosted` on such a runner, as the load test of the daemon does.
 ///
-/// The round trip of a hook of the form `http` is not held there either: its test prints the 99th
-/// percentile and holds each round trip within [`HANG`] alone, since the same syncs of the daemon
-/// lie beneath it.
+/// The round trip of a hook of the form `http` is held within the budget on every runner but a
+/// runner of Windows that GitHub hosts, those of Linux and macOS that GitHub hosts included. It
+/// starts no process and makes no keep of the spool, so it is the daemon's own path of an answer.
+/// On those runners of Linux it went past the budget at the 99th percentile in 12 rounds of 18, at
+/// 92 to 266 ms, while each answer of a hook waited for a sync of the store, and in none, at 1 to
+/// 42 ms, once none did (block B14). On a runner of Windows that GitHub hosts its test prints the
+/// 99th percentile and holds each round trip within [`HANG`] alone: it was past the budget there
+/// while each answer waited for a sync of the store.
 mod load {
     use super::*;
 
     /// Hive's share of the round trip of a hook of the form `command`, the one that setup writes:
     /// within the budget at the 99th percentile over a hundred calls, and the round trip itself
-    /// within [`HANG`]. On a runner of Windows that GitHub hosts, the share is printed and not held
-    /// (the doc of the module). Each call is the hook that the settings that setup writes register
-    /// at a point of a case of the fake harness, a call that the person allows, started as the
-    /// fake harness starts it, with the input of that point. The hundred begin with the first hook of
-    /// the test: setup and the daemon ran the binary before it, as setup runs it first on a node,
-    /// so that no call reads a new binary from the disk. On a runner of CI the first call took
-    /// 14.5 ms, and the next 12.0.
+    /// within [`HANG`]. On a runner that GitHub hosts, of any system, the share is printed and not
+    /// held (the doc of the module). Each call is the hook that the settings that setup writes
+    /// register at a point of a case of the fake harness, a call that the person allows, started as
+    /// the fake harness starts it, with the input of that point. The hundred begin with the first
+    /// hook of the test: setup and the daemon ran the binary before it, as setup runs it first on a
+    /// node, so that no call reads a new binary from the disk. On a runner of CI the first call
+    /// took 14.5 ms, and the next 12.0.
     ///
     /// The harness starts a process for each hook of this form, and the start of a process is the
     /// system's and not Hive's. On a node with endpoint protection an empty process took 66 ms at
@@ -1447,10 +1485,10 @@ mod load {
         let down = in_turn(CALLS, |n| call(&settings, n), floor);
         let spooled = spool::waiting(nobody.folder()).map_or(0, |hooks| hooks.len());
         assert_eq!(spooled, CALLS + 1, "each hook with no daemon is spooled");
-        let here = Holds::here();
+        let here = Holds::here(Hooked::Command);
         if here == Holds::Bound {
             println!(
-                "on a runner of Windows that GitHub hosts the share is printed, and the round trip is held within {HANG:?}"
+                "on a runner that GitHub hosts the share is printed, and the round trip is held within {HANG:?}"
             );
         }
         let mut over = Vec::new();
@@ -1601,10 +1639,11 @@ mod load {
     /// and so with no start of a process beneath it: within [`BUDGET`] at the 99th percentile over
     /// a hundred calls with the daemon up, and at the ends of a turn and of a call with the hooks
     /// of the points beside them, each round trip within [`HANG`]. On a runner of Windows that
-    /// GitHub hosts the 99th percentile is printed and not held, as the share of the form
-    /// `command` is (the doc of the module). Each call posts the input of a point of a case of
-    /// the fake harness to the URL that the settings name, with the headers of its handler and so
-    /// the key of the daemon, as the fake harness posts it.
+    /// GitHub hosts the 99th percentile is printed and not held, and on every other runner it is
+    /// held, those of Linux and macOS that GitHub hosts included: it is the daemon's own path of an
+    /// answer (the doc of the module). Each call posts the input of a point of a case of the fake
+    /// harness to the URL that the settings name, with the headers of its handler and so the key of
+    /// the daemon, as the fake harness posts it.
     #[test]
     fn the_round_trip_of_a_hook_of_the_form_http_stays_within_fifty_ms_at_p99_over_100_calls() {
         let _turn = turn();
@@ -1650,7 +1689,7 @@ mod load {
             .stop(WAIT)
             .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
         assert!(!stopped.api_file_left, "{stopped:?}");
-        let holds = Holds::here();
+        let holds = Holds::here(Hooked::Http);
         for (case, took) in [
             ("with the daemon up", up),
             ("at an end with hooks beside it", at_ends),
