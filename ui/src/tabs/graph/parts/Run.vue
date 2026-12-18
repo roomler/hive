@@ -27,6 +27,7 @@ watch(
     :loaded="followed.loaded.value"
     :card="card"
     :zone="followed.zone.value"
+    :kinds="kinds"
     @open="emit('open', $event)" />
   <p v-else-if="followed.problem.value === null" role="status">Loading</p>
 </template>

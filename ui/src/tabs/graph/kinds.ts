@@ -39,7 +39,9 @@ export interface CardKind {
   name: string;
   /** Its cards of one run, through the client of the API. */
   load(api: Api, run: RunId, signal?: AbortSignal): Promise<OtherCard[]>;
-  /** Its component, which takes `{ card: OtherCard }`. */
+  /** Its component, which takes `{ card: OtherCard }` and draws the card's body under its title.
+   * It draws no control of its own: the title, which the graph draws, opens the card, and the tree
+   * holds the card's one stop of the Tab key. */
   component: Component;
 }
 

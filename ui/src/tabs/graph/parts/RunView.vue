@@ -5,8 +5,9 @@ at the width of the canvas divided by its zoom (`../layout/layout.ts`), with the
 kept for the life of the page (`../model/folds.ts`). The run card and each agent card say the words of
 `../model/card.ts` with their times in the zone of the installation, an agent of more than one
 generation with its strip (`../model/strip.ts`), and the count of the findings that stand on them
-(`../model/findings.ts`); a card of another kind says its own words. The open run card or agent
-card lists its findings. Find (`../model/find.ts`) marks the cards whose words hold its text, those
+(`../model/findings.ts`); a card of another kind is drawn by the component of its kind under its
+title (`./NameCard.vue`), or says its own words where the kind is not given. The open run card or
+agent card lists its findings. Find (`../model/find.ts`) marks the cards whose words hold its text, those
 in a folded subtree too, and goes to the next of them, unfolding the cards above it. -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
@@ -17,6 +18,7 @@ import Canvas from "../canvas/Canvas.vue";
 import type { CardEntry } from "../canvas/keys.ts";
 import { fit, layoutWidth, offered, type Zoom } from "../canvas/view.ts";
 import { layout } from "../layout/layout.ts";
+import type { CardKind } from "../kinds.ts";
 import type { RunLoaded } from "../load.ts";
 import { type AgentCardWords, agentCardOf, type Names, runCardOf, wordsOf } from "../model/card.ts";
 import { find, going } from "../model/find.ts";
@@ -31,7 +33,7 @@ import Inside from "./Inside.vue";
 import NameCard from "./NameCard.vue";
 import RunCard from "./RunCard.vue";
 
-const props = defineProps<{ loaded: RunLoaded; card: string | null; zone: string }>();
+const props = defineProps<{ loaded: RunLoaded; card: string | null; zone: string; kinds: readonly CardKind[] }>();
 const emit = defineEmits<{ open: [card: string | null] }>();
 
 const view = computed(() => props.loaded.tree.item.run);
@@ -75,7 +77,7 @@ const agentWords = computed(() => {
   const words = new Map<string, AgentCardWords>();
   for (const agent of props.loaded.tree.item.agents) {
     const node = tree.value.cards.get(agent.agent.id);
-    if (node !== undefined) words.set(agent.agent.id, agentCardOf(props.loaded.tree.item, agent, node, names, props.loaded.at, folded.value.has(agent.agent.id)));
+    if (node !== undefined) words.set(agent.agent.id, agentCardOf(props.loaded.tree.item, agent, node, names, props.loaded.at));
   }
   return words;
 });
@@ -112,6 +114,7 @@ const cards = computed(() => {
   });
   const agents = new Map(props.loaded.tree.item.agents.map((agent) => [agent.agent.id, agent]));
   const others = new Map(props.loaded.others.map((other) => [other.id, other]));
+  const kinds = new Map(props.kinds.map((kind) => [kind.name, kind]));
   for (const id of cardsShown.value) {
     const node = tree.value.cards.get(id)!;
     const agent = agents.get(id);
@@ -131,13 +134,15 @@ const cards = computed(() => {
         props: { words, strip, findings: countWords(countOf(findings.value, id)), open: props.card === id, onOpen: opener(id) },
       });
     } else {
-      const lines = others.get(id)?.words ?? [id];
+      const other = others.get(id);
+      const lines = other?.words ?? [id];
       const title = lines[0] ?? id;
+      const kind = other === undefined ? undefined : kinds.get(other.kind);
       entries.set(id, {
         ...entry,
         label: `${title}, ${node.ended ? "ended" : "running"}`,
         component: NameCard,
-        props: { title, lines: lines.slice(1), open: props.card === id, onOpen: opener(id) },
+        props: { title, lines: lines.slice(1), body: kind?.component ?? null, card: other ?? null, open: props.card === id, onOpen: opener(id) },
       });
     }
   }

@@ -30,7 +30,7 @@ function cardOf(name: string): AgentCardWords {
   const tree = ep7();
   const cards = treeOf(tree, []);
   const view = tree.agents.find((agent) => agent.agent.name === name)!;
-  return agentCardOf(tree, view, cards.cards.get(view.agent.id)!, { nodes: [], accounts: [] }, tree.run.run.started_at, false);
+  return agentCardOf(tree, view, cards.cards.get(view.agent.id)!, { nodes: [], accounts: [] }, tree.run.run.started_at);
 }
 
 /** The text of a page, read in one walk: a tag is a space, a comment, as Vue's marks of a fragment,
@@ -91,12 +91,12 @@ test("an agent of more than one generation shows its strip to the eye alone, and
   const tree = ep7();
   const finish = tree.agents.find((agent) => agent.agent.name === "finish")!.agent.id;
   const strip = stripOf(tree.sessions, finish, tree.run.run.started_at)!;
-  const html = await renderer.render(AGENT, { words: cardOf("finish"), strip, open: false, onOpen: () => {} });
+  const html = await renderer.render(AGENT, { words: cardOf("finish"), strip, findings: "", open: false, onOpen: () => {} });
   assert.match(html, /<span class="bar" aria-hidden="true"/);
   assert.equal(html.match(/<span class="segment/g)?.length, 10);
   assert.match(html, /title="g2, after a rotation for context"/);
   assert.match(html, /<span class="said"[^>]*>g10 of 10, 9 rotations<\/span>/);
-  const plain = await renderer.render(AGENT, { words: cardOf("coordinator"), open: false, onOpen: () => {} });
+  const plain = await renderer.render(AGENT, { words: cardOf("coordinator"), findings: "", open: false, onOpen: () => {} });
   assert.doesNotMatch(plain, /class="strip"/);
 });
 
