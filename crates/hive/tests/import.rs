@@ -1,0 +1,1895 @@
+//! The importer of transcripts in the binary: the follower of a file, the walk of a folder, the
+//! import through the daemon and the list of background sessions.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
+
+use hive::import::follow::{self, Bounds, Files, Followed, Head, Look};
+use hive::import::importer::{HEAD_TICKS, Importer, Keep, PROGRESS_TICKS, Part};
+use hive::import::progress::{Looked, Progress, Progressed, Summary};
+use hive::import::{background, command, folders};
+use hive_adapter::{Adapter as _, Cx, Input, Known, Observed, Resume, Tree};
+use hive_claude::adapter::ClaudeCode;
+use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::event::{Event, Source};
+use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
+use hive_core::spine::EndCause;
+use hive_core::time::Timestamp;
+use hive_testkit::runner::home::Home;
+use hive_testkit::runner::process::{Deadline, Group};
+use proptest::prelude::*;
+
+/// Files that a test changes between two looks.
+#[derive(Default)]
+struct Held(RefCell<BTreeMap<PathBuf, Vec<u8>>>);
+
+impl Files for Held {
+    fn length(&self, path: &Path) -> io::Result<Option<u64>> {
+        Ok(self.0.borrow().get(path).map(|bytes| bytes.len() as u64))
+    }
+
+    fn read_at(&self, path: &Path, from: u64, most: usize) -> io::Result<Vec<u8>> {
+        let held = self.0.borrow();
+        let Some(bytes) = held.get(path) else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let from = usize::try_from(from).unwrap_or(usize::MAX).min(bytes.len());
+        Ok(bytes[from..bytes.len().min(from.saturating_add(most))].to_vec())
+    }
+}
+
+#[test]
+fn a_file_cut_below_what_was_read_is_read_again() {
+    let files = Held::default();
+    let path = PathBuf::from("session.jsonl");
+    files.0.borrow_mut().insert(path.clone(), b"{}\n".to_vec());
+    let followed = Followed {
+        read: 9,
+        ..Followed::default()
+    };
+    assert_eq!(follow::look(&files, &path, &followed).unwrap(), Look::Again);
+    files.0.borrow_mut().clear();
+    assert_eq!(follow::look(&files, &path, &followed).unwrap(), Look::Gone);
+}
+
+#[test]
+fn a_line_is_handed_on_once_it_is_whole() {
+    let files = Held::default();
+    let path = PathBuf::from("session.jsonl");
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"a\":1}\n{\"b\"".to_vec());
+    let Look::Appended {
+        bytes,
+        then,
+        passed,
+    } = follow::look(&files, &path, &Followed::default()).unwrap()
+    else {
+        panic!("the first whole line is appended");
+    };
+    assert_eq!(
+        (bytes.as_slice(), then.read, passed),
+        (&b"{\"a\":1}\n"[..], 8, 0)
+    );
+    assert!(then.head.is_some());
+    assert_eq!(follow::look(&files, &path, &then).unwrap(), Look::Same);
+    files
+        .0
+        .borrow_mut()
+        .get_mut(&path)
+        .unwrap()
+        .extend_from_slice(b":2}\r\n");
+    let Look::Appended { bytes, .. } = follow::look(&files, &path, &then).unwrap() else {
+        panic!("the second line is appended once it is whole");
+    };
+    assert_eq!(bytes, b"{\"b\":2}\r\n");
+}
+
+#[test]
+fn a_file_replaced_by_another_first_line_is_read_again() {
+    let files = Held::default();
+    let path = PathBuf::from("session.jsonl");
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"a\":1}\n".to_vec());
+    let Look::Appended { then, .. } = follow::look(&files, &path, &Followed::default()).unwrap()
+    else {
+        panic!("the first line is appended");
+    };
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"z\":9}\n{\"z\":8}\n".to_vec());
+    assert_eq!(follow::look(&files, &path, &then).unwrap(), Look::Again);
+}
+
+#[test]
+fn a_file_changed_below_what_was_read_is_read_again() {
+    let files = Held::default();
+    let path = PathBuf::from("session.jsonl");
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"a\":1}\n{\"b\":2}\n".to_vec());
+    let Look::Appended { then, .. } = follow::look(&files, &path, &Followed::default()).unwrap()
+    else {
+        panic!("the lines are appended");
+    };
+    // The first line stays and the second is written again longer: the byte before what was read
+    // is no longer the end of a line.
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"a\":1}\n{\"b\":22222}\n".to_vec());
+    assert_eq!(follow::look(&files, &path, &then).unwrap(), Look::Again);
+}
+
+#[test]
+fn a_line_longer_than_a_part_is_a_part_of_its_own_and_a_line_too_long_is_passed() {
+    let bounds = Bounds {
+        part: 8,
+        line: 24,
+        head: 4,
+    };
+    let files = Held::default();
+    let path = PathBuf::from("session.jsonl");
+    let long = b"{\"long\":\"aaaaaaaaaaa\"}\n";
+    let too_long = b"{\"too long\":\"aaaaaaaaaaaaaaaaaaaaaa\"}\n";
+    let mut bytes = b"{}\n".to_vec();
+    bytes.extend_from_slice(long);
+    bytes.extend_from_slice(too_long);
+    bytes.extend_from_slice(b"{}\n");
+    files.0.borrow_mut().insert(path.clone(), bytes);
+    let mut followed = Followed::default();
+    let mut parts = Vec::new();
+    loop {
+        match follow::look_within(&files, &path, &followed, bounds).unwrap() {
+            Look::Appended {
+                bytes,
+                then,
+                passed,
+            } => {
+                parts.push((bytes, passed));
+                followed = then;
+            }
+            // A look scans at most a line of a line that has no end in it.
+            Look::Scanned { then } if then != followed => followed = then,
+            _ => break,
+        }
+    }
+    assert_eq!(
+        parts,
+        [
+            (b"{}\n".to_vec(), 0),
+            (long.to_vec(), 0),
+            (Vec::new(), 1),
+            (b"{}\n".to_vec(), 0)
+        ]
+    );
+}
+
+/// A file in memory whose reads are counted.
+struct Counted {
+    bytes: RefCell<Vec<u8>>,
+    read: std::cell::Cell<u64>,
+}
+
+impl Files for Counted {
+    fn length(&self, _: &Path) -> io::Result<Option<u64>> {
+        Ok(Some(self.bytes.borrow().len() as u64))
+    }
+
+    fn read_at(&self, _: &Path, from: u64, most: usize) -> io::Result<Vec<u8>> {
+        let bytes = self.bytes.borrow();
+        let from = usize::try_from(from).unwrap_or(usize::MAX).min(bytes.len());
+        let out = bytes[from..bytes.len().min(from.saturating_add(most))].to_vec();
+        self.read.set(self.read.get() + out.len() as u64);
+        Ok(out)
+    }
+}
+
+/// D28, proof H2-1 of the review. A line with no end yet, longer than a line may be, is scanned on
+/// from where the last look stopped: each look reads at most a line and two parts, and the scan
+/// moves on, so the line is read once however many looks find it unended. Once it ends, it is
+/// passed over and the line after it is handed on.
+#[test]
+fn an_unended_line_is_scanned_on_from_where_the_last_look_stopped() {
+    let bounds = Bounds {
+        part: 1024,
+        line: 4096,
+        head: 16,
+    };
+    let mut bytes = b"{}\n".to_vec();
+    bytes.extend(std::iter::repeat_n(b'a', 1_000_000));
+    let files = Counted {
+        bytes: RefCell::new(bytes),
+        read: std::cell::Cell::new(0),
+    };
+    let path = Path::new("session.jsonl");
+    let Look::Appended { mut then, .. } =
+        follow::look_within(&files, path, &Followed::default(), bounds).unwrap()
+    else {
+        panic!("the first line is taken");
+    };
+    let most = (bounds.line + 2 * bounds.part) as u64;
+    let mut total = 0;
+    let mut looks = 0;
+    loop {
+        files.read.set(0);
+        let look = follow::look_within(&files, path, &then, bounds).unwrap();
+        assert!(
+            files.read.get() <= most,
+            "a look reads at most a line and two parts, but read {}",
+            files.read.get()
+        );
+        total += files.read.get();
+        looks += 1;
+        let Look::Scanned { then: scanned } = look else {
+            panic!("an unended line is scanned: {look:?}");
+        };
+        assert_eq!(scanned.read, 3);
+        if scanned == then {
+            break;
+        }
+        then = scanned;
+    }
+    assert_eq!(
+        then.scanned.as_ref().map(|scan| scan.to),
+        Some(1_000_003),
+        "the scan reached the end of the file"
+    );
+    assert!(looks > 2, "the scan took several looks: {looks}");
+    assert!(
+        total <= 1_000_000 + looks * 2 * bounds.part as u64,
+        "the line was read about once: {total} bytes"
+    );
+    // The scan that reached the end costs a look the start of the line and the head of the file.
+    files.read.set(0);
+    assert!(matches!(
+        follow::look_within(&files, path, &then, bounds).unwrap(),
+        Look::Scanned { .. }
+    ));
+    assert!(
+        files.read.get() <= 2 * bounds.head as u64 + 1,
+        "{}",
+        files.read.get()
+    );
+    // The line ends: it is passed over, and the line after it is handed on.
+    files.bytes.borrow_mut().extend_from_slice(b"\n{\"b\":1}\n");
+    let Look::Appended {
+        bytes,
+        then: after,
+        passed,
+    } = follow::look_within(&files, path, &then, bounds).unwrap()
+    else {
+        panic!("the long line ends");
+    };
+    assert_eq!(
+        (bytes.len(), passed, after.read, after.scanned.is_none()),
+        (0, 1, 1_000_004, true)
+    );
+    let Look::Appended { bytes, .. } = follow::look_within(&files, path, &after, bounds).unwrap()
+    else {
+        panic!("the line after it is handed on");
+    };
+    assert_eq!(bytes, b"{\"b\":1}\n");
+    // A scan that the file no longer holds, after a cut, is let go.
+    files.bytes.borrow_mut().truncate(500);
+    let Look::Scanned { then: let_go } = follow::look_within(&files, path, &then, bounds).unwrap()
+    else {
+        panic!("a scan past the end of the file is let go");
+    };
+    assert_eq!((let_go.read, let_go.scanned), (3, None));
+}
+
+/// D24, proof H2-2 of the review. A file replaced by another of the same length, whose first line
+/// differs, is read again: a look at a file of the length that was read reads its head.
+#[test]
+fn a_file_replaced_at_the_same_length_is_read_again() {
+    let files = Held::default();
+    let path = PathBuf::from("session.jsonl");
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"a\":1}\n".to_vec());
+    let Look::Appended { then, .. } = follow::look(&files, &path, &Followed::default()).unwrap()
+    else {
+        panic!("the first line is taken");
+    };
+    assert_eq!(follow::look(&files, &path, &then).unwrap(), Look::Same);
+    files
+        .0
+        .borrow_mut()
+        .insert(path.clone(), b"{\"z\":9}\n".to_vec());
+    assert_eq!(follow::look(&files, &path, &then).unwrap(), Look::Again);
+    // The importer's look on a tick between two that read the head takes the file as it was.
+    assert_eq!(
+        follow::look_as(
+            &files,
+            &path,
+            &then,
+            follow::BOUNDS,
+            follow::SameLength::Trust
+        )
+        .unwrap(),
+        Look::Same
+    );
+}
+
+/// The bounds of the property: small, so that a drawn file has lines longer than the head, than a
+/// part and than a line.
+const SMALL: Bounds = Bounds {
+    part: 16,
+    line: 40,
+    head: 8,
+};
+
+/// A change of the file of the property, or a look of the follower.
+#[derive(Clone, Debug)]
+enum Change {
+    /// Bytes appended at the end, which may end in the middle of a line.
+    Append(Vec<u8>),
+    /// The file cut to the byte at this share of its length, in hundredths, and looked at before it
+    /// grows again: a cut that grows past what was read between two looks is no change that the
+    /// follower can see (the module doc of `follow`).
+    Cut(u8),
+    /// The file replaced by another, whose first line no file had before.
+    Replace(Vec<u8>),
+    /// A look.
+    Look,
+}
+
+/// The bytes of an append or a replacement: pieces of a line, each ended or not.
+fn written() -> impl Strategy<Value = Vec<u8>> {
+    let letter = prop::sample::select(vec![b'a', b'b', b'{', b'"', b'\r']);
+    prop::collection::vec((prop::collection::vec(letter, 0..24), any::<bool>()), 1..4).prop_map(
+        |pieces| {
+            pieces
+                .into_iter()
+                .flat_map(|(mut piece, ends)| {
+                    if ends {
+                        piece.push(b'\n');
+                    }
+                    piece
+                })
+                .collect()
+        },
+    )
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    prop_oneof![
+        5 => written().prop_map(Change::Append),
+        1 => (0..100u8).prop_map(Change::Cut),
+        1 => written().prop_map(Change::Replace),
+        3 => Just(Change::Look),
+    ]
+}
+
+/// What the follower handed on in the pass of the file that it reads now.
+#[derive(Default)]
+struct Pass {
+    bytes: Vec<u8>,
+    passed: u64,
+    /// Whether the file was cut or replaced since the pass began: a file that was only appended to
+    /// is never read again.
+    changed: bool,
+}
+
+/// One look as the importer makes it: a file read again starts a new pass at once.
+fn look_once(
+    files: &Held,
+    path: &Path,
+    followed: &mut Followed,
+    pass: &mut Pass,
+) -> Result<bool, TestCaseError> {
+    for _ in 0..2 {
+        let before = files.0.borrow().get(path).cloned().unwrap_or_default();
+        match follow::look_within(files, path, followed, SMALL)
+            .map_err(|error| TestCaseError::fail(format!("a look failed: {error}")))?
+        {
+            Look::Same | Look::Gone => return Ok(false),
+            Look::Scanned { then } => {
+                // A long line with no end yet: the next look scans on from where this one stopped.
+                prop_assert_eq!(then.read, followed.read);
+                let moved = then != *followed;
+                *followed = then;
+                return Ok(moved);
+            }
+            Look::Again => {
+                prop_assert!(
+                    pass.changed,
+                    "a file that was only appended to is read again"
+                );
+                *followed = Followed::default();
+                *pass = Pass::default();
+            }
+            Look::Appended {
+                bytes,
+                then,
+                passed,
+            } => {
+                let from = usize::try_from(followed.read).unwrap();
+                let to = usize::try_from(then.read).unwrap();
+                prop_assert!(from < to && to <= before.len());
+                let span = &before[from..to];
+                prop_assert!(span.ends_with(b"\n"), "a part ends a line");
+                prop_assert!(from == 0 || before[from - 1] == b'\n');
+                if passed == 0 {
+                    prop_assert_eq!(&bytes[..], span, "a part is the bytes after what was read");
+                    prop_assert!(
+                        bytes.len() <= SMALL.part
+                            || (bytes.len() <= SMALL.line
+                                && bytes.iter().filter(|&&byte| byte == b'\n').count() == 1),
+                        "a part is at most a part of lines, or one line"
+                    );
+                } else {
+                    prop_assert_eq!(passed, 1);
+                    prop_assert!(bytes.is_empty());
+                    prop_assert!(span.len() > SMALL.line);
+                    prop_assert_eq!(span.iter().filter(|&&byte| byte == b'\n').count(), 1);
+                }
+                pass.bytes.extend_from_slice(&bytes);
+                pass.passed += passed;
+                *followed = then;
+                return Ok(true);
+            }
+        }
+    }
+    Err(TestCaseError::fail(
+        "a file read again from its start was read again at once",
+    ))
+}
+
+/// The lines of a file that the follower hands on, and the count of those it passes over.
+fn lines_of(file: &[u8]) -> (Vec<u8>, u64) {
+    let mut handed = Vec::new();
+    let mut passed = 0;
+    for line in file.split_inclusive(|&byte| byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        if line.len() > SMALL.line {
+            passed += 1;
+        } else {
+            handed.extend_from_slice(line);
+        }
+    }
+    (handed, passed)
+}
+
+proptest! {
+    #![proptest_config(hive_core::strategy::config())]
+
+    #[test]
+    fn a_file_appended_at_any_cuts_is_followed_with_no_lost_or_doubled_line(
+        changes in prop::collection::vec(change(), 0..40),
+    ) {
+        let files = Held::default();
+        let path = PathBuf::from("session.jsonl");
+        let mut followed = Followed::default();
+        let mut pass = Pass::default();
+        let mut replaced = 0u32;
+        for change in changes {
+            match change {
+                Change::Append(bytes) => {
+                    files.0.borrow_mut().entry(path.clone()).or_default().extend(bytes);
+                }
+                Change::Cut(share) => {
+                    pass.changed = true;
+                    if let Some(file) = files.0.borrow_mut().get_mut(&path) {
+                        file.truncate(file.len() * usize::from(share) / 100);
+                    }
+                    look_once(&files, &path, &mut followed, &mut pass)?;
+                }
+                Change::Replace(bytes) => {
+                    pass.changed = true;
+                    replaced += 1;
+                    let mut file = format!("r{replaced}|").into_bytes();
+                    file.extend(bytes);
+                    files.0.borrow_mut().insert(path.clone(), file);
+                }
+                Change::Look => {
+                    look_once(&files, &path, &mut followed, &mut pass)?;
+                }
+            }
+        }
+        // The writer ends its last line, and the follower looks until it finds nothing new.
+        if let Some(file) = files.0.borrow_mut().get_mut(&path)
+            && !file.is_empty()
+            && !file.ends_with(b"\n")
+        {
+            file.push(b'\n');
+        }
+        let mut looks = 0;
+        while look_once(&files, &path, &mut followed, &mut pass)? {
+            looks += 1;
+            prop_assert!(looks < 10_000, "the follower ends at the end of the file");
+        }
+        let file = files.0.borrow().get(&path).cloned().unwrap_or_default();
+        let (handed, passed) = lines_of(&file);
+        prop_assert_eq!(String::from_utf8_lossy(&pass.bytes), String::from_utf8_lossy(&handed));
+        prop_assert_eq!(pass.passed, passed);
+        prop_assert_eq!(followed.read, file.len() as u64);
+    }
+}
+
+/// The variable that makes the test executable the writer of [`writer`]: the folder it writes in.
+const WRITER: &str = "HIVE_FOLLOW_WRITER";
+
+/// The name of the writer among the tests of the executable.
+const WRITER_TEST: &str = "writer";
+
+/// The bound of the test of following on the real clock: of each step of the writer, and of the
+/// looks after its last.
+const FOLLOW_WAIT: Duration = Duration::from_secs(60);
+
+/// The name of the followed file.
+const FOLLOWED: &str = "session.jsonl";
+
+/// A line of the writer: a generation of the file and a count, and a pad of a length of their own.
+fn written_line(generation: u32, count: u32) -> String {
+    let pad = "x".repeat(usize::try_from((generation * 7 + count * 13) % 40).unwrap_or(0));
+    format!("{{\"g\":{generation},\"l\":{count},\"pad\":\"{pad}\"}}|")
+}
+
+/// The steps of the writer, one on each line of its input. `|` stands for the end of a line.
+fn steps() -> Vec<String> {
+    let mut steps = Vec::new();
+    let appended = |steps: &mut Vec<String>, generation: u32, lines: std::ops::Range<u32>| {
+        for count in lines {
+            let line = written_line(generation, count);
+            let (head, tail) = line.split_at(line.len() / 3);
+            steps.push(format!("append {head}"));
+            steps.push(format!("append {tail}"));
+            if count % 5 == 4 {
+                steps.push("close".to_owned());
+            }
+        }
+    };
+    appended(&mut steps, 0, 0..20);
+    steps.push(format!("rename {FOLLOWED} moved.jsonl"));
+    steps.push(format!("rename moved.jsonl {FOLLOWED}"));
+    appended(&mut steps, 0, 20..30);
+    let replacement: String = (0..5).map(|count| written_line(1, count)).collect();
+    steps.push(format!("put next.jsonl {replacement}"));
+    steps.push(format!("rename next.jsonl {FOLLOWED}"));
+    appended(&mut steps, 1, 5..15);
+    steps.push(format!("remove {FOLLOWED}"));
+    appended(&mut steps, 2, 0..25);
+    steps
+}
+
+/// A followed file on the file system, through a writer of another process that appends to it,
+/// renames it and removes it while the follower looks at it. The follower looks at the file all
+/// the time that the writer takes a step, and once after it, so that its opens fall among the
+/// renames and removes of the writer: on Windows those fail where a reader holds the file without
+/// the sharing flag of removing.
+#[test]
+fn an_appended_file_is_followed_with_no_lost_or_doubled_line() {
+    let home = Home::new("import-follow").unwrap();
+    let path = home.folder().join(FOLLOWED);
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([WRITER_TEST, "--exact", "--ignored", "--nocapture"])
+        .env(WRITER, home.folder());
+    let mut group = Group::new();
+    let place = group
+        .start_with("writer", command, Stdio::piped(), Stdio::inherit())
+        .unwrap();
+    let output = group.at(place).unwrap().take_output().unwrap();
+    let (sender, said) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            if let Some(at) = line.find("writer: ")
+                && sender.send(line[at + 8..].to_owned()).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let mut followed = Followed::default();
+    let mut pass = Vec::new();
+    let mut again = 0;
+    let mut refused = Vec::new();
+    let mut look = |followed: &mut Followed, pass: &mut Vec<u8>| -> bool {
+        match follow::look(&follow::System, &path, followed) {
+            Ok(Look::Appended { bytes, then, .. }) => {
+                pass.extend_from_slice(&bytes);
+                *followed = then;
+                true
+            }
+            Ok(Look::Again) => {
+                again += 1;
+                *followed = Followed::default();
+                pass.clear();
+                true
+            }
+            Ok(Look::Scanned { then }) => {
+                let moved = then != *followed;
+                *followed = then;
+                moved
+            }
+            Ok(Look::Same | Look::Gone) => false,
+            Err(error) => {
+                refused.push(error.kind());
+                false
+            }
+        }
+    };
+    for step in steps() {
+        let input = group.at(place).unwrap().input().unwrap();
+        writeln!(input, "{step}").unwrap();
+        input.flush().unwrap();
+        let deadline = Deadline::after(FOLLOW_WAIT);
+        loop {
+            look(&mut followed, &mut pass);
+            match said.recv_timeout(Duration::from_millis(1)) {
+                Ok(said) if said == "ok" => break,
+                Ok(said) => panic!("the writer at the step {step:?}: {said}"),
+                Err(RecvTimeoutError::Timeout) if !deadline.passed() => {}
+                Err(error) => panic!(
+                    "the writer did not take the step {step:?} within {FOLLOW_WAIT:?}: {error}"
+                ),
+            }
+        }
+        look(&mut followed, &mut pass);
+    }
+    let deadline = Deadline::after(FOLLOW_WAIT);
+    while look(&mut followed, &mut pass) {
+        assert!(
+            !deadline.passed(),
+            "the follower found something new for {FOLLOW_WAIT:?}"
+        );
+    }
+    drop(look);
+    let file = std::fs::read(&path).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&pass),
+        String::from_utf8_lossy(&file),
+        "the pass of the last file is that file, line for line (looks refused: {refused:?})"
+    );
+    assert_eq!(
+        again, 2,
+        "a file is read again once where it was replaced and once where it was removed and written anew, and not where it was renamed and back (looks refused: {refused:?})"
+    );
+    let written: String = (0..25).map(|count| written_line(2, count)).collect();
+    assert_eq!(file, written.replace('|', "\n").into_bytes());
+    assert!(matches!(
+        group.end(place, FOLLOW_WAIT).unwrap(),
+        hive_testkit::runner::process::Ended::Exit(0)
+    ));
+}
+
+/// The writer of [`an_appended_file_is_followed_with_no_lost_or_doubled_line`], which that test
+/// starts as a process of its own: it takes one step on each line of its input, says `ok` or why
+/// not, and ends with its input.
+#[test]
+#[ignore = "the writer of the test of following, which that test starts"]
+fn writer() {
+    let Some(folder) = std::env::var_os(WRITER) else {
+        return;
+    };
+    let folder = PathBuf::from(folder);
+    let mut open: Option<std::fs::File> = None;
+    let say = |said: &str| {
+        let mut output = io::stdout().lock();
+        let _ = writeln!(output, "writer: {said}");
+        let _ = output.flush();
+    };
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let (word, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        let text = |text: &str| text.replace('|', "\n").into_bytes();
+        let done = match word {
+            "append" => {
+                let file = match open.as_mut() {
+                    Some(file) => Ok(file),
+                    None => std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(folder.join(FOLLOWED))
+                        .map(|file| open.insert(file)),
+                };
+                file.and_then(|file| file.write_all(&text(rest)))
+            }
+            "close" => {
+                open = None;
+                Ok(())
+            }
+            "rename" => {
+                open = None;
+                let (from, to) = rest.split_once(' ').unwrap_or((rest, ""));
+                std::fs::rename(folder.join(from), folder.join(to))
+            }
+            "put" => {
+                let (name, written) = rest.split_once(' ').unwrap_or((rest, ""));
+                std::fs::write(folder.join(name), text(written))
+            }
+            "remove" => {
+                open = None;
+                std::fs::remove_file(folder.join(rest))
+            }
+            _ => Err(io::Error::other(format!("no step {word}"))),
+        };
+        match done {
+            Ok(()) => say("ok"),
+            Err(error) => say(&format!("{line}: {error}")),
+        }
+    }
+}
+
+/// The log of the tests of the importer, as batches in memory, and an adapter of its own: it reads
+/// each line `<key>:<count>` as one event, and holds the resume of each part to the lines read
+/// before it, so that a lost or a doubled line fails at once.
+#[derive(Default)]
+struct Kept {
+    /// The events and the body of the progress of each batch, where it holds one, in their order.
+    batches: Vec<(Vec<String>, Option<serde_json::Value>)>,
+    /// Refuses every batch beyond this many, as a store that stopped.
+    stops_after: Option<usize>,
+    /// The resume of each part that it took, in their order.
+    resumes: Vec<Option<String>>,
+}
+
+impl Keep for Kept {
+    fn stored(&mut self, kind: &str) -> io::Result<Vec<serde_json::Value>> {
+        assert_eq!(kind, "import.progressed");
+        Ok(self
+            .batches
+            .iter()
+            .filter_map(|(_, body)| body.clone())
+            .collect())
+    }
+
+    fn take(
+        &mut self,
+        part: Part<'_>,
+        progress: &mut dyn FnMut(&Observed) -> Option<serde_json::Value>,
+    ) -> io::Result<Observed> {
+        if self
+            .stops_after
+            .is_some_and(|most| self.batches.len() >= most)
+        {
+            return Err(io::Error::other("the store stopped"));
+        }
+        assert_eq!(part.harness, "claude-code");
+        // A resume of another form is a file read again from its start.
+        let before: u64 = part
+            .resume
+            .and_then(|resume| resume.as_str().strip_prefix("n="))
+            .map_or(0, |count| count.parse().unwrap());
+        self.resumes
+            .push(part.resume.map(|resume| resume.as_str().to_owned()));
+        let mut events = Vec::new();
+        for (at, line) in part
+            .bytes
+            .split_inclusive(|&byte| byte == b'\n')
+            .enumerate()
+        {
+            assert!(line.ends_with(b"\n"), "a part holds whole lines");
+            let line: serde_json::Value = serde_json::from_slice(line).unwrap();
+            let label = line["l"].as_str().unwrap();
+            let (_, count) = label.rsplit_once(':').unwrap();
+            assert_eq!(
+                count.parse::<u64>().unwrap(),
+                before + at as u64,
+                "the line {label} comes after the lines that the resume of its part counts"
+            );
+            events.push(label.to_owned());
+        }
+        let mut observed = Observed::default();
+        observed.resume = Resume::new(format!("n={}", before + events.len() as u64));
+        let body = progress(&observed);
+        self.batches.push((events, body));
+        Ok(observed)
+    }
+}
+
+/// The resume of the adapter of the tests for a file read again: none, as it cuts and replaces no
+/// file.
+fn read_as_new(_: Option<&Resume>) -> Option<Resume> {
+    None
+}
+
+/// A change of the transcripts of the importer's property, or a look of the importer.
+#[derive(Clone, Debug)]
+enum Turn {
+    /// Lines appended to one of the transcripts, the last one maybe not whole yet.
+    Append {
+        file: usize,
+        lines: u64,
+        whole: bool,
+    },
+    /// A tick of the importer.
+    Tick,
+}
+
+fn turn() -> impl Strategy<Value = Turn> {
+    prop_oneof![
+        (0..3usize, 0..4u64, any::<bool>()).prop_map(|(file, lines, whole)| Turn::Append {
+            file,
+            lines,
+            whole
+        }),
+        Just(Turn::Tick),
+    ]
+}
+
+/// The invented id of the first session of the property, in the harness's form.
+const S1: &str = "10000000-0000-4000-8000-000000000001";
+
+/// The invented id of the second session of the property.
+const S2: &str = "20000000-0000-4000-8000-000000000002";
+
+/// The invented id of a worker of the first session, in the harness's form.
+const W1: &str = "a0000000000000001";
+
+/// The key of the worker of the first session.
+const S1_W1: &str = "10000000-0000-4000-8000-000000000001.a0000000000000001";
+
+/// The transcripts of the property: two sessions of one project and a worker of the first.
+fn transcript_files(projects: &Path) -> [(PathBuf, &'static str); 3] {
+    [
+        (projects.join("p-one").join(format!("{S1}.jsonl")), S1),
+        (
+            projects
+                .join("p-one")
+                .join(S1)
+                .join("subagents")
+                .join(format!("agent-{W1}.jsonl")),
+            S1_W1,
+        ),
+        (projects.join("p-one").join(format!("{S2}.jsonl")), S2),
+    ]
+}
+
+/// Appends to a transcript of the property the lines after those it holds, the last one cut
+/// before its end where it is not whole, after the end of a line that the last append cut.
+fn append(path: &Path, key: &str, written: &mut (u64, Option<String>), lines: u64, whole: bool) {
+    let mut text = written.1.take().unwrap_or_default();
+    for _ in 0..lines {
+        text.push_str(&line(key, written.0));
+        written.0 += 1;
+    }
+    if !whole {
+        let line = line(key, written.0);
+        let (now, later) = line.split_at(line.len() - 2);
+        text.push_str(now);
+        written.1 = Some(later.to_owned());
+        written.0 += 1;
+    }
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+/// The line `count` of the transcript of `key`, as the harness writes each line, naming its session,
+/// with the label `<key>:<count>` that the keeper of the tests reads.
+fn line(key: &str, count: u64) -> String {
+    let session = key.split('.').next().unwrap();
+    format!("{{\"sessionId\":\"{session}\",\"l\":\"{key}:{count}\"}}\n")
+}
+
+/// The property runs its cases in the folders of one home, one folder for each, which the home
+/// removes at the end: a case makes and reads files, and a home of its own for each would double
+/// what the system does for it.
+#[test]
+fn an_import_stopped_at_any_batch_and_started_again_gives_one_pass() {
+    let home = Home::new("import-restart").unwrap();
+    let case = std::cell::Cell::new(0u32);
+    let mut runner = proptest::test_runner::TestRunner::new(hive_core::strategy::config());
+    let drawn = (
+        prop::collection::vec(turn(), 0..16),
+        0..12usize,
+        0..16usize,
+        any::<bool>(),
+    );
+    let result = runner.run(&drawn, |(turns, stops_after, restart_at, stopped)| {
+        case.set(case.get() + 1);
+        let home = home.folder().join(format!("case-{}", case.get()));
+        one_pass(&home, turns, stops_after, restart_at, stopped)
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+}
+
+/// One case of [`an_import_stopped_at_any_batch_and_started_again_gives_one_pass`], in `home`.
+/// Where `stopped`, the daemon stops before each start, and the importer writes the progress that
+/// waits; otherwise it ends as in a crash, and a start reads again what the log holds no progress
+/// of, whose events the store holds once by their ids, as here by their lines.
+fn one_pass(
+    home: &Path,
+    turns: Vec<Turn>,
+    stops_after: usize,
+    restart_at: usize,
+    stopped: bool,
+) -> Result<(), TestCaseError> {
+    let projects = home.join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    prop_assert!(folders::add(home, "claude-code", &projects).unwrap());
+    let files = transcript_files(&projects);
+    let mut written = [(0, None), (0, None), (0, None)];
+    let mut kept = Kept {
+        stops_after: Some(stops_after),
+        ..Kept::default()
+    };
+    let mut importer = Importer::start(home, "claude-code", read_as_new, &mut kept).unwrap();
+    for (at, turn) in turns.into_iter().enumerate() {
+        if at == restart_at {
+            // The daemon stops, with what it held of the import, and starts again from the log.
+            kept.stops_after = None;
+            if stopped {
+                prop_assert!(importer.stop(&mut kept).said.is_empty());
+            }
+            importer = Importer::start(home, "claude-code", read_as_new, &mut kept).unwrap();
+        }
+        match turn {
+            Turn::Append { file, lines, whole } => {
+                let (path, key) = &files[file];
+                append(path, key, &mut written[file], lines, whole);
+            }
+            Turn::Tick => {
+                importer.tick(&mut kept);
+            }
+        }
+    }
+    // Every writer ends its last line, the store takes every batch, and the importer starts
+    // again and looks until nothing is new.
+    for (file, (path, key)) in files.iter().enumerate() {
+        if written[file].1.is_some() {
+            append(path, key, &mut written[file], 0, true);
+        }
+    }
+    kept.stops_after = None;
+    if stopped {
+        prop_assert!(importer.stop(&mut kept).said.is_empty());
+    }
+    let mut importer = Importer::start(home, "claude-code", read_as_new, &mut kept).unwrap();
+    let mut ticks = 0;
+    while importer.tick(&mut kept).parts > 0 {
+        ticks += 1;
+        prop_assert!(ticks < 100, "the importer ends at the end of its files");
+    }
+    for (file, (path, key)) in files.iter().enumerate() {
+        let imported: Vec<&String> = kept
+            .batches
+            .iter()
+            .flat_map(|(events, _)| events)
+            .filter(|event| event.split_once(':').is_some_and(|(of, _)| of == *key))
+            .collect();
+        let lines: Vec<String> = (0..written[file].0)
+            .map(|count| format!("{key}:{count}"))
+            .collect();
+        let mut held = std::collections::BTreeSet::new();
+        let once: Vec<&String> = imported
+            .iter()
+            .copied()
+            .filter(|line| held.insert(*line))
+            .collect();
+        prop_assert_eq!(
+            once,
+            lines.iter().collect::<Vec<_>>(),
+            "the lines of {}",
+            key
+        );
+        if stopped {
+            prop_assert_eq!(
+                imported.len(),
+                lines.len(),
+                "a stop leaves the progress of every part: no line of {} is read twice",
+                key
+            );
+        }
+        let progress = &importer
+            .progressed()
+            .0
+            .get(*key)
+            .cloned()
+            .unwrap_or_default();
+        prop_assert_eq!(progress.lines, written[file].0);
+        let length = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+        prop_assert_eq!(progress.followed.read, length);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_tick_reads_a_transcript_found_under_two_folders_once() {
+    let home = Home::new("import-twice").unwrap();
+    let projects = home.folder().join("projects");
+    let inner = projects.join("p-one");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    append(&path, key, &mut (0, None), 3, true);
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    assert!(folders::add(home.folder(), "claude-code", &inner).unwrap());
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    let ticked = importer.tick(&mut kept);
+    assert_eq!((ticked.parts, ticked.said), (1, Vec::<String>::new()));
+    assert_eq!(importer.tick(&mut kept).parts, 0);
+    assert_eq!(
+        kept.batches[0].0,
+        [format!("{S1}:0"), format!("{S1}:1"), format!("{S1}:2")]
+    );
+}
+
+/// D24, proof H2-3 of the review. Of two listed folders that hold a transcript of one key in two
+/// files, the first listed stands: the file of the later is passed over and said once, and the
+/// summary of the later folder counts it as passed over, so that the wait of
+/// `hive import transcripts` on it ends.
+#[test]
+fn a_key_that_a_folder_listed_before_holds_is_passed_over_and_counted() {
+    let home = Home::new("import-two-files").unwrap();
+    let live = home.folder().join("live");
+    let archive = home.folder().join("archive");
+    let name = format!("{S1}.jsonl");
+    append(&live.join("p-one").join(&name), S1, &mut (0, None), 2, true);
+    append(
+        &archive.join("p-one").join(&name),
+        S1,
+        &mut (0, None),
+        3,
+        true,
+    );
+    append(
+        &archive.join("p-two").join(format!("{S2}.jsonl")),
+        S2,
+        &mut (0, None),
+        1,
+        true,
+    );
+    assert!(folders::add(home.folder(), "claude-code", &live).unwrap());
+    assert!(folders::add(home.folder(), "claude-code", &archive).unwrap());
+    let listed = folders::listed(home.folder(), "claude-code").unwrap();
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    let ticked = importer.tick(&mut kept);
+    assert_eq!(ticked.said.len(), 1, "{:?}", ticked.said);
+    assert!(
+        ticked.said[0].contains("is passed over"),
+        "{:?}",
+        ticked.said
+    );
+    for _ in 0..3 {
+        assert_eq!(importer.tick(&mut kept).said, Vec::<String>::new());
+    }
+    let imported: Vec<&String> = kept.batches.iter().flat_map(|(lines, _)| lines).collect();
+    assert_eq!(
+        imported,
+        [&format!("{S1}:0"), &format!("{S1}:1"), &format!("{S2}:0")]
+    );
+    let summary = Summary::of(&listed, &archive, importer.progressed()).unwrap();
+    assert_eq!((summary.found, summary.read, summary.passed), (1, 1, 1));
+    assert!(
+        summary.done(),
+        "the wait on the later folder ends: {summary:?}"
+    );
+    let first = Summary::of(&listed, &live, importer.progressed()).unwrap();
+    assert_eq!((first.found, first.read, first.passed), (1, 1, 0));
+}
+
+/// D23. The importer writes the progress of a transcript where its position moved, at most once in
+/// [`PROGRESS_TICKS`] ticks, and at its stop: a transcript that grows on every tick adds a progress
+/// to the log once a minute, not once a tick, and one that does not grow adds none.
+#[test]
+fn the_importer_writes_progress_once_a_minute_and_at_its_stop() {
+    let home = Home::new("import-progress-rate").unwrap();
+    let projects = home.folder().join("projects");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    let mut written = (0, None);
+    let ticks = 3 * PROGRESS_TICKS;
+    for _ in 0..ticks {
+        append(&path, key, &mut written, 1, true);
+        assert_eq!(importer.tick(&mut kept).parts, 1);
+    }
+    let bodies = |kept: &mut Kept| kept.stored("import.progressed").unwrap().len() as u64;
+    assert_eq!(bodies(&mut kept), 3, "one progress a minute, not {ticks}");
+    for _ in 0..2 * PROGRESS_TICKS {
+        importer.tick(&mut kept);
+    }
+    assert_eq!(
+        bodies(&mut kept),
+        4,
+        "the progress that waited, once it is due, and no other"
+    );
+    assert!(importer.stop(&mut kept).said.is_empty());
+    assert_eq!(
+        bodies(&mut kept),
+        4,
+        "a stop with no position moved writes nothing"
+    );
+    append(&path, key, &mut written, 2, true);
+    importer.tick(&mut kept);
+    assert_eq!(
+        bodies(&mut kept),
+        5,
+        "a part once the progress is due carries it"
+    );
+    append(&path, key, &mut written, 1, true);
+    importer.tick(&mut kept);
+    assert_eq!(bodies(&mut kept), 5, "a part before it is due does not");
+    assert!(importer.stop(&mut kept).said.is_empty());
+    assert_eq!(
+        bodies(&mut kept),
+        6,
+        "a stop writes the progress that waits"
+    );
+    let started = Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    assert_eq!(started.progressed(), importer.progressed());
+    assert_eq!(started.progressed().0[key].lines, ticks + 3);
+}
+
+/// D31, finding N3 of the narrow check of B13, and D36, finding L3 of the second. The importer
+/// reads again a transcript replaced by another of the same length whose first line differs,
+/// within [`HEAD_TICKS`] ticks (decision D24): on the ticks between two that read the head it
+/// reads nothing of a file that did not grow, counted by the bytes that each tick read, and on the
+/// tick of the transcript among them it reads its head.
+#[test]
+fn the_importer_reads_again_a_file_replaced_at_the_same_length_within_a_minute() {
+    let home = Home::new("import-same-length").unwrap();
+    let projects = home.folder().join("projects");
+    let path = projects.join("p-one").join(format!("{S1}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, line(S1, 0)).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    assert_eq!(importer.tick(&mut kept).parts, 1);
+    // The bytes that each tick of two minutes reads of the file, which did not grow.
+    let mut read = Vec::new();
+    for _ in 0..2 * HEAD_TICKS {
+        let ticked = importer.tick(&mut kept);
+        assert_eq!(ticked.parts, 0);
+        read.push(ticked.read);
+    }
+    let reading: Vec<usize> = (0..read.len()).filter(|&at| read[at] > 0).collect();
+    assert_eq!(
+        reading.len(),
+        2,
+        "one tick in {HEAD_TICKS} reads the head, and the others read nothing: {read:?}"
+    );
+    assert_eq!(reading[1] - reading[0], HEAD_TICKS as usize, "{read:?}");
+    let length = line(S1, 0).len() as u64;
+    assert!(
+        read.iter().all(|&bytes| bytes <= length),
+        "a tick reads at most the head: {read:?}"
+    );
+    // Another first line of the same session, of the same length.
+    std::fs::write(
+        &path,
+        line(S1, 0).replace(&format!("{S1}:"), &format!("{S2}:")),
+    )
+    .unwrap();
+    for _ in 0..HEAD_TICKS {
+        importer.tick(&mut kept);
+    }
+    let imported: Vec<&String> = kept.batches.iter().flat_map(|(lines, _)| lines).collect();
+    assert_eq!(
+        imported,
+        [&format!("{S1}:0"), &format!("{S2}:0")],
+        "the replaced file is read again within {HEAD_TICKS} ticks"
+    );
+}
+
+/// The files of the system, whose reads are counted.
+struct ReadOf(std::cell::Cell<u64>);
+
+impl Files for ReadOf {
+    fn length(&self, path: &Path) -> io::Result<Option<u64>> {
+        follow::System.length(path)
+    }
+
+    fn read_at(&self, path: &Path, from: u64, most: usize) -> io::Result<Vec<u8>> {
+        let bytes = follow::System.read_at(path, from, most)?;
+        self.0.set(self.0.get() + bytes.len() as u64);
+        Ok(bytes)
+    }
+}
+
+/// One look of `hive import transcripts` at `folder` within `bounds`, from how its looks before
+/// left each transcript: where the import stands, and the bytes that the look read.
+fn command_look(
+    listed: &[PathBuf],
+    folder: &Path,
+    progressed: &Progressed,
+    bounds: Bounds,
+    looked: &mut Looked,
+) -> (Summary, u64) {
+    let files = ReadOf(std::cell::Cell::new(0));
+    let summary = Summary::looked(listed, folder, progressed, &files, bounds, looked).unwrap();
+    (summary, files.0.get())
+}
+
+/// D29, finding N1 of the narrow check of B13. `hive import transcripts` keeps how far its looks
+/// scanned each transcript, and takes one look of the follower at each file per look: two looks at
+/// a transcript that ends in a line with no end, longer than one look may scan, read at most twice
+/// what one look may read, and the looks scan the line on from where the last one stopped, so that
+/// it is read about once before the command finds it scanned to the end of the file. Once the
+/// progress in the log moves, the looks go on from there.
+#[test]
+fn the_command_scans_an_unended_line_on_from_where_its_last_look_stopped() {
+    let bounds = Bounds {
+        part: 1024,
+        line: 4096,
+        head: 16,
+    };
+    let home = Home::new("import-command-scan").unwrap();
+    let projects = home.folder().join("projects");
+    let path = projects.join("p-one").join(format!("{S1}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let first = format!("{S1}:0\n");
+    let unended = 16 * bounds.line;
+    let mut bytes = first.clone().into_bytes();
+    bytes.extend(std::iter::repeat_n(b'a', unended));
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let listed = folders::listed(home.folder(), "claude-code").unwrap();
+    // The importer read the first line, and the log says so.
+    let read_to = |read: usize| Progress {
+        followed: Followed {
+            read: read as u64,
+            head: Head::of(first.as_bytes(), bounds.head),
+            scanned: None,
+        },
+        ..Progress::default()
+    };
+    let mut progressed = Progressed(BTreeMap::from([(S1.to_owned(), read_to(first.len()))]));
+    let most = (bounds.line + 2 * bounds.part) as u64;
+    let mut looked = Looked::default();
+    let (one, read_one) = command_look(&listed, &projects, &progressed, bounds, &mut looked);
+    let (two, read_two) = command_look(&listed, &projects, &progressed, bounds, &mut looked);
+    assert!(
+        read_one + read_two <= 2 * most,
+        "two looks read at most twice what one look may read, {most} bytes, but read {read_one} and {read_two}"
+    );
+    assert_eq!((one.found, one.read, two.read), (1, 0, 0));
+    // The looks go on from where the last stopped, until the line is scanned to the end of the
+    // file.
+    let (mut looks, mut total) = (2, read_one + read_two);
+    loop {
+        let (summary, read) = command_look(&listed, &projects, &progressed, bounds, &mut looked);
+        assert!(
+            read <= most,
+            "a look reads at most {most} bytes, but read {read}"
+        );
+        looks += 1;
+        total += read;
+        if summary.done() {
+            break;
+        }
+        assert!(
+            looks <= unended / bounds.line + 2,
+            "the line is not scanned on from where the last look stopped: {looks} looks"
+        );
+    }
+    assert!(
+        total <= (unended + looks * 2 * bounds.part) as u64,
+        "the line was read about once: {total} bytes in {looks} looks"
+    );
+    // The line ends, and a whole line waits for the importer until the progress in the log moves.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    file.write_all(b"\n").unwrap();
+    drop(file);
+    let (waits, _) = command_look(&listed, &projects, &progressed, bounds, &mut looked);
+    assert_eq!((waits.found, waits.read), (1, 0));
+    progressed
+        .0
+        .insert(S1.to_owned(), read_to(first.len() + unended + 1));
+    let (moved, read) = command_look(&listed, &projects, &progressed, bounds, &mut looked);
+    assert_eq!((moved.found, moved.read), (1, 1));
+    assert!(read <= most, "{read}");
+}
+
+#[test]
+fn a_folder_that_is_gone_is_said_once() {
+    let home = Home::new("import-gone").unwrap();
+    let gone = home.folder().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &gone).unwrap());
+    std::fs::remove_dir(&gone).unwrap();
+    let mut kept = Kept::default();
+    let mut importer =
+        Importer::start(home.folder(), "claude-code", read_as_new, &mut kept).unwrap();
+    assert_eq!(importer.tick(&mut kept).said.len(), 1);
+    assert_eq!(importer.tick(&mut kept).said.len(), 0);
+    std::fs::create_dir_all(&gone).unwrap();
+    assert_eq!(importer.tick(&mut kept).said.len(), 0);
+    std::fs::remove_dir(&gone).unwrap();
+    assert_eq!(
+        importer.tick(&mut kept).said.len(),
+        1,
+        "what went right in between is said again"
+    );
+}
+
+#[test]
+fn a_file_cut_is_read_again_with_the_resume_of_the_adapter() {
+    fn again(resume: Option<&Resume>) -> Option<Resume> {
+        Resume::new(format!("again-{}", resume?.as_str().replace('=', "-")))
+    }
+    let home = Home::new("import-cut").unwrap();
+    let projects = home.folder().join("projects");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    append(&path, key, &mut (0, None), 3, true);
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let mut kept = Kept::default();
+    let mut importer = Importer::start(home.folder(), "claude-code", again, &mut kept).unwrap();
+    assert_eq!(importer.tick(&mut kept).parts, 1);
+    std::fs::write(&path, line(key, 0)).unwrap();
+    assert_eq!(importer.tick(&mut kept).parts, 1);
+    assert_eq!(
+        kept.resumes,
+        [None, Some("again-n-3".to_owned())],
+        "a file cut is read from its start with the resume that the adapter gives for it"
+    );
+    assert_eq!(kept.batches[1].0, [format!("{key}:0")]);
+    let progress = &importer.progressed().0[key];
+    assert_eq!(
+        (progress.lines, progress.followed.read),
+        (1, line(key, 0).len() as u64)
+    );
+    // The daemon stops, and the importer writes the progress that waits.
+    assert!(importer.stop(&mut kept).said.is_empty());
+    let mut kept_again = Kept {
+        batches: kept.batches.clone(),
+        ..Kept::default()
+    };
+    let started = Importer::start(home.folder(), "claude-code", again, &mut kept_again).unwrap();
+    assert_eq!(
+        started.progressed(),
+        importer.progressed(),
+        "the log holds the progress that the importer held"
+    );
+}
+
+/// The keeper of the test of the recorded transcript: the adapter of Claude Code in one context,
+/// as the keeper of the daemon runs it, and the events of each batch.
+struct Adapted<'a> {
+    cx: Cx<'a>,
+    batches: Vec<(Vec<Event>, Option<serde_json::Value>)>,
+}
+
+impl Keep for Adapted<'_> {
+    fn stored(&mut self, kind: &str) -> io::Result<Vec<serde_json::Value>> {
+        assert_eq!(kind, "import.progressed");
+        Ok(self
+            .batches
+            .iter()
+            .filter_map(|(_, body)| body.clone())
+            .collect())
+    }
+
+    fn take(
+        &mut self,
+        part: Part<'_>,
+        progress: &mut dyn FnMut(&Observed) -> Option<serde_json::Value>,
+    ) -> io::Result<Observed> {
+        let source = Source::TranscriptImport;
+        let input = match part.resume {
+            Some(resume) => Input::resumed(&source, part.bytes, resume),
+            None => Input::new(&source, part.bytes),
+        };
+        let observed = ClaudeCode::observing()
+            .observe(input, &self.cx)
+            .map_err(io::Error::other)?;
+        let body = progress(&observed);
+        self.batches.push((observed.events.clone(), body));
+        Ok(observed)
+    }
+}
+
+/// Hive launched no session, ended none and holds the start of none.
+struct Nothing;
+
+impl Known for Nothing {
+    fn session(&self, _: &ExternalId) -> Option<Tree> {
+        None
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        false
+    }
+}
+
+/// The recorded transcript of Claude Code, written by its harness in three appends that end in the
+/// middle of a line, with a stop of the daemon between two of them, imports to the events of one
+/// reading of the whole file.
+#[test]
+fn the_recorded_transcript_imports_in_parts_and_across_a_stop_as_in_one_pass() {
+    let recorded = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("hive-claude")
+            .join("fixtures")
+            .join("transcripts")
+            .join("first-session")
+            .join("transcript.jsonl"),
+    )
+    .unwrap();
+    let first: serde_json::Value =
+        serde_json::from_slice(recorded.split(|&byte| byte == b'\n').next().unwrap()).unwrap();
+    let session = first["sessionId"].as_str().unwrap();
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let one_pass = {
+        let clock = SimulatedClock::new(at);
+        let entropy = SeededEntropy::new(7);
+        let cx = Cx::new(node, &clock, &entropy, &Nothing);
+        let source = Source::TranscriptImport;
+        ClaudeCode::observing()
+            .observe(Input::new(&source, &recorded), &cx)
+            .unwrap()
+            .events
+    };
+    let home = Home::new("import-recorded").unwrap();
+    let projects = home.folder().join("projects");
+    let path = projects.join("p-one").join(format!("{session}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let mut kept = Adapted {
+        cx: Cx::new(node, &clock, &entropy, &Nothing),
+        batches: Vec::new(),
+    };
+    let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
+    let thirds = [recorded.len() / 3, recorded.len() * 2 / 3, recorded.len()];
+    let mut written = 0;
+    for (third, end) in thirds.into_iter().enumerate() {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&recorded[written..end]).unwrap();
+        written = end;
+        if third == 1 {
+            assert!(importer.stop(&mut kept).said.is_empty());
+            importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
+        }
+        importer.tick(&mut kept);
+    }
+    let imported: Vec<Event> = kept
+        .batches
+        .iter()
+        .flat_map(|(events, _)| events.iter().cloned())
+        .collect();
+    assert!(kept.batches.len() >= 3, "the import came in parts");
+    assert_eq!(imported.len(), one_pass.len());
+    assert!(
+        imported == one_pass,
+        "the import in parts gives the events of one pass"
+    );
+    let progress = &importer.progressed().0[session];
+    assert_eq!(progress.followed.read, recorded.len() as u64);
+    assert_eq!(
+        progress.lines,
+        recorded.iter().filter(|&&byte| byte == b'\n').count() as u64
+    );
+}
+
+/// A recorded transcript of the fixtures of the adapter.
+fn recording(parts: &[&str]) -> Vec<u8> {
+    let mut path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("hive-claude")
+        .join("fixtures")
+        .join("transcripts");
+    for part in parts {
+        path = path.join(part);
+    }
+    std::fs::read(path).unwrap()
+}
+
+/// The id of the session of a recorded transcript, from its first line.
+fn session_of(recorded: &[u8]) -> String {
+    let first: serde_json::Value =
+        serde_json::from_slice(recorded.split(|&byte| byte == b'\n').next().unwrap()).unwrap();
+    first["sessionId"].as_str().unwrap().to_owned()
+}
+
+/// The events of one reading of a whole transcript.
+fn one_reading(recorded: &[u8], at: Timestamp, node: NodeId) -> Vec<Event> {
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node, &clock, &entropy, &Nothing);
+    let source = Source::TranscriptImport;
+    ClaudeCode::observing()
+        .observe(Input::new(&source, recorded), &cx)
+        .unwrap()
+        .events
+}
+
+/// D23. A daemon that ends with no stop, as in a crash, reads again at its start the parts of
+/// which the log holds no progress: every part that wrote an event of a made id carried its
+/// progress, so the parts read again write only events of keyed ids, which the store holds once.
+#[test]
+fn a_crash_reads_again_only_events_of_keyed_ids() {
+    let recorded = recording(&["release-2.1.347", "i1-sitting", "transcript.jsonl"]);
+    let session = session_of(&recorded);
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let one_pass = one_reading(&recorded, at, node);
+    let home = Home::new("import-crash").unwrap();
+    let projects = home.folder().join("projects");
+    let path = projects.join("p-one").join(format!("{session}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let mut kept = Adapted {
+        cx: Cx::new(node, &clock, &entropy, &Nothing),
+        batches: Vec::new(),
+    };
+    let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
+    // The transcript grows by a line at each tick, and the daemon ends with no stop every forty
+    // lines, and after each tick that wrote a mode, whose event has a made id.
+    let lines: Vec<&[u8]> = recorded.split_inclusive(|&byte| byte == b'\n').collect();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let mut crashes = 0;
+    for (at, line) in lines.iter().enumerate() {
+        file.write_all(line).unwrap();
+        let before = kept.batches.len();
+        importer.tick(&mut kept);
+        let moded = kept.batches[before..].iter().any(|(events, _)| {
+            events
+                .iter()
+                .any(|event| event.data.name() == "permission.mode_set")
+        });
+        if moded || at % 40 == 39 {
+            importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
+            crashes += 1;
+        }
+    }
+    assert!(
+        crashes > lines.len() / 40,
+        "the daemon crashed after a mode too"
+    );
+    let imported: Vec<Event> = kept
+        .batches
+        .iter()
+        .flat_map(|(events, _)| events.iter().cloned())
+        .collect();
+    let mut held = std::collections::BTreeSet::new();
+    let mut again = Vec::new();
+    let mut once = Vec::new();
+    for event in imported {
+        if held.insert(event.id) {
+            once.push(event);
+        } else {
+            again.push(event);
+        }
+    }
+    assert!(!again.is_empty(), "a crash reads parts again");
+    assert!(
+        again.iter().all(|event| event.id.is_derived()),
+        "no event of a made id is written twice"
+    );
+    assert!(
+        once == one_pass,
+        "the events held once are those of one reading"
+    );
+}
+
+/// D24, proof H2-4 of the review. A file is a transcript only where its name has the form of the
+/// harness's id of a session, so a copy named as a file manager names one is none; and a file
+/// whose name has the form but whose lines name another session is passed over and said once. So
+/// the modes of a session, whose events have made ids, are written once whatever files hold its
+/// lines.
+#[test]
+fn a_file_whose_lines_name_another_session_is_passed_over() {
+    let recorded = recording(&["release-2.1.347", "i1-sitting", "transcript.jsonl"]);
+    let session = session_of(&recorded);
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let home = Home::new("import-another-session").unwrap();
+    let projects = home.folder().join("projects");
+    let folder = projects.join("p-one");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(format!("{session}.jsonl")), &recorded).unwrap();
+    std::fs::write(folder.join(format!("{session}-copy.jsonl")), &recorded).unwrap();
+    std::fs::write(folder.join(format!("{S2}.jsonl")), &recorded).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let mut kept = Adapted {
+        cx: Cx::new(node, &clock, &entropy, &Nothing),
+        batches: Vec::new(),
+    };
+    let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
+    let mut said = Vec::new();
+    loop {
+        let ticked = importer.tick(&mut kept);
+        said.extend(ticked.said);
+        if ticked.parts == 0 {
+            break;
+        }
+    }
+    for _ in 0..2 {
+        said.extend(importer.tick(&mut kept).said);
+    }
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains(S2) && said[0].contains("names another session"),
+        "{said:?}"
+    );
+    let keys: Vec<&String> = importer.progressed().0.keys().collect();
+    assert_eq!(
+        keys,
+        [&session],
+        "the copy is no transcript, and the other is passed over"
+    );
+    let modes = |events: &mut dyn Iterator<Item = &Event>| -> Vec<hive_core::event::EventId> {
+        events
+            .filter(|event| event.data.name() == "permission.mode_set")
+            .map(|event| event.id)
+            .collect()
+    };
+    let imported = modes(&mut kept.batches.iter().flat_map(|(events, _)| events));
+    let one_pass = modes(&mut one_reading(&recorded, at, node).iter());
+    assert!(!one_pass.is_empty());
+    assert_eq!(
+        imported.len(),
+        one_pass.len(),
+        "the modes of one session are written once"
+    );
+}
+
+/// The log of a daemon of the kit, stopped at a drawn batch of an import and started again, is
+/// the log of one pass. It needs the kind `import.progressed` (#297), the handle of the keeper
+/// that the daemon of block B14 gives a part and the part of the importer named among the parts
+/// of the daemon (joins J2 and J4, in the name of B14 now that its daemon stands), and the
+/// transcripts of the fake harness (#299).
+#[test]
+#[ignore = "waits for the kind import.progressed (#297), joins J2 and J4 in the name of B14, and the transcripts of the fake harness (#299)"]
+fn an_import_interrupted_at_any_line_and_resumed_gives_the_same_log() {}
+
+#[test]
+fn the_import_of_a_folder_lists_it_once_and_waits_for_no_daemon_where_it_is_told() {
+    let home = Home::new("import-command").unwrap();
+    let projects = home.folder().join("projects");
+    let (path, key) = transcript_files(&projects)[0].clone();
+    append(&path, key, &mut (0, None), 2, true);
+    let folder = projects.to_str().unwrap();
+    let run = |words: &[&str]| {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = command::run(home.folder(), words, &mut output, &mut errors);
+        (
+            code,
+            String::from_utf8(output).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
+    };
+    let (code, output, errors) = run(&["transcripts", folder, "--no-wait"]);
+    assert_eq!((code, errors.as_str()), (ExitCode::SUCCESS, ""), "{output}");
+    assert!(output.contains("is on the list"), "{output}");
+    assert!(output.contains("no daemon"), "{output}");
+    let (code, output, _) = run(&["transcripts", folder]);
+    assert_eq!(
+        code,
+        ExitCode::FAILURE,
+        "without a daemon the import cannot be waited for"
+    );
+    assert!(output.contains("was on the list"), "{output}");
+    assert_eq!(
+        folders::listed(home.folder(), "claude-code").unwrap(),
+        [std::path::absolute(&projects).unwrap()]
+    );
+    let none = home.folder().join("none");
+    let (code, _, errors) = run(&["transcripts", none.to_str().unwrap(), "--no-wait"]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(!errors.is_empty());
+    assert_eq!(
+        folders::listed(home.folder(), "claude-code").unwrap().len(),
+        1
+    );
+}
+
+/// The variable that makes the test executable the program of [`lister`]: what it does.
+const LISTER: &str = "HIVE_LIST_CHILD";
+
+/// The bound of a run of the list in the tests that end with the output of the program.
+const LIST_WAIT: Duration = Duration::from_secs(60);
+
+/// The test executable started again as the program of [`lister`], doing `what`.
+fn lister_command(what: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["lister", "--exact", "--ignored", "--nocapture"])
+        .env(LISTER, what)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    command
+}
+
+/// Runs a future on a runtime with the timer of the daemon's sources.
+fn on_timer<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn a_script_that_needs_a_shell_is_not_run_for_the_list() {
+    let script = Path::new("bin").join("claude.cmd");
+    let program = Path::new("bin").join("claude.exe");
+    assert!(background::runnable(&program));
+    assert_eq!(background::runnable(&script), !cfg!(windows));
+    assert_eq!(
+        background::runnable(&Path::new("bin").join("claude")),
+        !cfg!(windows)
+    );
+    if cfg!(windows) {
+        let refused = on_timer(background::list(&script, None, LIST_WAIT));
+        assert!(matches!(refused, Err(background::Unlisted::NotAProgram)));
+    }
+    let words: Vec<_> = background::command(&program)
+        .get_args()
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(words, ["agents", "--json"]);
+}
+
+#[test]
+fn the_output_of_the_list_is_read_to_its_end() {
+    let printed = on_timer(background::run(
+        lister_command("print"),
+        background::OUTPUT_MOST,
+        LIST_WAIT,
+    ))
+    .unwrap();
+    let printed = String::from_utf8_lossy(&printed);
+    let list = printed
+        .lines()
+        .find_map(|line| line.split_once("lister: ").map(|(_, list)| list))
+        .unwrap_or_else(|| panic!("the program printed its list: {printed}"));
+    let listing = hive_claude::background::read(list.as_bytes()).unwrap();
+    assert!(listing.holds(&hive_core::id::ExternalId::from_reported("s-1").unwrap()));
+}
+
+/// The session that the program of [`lister`] lists in the profile given, by the variable of its
+/// environment, as it prints it.
+fn listed_in(profile: Option<&Path>) -> String {
+    let mut command = lister_command("profile");
+    // The daemon was started from a shell of another profile, and its children inherit it.
+    command.env(background::PROFILE, "/srv/profile-of-the-daemon");
+    background::in_profile(&mut command, profile);
+    let printed = on_timer(background::run(command, background::OUTPUT_MOST, LIST_WAIT))
+        .unwrap_or_else(|error| panic!("the program printed its list: {error:?}"));
+    let printed = String::from_utf8_lossy(&printed);
+    let list = printed
+        .lines()
+        .find_map(|line| line.split_once("lister: ").map(|(_, list)| list))
+        .unwrap_or_else(|| panic!("the program printed its list: {printed}"));
+    let listing = hive_claude::background::read(list.as_bytes()).unwrap();
+    let [entry] = listing.entries.as_slice() else {
+        panic!("one session: {listing:?}");
+    };
+    entry
+        .session
+        .as_ref()
+        .map(|session| session.as_str().to_owned())
+        .unwrap_or_default()
+}
+
+/// The list of a session is read in the session's profile, and in the default profile of the
+/// harness where the session names none, whatever profile the environment of the daemon names
+/// (decision D22 of block B13).
+#[test]
+fn a_list_of_a_session_of_no_profile_is_read_in_the_default_profile() {
+    assert_eq!(listed_in(None), "in-the-default-profile");
+    assert_eq!(
+        listed_in(Some(Path::new("/srv/profile-of-the-session"))),
+        "in--srv-profile-of-the-session"
+    );
+    let mut command = background::command(Path::new("claude"));
+    background::in_profile(&mut command, None);
+    let removed: Vec<_> = command
+        .get_envs()
+        .filter(|(key, value)| *key == background::PROFILE && value.is_none())
+        .collect();
+    assert_eq!(removed.len(), 1, "the variable of the profile is removed");
+}
+
+#[test]
+fn a_list_that_does_not_end_within_its_bound_is_ended() {
+    let late = on_timer(background::run(
+        lister_command("stand"),
+        background::OUTPUT_MOST,
+        Duration::from_millis(200),
+    ));
+    assert!(
+        matches!(late, Err(background::Unlisted::TooLate)),
+        "{late:?}"
+    );
+}
+
+#[test]
+fn a_list_longer_than_its_bound_is_refused() {
+    let long = on_timer(background::run(lister_command("long"), 1024, LIST_WAIT));
+    assert!(
+        matches!(long, Err(background::Unlisted::TooLong)),
+        "{long:?}"
+    );
+}
+
+/// The program of the tests of the list, which they start as a process of their own: it prints
+/// a list, or a list of one session named after the profile that it runs in, or prints more than
+/// a list may be, or stands still until it is ended.
+#[test]
+#[ignore = "the program of the tests of the list, which they start"]
+fn lister() {
+    let Some(what) = std::env::var_os(LISTER) else {
+        return;
+    };
+    let mut output = io::stdout().lock();
+    match what.to_str() {
+        Some("print") => {
+            let _ = writeln!(
+                output,
+                "lister: [{{\"kind\":\"background\",\"sessionId\":\"s-1\",\"state\":\"working\"}}]"
+            );
+        }
+        Some("long") => {
+            let _ = output.write_all(&[b'x'; 4096]);
+        }
+        Some("profile") => {
+            let profile = std::env::var(background::PROFILE).map_or_else(
+                |_| "the-default-profile".to_owned(),
+                |profile| {
+                    profile
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                        .collect()
+                },
+            );
+            let _ = writeln!(
+                output,
+                "lister: [{{\"kind\":\"background\",\"sessionId\":\"in-{profile}\",\"state\":\"working\"}}]"
+            );
+        }
+        _ => {
+            let _ = output.flush();
+            drop(output);
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+    let _ = output.flush();
+}

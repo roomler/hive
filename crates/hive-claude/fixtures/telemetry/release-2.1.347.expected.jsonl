@@ -1,0 +1,361 @@
+{"body":"b2-background-done/1","data":{"harness_id":"0a0aa00a-aaa0-00aa-0a00-aa000aaa1cd0"},"id":"3b2ad803-7ad0-88ae-9e55-f6243aa95822","kind":"turn.started"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"managed_settings_resolved\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"mcp_server_connection\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"b2-background-done/2","data":{"about":"76eeaedf-0cf6-898d-b672-f1f5ed747c92","on":{"asked":null,"duration":3469,"effort":"max","first_token":1682,"harness_cost":2441,"kind":"completed","thinking":null}},"id":"450cfe2a-78a0-8cab-bbd4-c58668726368","kind":"model_request.reported"}
+{"body":"b2-background-done/2","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"b2-background-done/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"b2-background-done/4","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0a000aaAaaAaaaABC9E","model":"claude-haiku-5-5","tokens":{"cache_read":0,"cache_write":[],"input":1222,"output":2379}},"id":"6356d355-4e15-86ab-ac3f-01c52e9fc48d","kind":"model_request.completed"}
+{"body":"b2-background-done/4","data":{"about":"6356d355-4e15-86ab-ac3f-01c52e9fc48d","on":{"asked":null,"duration":11660,"effort":"max","first_token":1650,"harness_cost":1312,"kind":"completed","thinking":null}},"id":"f1c14ac9-face-8d18-8ca2-a64f02b13ef4","kind":"model_request.reported"}
+{"body":"b2-background-done/4","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"b2-background-done/4","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"h1-base/1","data":{"harness_id":"000aa0a0-00aa-0000-aa00-0000aa0a0002"},"id":"5e0c8f33-a364-847c-967c-0f565abbd66a","kind":"turn.started"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"managed_settings_resolved\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h1-base/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h1-base/2","data":{"harness_id":"aaaaa_0000aAAaAaaa0a0AaA0AAAAd","tool":"Read","verdict":"allow"},"id":"4a0ba9a2-1d5f-8caf-85d7-f5caeb3bb6e9","kind":"permission.decided"}
+{"body":"h1-base/2","data":{"about":"9bb4c475-1acc-831a-b634-e99f7a56eb95","on":{"asked":null,"duration":1666,"effort":"medium","first_token":657,"harness_cost":1721,"kind":"completed","thinking":null}},"id":"e17d3954-a428-8f18-9677-e1c8d51497e0","kind":"model_request.reported"}
+{"body":"h1-base/2","data":{"harness_id":"aaaaa_0000aAAaAaaa0a0AaA0AAAAd","outcome":"ok","tool":"Read"},"id":"f728219b-080b-80ea-b15b-2e0c96f68821","kind":"tool.finished"}
+{"body":"h1-base/2","data":{"about":"f728219b-080b-80ea-b15b-2e0c96f68821","on":{"duration":47,"kind":"finished","result_size":381}},"id":"bc0da9e0-c771-859f-94ec-e6d89848481f","kind":"tool.reported"}
+{"body":"h1-base/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h1-base/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h1-base/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h1-base/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h1-base/3","data":{"about":"5e2e4dfd-e3e5-8104-9cb5-4e5fd32c6908","on":{"asked":null,"duration":1152,"effort":"medium","first_token":672,"harness_cost":384,"kind":"completed","thinking":null}},"id":"a5244cc5-14ff-8415-a570-15e2e1ee72c5","kind":"model_request.reported"}
+{"body":"h1-base/3","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"h1-base/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h1-base/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h2-resume/1","data":{"harness_id":"a0aaa0a0-0aaa-00a0-0000-aa0a0000a11a"},"id":"4b5459af-6b2d-8906-b41e-2122635d77b2","kind":"turn.started"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"managed_settings_resolved\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h2-resume/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h2-resume/2","data":{"about":"9a14034b-121a-8b7f-8aea-b371c47f8d56","on":{"asked":null,"duration":771,"effort":"medium","first_token":652,"harness_cost":297,"kind":"completed","thinking":null}},"id":"2d29a400-ed2e-816a-a137-e09640eadedc","kind":"model_request.reported"}
+{"body":"h2-resume/2","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"h2-resume/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h2-resume/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h3-fork/1","data":{"harness_id":"0aa00000-00a0-000a-a0aa-0aa0a000a081"},"id":"2d52d6cf-16a1-8b53-8c1a-179fdb252723","kind":"turn.started"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"managed_settings_resolved\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h3-fork/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h3-fork/2","data":{"about":"60e42aa8-89e1-8fdd-b74c-0f8823da64ae","on":{"asked":null,"duration":872,"effort":"medium","first_token":755,"harness_cost":278,"kind":"completed","thinking":null}},"id":"a5fbc980-9336-8377-b2b9-26280297c998","kind":"model_request.reported"}
+{"body":"h3-fork/2","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"h3-fork/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h3-fork/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h4-failure/1","data":{"harness_id":"a0a00aaa-0000-0a00-a000-a0000a00015f"},"id":"a11ee1d9-fa38-84ec-999c-5c1902a78865","kind":"turn.started"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"managed_settings_resolved\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h4-failure/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h4-failure/2","data":{"about":"e20e013e-b66f-83c1-b0ec-1cf6fd0d7a7d","on":{"asked":null,"duration":1748,"effort":"medium","first_token":686,"harness_cost":1391,"kind":"completed","thinking":null}},"id":"a28cd801-47ae-852d-8ff6-1b0d6cc31a91","kind":"model_request.reported"}
+{"body":"h4-failure/2","data":{"harness_id":"aaaaa_00AaaaAaaa0aaAA0AAaaaCeA","tool":"Read","verdict":"allow"},"id":"286bf84e-f7b0-8749-b8fa-ef67aadfbe4a","kind":"permission.decided"}
+{"body":"h4-failure/2","data":{"about":"f5c60c8f-c1b4-862d-8224-d945cb016860","on":{"duration":15,"kind":"finished","result_size":null}},"id":"dffa8f5b-ea79-8154-95aa-942490e66b4b","kind":"tool.reported"}
+{"body":"h4-failure/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h4-failure/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h4-failure/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h4-failure/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"h4-failure/3","data":{"about":"1576500d-de8c-8b15-9777-52c5daea87f9","on":{"asked":null,"duration":902,"effort":"medium","first_token":651,"harness_cost":356,"kind":"completed","thinking":null}},"id":"4eb722ec-7868-86e4-b60a-fa2a6515a759","kind":"model_request.reported"}
+{"body":"h4-failure/3","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"h4-failure/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"h4-failure/4","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"managed_settings_resolved\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"mcp_server_connection\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"hook_registered\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/1","skipped":"PointNotRead { point: ReportedName(\"plugin_loaded\") }"}
+{"body":"i1-sitting/2","data":{"harness_id":"a000000a-0000-0a00-0a00-a000a0a0022a"},"id":"8efa2cef-b98d-80c0-8cf7-7d310e437f29","kind":"turn.started"}
+{"body":"i1-sitting/2","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aAAaAAaaAaAaAA1EBa","model":"claude-haiku-5-5","tokens":{"cache_read":0,"cache_write":[],"input":1242,"output":24}},"id":"6339fda7-5ee8-8e12-ac1e-d19ac5cf4c15","kind":"model_request.completed"}
+{"body":"i1-sitting/2","data":{"about":"6339fda7-5ee8-8e12-ac1e-d19ac5cf4c15","on":{"asked":null,"duration":841,"effort":"medium","first_token":719,"harness_cost":136,"kind":"completed","thinking":null}},"id":"69a6e0c3-88cc-8172-85c5-fe1e7603c722","kind":"model_request.reported"}
+{"body":"i1-sitting/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/2","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/2","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/3","data":{"about":"19d74898-3a6d-890d-a2f5-0caf24e3120f","on":{"asked":null,"duration":1440,"effort":"medium","first_token":1030,"harness_cost":7905,"kind":"completed","thinking":null}},"id":"7841d24f-4893-8107-aab7-612628b5f485","kind":"model_request.reported"}
+{"body":"i1-sitting/3","data":{"harness_id":"aaaaa_00Aa0aaAaAAaaAaaa0aaAcB3","tool":"Read","verdict":"allow"},"id":"b39ca6ab-4267-8fe0-97e5-e82fb8fcfe16","kind":"permission.decided"}
+{"body":"i1-sitting/3","data":{"harness_id":"aaaaa_00Aa0aaAaAAaaAaaa0aaAcB3","outcome":"ok","tool":"Read"},"id":"c1ce9cc6-f10b-84f0-9022-c68789798b6b","kind":"tool.finished"}
+{"body":"i1-sitting/3","data":{"about":"c1ce9cc6-f10b-84f0-9022-c68789798b6b","on":{"duration":44,"kind":"finished","result_size":381}},"id":"3bd423a7-3bac-82ac-845c-a192432a100e","kind":"tool.reported"}
+{"body":"i1-sitting/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/3","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/4","data":{"about":"743408ff-f1bf-870a-8a71-349547c81c1c","on":{"asked":null,"duration":1518,"effort":"medium","first_token":707,"harness_cost":545,"kind":"completed","thinking":null}},"id":"757b91d6-c07d-8541-8156-e5287d3e9bf8","kind":"model_request.reported"}
+{"body":"i1-sitting/4","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aAa0a0aAA0AA0aBab1","model":"claude-haiku-5-5","tokens":{"cache_read":39548,"cache_write":[{"lifetime":3600000,"tokens":161}],"input":539,"output":61}},"id":"2f893752-aaab-87cf-bce5-a3ffd0b05770","kind":"model_request.completed"}
+{"body":"i1-sitting/4","data":{"about":"2f893752-aaab-87cf-bce5-a3ffd0b05770","on":{"asked":null,"duration":956,"effort":"medium","first_token":684,"harness_cost":512,"kind":"completed","thinking":null}},"id":"b157be35-e528-807a-9b9a-3a35a3200fcb","kind":"model_request.reported"}
+{"body":"i1-sitting/4","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/4","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/4","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/4","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/4","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/5","data":{"harness_id":"00aaa000-0a0a-0000-aaa0-0a00aa0a0135"},"id":"60ce8ace-cf14-88b5-9a09-171c1edf076a","kind":"turn.started"}
+{"body":"i1-sitting/5","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/5","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/6","data":{"about":"8f8e401d-187c-8288-bdc0-0c6513329477","on":{"asked":null,"duration":1705,"effort":"medium","first_token":1480,"harness_cost":449,"kind":"completed","thinking":null}},"id":"32ffefd7-a7ee-8579-958e-4ae43ff9bea7","kind":"model_request.reported"}
+{"body":"i1-sitting/6","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/6","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/6","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/6","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/7","data":{"harness_id":"aaaaa_00AA0AAaA0A0aAAaaaAAADeE","tool":"Bash","verdict":"allow"},"id":"58efd124-745c-8396-b006-ec39a798b0d8","kind":"permission.decided"}
+{"body":"i1-sitting/8","data":{"harness_id":"aaaaa_00AA0AAaA0A0aAAaaaAAADeE","outcome":"ok","tool":"Bash"},"id":"e0b8599b-94d2-8ca4-8b1c-5e994dff2f41","kind":"tool.finished"}
+{"body":"i1-sitting/8","data":{"about":"e0b8599b-94d2-8ca4-8b1c-5e994dff2f41","on":{"duration":8011,"kind":"finished","result_size":8}},"id":"cb4aaf54-966b-809b-8a99-4dab3e2c1289","kind":"tool.reported"}
+{"body":"i1-sitting/8","data":{"about":"e4c059ba-ffaa-8481-94f7-1491f227e5b9","on":{"asked":null,"duration":900,"effort":"medium","first_token":743,"harness_cost":433,"kind":"completed","thinking":null}},"id":"dd9823d8-65a8-87d1-90a6-26e7ad2af39e","kind":"model_request.reported"}
+{"body":"i1-sitting/8","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/8","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/8","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/8","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/9","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aA0Aa0aaA0aA0AB0cD","model":"claude-haiku-5-5","tokens":{"cache_read":39888,"cache_write":[{"lifetime":3600000,"tokens":26}],"input":539,"output":42}},"id":"afe01a00-88c1-8425-99dc-7cca630b0835","kind":"model_request.completed"}
+{"body":"i1-sitting/9","data":{"about":"afe01a00-88c1-8425-99dc-7cca630b0835","on":{"asked":null,"duration":2007,"effort":"medium","first_token":1890,"harness_cost":479,"kind":"completed","thinking":null}},"id":"fdd76e8c-b1e2-8693-b56f-d8f951e86a22","kind":"model_request.reported"}
+{"body":"i1-sitting/9","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/9","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/9","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/10","data":{"harness_id":"0a0aa000-aa00-0a0a-000a-00aaaa000138"},"id":"5bca5336-742b-83bf-a667-15ca5fd8f040","kind":"turn.started"}
+{"body":"i1-sitting/10","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/10","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/11","data":{"about":"0408c876-fcf2-827c-8663-3d05e247044c","on":{"asked":null,"duration":1172,"effort":"medium","first_token":902,"harness_cost":467,"kind":"completed","thinking":null}},"id":"1b02fe13-3d0c-8a31-b6f9-b1a9d4e0aec1","kind":"model_request.reported"}
+{"body":"i1-sitting/11","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/11","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/11","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/11","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/12","data":{"harness_id":"aaaaa_00AA0AAaaaaAaaaaaaAAA23b","tool":"Bash","verdict":"deny"},"id":"0345048d-3d67-8033-8fd9-2d4a7b9816c7","kind":"permission.decided"}
+{"body":"i1-sitting/13","data":{"harness_id":"aa0a0a0a-a00a-000a-0000-00000a00a140"},"id":"8c38b8bf-c739-80a9-8f05-e7af93f62b44","kind":"turn.started"}
+{"body":"i1-sitting/13","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/13","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/14","data":{"about":"a3b3134f-52fe-8f3d-af2f-552fca9b31b9","on":{"asked":null,"duration":2557,"effort":"medium","first_token":1108,"harness_cost":650,"kind":"completed","thinking":null}},"id":"be0d5898-9e2e-8123-8988-e0f59dcf712a","kind":"model_request.reported"}
+{"body":"i1-sitting/14","data":{"harness_id":"aaaaa_000aaa0AAAaaaAAaAaaaAdfe","tool":"Agent","verdict":"allow"},"id":"bdca3cbe-91c3-8d70-a2ea-f4a2fecc2f29","kind":"permission.decided"}
+{"body":"i1-sitting/14","data":{"harness_id":"aaaaa_000aaa0AAAaaaAAaAaaaAdfe","outcome":"ok","tool":"Agent"},"id":"8f64f0be-85b9-849b-9529-c12fdd8203ef","kind":"tool.finished"}
+{"body":"i1-sitting/14","data":{"about":"8f64f0be-85b9-849b-9529-c12fdd8203ef","on":{"duration":6,"kind":"finished","result_size":1108}},"id":"fde844d6-1e83-8efd-b7a8-1b861d1cfe8f","kind":"tool.reported"}
+{"body":"i1-sitting/14","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/14","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/14","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/14","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/14","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/14","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/15","data":{"about":"55562363-1732-8ce3-bdd3-f7a97272280c","on":{"asked":null,"duration":963,"effort":"medium","first_token":763,"harness_cost":586,"kind":"completed","thinking":null}},"id":"62580c07-c236-88cd-9883-28299748f09e","kind":"model_request.reported"}
+{"body":"i1-sitting/15","data":{"about":"39a5d1fe-f913-8ade-96f3-5c4516084c8a","on":{"asked":null,"duration":1341,"effort":"medium","first_token":891,"harness_cost":3806,"kind":"completed","thinking":null}},"id":"d8018f4d-20bc-879f-86c7-5bbd5dd4c31b","kind":"model_request.reported"}
+{"body":"i1-sitting/15","data":{"harness_id":"aaaaa_000aAAa0aaaa0a0AA0AaAcC3","tool":"Read","verdict":"allow"},"id":"fad33ec3-8a4d-80bd-bd0c-bd0ea2a34f0e","kind":"permission.decided"}
+{"body":"i1-sitting/15","data":{"harness_id":"aaaaa_000aAAa0aaaa0a0AA0AaAcC3","outcome":"ok","tool":"Read"},"id":"b7e4780b-d199-883d-8bef-2de655140ed3","kind":"tool.finished"}
+{"body":"i1-sitting/15","data":{"about":"b7e4780b-d199-883d-8bef-2de655140ed3","on":{"duration":78,"kind":"finished","result_size":90}},"id":"a823d3b7-6bbc-89ce-a7a2-26aa078659b7","kind":"tool.reported"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/15","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/16","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aAAaAaaaAa0Aaaa63E","model":"claude-haiku-5-5","tokens":{"cache_read":41111,"cache_write":[{"lifetime":3600000,"tokens":53}],"input":539,"output":166}},"id":"b2982c58-5f1d-83fd-98f0-a1b8f5614c73","kind":"model_request.completed"}
+{"body":"i1-sitting/16","data":{"about":"b2982c58-5f1d-83fd-98f0-a1b8f5614c73","on":{"asked":null,"duration":1645,"effort":"medium","first_token":778,"harness_cost":559,"kind":"completed","thinking":null}},"id":"7065e5f9-755a-8b65-b1b9-e7320286cbbe","kind":"model_request.reported"}
+{"body":"i1-sitting/16","data":{"about":"ef2b9388-f867-85c3-aa8d-e973f0ef2dde","on":{"asked":null,"duration":1635,"effort":"medium","first_token":698,"harness_cost":686,"kind":"completed","thinking":null}},"id":"f8284e9c-d634-8634-a543-705a2a96a523","kind":"model_request.reported"}
+{"body":"i1-sitting/16","data":{"harness_id":"0a00aa0a-000a-00a0-000a-a00aa00002c5"},"id":"f684f01a-e30f-8ced-9d3c-31c1b7f7f8b7","kind":"turn.started"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"subagent_completed\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/16","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/17","data":{"about":"ef60ab6e-81e7-8d09-aa1d-b8a48d9a25e1","on":{"asked":null,"duration":1500,"effort":"medium","first_token":913,"harness_cost":599,"kind":"completed","thinking":null}},"id":"36dc55d5-211e-8473-a424-6b7e777a4e17","kind":"model_request.reported"}
+{"body":"i1-sitting/17","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aAaaAaAAAAAAAabeEE","model":"claude-haiku-5-5","tokens":{"cache_read":41705,"cache_write":[{"lifetime":3600000,"tokens":159}],"input":539,"output":38}},"id":"414cbee8-3cd3-8959-b849-dfdba1d44f77","kind":"model_request.completed"}
+{"body":"i1-sitting/17","data":{"about":"414cbee8-3cd3-8959-b849-dfdba1d44f77","on":{"asked":null,"duration":960,"effort":"medium","first_token":775,"harness_cost":522,"kind":"completed","thinking":null}},"id":"efe7472a-94d9-8d95-906c-dc8d9b74f305","kind":"model_request.reported"}
+{"body":"i1-sitting/17","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/17","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/17","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/18","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/18","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/19","data":{"harness_id":"00a000aa-0000-00aa-00aa-a000aa0aa147"},"id":"2dcac6c0-71aa-8220-998e-04a7808e9ad1","kind":"turn.started"}
+{"body":"i1-sitting/19","data":{"about":"d35e45e0-d8cd-80a8-bbfd-73e6bdd684a2","on":{"asked":null,"duration":971,"effort":"medium","first_token":664,"harness_cost":477,"kind":"completed","thinking":null}},"id":"03252b9a-7f07-85e2-877e-b5c7d1d6df85","kind":"model_request.reported"}
+{"body":"i1-sitting/19","data":{"harness_id":"aaaaa_00AaaAAAaA00aaAaaa00aeAe","tool":"ToolSearch","verdict":"allow"},"id":"592b0bbe-b7cb-8d73-aece-ebafc9071aff","kind":"permission.decided"}
+{"body":"i1-sitting/19","data":{"harness_id":"aaaaa_00AaaAAAaA00aaAaaa00aeAe","outcome":"ok","tool":"ToolSearch"},"id":"378cabd5-eeb3-8be0-bfa0-764fb0702b7f","kind":"tool.finished"}
+{"body":"i1-sitting/19","data":{"about":"378cabd5-eeb3-8be0-bfa0-764fb0702b7f","on":{"duration":2,"kind":"finished","result_size":51}},"id":"e15d3257-df51-884b-b2be-108331da8f1c","kind":"tool.reported"}
+{"body":"i1-sitting/19","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/19","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/19","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/19","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/19","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/19","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/20","data":{"about":"44ec3925-1d48-8e83-8eb0-3b5c7f770b93","on":{"asked":null,"duration":940,"effort":"medium","first_token":753,"harness_cost":575,"kind":"completed","thinking":null}},"id":"2dd7b9a9-493f-82a0-8ad4-2522d1ea8858","kind":"model_request.reported"}
+{"body":"i1-sitting/20","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/20","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/20","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/20","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/21","data":{"harness_id":"aaaaa_00AA0AAAAa0aAAAAaa0AaEAf","tool":"WebSearch","verdict":"allow"},"id":"a3a2cf09-4f3b-82bc-9cdc-d37c6824aeee","kind":"permission.decided"}
+{"body":"i1-sitting/22","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[],"uses_unreported":true},"harness_id":"aaa_000Aa0aaA00aAaaaA0aAbeFC","model":"claude-haiku-5-5","tokens":{"cache_read":0,"cache_write":[],"input":14421,"output":863}},"id":"98aae4c7-8368-8ef4-bfa2-c767fcc06839","kind":"model_request.completed"}
+{"body":"i1-sitting/22","data":{"about":"98aae4c7-8368-8ef4-bfa2-c767fcc06839","on":{"asked":null,"duration":5073,"effort":"medium","first_token":604,"harness_cost":11874,"kind":"completed","thinking":null}},"id":"af65b5f9-61a5-8d59-858d-c99880713d9b","kind":"model_request.reported"}
+{"body":"i1-sitting/22","data":{"harness_id":"aaaaa_00AA0AAAAa0aAAAAaa0AaEAf","outcome":"ok","tool":"WebSearch"},"id":"ad442f6b-4c33-81d8-b907-90cb9845e2db","kind":"tool.finished"}
+{"body":"i1-sitting/22","data":{"about":"ad442f6b-4c33-81d8-b907-90cb9845e2db","on":{"duration":5090,"kind":"finished","result_size":4496}},"id":"5e3fa102-91a2-85c1-a834-28ade1abe163","kind":"tool.reported"}
+{"body":"i1-sitting/22","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/22","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/22","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/23","data":{"about":"e313db65-68d2-824a-b787-72df149aabfe","on":{"asked":null,"duration":1016,"effort":"medium","first_token":731,"harness_cost":838,"kind":"completed","thinking":null}},"id":"95234f20-7bdd-8e74-a552-dcf315a9bbb1","kind":"model_request.reported"}
+{"body":"i1-sitting/23","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/23","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/23","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/24","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aaaAAAAAAaaAAabFaA","model":"claude-haiku-5-5","tokens":{"cache_read":44341,"cache_write":[{"lifetime":3600000,"tokens":98}],"input":539,"output":47}},"id":"8c402502-b51c-8682-90ca-c5675ce60e87","kind":"model_request.completed"}
+{"body":"i1-sitting/24","data":{"about":"8c402502-b51c-8682-90ca-c5675ce60e87","on":{"asked":null,"duration":1018,"effort":"medium","first_token":643,"harness_cost":540,"kind":"completed","thinking":null}},"id":"1e93680e-2953-805e-a49e-4a739a21da07","kind":"model_request.reported"}
+{"body":"i1-sitting/24","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/24","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/26","data":{"harness_id":"00000000-aa00-0a00-00a0-000000aaa25c"},"id":"80f100f6-dc60-894d-8d28-ef577da66f55","kind":"turn.started"}
+{"body":"i1-sitting/26","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/26","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/27","data":{"about":"39628727-e6cc-8f31-b5fc-294fb776a9bd","on":{"asked":null,"duration":1596,"effort":"medium","first_token":1455,"harness_cost":183106,"kind":"completed","thinking":null}},"id":"01476fab-c485-8777-b032-138f22240761","kind":"model_request.reported"}
+{"body":"i1-sitting/27","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/27","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/27","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/29","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aaaaAaaAaAaaaabfAd","model":"claude-sonnet-5-5","tokens":{"cache_read":45718,"cache_write":[{"lifetime":300000,"tokens":23}],"input":1912,"output":2207}},"id":"60a5f773-2985-8c04-90fc-86532aab36df","kind":"model_request.completed"}
+{"body":"i1-sitting/29","data":{"about":"60a5f773-2985-8c04-90fc-86532aab36df","on":{"asked":null,"duration":13989,"effort":"medium","first_token":929,"harness_cost":30523,"kind":"completed","thinking":null}},"id":"3658fec7-e934-82b6-92ac-4f013f23f6f4","kind":"model_request.reported"}
+{"body":"i1-sitting/29","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/29","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/29","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/29","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/29","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/29","skipped":"PointNotRead { point: ReportedName(\"compaction\") }"}
+{"body":"i1-sitting/30","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/30","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/31","data":{"harness_id":"a0a000aa-000a-000a-0a00-00a0aa00a157"},"id":"aaa87517-7f11-89c5-98e1-43b2aecf86c5","kind":"turn.started"}
+{"body":"i1-sitting/31","data":{"billing":{"conditions":[{"name":"speed","setting":"normal"}],"uses":[]},"harness_id":"aaa_000Aa0aaaaaAa0AAAaa0BfbB","model":"claude-haiku-5-5","tokens":{"cache_read":0,"cache_write":[],"input":1226,"output":22}},"id":"710916d5-09d3-8b99-b606-f6bd5fcdb993","kind":"model_request.completed"}
+{"body":"i1-sitting/31","data":{"about":"710916d5-09d3-8b99-b606-f6bd5fcdb993","on":{"asked":null,"duration":775,"effort":"medium","first_token":675,"harness_cost":134,"kind":"completed","thinking":null}},"id":"2ca09f11-4b39-8fcc-8d88-987668620437","kind":"model_request.reported"}
+{"body":"i1-sitting/31","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/31","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}
+{"body":"i1-sitting/31","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/32","data":{"about":"c382cc86-e9ac-8917-9e7e-320a5e23fd27","on":{"asked":null,"duration":996,"effort":"medium","first_token":741,"harness_cost":44349,"kind":"completed","thinking":null}},"id":"c557823c-cf23-8b8a-b6c6-d7e4ce24782d","kind":"model_request.reported"}
+{"body":"i1-sitting/32","skipped":"PointNotRead { point: ReportedName(\"assistant_response\") }"}
+{"body":"i1-sitting/32","skipped":"PointNotRead { point: ReportedName(\"hook_execution_start\") }"}
+{"body":"i1-sitting/32","skipped":"PointNotRead { point: ReportedName(\"hook_execution_complete\") }"}

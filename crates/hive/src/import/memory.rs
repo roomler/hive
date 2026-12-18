@@ -1,0 +1,303 @@
+//! The one memory of the importer: the file that each session is bound to, and the marks, each by
+//! the identity of a file or a folder ([`super::importer`]). It is kept in a file of the home
+//! beside the list of folders ([`file`]), written whole as the list is, and read as the list is
+//! when the importer starts: only where the file is the user's own, a plain file that no one else
+//! may change. A start fails where it is not, or does not read as a memory, with an error that
+//! names the file.
+//!
+//! The memory holds no line of a transcript. It names the path where each bound file was last
+//! found, as the hint of the file that takes the session over where the bound file is not found;
+//! the identities of the folders above it; whether the session is marked; the marked files and
+//! folders; and for each marked folder that kept its mark after a pass, the files that it handed
+//! its mark to. It grows with the sessions of the user, as the progress in the log does, and with
+//! the files and the folders of the user that a refusal marked: what another account owns is never
+//! marked.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::folders;
+use super::handle::Identity;
+use crate::daemon::home::{make_own_folder, read_own, write_own};
+
+/// The most bytes of the file of the memory that a start reads.
+pub(super) const MEMORY_MOST: usize = 64 * 1024 * 1024;
+
+/// The file that a session is bound to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(super) struct Binding {
+    /// Its identity.
+    pub(super) identity: Identity,
+    /// Where a tick last found it: the file at that path is tried first where a tick does not find
+    /// it. It stays in the daemon's home and is never written to the log.
+    pub(super) hint: PathBuf,
+    /// The identities of the folders above it, from the listed folder to the one that holds it,
+    /// where a tick last found it.
+    pub(super) above: Vec<Identity>,
+    /// Whether the session is marked: its first read reads on from the end of what its file holds.
+    pub(super) marked: bool,
+}
+
+/// The memory of the importer.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(super) struct Memory {
+    /// The file of each session, by the key of the session.
+    pub(super) bindings: BTreeMap<String, Binding>,
+    /// The marked files and folders.
+    pub(super) marked: BTreeSet<Identity>,
+    /// For each marked folder that kept its mark after a pass, the files that it handed it to.
+    pub(super) handed: BTreeMap<Identity, BTreeSet<Identity>>,
+}
+
+/// The file of the memory of the importer of `harness` in `home`, beside the list of folders.
+pub(super) fn file(home: &Path, harness: &str) -> PathBuf {
+    home.join(folders::FOLDER).join(format!("{harness}.memory"))
+}
+
+impl Memory {
+    /// The memory of the importer of `harness` in `home`: empty where its file is not there. A file
+    /// that is not the user's own, or that does not read as a memory, is the error, which names the
+    /// file.
+    pub(super) fn read(home: &Path, harness: &str) -> io::Result<Self> {
+        let path = file(home, harness);
+        let named = |kind: io::ErrorKind, why: &dyn std::fmt::Display| {
+            io::Error::new(
+                kind,
+                format!("the memory of the import, {}: {why}", path.display()),
+            )
+        };
+        match read_own(&path, MEMORY_MOST) {
+            Ok(bytes) => Self::of(&bytes)
+                .ok_or_else(|| named(io::ErrorKind::InvalidData, &"it does not read as a memory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(named(error.kind(), &error)),
+        }
+    }
+
+    /// Writes the memory to its file, whole.
+    pub(super) fn write(&self, home: &Path, harness: &str) -> io::Result<()> {
+        let path = file(home, harness);
+        if let Some(folder) = path.parent() {
+            make_own_folder(folder)?;
+        }
+        write_own(&path, self.text().as_bytes())
+    }
+
+    /// The memory as its file holds it.
+    fn text(&self) -> String {
+        let bindings: Vec<Value> = self
+            .bindings
+            .iter()
+            .map(|(key, binding)| {
+                json!({
+                    "key": key,
+                    "file": identity_value(binding.identity),
+                    "hint": path_value(&binding.hint),
+                    "above": binding.above.iter().copied().map(identity_value).collect::<Vec<_>>(),
+                    "marked": binding.marked,
+                })
+            })
+            .collect();
+        let handed: Vec<Value> = self
+            .handed
+            .iter()
+            .map(|(folder, files)| {
+                json!([
+                    identity_value(*folder),
+                    files
+                        .iter()
+                        .copied()
+                        .map(identity_value)
+                        .collect::<Vec<_>>()
+                ])
+            })
+            .collect();
+        json!({
+            "bindings": bindings,
+            "marked": self.marked.iter().copied().map(identity_value).collect::<Vec<_>>(),
+            "handed": handed,
+        })
+        .to_string()
+    }
+
+    /// The memory that `bytes` hold as [`Memory::text`] writes it, `None` where they do not.
+    fn of(bytes: &[u8]) -> Option<Self> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        let identities = |value: &Value| -> Option<Vec<Identity>> {
+            value.as_array()?.iter().map(identity_of).collect()
+        };
+        let mut memory = Self::default();
+        for binding in value.get("bindings")?.as_array()? {
+            let key = binding.get("key")?.as_str()?.to_owned();
+            let binding = Binding {
+                identity: identity_of(binding.get("file")?)?,
+                hint: path_of(binding.get("hint")?)?,
+                above: identities(binding.get("above")?)?,
+                marked: binding.get("marked")?.as_bool()?,
+            };
+            memory.bindings.insert(key, binding);
+        }
+        memory.marked = identities(value.get("marked")?)?.into_iter().collect();
+        for entry in value.get("handed")?.as_array()? {
+            let [folder, files] = entry.as_array()?.as_slice() else {
+                return None;
+            };
+            let files = identities(files)?.into_iter().collect();
+            memory.handed.insert(identity_of(folder)?, files);
+        }
+        Some(memory)
+    }
+}
+
+/// An identity as the file of the memory holds it: the volume and the number in it, in decimal,
+/// joined by a colon, since a number of 128 bits is no number of JSON.
+fn identity_value(identity: Identity) -> Value {
+    Value::from(format!("{}:{}", identity.volume, identity.file))
+}
+
+/// The identity that `value` holds ([`identity_value`]).
+fn identity_of(value: &Value) -> Option<Identity> {
+    let (volume, file) = value.as_str()?.split_once(':')?;
+    Some(Identity {
+        volume: volume.parse().ok()?,
+        file: file.parse().ok()?,
+    })
+}
+
+/// A path as the file of the memory holds it: its text where it is UTF-8, and otherwise the array
+/// of its units, the bytes of its name on Unix and its UTF-16 units on Windows, so that no path is
+/// written as another.
+fn path_value(path: &Path) -> Value {
+    if let Some(text) = path.to_str() {
+        return Value::from(text);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        Value::from(path.as_os_str().as_bytes().to_vec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        Value::from(path.as_os_str().encode_wide().collect::<Vec<u16>>())
+    }
+    #[cfg(not(any(unix, windows)))]
+    Value::from(path.to_string_lossy().as_ref())
+}
+
+/// The path that `value` holds ([`path_value`]): `None` where it is neither a text nor an array of
+/// the units of a path.
+fn path_of(value: &Value) -> Option<PathBuf> {
+    if let Some(text) = value.as_str() {
+        return Some(PathBuf::from(text));
+    }
+    let units = value.as_array()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        let bytes = units
+            .iter()
+            .map(|unit| unit.as_u64().and_then(|unit| u8::try_from(unit).ok()))
+            .collect::<Option<Vec<u8>>>()?;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt as _;
+        let wide = units
+            .iter()
+            .map(|unit| unit.as_u64().and_then(|unit| u16::try_from(unit).ok()))
+            .collect::<Option<Vec<u16>>>()?;
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = units;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_testkit::runner::home::Home;
+
+    use super::*;
+
+    /// The memory reads back as it was written, a path that is not UTF-8 among it on the systems
+    /// that name files so, and an empty home holds an empty memory.
+    #[test]
+    fn the_memory_reads_back_as_it_was_written() {
+        let home = Home::new("import-memory").unwrap();
+        assert_eq!(
+            Memory::read(home.folder(), "claude-code").unwrap(),
+            Memory::default()
+        );
+        let folder = Identity {
+            volume: 7,
+            file: u128::MAX,
+        };
+        let file = Identity { volume: 7, file: 9 };
+        #[cfg(unix)]
+        let odd = {
+            use std::os::unix::ffi::OsStringExt as _;
+            PathBuf::from(std::ffi::OsString::from_vec(vec![b'a', 0xff]))
+        };
+        #[cfg(not(unix))]
+        let odd = PathBuf::from("p-one");
+        let memory = Memory {
+            bindings: BTreeMap::from([(
+                "10000000-0000-4000-8000-000000000001".to_owned(),
+                Binding {
+                    identity: file,
+                    hint: odd.join("10000000-0000-4000-8000-000000000001.jsonl"),
+                    above: vec![folder],
+                    marked: true,
+                },
+            )]),
+            marked: BTreeSet::from([folder, file]),
+            handed: BTreeMap::from([(folder, BTreeSet::from([file]))]),
+        };
+        memory.write(home.folder(), "claude-code").unwrap();
+        assert_eq!(Memory::read(home.folder(), "claude-code").unwrap(), memory);
+        std::fs::write(file_of(&home), b"{}").unwrap();
+        let error = Memory::read(home.folder(), "claude-code").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains(&file_of(&home).display().to_string()),
+            "the error names the file: {error}"
+        );
+    }
+
+    /// A file of the memory that is not the user's own fails the start with an error that names the
+    /// file, so that the person knows which file to look at.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_the_memory_that_is_not_the_users_own_names_the_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = Home::new("import-memory-own").unwrap();
+        Memory::default()
+            .write(home.folder(), "claude-code")
+            .unwrap();
+        std::fs::set_permissions(file_of(&home), std::fs::Permissions::from_mode(0o666)).unwrap();
+        let error = Memory::read(home.folder(), "claude-code").unwrap_err();
+        assert!(
+            error.to_string().contains("others may change it"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&file_of(&home).display().to_string()),
+            "the error names the file: {error}"
+        );
+    }
+
+    fn file_of(home: &Home) -> PathBuf {
+        file(home.folder(), "claude-code")
+    }
+}
