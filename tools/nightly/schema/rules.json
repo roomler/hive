@@ -1,0 +1,43 @@
+{
+  "classes": {
+    "TooShallow": "the data asks for an id of the tree that its kind does not ask of every event, such as a needs-you item for a crashed session, which sits in that session, a rule across the envelope and the data; a depth that the kind itself declares is named KindDepth",
+    "TooDeep": "the actor asks for an envelope above the deepest that its kind allows, such as a finding by a rule, whose envelope names no agent, a rule across the envelope and the actor; a depth that the kind itself declares is named KindDepth",
+    "TreeGap": "the ids of the tree name a run, an agent and a session in order without a gap, a rule across fields of the envelope",
+    "NoActor": "the data asks for an actor where its kind names one only in some cases, such as an agent that was stopped or a decision, a rule across the envelope and the data; an actor that the kind itself declares is named KindActor",
+    "Actor": "the kind of the actor is asked by the data or by the check of its kind, such as the parent of an agent that it starts, a rule across the envelope and the data; an actor that the kind itself declares is named KindActor",
+    "Spine": "the spine of a session holds across its fields, as the event page says",
+    "SessionId": "the session of the data is the session of the envelope",
+    "Worker": "a worker is named where its kind asks for one, a rule across fields",
+    "Mirror": "a mirrored event names what it mirrors, a rule across fields",
+    "Duplicate": "a list names each thing once, such as an earlier session, which the exported schema of a list does not state",
+    "Launch": "a launch of a session names some of a cause, a carry and the session it continues only with all three, and never continues itself, a rule across fields",
+    "Needs": "a needs-you item and its answer hold rules across their fields, such as an answer that chooses an option or says something",
+    "Task": "a task or a check holds rules across its fields and lists each item once, such as the actor that ticks it by its kind",
+    "Passed": "a script that failed by its event did not pass by its end, the exit code 0, a rule across the outcome and the exit",
+    "Plan": "a plan and a decision on it hold rules across their fields, such as a matched swarm or workflow that names its version",
+    "Question": "a question of an interview recommends an option that it offers, a rule across its fields",
+    "Finding": "a proposal and a decision on it hold rules across their fields, such as the events it rests on, ascending and each once",
+    "Step": "the end of a step fits its kind: an exit and an output only for a script, an answer only for a gate, outputs in order and each once",
+    "Iteration": "the exit of a script fits the condition of an iteration, and a condition that held stops no loop by a rule, a rule across fields",
+    "Rung": "a use of a template names an agent only on the agent rung, and gives outputs only where it was answered or acted as a workflow step, in order and each once",
+    "Firing": "the unmet conditions of a firing fit its outcome, in their order and each once, a rule across fields",
+    "Profile": "a change of a profile goes from one account to another, a rule across the account before and the account after",
+    "Artifact": "an artifact says where it is or what it holds, and names its tasks in order and each once, a rule across fields",
+    "Workspace": "only Hive records a workspace, with its checkout and its repository together or neither, and a source of a mount only on Linux beside a resolved folder, a rule across the source and the data",
+    "Import": "only Hive records how far an import read, with no more whole lines than bytes and a head exactly where a whole line was read, a rule across the source and the data",
+    "Timer": "only Hive sets, fires and cancels a timer, and a firing begins between the time its timer was due and the time of its event, a rule across the source, the times and the data"
+  },
+  "words": {
+    "Data": {
+      "an option is one of the item's options": "an option chosen is one of the options that the item lists, a rule across two fields of the data",
+      "a range is low then high": "the low end of a range comes before its high end, a rule across two fields",
+      "inputs are sorted by name, each name once": "the inputs are sorted by name and each name once, an order across the items of a list",
+      "a reason without a source of the account names no account": "the account is named only with the source of the account, a rule across two fields",
+      "this source of an account chooses a listed account": "the source of the account chooses an account that the data lists, a rule across two fields",
+      "cache writes are listed once per lifetime, the shortest first": "the writes of the cache are sorted by lifetime and each lifetime once, an order across the items of a list",
+      "conditions are sorted by name, each name once": "the conditions are sorted by name and each name once, an order across the items of a list",
+      "uses are sorted by unit, each unit once": "the uses are sorted by unit and each unit once, an order across the items of a list",
+      "a matched swarm or workflow names its version, one agent none": "the version is named by what matched, a swarm or a workflow and not one agent, a rule across two fields"
+    }
+  }
+}

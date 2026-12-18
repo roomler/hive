@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flagsOf, LANES, linesOf, NIGHT_SCALE, NIGHT_SHARDS, outputsOf, SYSTEMS, systemsOf, WEEK_SCALE, WEEK_SHARDS } from "./plan.mjs";
+import { flagsOf, LANES, linesOf, NIGHT_SCALE, NIGHT_SHARDS, ONLY_ON, outputsOf, SYSTEMS, systemsOf, WEEK_SCALE, WEEK_SHARDS } from "./plan.mjs";
 import { TICKETS } from "./record.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -53,6 +53,12 @@ test("each lane of the plan is a job of the workflow on each system of the plan,
     assert.ok(Object.hasOwn(TICKETS, lane), `the record knows the tickets of the lane ${lane}`);
   }
   assert.deepEqual(Object.keys(TICKETS), LANES, "the record knows the lanes of the plan and no other");
+  assert.deepEqual(systemsOf("tests"), SYSTEMS, "a lane runs on every system of the plan unless it names fewer");
+  assert.deepEqual(systemsOf("schema"), ["linux-x86_64"], "the schema lane runs on one system");
+  for (const [lane, systems] of Object.entries(ONLY_ON)) {
+    assert.ok(LANES.includes(lane), `${lane} is a lane of the plan`);
+    assert.ok(systems.length > 0 && systems.every((s) => SYSTEMS.includes(s)), `the systems of the lane ${lane} are systems of the plan`);
+  }
   const needs = /^ {4}needs: \[([^\]]*)\]$/m.exec(jobs.get("record") ?? "")?.[1].split(/,\s*/);
   assert.deepEqual(needs, ["plan", ...LANES], "the record waits for the plan and every lane");
   assert.match(jobs.get("record") ?? "", /ACT: \$\{\{ github\.event_name == 'schedule' && github\.ref == 'refs\/heads\/main' \}\}/, "the record acts on a run on the schedule on the main branch alone");
