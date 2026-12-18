@@ -16,7 +16,8 @@
 //!   entry about a session that the person started may come before the first event of the
 //!   session, as the start of a run around it does: its tree is then the one that the adapter of
 //!   its harness derives for it ([`Tree::by_hand`]), and the start of such a run has the person as
-//!   its actor.
+//!   its actor. An entry that names its actor, a rule, has that actor, and its data is read as the
+//!   version of its kind that the entry names, and brought up to the latest as a stored event is.
 //! - **A wait** is given what the plan pairs with it as the session comes to it
 //!   ([`Plan::steers`]): the follow-up, the interrupt or the stop of its drive, or for a wait for
 //!   the workers their end, which the plan puts before the wait. The bench pairs nothing of its
@@ -78,7 +79,7 @@ use hive_core::event::{
 use hive_core::id::{
     AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
 };
-use hive_core::name::{AgentName, LandscapeName, ProjectName, RunName, ScheduleName};
+use hive_core::name::{AgentName, LandscapeName, ProjectName, RuleName, RunName, ScheduleName};
 use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::placement::DialSetting;
 use hive_core::spine::{EndCause, Hosting, Project, ProjectFields, RotationCause, Trigger};
@@ -1316,7 +1317,7 @@ impl<'p> Recorder<'p> {
                 "needs_you.answered" => self.answer(says).map_err(refuse)?,
                 _ => {
                     return Err(refuse(
-                        "it gives no data, and the bench composes the data of run.started, needs_you.raised and needs_you.answered alone: give its data, as version 1 of its kind writes it".to_owned(),
+                        "it gives no data, and the bench composes the data of run.started, needs_you.raised and needs_you.answered alone: give its data, as the version of its kind that the entry names writes it".to_owned(),
                     ));
                 }
             }
@@ -1325,7 +1326,13 @@ impl<'p> Recorder<'p> {
         };
         let actor = self.actor_of(says).map_err(refuse)?;
         let event = self
-            .read(envelope, actor, &says.kind, &data)
+            .read(
+                envelope,
+                actor,
+                &says.kind,
+                says.version.unwrap_or(1),
+                &data,
+            )
             .map_err(refuse)?;
         if let Data::NeedsYouRaised(raised) = &event.data {
             self.items.push(Item {
@@ -1427,8 +1434,26 @@ impl<'p> Recorder<'p> {
             })
     }
 
-    /// The actor of an entry: the one that its kind needs, and none where the kind takes none.
+    /// The actor of an entry: the rule that it names, else the one that its kind needs, and none
+    /// where the kind takes none.
     fn actor_of(&self, says: &HiveSays) -> Result<Option<Actor>, String> {
+        if let Some(named) = &says.actor {
+            let rule: RuleName = named
+                .rule
+                .parse()
+                .map_err(|_| format!("its actor {} is no name of a rule", named.rule))?;
+            let project = match &named.project {
+                Some(name) => Some(
+                    *self
+                        .world
+                        .projects
+                        .get(name)
+                        .ok_or_else(|| format!("the world has no project {name}"))?,
+                ),
+                None => None,
+            };
+            return Ok(Some(Actor::Rule { rule, project }));
+        }
         let person = Actor::Person {
             person: self.world.person,
         };
@@ -1709,13 +1734,16 @@ impl<'p> Recorder<'p> {
         }
     }
 
-    /// Reads an entry as an event: its envelope as deep as the kind goes, and the actor that the
-    /// kind needs, and makes it again with `Event::new` under the id that its kind gives.
+    /// Reads an entry as an event: its envelope as deep as the kind goes, the actor that the kind
+    /// needs, and its data as the version of the kind that the entry names, which the reader of
+    /// the core brings up to the latest, and makes it again with `Event::new` under the id that
+    /// its kind gives.
     fn read(
         &self,
         envelope: Envelope,
         actor: Option<Actor>,
         kind: &str,
+        version: u32,
         data: &Value,
     ) -> Result<Event, String> {
         let id = self.made(EventId::new).map_err(|why| why.to_string())?;
@@ -1733,7 +1761,7 @@ impl<'p> Recorder<'p> {
                 "turn": null,
                 "actor": actor,
                 "kind": kind,
-                "version": 1,
+                "version": version,
                 "data": data,
             })
             .to_string();
@@ -2039,6 +2067,81 @@ mod tests {
         assert!(
             !native.is_empty() && native.iter().all(String::is_empty),
             "the session of the fake harness speaks the native dialect, whose inputs name no point of Claude Code: {native:?}"
+        );
+    }
+
+    /// An entry of version 2 that names its actor, a rule, has that actor, with the project of the
+    /// world that declares it or none, and its data is read as the version of its kind that it
+    /// names, or as version 1 where it names none, and written as the latest.
+    #[test]
+    fn an_entry_that_names_a_rule_has_it_as_its_actor_and_its_data_the_version_it_names() {
+        let finding = |id: &str, version: &str, data: &str, actor: &str| {
+            format!(
+                "  - when: one.end\n    kind: analysis.finding_recorded\n    run: fix\n{actor}{version}    data: {{ id: \"${{made:{id}}}\", about: cost, class: null, step: null, role: null, agent: \"${{agent:one}}\", runs: []{data} }}\n"
+            )
+        };
+        let numbers = ", numbers: [{ name: share, value: { kind: share, share: 420000 } }], events: [], rests_on: 0, subject: null, statement: null, evidence: null";
+        let bodies = ", statement: \"${body}\", evidence: \"${body}\"";
+        let text = format!(
+            "{}sessions:\n  - id: one\n    run: fix\n    plays:\n      - prompt: Begin.\n      - stop\n      - end\nhive:\n  - {{ when: \"+0s\", kind: run.started, run: fix }}\n{}{}",
+            HEAD.replacen("scenario: 1", "scenario: 2", 1),
+            finding(
+                "share",
+                "    version: 2\n",
+                numbers,
+                "    actor: { rule: cost-share, project: shop }\n"
+            ),
+            finding("old", "", bodies, "    actor: { rule: cost-share }\n"),
+        );
+        let log = plays(&text).unwrap_or_else(|why| panic!("the scenario plays: {why}"));
+        let values: Vec<Value> = log
+            .texts
+            .iter()
+            .map(|text| serde_json::from_str(text).expect("JSON"))
+            .collect();
+        let found: Vec<&Value> = values
+            .iter()
+            .filter(|value| value["kind"] == "analysis.finding_recorded")
+            .collect();
+        let project = first(&values, "run.started")["data"]["project"].clone();
+        assert!(
+            found.len() == 2
+                && found.iter().all(|value| value["actor"]["kind"] == "rule"
+                    && value["actor"]["rule"] == "cost-share"
+                    && value["agent"].is_null()
+                    && value["version"] == 2)
+                && found[0]["actor"]["project"] == project
+                && found[1]["actor"]["project"].is_null(),
+            "each finding has the rule that its entry names, of the project or of the installation, in the run and no deeper: {found:?}"
+        );
+        assert!(
+            found[0]["data"]["numbers"][0]["name"] == "share"
+                && found[1]["data"]["numbers"] == serde_json::json!([])
+                && found[1]["data"]["rests_on"] == 0
+                && found[1]["data"]["statement"].is_string(),
+            "the data of version 2 as it is, and of version 1 brought up with no number: {found:?}"
+        );
+        // A rule that is no name of a rule is refused, and so is a project that the world lacks.
+        let unnamed = plays(&text.replace("rule: cost-share }", "rule: Cost Share }"))
+            .map(|_| ())
+            .expect_err("a rule that is no name is refused");
+        assert!(
+            unnamed.to_string().contains("no name of a rule"),
+            "{unnamed}"
+        );
+        let scenario = read(
+            Path::new("test.yaml"),
+            &text.replace("project: shop }", "project: barn }"),
+        )
+        .unwrap_or_else(|why| panic!("{why}"));
+        let elsewhere = expand(&scenario)
+            .map(|_| ())
+            .expect_err("a project that the world lacks is refused");
+        assert!(
+            elsewhere
+                .to_string()
+                .contains("the world has no project barn"),
+            "{elsewhere}"
         );
     }
 

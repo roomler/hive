@@ -1,7 +1,7 @@
 //! The sample runs: the four runs that the pages of the cockpit show, one run that holds a prompt
-//! cache through its life, and one live run of forty agents for the execution graph, each as a
-//! scenario under `scenarios/` and the golden log under `logs/` that the scenario plays to on the
-//! bench.
+//! cache through its life, one live run of forty agents for the execution graph, and two runs with
+//! the findings of the detectors, each as a scenario under `scenarios/` and the golden log under
+//! `logs/` that the scenario plays to on the bench.
 //!
 //! | Sample | Shows | Size |
 //! |---|---|---|
@@ -11,6 +11,7 @@
 //! | `ep-8-plan` | the plan of a run that waits for the answer to one question, with no session | six events |
 //! | `cache` | one session that writes its context to the cache, reads it back, lets it go cold while the person is away, writes it again and compacts: the only log of the kit whose requests write to the cache | about 20 events |
 //! | `forty` | a live run of forty agents three levels deep: a coordinator, five leads and two workers of its own, and 32 workers of the leads. A lead and its five workers finished beside four leads that still work, and the worker `glyphs` goes through ten generations, rotated for its context, for a cache gone cold and for the limit of its account. The execution graph holds it on a screen 1440 pixels wide | about 2,500 events, 1.7 MB |
+//! | `findings` | two runs of one project, one after the other, each with the findings that the detectors recorded at its end, each detector the actor of its finding: two in the first run and three in the second, two about an agent of the run, two about the run and one about an agent in no tree of the log | about 175 events |
 //!
 //! Of the pages that show them (`docs/concepts/cockpit.md`, `docs/concepts/run.md` and
 //! `docs/examples/content-production.md`) a sample keeps the run names, the counts, the money and
@@ -21,6 +22,8 @@
 //! cache of its session at each checkpoint, and its cold starts, to the amounts that its scenario
 //! works out. No page shows `forty` either, and every name and count of it is invented: its tests
 //! hold the shape of its tree, its finished agents, its compactions and the rotations of `glyphs`.
+//! No page shows `findings`, and every name and number of it is invented: its tests hold its
+//! findings, the run of each, whom each is about, their order and what the mock serves of them.
 //!
 //! The command [`ADD`] runs the test that plays each scenario on the bench and adds the files of
 //! its log that are missing ([`super::hold`]), and that test alone: a test that read a stored log
@@ -57,6 +60,8 @@ pub enum Sample {
     Cache,
     /// A live run of forty agents three levels deep.
     Forty,
+    /// Two runs with the findings of the detectors.
+    Findings,
 }
 
 impl Sample {
@@ -68,6 +73,7 @@ impl Sample {
         Self::Ep8Plan,
         Self::Cache,
         Self::Forty,
+        Self::Findings,
     ];
 
     /// The name of the sample: the folder of its log and the file of its scenario.
@@ -79,6 +85,7 @@ impl Sample {
             Self::Ep8Plan => "ep-8-plan",
             Self::Cache => "cache",
             Self::Forty => "forty",
+            Self::Findings => "findings",
         }
     }
 
@@ -108,6 +115,7 @@ impl Sample {
             Self::Ep8Plan => 6_500,
             Self::Cache => 33_000,
             Self::Forty => 1_900_000,
+            Self::Findings => 110_000,
         }
     }
 }
@@ -118,6 +126,7 @@ mod tests {
 
     use hive_api::contract::cost::{CostKey, CostTable};
     use hive_api::contract::cursor::Cursor;
+    use hive_api::contract::findings::FindingPage;
     use hive_api::contract::live::EventPage;
     use hive_api::contract::views::{
         AccountPage, AgentPage, AgentView, NodePage, One, PlacementPage, ProjectPage, RunPage,
@@ -1294,6 +1303,141 @@ mod tests {
         assert!(
             sessions[9].session.end.is_none(),
             "the tenth generation of glyphs still runs"
+        );
+    }
+
+    /// The findings of a log, in its order: the run of each, by its name in the views, the detector
+    /// that found it, whom it is about by the name of an agent of the views, `run` for a finding
+    /// about the run as a whole and `no tree` for an agent that no view holds, and its time.
+    fn findings_of(log: &GoldenLog) -> Vec<(String, String, String, Timestamp)> {
+        let views = &end(log).views;
+        let name_of_run = |id: &Value| -> String {
+            views
+                .runs
+                .iter()
+                .find(|view| Some(view.run.id.to_string().as_str()) == id.as_str())
+                .map_or_else(|| format!("{id}"), |view| view.run.name.as_str().to_owned())
+        };
+        let about = |id: &Value| -> String {
+            if id.is_null() {
+                return "run".to_owned();
+            }
+            views
+                .agents
+                .iter()
+                .find(|view| Some(view.agent.id.to_string().as_str()) == id.as_str())
+                .map_or_else(
+                    || "no tree".to_owned(),
+                    |view| view.agent.name.as_str().to_owned(),
+                )
+        };
+        values(log)
+            .iter()
+            .filter(|text| text["kind"] == "analysis.finding_recorded")
+            .map(|text| {
+                assert!(
+                    text["actor"]["kind"] == "rule"
+                        && text["actor"]["project"].is_null()
+                        && text["agent"].is_null()
+                        && text["version"] == 2,
+                    "a finding of a detector of the installation's own, in the run and no deeper, of the second version of its kind: {text}"
+                );
+                let at: Timestamp = serde_json::from_value(text["at"].clone()).expect("a time");
+                (
+                    name_of_run(&text["run"]),
+                    word(&text["actor"]["rule"]),
+                    about(&text["data"]["agent"]),
+                    at,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn findings_holds_the_findings_of_detectors_in_two_runs_about_an_agent_the_run_and_no_tree() {
+        let log = stored(Sample::Findings);
+        let views = &end(&log).views;
+        let found = findings_of(&log);
+        let said: Vec<[&str; 3]> = found
+            .iter()
+            .map(|(run, detector, about, _)| [run.as_str(), detector.as_str(), about.as_str()])
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ["harvest-3", "tree-idle", "sorter-3"],
+                ["harvest-3", "opening-block", "run"],
+                ["harvest-4", "coordinator-share", "sorter-4"],
+                ["harvest-4", "retries", "no tree"],
+                ["harvest-4", "unpriced", "run"],
+            ],
+            "two findings in the first run and three in the second: two about an agent of the run, two about the run and one about an agent in no tree"
+        );
+        // Each pass is at the end of its run, which has ended.
+        for (name, detector, _, at) in &found {
+            let end = run(views, name).run.end.as_ref();
+            assert_eq!(
+                end.map(|end| end.at),
+                Some(*at),
+                "the finding {detector} is at the end of {name}"
+            );
+        }
+        assert!(
+            views.runs.len() == 2 && views.agents.len() == 4,
+            "two runs of two agents each"
+        );
+    }
+
+    /// The mock lists the findings newest first, by their time and then by the id of their event,
+    /// and narrows them to one run: the three of the second run share their time, so their order
+    /// is that of the ids of their events, which is not the order of the log.
+    #[test]
+    fn the_mock_lists_the_findings_of_findings_newest_first_and_by_run() {
+        let log = stored(Sample::Findings);
+        let views = &end(&log).views;
+        let mock = Mock::start(Sample::Findings.folder(), |_| {})
+            .unwrap_or_else(|why| panic!("the mock starts on the log findings: {why}"));
+        let listed = |target: &str| -> Vec<String> {
+            let page: FindingPage = get(&mock, target);
+            page.items
+                .iter()
+                .map(|item| item.detector.as_str().to_owned())
+                .collect()
+        };
+        assert_eq!(
+            listed("/v1/findings?limit=1000"),
+            [
+                "coordinator-share",
+                "unpriced",
+                "retries",
+                "tree-idle",
+                "opening-block"
+            ],
+            "every finding, newest first"
+        );
+        for (name, detectors) in [
+            ("harvest-3", vec!["tree-idle", "opening-block"]),
+            (
+                "harvest-4",
+                vec!["coordinator-share", "unpriced", "retries"],
+            ),
+        ] {
+            let id = run(views, name).run.id;
+            assert_eq!(
+                listed(&format!("/v1/findings?limit=1000&run={id}")),
+                detectors,
+                "the findings of {name}, newest first"
+            );
+        }
+        let by_log: Vec<String> = findings_of(&log)
+            .into_iter()
+            .filter(|(run, ..)| run == "harvest-4")
+            .map(|(_, detector, ..)| detector)
+            .collect();
+        assert_eq!(
+            by_log,
+            ["coordinator-share", "retries", "unpriced"],
+            "the log holds the second run's findings in another order than the list"
         );
     }
 

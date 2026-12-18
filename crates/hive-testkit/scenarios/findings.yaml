@@ -1,0 +1,212 @@
+# The sample `findings`: two runs of one project, one after the other, and at the end of each the
+# findings that the detectors of the analyser recorded about it, as `analysis.finding_recorded`
+# events whose actor is the detector, a rule of the installation's own. No page shows it, and
+# every name, text and count of it is invented. It holds findings in two runs so that a list of
+# findings that is narrowed to one run, or that holds its order, has something to narrow and to
+# order: two in the first run and three in the second, each pass at the end of its run, so that the
+# findings of one pass share their time and their order falls to the id of their event.
+#
+# Of the five, two are about an agent of their run, two about the run as a whole, and one about an
+# agent that is in neither tree: an id that no event of the log starts. The numbers are each
+# detector's measures, set by hand. The findings do not follow from the plays: the detectors of
+# this build, run over the log, find what they find, and the snapshot of the analyser holds that.
+#
+# What no event of this log carries: the marker `template.ran` that each pass of the analyser
+# writes after its findings, and the events that a finding rests on, which it does not name and
+# does not count (`rests_on: 0`).
+scenario: 2
+name: two runs, one after the other, with the findings of the detectors at the end of each
+clock: simulated
+seed: 51
+start: 2030-01-10T09:00:00Z
+world:
+  node: laptop
+  person: dev
+  zone: UTC
+  projects:
+    - name: orchard
+runs:
+  - id: harvest-3
+    project: orchard
+    goal: Sort the third harvest by size.
+    trigger: prompt
+  - id: harvest-4
+    project: orchard
+    goal: Sort the fourth harvest by size.
+    trigger: prompt
+sessions:
+  # The first run: a coordinator, and a worker that Hive launches for it.
+  - id: sorter-3
+    run: harvest-3
+    model: opus-5.5
+    surfaces: [hook_http]
+    plays:
+      - prompt: "Sort the third harvest by size."
+      - work: { requests: 12, tools: 9, usage: { input: 64000, cache_read: 820000, output: 15000 }, over: 25m }
+      - stop
+      - end
+  - id: picker-3
+    run: harvest-3
+    parent: sorter-3
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 5m
+    plays:
+      - prompt: "Weigh the crates of the first row."
+      - work: { requests: 8, tools: 12, usage: { input: 30000, cache_read: 410000, output: 9000 }, over: 15m }
+      - stop
+      - end
+  # The second run, an hour after the first began.
+  - id: sorter-4
+    run: harvest-4
+    model: opus-5.5
+    surfaces: [hook_http]
+    starts: 1h
+    plays:
+      - prompt: "Sort the fourth harvest by size."
+      - work: { requests: 14, tools: 10, usage: { input: 72000, cache_read: 960000, output: 17000 }, over: 30m }
+      - stop
+      - end
+  - id: picker-4
+    run: harvest-4
+    parent: sorter-4
+    model: sonnet-5.5
+    surfaces: [hook_http]
+    starts: 1h5m
+    plays:
+      - prompt: "Weigh the crates of the second row."
+      - work: { requests: 9, tools: 14, usage: { input: 33000, cache_read: 450000, output: 10000 }, over: 18m }
+      - stop
+      - end
+hive:
+  - { when: "+0s", kind: run.started, run: harvest-3 }
+  - { when: picker-3.end, kind: agent.finished, session: picker-3, data: { outcome: done } }
+  - { when: sorter-3.end, kind: agent.finished, session: sorter-3, data: { outcome: done } }
+  - { when: sorter-3.end, kind: run.ended, run: harvest-3, data: { outcome: met } }
+  # The pass over the first run: the coordinator left the tree idle, and the workers opened with a
+  # large block of context.
+  - when: sorter-3.end
+    kind: analysis.finding_recorded
+    run: harvest-3
+    actor: { rule: tree-idle }
+    version: 2
+    data:
+      id: "${made:idle-3}"
+      about: time
+      class: null
+      step: null
+      role: null
+      agent: "${agent:sorter-3}"
+      runs: []
+      numbers:
+        - { name: idle, value: { kind: duration, duration: 1260000 } }
+        - { name: stretches, value: { kind: count, count: 2 } }
+        - { name: longest, value: { kind: duration, duration: 840000 } }
+      events: []
+      rests_on: 0
+      subject: null
+      statement: null
+      evidence: null
+  - when: sorter-3.end
+    kind: analysis.finding_recorded
+    run: harvest-3
+    actor: { rule: opening-block }
+    version: 2
+    data:
+      id: "${made:opening-3}"
+      about: cost
+      class: null
+      step: null
+      role: null
+      agent: null
+      runs: []
+      numbers:
+        - { name: median_opening, value: { kind: tokens, tokens: 41200 } }
+        - { name: sessions, value: { kind: count, count: 2 } }
+        - { name: requests, value: { kind: count, count: 20 } }
+        - { name: resent, value: { kind: tokens, tokens: 1230000 } }
+        - { name: resent_share, value: { kind: share, share: 937000 } }
+      events: []
+      rests_on: 0
+      subject: null
+      statement: null
+      evidence: null
+  - { when: "+1h", kind: run.started, run: harvest-4 }
+  - { when: picker-4.end, kind: agent.finished, session: picker-4, data: { outcome: done } }
+  - { when: sorter-4.end, kind: agent.finished, session: sorter-4, data: { outcome: done } }
+  - { when: sorter-4.end, kind: run.ended, run: harvest-4, data: { outcome: met } }
+  # The pass over the second run: the coordinator was its largest line of cost, requests were
+  # retried by an agent that is in no tree of the log, and requests of a model that the price table
+  # does not price.
+  - when: sorter-4.end
+    kind: analysis.finding_recorded
+    run: harvest-4
+    actor: { rule: coordinator-share }
+    version: 2
+    data:
+      id: "${made:share-4}"
+      about: cost
+      class: null
+      step: null
+      role: null
+      agent: "${agent:sorter-4}"
+      runs: []
+      numbers:
+        - { name: share, value: { kind: share, share: 612000 } }
+        - { name: cost, value: { kind: money, money: 2840000 } }
+        - { name: requests, value: { kind: count, count: 14 } }
+      events: []
+      rests_on: 0
+      subject: null
+      statement: null
+      evidence: null
+  - when: sorter-4.end
+    kind: analysis.finding_recorded
+    run: harvest-4
+    actor: { rule: retries }
+    version: 2
+    data:
+      id: "${made:retries-4}"
+      about: reliability
+      class: null
+      step: null
+      role: null
+      agent: "${made:stray}"
+      runs: []
+      numbers:
+        - { name: requests, value: { kind: count, count: 4 } }
+        - { name: retried, value: { kind: count, count: 6 } }
+        - { name: failed, value: { kind: count, count: 1 } }
+        - { name: sessions, value: { kind: count, count: 1 } }
+      events: []
+      rests_on: 0
+      subject: null
+      statement: null
+      evidence: null
+  - when: sorter-4.end
+    kind: analysis.finding_recorded
+    run: harvest-4
+    actor: { rule: unpriced }
+    version: 2
+    data:
+      id: "${made:unpriced-4}"
+      about: cost
+      class: null
+      step: null
+      role: null
+      agent: null
+      runs: []
+      numbers:
+        - { name: requests, value: { kind: count, count: 3 } }
+        - { name: sessions, value: { kind: count, count: 1 } }
+      events: []
+      rests_on: 0
+      subject: mystery-model
+      statement: null
+      evidence: null
+checkpoints:
+  - "+50m"                                       # the first run ended, with its two findings
+  - "+2h"                                        # both runs ended, with all five
+expect:
+  events: findings
+  inbox: empty

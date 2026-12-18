@@ -1137,6 +1137,17 @@ pub fn expand(scenario: &Scenario) -> Result<Plan, NotPlanned> {
                 "{of} is about the run {run}, and the file has no run {run}"
             ));
         }
+        if let Some(project) = says.actor.as_ref().and_then(|actor| actor.project.as_ref())
+            && !scenario
+                .world
+                .projects
+                .iter()
+                .any(|known| known.name == *project)
+        {
+            return refuse(format!(
+                "{of} names a rule of the project {project}, and the world has no project {project}"
+            ));
+        }
         match when(&plays, &says.when, &of)? {
             When::At(time) => timed.push((time, Node::Hive(at))),
             When::After(step) => anchored.entry(step).or_default().push(Node::Hive(at)),
@@ -3204,6 +3215,8 @@ mod tests {
                     session: None,
                     run: None,
                     data: Value::Null,
+                    actor: None,
+                    version: None,
                 })
                 .collect();
             scenario.drive = drives
