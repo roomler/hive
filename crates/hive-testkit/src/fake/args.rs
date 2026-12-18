@@ -73,6 +73,7 @@ use std::time::Duration;
 
 use super::carry::Ends;
 use super::engine::{Surface, Surfaces};
+use super::orphan;
 use crate::runner::process::{Ended, Group};
 
 /// The name of the program.
@@ -138,6 +139,11 @@ pub enum Role {
     /// A command that reports its input, its environment and the words after the address to the
     /// server at this address.
     ShimEnv(String, Vec<String>),
+    /// The process between a session and its orphan, with the file of the orphan, and whether the
+    /// orphan leaves the session of its harness (`crate::fake::orphan`).
+    OrphanStart(PathBuf, bool),
+    /// The orphan of a session, with its file.
+    OrphanStay(PathBuf),
 }
 
 /// The variables whose values the shim `env` reports: those that a harness sets for a process that
@@ -167,6 +173,17 @@ pub fn role(args: &[String]) -> Result<Role, String> {
                 "`shim {other}` is no shim: `hook`, `status-line` and `env` are"
             )),
         },
+        [word, start, file] if word == orphan::WORD && start == "start" => {
+            Ok(Role::OrphanStart(PathBuf::from(file), false))
+        }
+        [word, start, file, flag]
+            if word == orphan::WORD && start == "start" && flag == orphan::NEW_SESSION =>
+        {
+            Ok(Role::OrphanStart(PathBuf::from(file), true))
+        }
+        [word, stay, file] if word == orphan::WORD && stay == "stay" => {
+            Ok(Role::OrphanStay(PathBuf::from(file)))
+        }
         other => Ok(Role::Session(other.to_vec())),
     }
 }

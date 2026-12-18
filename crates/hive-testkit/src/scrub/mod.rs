@@ -284,6 +284,7 @@ const NATIVE_LINE: &[(&str, Class)] = &[
     ("step.limit.resets_at_ms", Class::Time),
     ("step.await", Class::Keep),
     ("step.end.exit", Class::Keep),
+    ("step.orphan.new_session", Class::Keep),
 ];
 
 impl Rules {
@@ -3207,6 +3208,7 @@ mod tests {
             Step::Status,
             Step::Await(Awaited::FollowUp),
             Step::Stop,
+            Step::Orphan { new_session: true },
             Step::End { exit: 0 },
         ]);
         // A step that the dialect gains is a step that this list and the rules gain.
@@ -3225,6 +3227,7 @@ mod tests {
                 | Step::Status
                 | Step::Await(_)
                 | Step::Stop
+                | Step::Orphan { .. }
                 | Step::End { .. } => {}
             }
         }

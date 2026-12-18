@@ -1098,6 +1098,7 @@ dependencies = [
  "hive-core",
  "hive-rules",
  "hive-store",
+ "libc",
  "portable-pty",
  "proptest",
  "regex",
