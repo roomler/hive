@@ -77,6 +77,7 @@ function rig(options: Made = {}): Rig {
 
 const runMark = (run: string): Mark => ({ all: false, lists: false, runs: new Set([run]) });
 const TREE = "/v1/runs/r1/tree";
+const FINDINGS = "/v1/findings?run=r1&limit=1000";
 
 test("the next ask of a live run is the next whole minute of the daemon's time", () => {
   assert.equal(nextAsk({ at: "2026-03-02T10:00:30Z", taken: 100 }), 30_100);
@@ -84,13 +85,13 @@ test("the next ask of a live run is the next whole minute of the daemon's time",
   assert.equal(nextAsk({ at: "2026-03-02T10:00:59.999Z", taken: 5 }), 6);
 });
 
-test("the first load asks the tree, the nodes and the accounts, and the stream starts after its oldest answer", async () => {
+test("the first load asks the tree, the nodes, the accounts and the findings, and the stream starts after its oldest answer", async () => {
   const { shell, clock, asked, streams } = rig();
   shell.chosen.value = ["p1"];
   const followed = follow(shell, "r1", null, []);
   clock.move(0);
   await settle();
-  assert.deepEqual(asked, [TREE, "/v1/nodes?project=p1", "/v1/accounts?project=p1"]);
+  assert.deepEqual(asked, [TREE, "/v1/nodes?project=p1", "/v1/accounts?project=p1", FINDINGS]);
   assert.deepEqual(streams, [{ after: "c1", projects: ["p1"] }]);
   assert.equal(followed.loaded.value?.cursor, "c1");
   followed.stop();
@@ -107,7 +108,7 @@ test("a live run is asked again at the next whole minute of the daemon's time", 
   assert.deepEqual(asked, [], "no ask before the minute");
   clock.move(1);
   await settle();
-  assert.deepEqual(asked, [TREE, "/v1/nodes", "/v1/accounts"]);
+  assert.deepEqual(asked, [TREE, "/v1/nodes", "/v1/accounts", FINDINGS]);
   followed.stop();
 });
 
@@ -124,7 +125,7 @@ test("an ended run is asked again only on a mark", async () => {
   mark(runMark("r1"));
   clock.move(0);
   await settle();
-  assert.deepEqual(asked, [TREE, "/v1/nodes", "/v1/accounts"]);
+  assert.deepEqual(asked, [TREE, "/v1/nodes", "/v1/accounts", FINDINGS]);
   followed.stop();
 });
 
@@ -204,7 +205,7 @@ test("a change of the chosen projects asks everything, and the stream follows th
   await settle();
   clock.move(RELOAD_GAP_MS);
   await settle();
-  assert.deepEqual(asked, [TREE, "/v1/nodes?project=p1", "/v1/accounts?project=p1"]);
+  assert.deepEqual(asked, [TREE, "/v1/nodes?project=p1", "/v1/accounts?project=p1", FINDINGS]);
   assert.deepEqual(streams.at(-1)?.projects, ["p1"]);
   followed.stop();
 });

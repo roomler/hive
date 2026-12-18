@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 
 import type { FindingView, FindingViewPage } from "../../src/api/generated.ts";
-import { countOf, FINDINGS_MOST, findingsOf, loadFindings, measure, wordsOf } from "../../src/tabs/graph/model/findings.ts";
+import { countOf, countWords, FINDINGS_MOST, findingsOf, loadFindings, measure, wordsOf } from "../../src/tabs/graph/model/findings.ts";
 import { Renderer } from "../kit/render.ts";
 import { answering } from "./answers.ts";
 
@@ -93,6 +93,7 @@ test("a card counts the findings whose detector is shown, and keeps the others",
   assert.equal(countOf(findings, "r1"), 2);
   assert.equal(countOf(findings, "a9"), 0);
   assert.equal(countOf(null, "a1"), 0);
+  assert.deepEqual([0, 1, 2].map(countWords), ["", "1 finding", "2 findings"], "a card that shows none says no count");
 });
 
 test("the numbers of a finding are written in the shell's words by their unit, and what it rests on", () => {

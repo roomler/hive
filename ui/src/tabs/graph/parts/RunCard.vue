@@ -1,12 +1,12 @@
 <!-- The run card: the run's name, its project, its trigger, its shape and its ticket, its state, its
-run time beside its agent time, its requests, its agents, its tasks and its cost, each word of which
-is `../model/card.ts`'s. It takes the width of the drawing and the canvas's height for it. Its name
+run time beside its agent time, its requests, its agents, its tasks, its cost and the count of its
+findings, each word of which is `../model/card.ts`'s or `../model/findings.ts`'s. It takes the width of the drawing and the canvas's height for it. Its name
 is the button that opens it. Its first line is `top`, since the theme's `.head` is the bar of a page
 and would take room from the box. -->
 <script setup lang="ts">
 import type { RunCardWords } from "../model/card.ts";
 
-defineProps<{ words: RunCardWords; open: boolean; onOpen: () => void }>();
+defineProps<{ words: RunCardWords; findings: string; open: boolean; onOpen: () => void }>();
 </script>
 
 <template>
@@ -30,6 +30,7 @@ defineProps<{ words: RunCardWords; open: boolean; onOpen: () => void }>();
       <span>{{ words.agents }}</span>
       <span v-if="words.tasks !== ''">tasks {{ words.tasks }}</span>
       <span>{{ words.cost }}</span>
+      <span v-if="findings !== ''" class="findings">{{ findings }}</span>
     </p>
   </article>
 </template>

@@ -1,7 +1,7 @@
 // One run as one load gave it, drawn on the server from answers made in the test: a run outside the
 // chosen projects is not drawn and is offered with every project, a kind of card that did not load
-// is named, the run card, the agent cards and the cards of another kind say their words, and the
-// open card says what it loaded.
+// is named, the run card, the agent cards and the cards of another kind say their words, each card
+// counts its findings, and the open card says what it loaded and lists its findings.
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -61,4 +61,46 @@ test("the run card, each agent card and a card of another kind say their words",
   assert.doesNotMatch(html, /<p[^>]*>plan of the docs<\/p>/, "the title of a card of another kind is not one of its lines");
   assert.doesNotMatch(html, /NaN|undefined/);
   assert.match(html, /<form class="find" role="search"/);
+});
+
+/** A finding about the run `r1` made in the test, about the agent `agent` or about the run. */
+function finding(event: string, agent: string | null, shown = true) {
+  return {
+    event,
+    at: "2026-03-02T10:00:00Z",
+    run: "r1",
+    project: "p1",
+    detector: "cost.retries",
+    about: "cost",
+    agent,
+    session: null,
+    subject: null,
+    numbers: [],
+    rests_on: 2,
+    statement: `the sentence of ${event}`,
+    shown,
+  };
+}
+
+test("each card counts the findings that stand on it, and the open card lists them", async () => {
+  const findings = [finding("e4", "a1"), finding("e3", "a2", false), finding("e2", null), finding("e1", "a1")];
+  const loaded = await loadRun(answering(made({ findings })).api, "r1", "a1", [], null, null, all(), () => 0);
+  const html = await renderer.render(VIEW, { loaded, card: "a1" });
+  const card = (id: string) => html.slice(html.indexOf(`data-id="${id}"`), html.indexOf("</article>", html.indexOf(`data-id="${id}"`)));
+  assert.match(card("r1"), /<span class="findings"[^>]*>1 finding<\/span>/);
+  assert.match(card("a1"), /<span class="findings"[^>]*>2 findings<\/span>/);
+  assert.doesNotMatch(card("a2"), /finding/, "a card counts the findings of shown detectors alone");
+  const open = html.slice(html.indexOf('aria-label="Findings"'));
+  assert.match(open, /the sentence of e4[\s\S]*the sentence of e1/);
+  assert.doesNotMatch(open, /the sentence of e2|the sentence of e3/);
+  const run = await renderer.render(VIEW, { loaded, card: "r1" });
+  assert.match(run.slice(run.indexOf('aria-label="Findings"')), /the sentence of e2/);
+  const closed = await renderer.render(VIEW, { loaded, card: null });
+  assert.doesNotMatch(closed, /aria-label="Findings"/, "no card is open, and no findings are listed");
+  const plan = { id: "plan:p1", kind: "plan", parent: "a1", at: "2026-03-02T09:30:00Z", ended: false, words: ["plan of the docs"], data: null };
+  const kinds: CardKind[] = [{ name: "plan", load: async () => [plan], component: {} }];
+  const planned = await loadRun(answering(made({ findings })).api, "r1", null, kinds, null, null, all(), () => 0);
+  const other = await renderer.render(VIEW, { loaded: planned, card: "plan:p1" });
+  assert.match(other, /aria-pressed="true"[^>]*>plan of the docs</);
+  assert.doesNotMatch(other, /aria-label="Findings"/, "a card of another kind lists none");
 });
