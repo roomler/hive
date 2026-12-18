@@ -165,3 +165,24 @@ doctest *packages="--workspace":
 # beside it that compiles: docs/testing.md says the rule. Needs Node.
 twins:
     node tools/ci/twins.mjs
+
+# The release, block B22's. Each recipe is one step of the workflow of a release, which runs on a tag
+# v<version>, and runs the same on a person's machine. The scripts under tools/release say what each
+# does. A person who stamps a checkout takes the stamp back with git.
+
+# Without a tag, the tag of the run of the workflow, or else the version of a build that is no release.
+[doc("The version of a tag, whether it is a candidate and the tag before: `just release-version v0.1.0-rc.1`.")]
+release-version *tag:
+    node tools/release/version.mjs {{ tag }}
+
+# Write a version into the root manifest and the lock file, for the build of a release. It changes the checkout.
+release-stamp version:
+    node tools/release/version.mjs --stamp {{ version }}
+
+# The web UI, and the binary of a release for one target: `just release-build x86_64-unknown-linux-gnu`.
+release-build target: ui
+    node tools/release/build.mjs {{ target }}
+
+# Write SHA256SUMS of the archives in a folder.
+release-sums folder="dist":
+    node tools/release/sums.mjs {{ folder }}
