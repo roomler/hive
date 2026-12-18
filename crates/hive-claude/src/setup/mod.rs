@@ -26,16 +26,20 @@
 //!   that command and prints what it prints, so the person sees what they saw. Where there is none,
 //!   setup adds `{"type":"command","command":...}`.
 //!
-//! **The form `http`** ([`Form::Http`]): at each point but the start of a session the group holds
-//! a hook of the type `http`, `{"type":"http","url":"http://127.0.0.1:<port>/hooks/claude-code",
+//! **The form `http`** ([`Form::Http`]): at each point but the start of a session and the points
+//! that a rule can close, the group holds a hook of the type `http`,
+//! `{"type":"http","url":"http://127.0.0.1:<port>/hooks/claude-code",
 //! "headers":{"Authorization":"Bearer <key>"},"timeout":1}`, which the harness posts itself, with
 //! the key of the daemon that admits the path of a hook alone. Its `timeout` is [`HTTP_TIMEOUT`],
-//! and [`TIMEOUT`] at the ends of a turn and an interrupt, which hand the spool of their session
-//! ahead; there is none at the end of a session, as in the command. Such a hook has no `async`:
-//! the harness waits for each, whatever it says. The start of a session stays the command, as the
-//! status line does, since the harness takes no hook of the type `http` there and the start names
-//! the process of the harness. The address is `127.0.0.1` and not `localhost`, which may resolve
-//! to `::1`, where the daemon does not listen.
+//! and [`TIMEOUT`] at the failed end of a turn and an interrupt, which hand the spool of their
+//! session ahead; there is none at the end of a session, as in the command. Such a hook has no
+//! `async`: the harness waits for each, whatever it says. The start of a session stays the command,
+//! as the status line does, since the harness takes no hook of the type `http` there and the start
+//! names the process of the harness. The points that a rule can close ([`HookPoint::closable`])
+//! stay the command as well, as the form `command` writes them: a hook of the type `http` whose
+//! daemon is down fails as an error that does not block, and the call goes on, while only the
+//! binary of Hive can answer such a point when the daemon is not reached. The address is
+//! `127.0.0.1` and not `localhost`, which may resolve to `::1`, where the daemon does not listen.
 //!
 //! The home is written in so that a harness that runs without the `HIVE_HOME` that setup ran
 //! under still reaches that home, where the record holds the person's command: a status line that
@@ -140,7 +144,8 @@ pub enum Form {
     /// A command hook that runs the binary: the default.
     Command,
     /// A hook of the type `http`, which the harness posts itself, at every point but the start of a
-    /// session, which stays the command (the module doc, The form `http`).
+    /// session and the points that a rule can close, which stay the command (the module doc, The
+    /// form `http`).
     Http {
         /// The address that the harness posts to ([`hook_url`]).
         url: String,
@@ -409,7 +414,7 @@ fn holds_hive_handler(group: &Value) -> bool {
 fn handler(point: HookPoint, entries: &Entries) -> Write {
     let text = |text: &str| Write::String(text.to_owned());
     let mut members = match &entries.form {
-        Form::Http { url, key } if point != HookPoint::SessionStart => {
+        Form::Http { url, key } if point != HookPoint::SessionStart && !point.closable() => {
             let mut members = vec![
                 ("type".to_owned(), text("http")),
                 ("url".to_owned(), text(url)),

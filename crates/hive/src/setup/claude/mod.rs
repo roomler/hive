@@ -49,9 +49,10 @@
 //! where it stands: the person's command was in the record alone. It says so, and what the person
 //! can do, with the code 1.
 //!
-//! **The form `http`** (`--http`): Hive's hooks but the start of a session are of the type `http`,
-//! which the harness posts itself to the daemon with the key of the daemon that admits the path of a
-//! hook alone ([`hive_claude::setup::Form::Http`]); the start and the status line stay commands.
+//! **The form `http`** (`--http`): Hive's hooks but the start of a session and the points that a
+//! rule can close are of the type `http`, which the harness posts itself to the daemon with the key
+//! of the daemon that admits the path of a hook alone ([`hive_claude::setup::Form::Http`]); the
+//! start, the points that a rule can close and the status line stay commands.
 //! It is chosen profile by profile. Such a hook that finds no daemon is lost, so setup refuses the
 //! form where the daemon of the home does not start at logon (`hive daemon install`), and on Linux
 //! where lingering is off, since a user unit ends at logout while a session in a terminal

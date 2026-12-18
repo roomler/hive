@@ -780,9 +780,10 @@ fn set_mode(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
-/// The form http writes the key of the daemon into the hooks but the start, the file readable by
-/// its owner alone, and says what the form trusts; undo gives the bytes before with their mode,
-/// and the last undo of the form asks the daemon to forget the key.
+/// The form http writes the key of the daemon into the hooks but the start and the points that a
+/// rule can close, which stay commands of the binary as the start does, the file readable by its
+/// owner alone, and says what the form trusts; undo gives the bytes before with their mode, and
+/// the last undo of the form asks the daemon to forget the key.
 #[test]
 fn the_form_http_holds_the_key_for_its_owner_alone_and_undo_puts_the_file_back() {
     let place = Place::new("setup-http");
@@ -796,8 +797,27 @@ fn the_form_http_holds_the_key_for_its_owner_alone_and_undo_puts_the_file_back()
     let after: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
     let hooks = &after["hooks"];
     assert_eq!(hooks["SessionStart"][0]["hooks"][0]["type"], "command");
+    for point in [
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PermissionRequest",
+        "SubagentStop",
+        "Stop",
+    ] {
+        let handler = &hooks[point][0]["hooks"][0];
+        assert_eq!(
+            handler["type"], "command",
+            "{point}: a point that a rule can close stays a command: look at handler in crates/hive-claude/src/setup/mod.rs"
+        );
+        let start = &hooks["SessionStart"][0]["hooks"][0];
+        assert_eq!(
+            (&handler["command"], &handler["args"]),
+            (&start["command"], &start["args"]),
+            "{point}: the command is that of the start, the binary of Hive: {handler}"
+        );
+    }
     assert_eq!(
-        hooks["PreToolUse"][0]["hooks"][0],
+        hooks["PostToolUse"][0]["hooks"][0],
         serde_json::json!({
             "type": "http",
             "url": "http://127.0.0.1:4317/hooks/claude-code",

@@ -124,6 +124,27 @@ impl HookPoint {
         }
     }
 
+    /// Whether a rule may close this point: whether the reply of a hook can refuse there, so that a
+    /// rule that fails closed refuses at it while the daemon is not reached. These are the prompt,
+    /// the call of a tool and its permission, and the ends of a sub-agent and of a turn.
+    ///
+    /// Setup writes the hook of such a point as a command through the binary of Hive in every
+    /// form, and never of the type `http`: a hook of that type whose daemon is down fails as an
+    /// error that does not block, so the call goes on, while only the binary can answer a closed
+    /// point when the daemon is not reached. The set is fixed and does not follow the rules in
+    /// force, so a rule added later never meets a hook of the type `http` at a point that it
+    /// closes.
+    pub fn closable(self) -> bool {
+        matches!(
+            self,
+            Self::UserPromptSubmit
+                | Self::PreToolUse
+                | Self::PermissionRequest
+                | Self::SubagentStop
+                | Self::Stop
+        )
+    }
+
     /// Whether the harness waits for the hook of this point. Setup writes `"async": true` for
     /// every other point, so that the harness goes on at once and the hook's time is never the
     /// person's.
@@ -164,6 +185,32 @@ mod tests {
             assert_eq!(HookPoint::named(name), None, "{name}");
         }
         assert_eq!(HookPoint::READ.len(), 15);
+    }
+
+    #[test]
+    fn the_points_that_a_rule_can_close_are_those_whose_reply_can_refuse() {
+        let closable: Vec<&str> = HookPoint::READ
+            .iter()
+            .filter(|point| point.closable())
+            .map(|point| point.name())
+            .collect();
+        assert_eq!(
+            closable,
+            [
+                "UserPromptSubmit",
+                "PreToolUse",
+                "PermissionRequest",
+                "SubagentStop",
+                "Stop",
+            ]
+        );
+        for point in HookPoint::READ.iter().filter(|point| point.closable()) {
+            assert!(
+                point.rule_point().is_some(),
+                "{}: a point that a rule can close is a point of a rule",
+                point.name()
+            );
+        }
     }
 
     #[test]
