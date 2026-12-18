@@ -913,6 +913,29 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   assert.match(gate, /^ {10}if \[ "\$EVENT" = merge_group \] && \[ "\$macos" != true \]; then\n(?: {12}.*\n)*? {12}exit 1\n {10}fi$/m);
 });
 
+// ---- the start at logon
+
+// The tests of the start at logon register an entry with the system, so the variable that lets
+// them is set in the merge queue alone, on the last shard of each system, in the last step of the
+// test job, and nowhere else. The three steps before it ready a system each.
+test("the tests of the start at logon run in the merge queue alone, at the end of the last shard of each system's test job", () => {
+  const text = fs.readFileSync(path.join(root, ".github", "workflows", CI_WORKFLOW), "utf8").replace(/\r\n/g, "\n");
+  const tests = text.match(/^ {2}test:\n((?:(?: {4}.*)?\n)+)/m);
+  assert.ok(tests, "ci.yml has a job `test`");
+  const steps = tests[1].split(/^ {6}- name: /m).slice(1);
+  const when = "github\\.event_name == 'merge_group' && matrix\\.shard == matrix\\.shards";
+  const last = steps.at(-1);
+  assert.match(last, new RegExp(`^The tests of the start at logon\\n {8}if: ${when}\\n {8}env:\\n {10}HIVE_LOGON_TESTS: "1"\\n`));
+  assert.match(last, /^ {10}cargo test --locked -p hive --test daemon -- logon$/m);
+  assert.match(last, /^ {12}cargo test --locked -p hive --test setup -- logon$/m);
+  steps.slice(-4, -1).forEach((step, at) => {
+    const system = ["Linux", "macOS", "Windows"][at];
+    assert.match(step, new RegExp(`^Ready the start at logon on ${system}, .+\\n {8}if: ${when} && runner\\.os == '${system}'\\n`), system);
+  });
+  const named = text.split("\n").filter((line) => !line.trimStart().startsWith("#") && line.includes("HIVE_LOGON_TESTS"));
+  assert.equal(named.length, 1, "no other step sets the variable");
+});
+
 // ---- the kept builds
 
 // Whether a line of TOML opens a value that it does not close on the same line: an array, an inline
