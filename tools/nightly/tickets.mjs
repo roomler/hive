@@ -9,14 +9,31 @@
 // night leaves its ticket as it is.
 //
 // A ticket names a failure by the system and the test, as nextest names it, and holds nothing that
-// a test printed: what a test printed is in the reports of the run, which the ticket links.
+// a test printed: what a test printed is in the reports of the run, which the ticket links. A text
+// lists at most LISTED failures, each cut at LONGEST characters, and then one line that counts the
+// rest and names their set by a digest, so that a night on which hundreds of tests fail on four
+// systems stays within the 65,536 characters of a text of GitHub and its set is still compared;
+// the run lists them all.
 //
 // Only a run on the schedule on the main branch writes to the forge (record.mjs). Any other run
 // reads the open tickets and says what it would do.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+
+/** The associations to the repository of the author of a comment that speaks for it, as a member. */
+export const MEMBERS = ["OWNER", "MEMBER", "COLLABORATOR"];
+
+/** The lanes whose tickets accept a regression of a performance budget. */
+export const ACCEPTING = ["budgets", "soak"];
 
 /** The label of every ticket of the night. */
 export const LABEL = "nightly";
+
+/** The most failures that a text lists, and the most characters of one failure. */
+export const LISTED = 150, LONGEST = 200;
+
+/** The most failures that a comment lists as come and as gone, each. */
+export const COMMENTED = 100;
 
 /** @param {string} lane */
 export const markerOf = (lane) => `<!-- hive-nightly: ${lane} -->`;
@@ -31,10 +48,34 @@ export function laneOf(text) {
 }
 
 /**
- * A failure as a ticket holds it: one line, in code, without a backtick of its own.
+ * A failure as a ticket holds it, in code: `listedOf` made it one line without a backtick.
  * @param {string} failure
  */
-const lineOf = (failure) => `- \`${failure.replace(/[\r\n]+/g, " ").replace(/`/g, "'")}\``;
+const lineOf = (failure) => `- \`${failure}\``;
+
+/** The line that counts what a list leaves out. */
+const REST = /^and \d+ more, which the run lists \(set [0-9a-f]{16}\)$/;
+
+/**
+ * Each failure once, on one line, without a backtick, cut at LONGEST characters, in order; past
+ * LISTED of them, one more line that counts the rest and names the whole set by its digest. A list
+ * that is so already stays as it is.
+ * @param {string[]} failures
+ */
+export function listedOf(failures) {
+  if (failures.length === LISTED + 1 && REST.test(failures[LISTED])) return failures;
+  const set = setOf(failures);
+  if (set.length <= LISTED) return set;
+  const digest = createHash("sha256").update(set.join("\n")).digest("hex").slice(0, 16);
+  return [...set.slice(0, LISTED), `and ${set.length - LISTED} more, which the run lists (set ${digest})`];
+}
+
+/**
+ * At most `most` lines of a list, and one that counts the rest.
+ * @param {string[]} lines
+ * @param {number} most
+ */
+const cut = (lines, most) => (lines.length <= most ? lines : [...lines.slice(0, most), `and ${lines.length - most} more, which the run lists`]);
 
 /**
  * The failures that the text of a ticket holds, as `textOf` wrote them.
@@ -54,7 +95,7 @@ export function failuresOf(text) {
 }
 
 /** @param {string[]} failures */
-const setOf = (failures) => [...new Set(failures.map((f) => f.replace(/[\r\n]+/g, " ").replace(/`/g, "'")))].sort();
+const setOf = (failures) => [...new Set(failures.map((f) => f.replace(/[\r\n]+/g, " ").replace(/`/g, "'").slice(0, LONGEST)))].sort();
 
 /**
  * What to do for one lane: `open` holds the open ticket of the lane and the failures that its text
@@ -67,9 +108,9 @@ const setOf = (failures) => [...new Set(failures.map((f) => f.replace(/[\r\n]+/g
 export function planOf(lane, open, result) {
   if (result === null) return [];
   if (result.passed) return open ? [{ act: "close", ticket: open.number, lane }] : [];
-  const failures = setOf(result.failures);
+  const failures = listedOf(result.failures);
   if (!open) return [{ act: "open", lane, failures }];
-  const before = setOf(open.failures);
+  const before = open.failures;
   const changed = failures.length !== before.length || failures.some((f, i) => f !== before[i]);
   const edit = { act: /** @type {const} */ ("edit"), ticket: open.number, lane, failures };
   return changed ? [edit, { act: "comment", ticket: open.number, lane, failures, before }] : [edit];
@@ -92,8 +133,9 @@ export function textOf(lane, failures, night, run) {
     "",
     `The last night that failed: ${night}, [the run](${run}), whose artifacts hold the reports.`,
     "",
+    ...(ACCEPTING.includes(lane) ? ["A member accepts a regression with a comment `accept: <system> <budget> <measure>: <reason>`: the next night on which it regresses again is written as accepted, and its trend starts again there.", ""] : []),
     "Failures:",
-    ...setOf(failures).map(lineOf),
+    ...listedOf(failures).map(lineOf),
     "",
   ].join("\n");
   return { title: test === null ? `The nightly lane ${lane} fails` : titleOf(`The test ${test} is flaky`), body };
@@ -116,8 +158,8 @@ const titleOf = (title) => ([...title].length <= TITLE ? title : `${[...title].s
  * @param {string} run
  */
 export function commentOf(before, now, night, run) {
-  const added = setOf(now).filter((f) => !before.includes(f));
-  const gone = setOf(before).filter((f) => !now.includes(f));
+  const added = cut(now.filter((f) => !before.includes(f)), COMMENTED);
+  const gone = cut(before.filter((f) => !now.includes(f)), COMMENTED);
   return [
     `The night of ${night} fails otherwise, [the run](${run}).`,
     ...(added.length ? ["", "Fails now:", ...added.map(lineOf)] : []),
@@ -129,6 +171,7 @@ export function commentOf(before, now, night, run) {
 /**
  * The forge, as the keeper needs it, so that a test gives a stand-in.
  * @typedef {{ open: (label: string) => Promise<{ number: number, body: string }[]>,
+ *   comments: (ticket: number) => Promise<{ body: string, at: string, member: boolean }[]>,
  *   create: (title: string, body: string, label: string) => Promise<number>,
  *   edit: (ticket: number, title: string, body: string) => Promise<void>,
  *   comment: (ticket: number, body: string) => Promise<void>,
@@ -162,6 +205,10 @@ export function ghForge(repository, gh = ghRunner()) {
     async open(label) {
       const listed = JSON.parse(gh(["issue", "list", ...at, "--label", label, "--state", "open", "--json", "number,body", "--limit", "200"]));
       return listed.map((/** @type {any} */ t) => ({ number: Number(t.number), body: String(t.body ?? "") }));
+    },
+    async comments(ticket) {
+      const viewed = JSON.parse(gh(["issue", "view", String(ticket), ...at, "--json", "comments"]));
+      return (viewed.comments ?? []).map((/** @type {any} */ c) => ({ body: String(c.body ?? ""), at: String(c.createdAt ?? ""), member: MEMBERS.includes(c.authorAssociation) }));
     },
     async create(title, body, label) {
       if (!labelled) gh(["label", "create", label, ...at, "--description", "A lane of the nightly workflow that fails (block B23)", "--color", "d4c5f9", "--force"]);

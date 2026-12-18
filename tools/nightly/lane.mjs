@@ -3,7 +3,9 @@
 // Runs one lane of the night on one system, and writes a result for each ticket of the lane to
 // nightly-out/<ticket>-<system>.json, beside the report of nextest of each run, which is
 // nightly-out/<ticket>-<system>[-<try>].xml:
-//   { lane, system, night, passed, failures: [text], flaky: [test], reports: [file] }
+//   { lane, system, night, image, passed, failures: [text], flaky: [test], reports: [file] }
+// `image` names the image of the runner, as a hosted runner names it in ImageOS and ImageVersion,
+// or is null on a machine that names none: the record of the budgets says when it changed.
 // It ends with 0 where every ticket of the lane passed, and 1 otherwise, so that the job fails with
 // its lane while the job `record` still reads what it found.
 //
@@ -139,10 +141,10 @@ export function casesOf(xml) {
 /**
  * The result of one ticket of a lane on a system, from its runs: each the code that nextest ended
  * with and the tests of its report, or null where it left none.
- * @param {{ lane: string, ticket: string, system: string, night: string }} of
+ * @param {{ lane: string, ticket: string, system: string, night: string, image?: string | null }} of
  * @param {{ code: number | null, cases: ReturnType<typeof casesOf> | null, report: string | null }[]} runs
  */
-export function resultOf({ lane, ticket, system, night }, runs) {
+export function resultOf({ lane, ticket, system, night, image = null }, runs) {
   /** @type {Set<string>} */
   const failures = new Set();
   /** @type {Set<string>} */
@@ -154,13 +156,19 @@ export function resultOf({ lane, ticket, system, night }, runs) {
     }
     if (code !== 0 && !(cases ?? []).some((c) => c.outcome === "failed")) failures.add(`${system}: nextest ended with ${code === null ? "a signal" : `code ${code}`}, and its report names no test that failed`);
   }
-  return { lane: ticket, of: lane, system, night, passed: failures.size === 0, failures: [...failures].sort(), flaky: [...flaky].sort(), reports: runs.map((r) => r.report).filter((r) => r !== null) };
+  return { lane: ticket, of: lane, system, night, image, passed: failures.size === 0, failures: [...failures].sort(), flaky: [...flaky].sort(), reports: runs.map((r) => r.report).filter((r) => r !== null) };
 }
+
+/**
+ * The image of a hosted runner, as its variables ImageOS and ImageVersion name it, or null.
+ * @param {Record<string, string | undefined>} env
+ */
+export const imageOf = (env) => (env.ImageOS && env.ImageVersion ? `${env.ImageOS}-${env.ImageVersion}` : null);
 
 /**
  * Runs a lane and writes its results.
  * @param {string} lane
- * @param {{ system: string, night: string, scale?: number, tries?: number, targets?: Set<string>, root: string, target: string }} how
+ * @param {{ system: string, night: string, image?: string | null, scale?: number, tries?: number, targets?: Set<string>, root: string, target: string }} how
  * @param {(argv: string[], env: Record<string, string>) => number | null} [spawn] what runs a command, which a test replaces
  * @returns {boolean} whether every ticket of the lane passed
  */
@@ -185,7 +193,7 @@ export function runLane(lane, how, spawn = (argv, env) => spawnSync(argv[0], arg
   }
   let passed = true;
   for (const [ticket, ofTicket] of runs) {
-    const result = resultOf({ lane, ticket, system: how.system, night: how.night }, ofTicket);
+    const result = resultOf({ lane, ticket, system: how.system, night: how.night, image: how.image }, ofTicket);
     fs.writeFileSync(path.join(out, `${ticket}-${how.system}.json`), `${JSON.stringify(result, null, 2)}\n`);
     passed &&= result.passed;
   }
@@ -198,6 +206,7 @@ if (isMain(import.meta.url)) {
   const root = process.cwd();
   const target = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, "target");
   const number = (/** @type {string | undefined} */ value, /** @type {number} */ otherwise) => (value === undefined ? otherwise : Number.parseInt(value, 10));
-  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", scale: number(flags.scale, 16), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
+  const image = imageOf(process.env);
+  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, 16), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
   process.exitCode = passed ? 0 : 1;
 }

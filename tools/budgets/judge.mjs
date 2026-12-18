@@ -1,0 +1,148 @@
+// The judge of the performance budgets: the measures of a night on one system against the trend of
+// the nights before it on that system.
+//
+// A measure is a line `hive-budget {...}` that a test printed (hive_testkit::nightly::budget), as
+// { budget, measure, unit, value } with `better` ("lower" unless it says "higher") and `judged`
+// (true unless it says false, for a measure that only gives context). Every test of the lane also
+// gives the measure `seconds` of a budget named after the test, from the time that nextest gave it,
+// so that a soak or a load test is timed from outside. The lane runs the budgets several times, and
+// the value of a measure for the night is the median of its tries.
+//
+// The window of a measure is the last WINDOW nights on the same system whose verdict was held,
+// improved, learning or accepted, from the last accepted night on: a night that regressed never
+// enters it. A measure regresses where its value is worse than the median of the window by more
+// than the larger of SHARE of that median and SPREAD median absolute deviations of the window, and
+// improves where it is better by as much. With fewer than LEARNING nights in the window the verdict
+// is learning, and nothing fails. A measure of context is kept and never judged. A regression is
+// accepted by a comment of a member on the ticket of the lane, `accept: <system> <budget>
+// <measure>: <reason>`: the next night of that measure is written as accepted, and its window
+// starts again there.
+//
+// On a real node the budget is held as a bound, and not as a trend: that is the selftest of the
+// nodes (block B25), whose numbers come back through a comment on the ticket of the nodes.
+import { casesOf } from "../nightly/lane.mjs";
+
+/** The nights of a window. */
+export const WINDOW = 14;
+/** The nights that a window needs before it judges. */
+export const LEARNING = 5;
+/** The share of the median that a regression passes: a fifth. */
+export const SHARE = 0.2;
+/** The median absolute deviations of the window that a regression passes, where they are more than the share. */
+export const SPREAD = 3;
+/** The mark of a line of a measure. */
+export const MARK = "hive-budget ";
+/** The units that a measure may have. */
+export const UNITS = ["ms", "seconds", "count", "bytes", "per_second", "share"];
+
+/**
+ * A measure from one line that a test printed, or null where the line is none.
+ * @param {string} line
+ * @returns {{ budget: string, measure: string, unit: string, value: number, better: "lower" | "higher", judged: boolean } | null}
+ */
+export function measureOf(line) {
+  if (!line.startsWith(MARK)) return null;
+  let read;
+  try {
+    read = JSON.parse(line.slice(MARK.length));
+  } catch {
+    return null;
+  }
+  if (read === null || typeof read !== "object" || Array.isArray(read)) return null;
+  const { budget, measure, unit, value, better = "lower", judged = true } = read;
+  const named = (/** @type {unknown} */ name) => typeof name === "string" && /^[a-z0-9_]+(\.[a-z0-9_]+)*$/.test(name);
+  if (!named(budget) || !named(measure) || !UNITS.includes(unit) || typeof value !== "number" || !Number.isFinite(value)) return null;
+  if ((better !== "lower" && better !== "higher") || typeof judged !== "boolean") return null;
+  return { budget, measure, unit, value, better, judged };
+}
+
+/**
+ * The measures of a report of nextest: the lines `hive-budget` of each test that passed, and the
+ * seconds of each test that passed. A test that failed measures nothing: its failure is the lane's.
+ * @param {string} xml
+ */
+export function measuresOf(xml) {
+  return casesOf(xml)
+    .filter((c) => c.outcome === "passed" || c.outcome === "flaky")
+    .flatMap((c) => [
+      ...c.out.split(/\r?\n/).map(measureOf).filter((m) => m !== null),
+      { budget: c.test.replace(" ", "/"), measure: "seconds", unit: "seconds", value: c.seconds, better: /** @type {const} */ ("lower"), judged: true },
+    ]);
+}
+
+/**
+ * The median of numbers. The median of none is NaN.
+ * @param {number[]} values
+ */
+export function median(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  if (sorted.length === 0) return NaN;
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+/**
+ * The median absolute deviation of numbers from their median.
+ * @param {number[]} values
+ */
+export const deviation = (values) => median(values.map((v) => Math.abs(v - median(values))));
+
+/**
+ * The values of a night, one for each measure: the median of its tries.
+ * @param {ReturnType<typeof measuresOf>[]} tries the measures of each try
+ */
+export function nightOf(tries) {
+  /** @type {Map<string, { budget: string, measure: string, unit: string, better: string, judged: boolean, values: number[] }>} */
+  const found = new Map();
+  for (const measures of tries)
+    for (const m of measures) {
+      const key = `${m.budget} ${m.measure}`;
+      const seen = found.get(key) ?? { budget: m.budget, measure: m.measure, unit: m.unit, better: m.better, judged: m.judged, values: [] };
+      if (seen.unit !== m.unit || seen.better !== m.better) throw new Error(`${key} is measured in ${seen.unit}, ${seen.better} better, and in ${m.unit}, ${m.better} better`);
+      seen.judged &&= m.judged;
+      seen.values.push(m.value);
+      found.set(key, seen);
+    }
+  return new Map([...found].map(([key, { values, ...m }]) => [key, { ...m, value: median(values), tries: values.length }]));
+}
+
+/**
+ * The window of a measure: the values of the last WINDOW nights that count, from the last accepted
+ * night on, of its lines on one system, oldest first.
+ * @param {{ value: number, verdict: string }[]} history
+ */
+export function windowOf(history) {
+  const from = history.findLastIndex((n) => n.verdict === "accepted");
+  return history
+    .slice(Math.max(from, 0))
+    .filter((n) => ["held", "improved", "learning", "accepted"].includes(n.verdict))
+    .slice(-WINDOW)
+    .map((n) => n.value);
+}
+
+/**
+ * The verdict on the value of a night against its window.
+ * @param {number} value
+ * @param {number[]} window
+ * @param {{ better?: string, judged?: boolean }} [how]
+ * @returns {{ verdict: "context" | "learning" | "held" | "improved" | "regressed", median?: number, deviation?: number, limit?: number }}
+ */
+export function verdictOf(value, window, { better = "lower", judged = true } = {}) {
+  if (!judged) return { verdict: "context" };
+  if (window.length < LEARNING) return { verdict: "learning" };
+  const centre = median(window);
+  const spread = deviation(window);
+  const margin = Math.max(SHARE * Math.abs(centre), SPREAD * spread);
+  const worse = better === "higher" ? centre - value : value - centre;
+  const verdict = worse > margin ? "regressed" : -worse > margin ? "improved" : "held";
+  return { verdict, median: centre, deviation: spread, limit: better === "higher" ? centre - margin : centre + margin };
+}
+
+/**
+ * The regressions that comments accept, one for each line `accept: <system> <budget> <measure>: <reason>`
+ * with a reason.
+ * @param {string} text
+ */
+export function acceptedOf(text) {
+  return [...text.matchAll(/^accept: ([a-z0-9_]+(?:-[a-z0-9_]+)+) (\S+) (\S+): *(\S.*?)\s*$/gm)].map(([, system, budget, measure, reason]) => ({ system, budget, measure, reason }));
+}

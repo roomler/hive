@@ -14,21 +14,27 @@
 // writes the history and the tickets. Any other run, a lane tried on a branch by hand among them,
 // writes what it would do to the summary of its job and changes nothing. It ends with 1 where it
 // could not write what it should; a lane that failed fails its own job, not this one.
+//
+// The measures of the performance budgets and of the soak are judged here, against the trend of the
+// nights in the history (tools/budgets/trend.mjs): a measure that regressed fails the ticket of its
+// lane, and the record adds a line for each measure to `trend/<system>.jsonl`.
 import fs from "node:fs";
 import path from "node:path";
+import { acceptsOf, judgeNight, MEASURED, nightsOf, tableOf, trendOf } from "../budgets/trend.mjs";
 import { isMain } from "../ci/main.mjs";
 import { flakyOf, MARKS } from "./flaky.mjs";
 import { addToHistory, ghHistory, linesOf, NIGHTS } from "./history.mjs";
 import { flagsOf, LANES, SYSTEMS } from "./plan.mjs";
-import { ghForge, keepTickets, LABEL } from "./tickets.mjs";
+import { ghForge, keepTickets, LABEL, laneOf } from "./tickets.mjs";
 
 /** The tickets of each lane: a lane may report to more than one. */
 export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests"] };
 
 /**
- * The results that the lanes wrote, read from every file `<ticket>-<system>.json` under a folder.
+ * The results that the lanes wrote, read from every file `<ticket>-<system>.json` under a folder,
+ * each with the folder in which it lies, beside its reports.
  * @param {string} folder
- * @returns {{ lane: string, system: string, passed: boolean, failures: string[] }[]}
+ * @returns {{ lane: string, system: string, passed: boolean, failures: string[], image?: string | null, reports?: string[], folder: string }[]}
  */
 export function readResults(folder) {
   /** @type {any[]} */
@@ -39,7 +45,7 @@ export function readResults(folder) {
     const result = JSON.parse(fs.readFileSync(file, "utf8"));
     const known = typeof result.lane === "string" && typeof result.system === "string" && typeof result.passed === "boolean" && Array.isArray(result.failures);
     if (!known) throw new Error(`${path.relative(folder, file)} is no result of a lane: it names no lane, system, passed and failures`);
-    results.push(result);
+    results.push({ ...result, folder: entry.parentPath });
   }
   return results;
 }
@@ -85,6 +91,9 @@ export function nightLineOf({ night, event, run, commit }, outcomes) {
   return { night, event, run, commit, lanes };
 }
 
+/** The failure of a lane that measured on a night whose trend could not be judged. */
+export const UNJUDGED = "the trend of the night could not be judged";
+
 /**
  * The record of a night.
  * @param {{ folder: string, night: string, event: string, run: string, commit: string, lanes: string[], jobs: Record<string, { result: string }>, act: boolean }} given
@@ -94,12 +103,30 @@ export function nightLineOf({ night, event, run, commit }, outcomes) {
 export async function record(given, io) {
   const results = readResults(given.folder);
   const outcomes = outcomesOf(results, given);
-  const line = nightLineOf(given, outcomes);
   let whole = true;
   io.print(`## The record of the night of ${given.night}`);
   io.print("");
-  /** @type {Map<string, unknown[]>} */
-  const additions = new Map([[NIGHTS, [line]]]);
+  /** @type {Map<string, any[]>} */
+  let trends = new Map();
+  try {
+    trends = await judgeTrends(given, results, outcomes, io);
+    for (const text of tableOf(trends)) io.print(text);
+  } catch (error) {
+    whole = false;
+    trends = new Map();
+    io.print(`The budgets could not be judged: ${/** @type {Error} */ (error).message}`);
+    // A night whose measures could not be judged is no night that passed: the ticket of each lane
+    // that measured stays open, or opens, and the night is written as failed.
+    for (const ticket of MEASURED) {
+      const outcome = outcomes.get(ticket);
+      if (!outcome) continue;
+      outcome.passed = false;
+      outcome.failures.push(UNJUDGED);
+    }
+  }
+  io.print("");
+  /** @type {unknown[]} */
+  let marks = [];
   /** @type {Map<string, { passed: boolean, failures: string[] }>} */
   let flakyTickets = new Map();
   if (outcomes.get("tests")) {
@@ -107,7 +134,7 @@ export async function record(given, io) {
       const head = await io.history.head();
       const past = head === null ? [] : linesOf(await io.history.read(MARKS, head));
       const flaky = flakyOf(given.night, results, past, await io.forge.open(LABEL));
-      if (flaky.marks.length) additions.set(MARKS, flaky.marks);
+      marks = flaky.marks;
       flakyTickets = flaky.tickets;
       for (const text of flaky.printed) io.print(text);
     } catch (error) {
@@ -116,11 +143,14 @@ export async function record(given, io) {
     }
     io.print("");
   }
+  const line = nightLineOf(given, outcomes);
   for (const [ticket, outcome] of outcomes) io.print(`- ${ticket}: ${line.lanes[ticket]}${outcome && !outcome.passed ? `, ${outcome.failures.length} failing` : ""}`);
   io.print("");
   try {
+    const additions = new Map([[NIGHTS, [line]], ...[...trends].map(([system, lines]) => /** @type {[string, unknown[]]} */ ([trendOf(system), lines]))]);
+    if (marks.length) additions.set(MARKS, marks);
     if (given.act) io.print(`The history: the night is commit ${await addToHistory(io.history, additions, `The night of ${given.night}`)} of the branch.`);
-    else io.print(`The history: a run that is not on the schedule on the main branch adds nothing. It would add to ${NIGHTS}: \`${JSON.stringify(line)}\`, and ${additions.get(MARKS)?.length ?? 0} marks of flaky tests to ${MARKS}.`);
+    else io.print(`The history: a run that is not on the schedule on the main branch adds nothing. It would add to ${NIGHTS}: \`${JSON.stringify(line)}\`, ${[...trends.values()].flat().length} lines of measures to the trends, and ${marks.length} marks of flaky tests to ${MARKS}.`);
   } catch (error) {
     whole = false;
     io.print(`The history could not be written: ${/** @type {Error} */ (error).message}`);
@@ -134,6 +164,37 @@ export async function record(given, io) {
     io.print(`The tickets could not be kept: ${/** @type {Error} */ (error).message}`);
   }
   return whole;
+}
+
+/**
+ * Judges the measures of the night against the trends of the history, adds what regressed to the
+ * failures of the ticket of its lane, and gives the lines of the trend of each system. A lane that
+ * did not run is not judged.
+ * @param {{ night: string, run: string, commit: string }} given
+ * @param {ReturnType<typeof readResults>} results
+ * @param {Map<string, { passed: boolean, failures: string[] } | null>} outcomes
+ * @param {{ history: import("./history.mjs").History, forge: import("./tickets.mjs").Forge }} io
+ */
+export async function judgeTrends(given, results, outcomes, io) {
+  const nights = nightsOf(results.filter((r) => outcomes.get(r.lane)));
+  /** @type {Map<string, any[]>} */
+  const trends = new Map();
+  if (nights.size === 0) return trends;
+  const head = await io.history.head();
+  const open = (await io.forge.open(LABEL)).filter((t) => MEASURED.includes(laneOf(t.body) ?? ""));
+  const accepts = acceptsOf((await Promise.all(open.map((t) => io.forge.comments(t.number)))).flat());
+  for (const [system, night] of nights) {
+    const past = head === null ? [] : linesOf(await io.history.read(trendOf(system), head));
+    const judged = judgeNight({ ...given, system, image: night.image }, night.measures, past, accepts);
+    if (judged.lines.length) trends.set(system, judged.lines);
+    for (const [ticket, failures] of judged.failures) {
+      const outcome = outcomes.get(ticket);
+      if (!outcome) continue;
+      outcome.failures.push(...failures);
+      outcome.passed = false;
+    }
+  }
+  return trends;
 }
 
 if (isMain(import.meta.url)) {
