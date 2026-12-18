@@ -1,0 +1,339 @@
+//! The user of this process and the session that it runs in, as setup needs to know them before
+//! its first step.
+//!
+//! - **Elevated** ([`elevated`]). Setup and undo refuse a process that runs as root, as SYSTEM, or
+//!   on Windows with the full token that an administrator asks User Account Control for (Run as
+//!   administrator), before any step: the binary, the path, the entry of the start at logon and
+//!   the profiles would be another user's, or made with rights that the user cannot change. The
+//!   person runs `hive setup` as themselves. An administrator whose session holds one token, as
+//!   where User Account Control is off, as on the hosted runners of CI, runs as themselves. A token
+//!   that does not read is refused as well ([`judged`]): the refusal fails closed.
+//! - **The start at logon** ([`logon`]). `hive daemon install` (block B14) registers an entry with
+//!   the system's start at logon, which some sessions cannot reach: Linux without a manager of the
+//!   user (a container, WSL without systemd), where `systemctl --user` finds no
+//!   `$XDG_RUNTIME_DIR/systemd/private`, and macOS without a graphical session of the user, as over
+//!   SSH, where the domain `gui/<uid>` of launchd is missing. Setup starts the daemon once with
+//!   `hive daemon start` there, and says so. The look reads files and starts no program: on Linux
+//!   it looks for that socket, and on macOS it asks whether the console is the user's.
+//!
+//! The calls of the system that name the user of the process and read the token of Windows are
+//! not in the standard library: the unsafe code is allowed by name in the two inner modules.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use hive_core::place::System;
+
+/// The console of macOS, whose owner is the user logged in to the graphical session.
+pub const CONSOLE: &str = "/dev/console";
+
+/// What the token of a Windows process says: whether it is the full token of a split pair, and
+/// whether its user is SYSTEM. `None` where that part of the token does not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Token {
+    /// Whether the token is the full one of a split pair (Run as administrator).
+    pub full: Option<bool>,
+    /// Whether the user of the token is SYSTEM.
+    pub system: Option<bool>,
+}
+
+/// Whether the process runs as root, as SYSTEM, or with an elevated token of Windows.
+pub fn elevated() -> bool {
+    #[cfg(unix)]
+    {
+        root(user::effective())
+    }
+    #[cfg(windows)]
+    {
+        judged(token::read())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Whether the effective user `uid` of a process is root.
+pub fn root(uid: u32) -> bool {
+    uid == 0
+}
+
+/// Whether a token of Windows is refused: the full token of a split pair, the token of SYSTEM, and
+/// a token that cannot be opened (`None`) or of which a part does not read. A token that the
+/// system does not let this process read is no proof that it is not elevated, so it is refused.
+pub fn judged(token: Option<Token>) -> bool {
+    token.is_none_or(|token| token.full != Some(false) || token.system != Some(false))
+}
+
+/// The effective user of this process, on the systems that have one.
+pub fn user() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(user::effective())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The owner of the file at `path`, on the systems that have file modes. A file that is not there
+/// has none.
+pub fn owner(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).ok().map(|metadata| metadata.uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Whether the system's start at logon can be reached from this session (the module doc). `env`
+/// reads a variable of the environment, `exists` says whether a path is there, `owner` gives
+/// the owner of a file ([`owner`]) and `user` is the effective user of this process
+/// ([`user()`]). On macOS the session reaches it where the owner of [`CONSOLE`] is the user,
+/// which is so where the user is logged in to the graphical session.
+pub fn logon(
+    system: System,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    exists: &dyn Fn(&Path) -> bool,
+    owner: &dyn Fn(&Path) -> Option<u32>,
+    user: Option<u32>,
+) -> bool {
+    match system {
+        System::Windows => true,
+        System::Linux => env("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|folder| folder.is_absolute())
+            .is_some_and(|folder| exists(&folder.join("systemd").join("private"))),
+        System::MacOs => user.is_some_and(|user| owner(Path::new(CONSOLE)) == Some(user)),
+    }
+}
+
+/// The user of this process on the systems that have file modes.
+#[cfg(unix)]
+#[allow(
+    unsafe_code,
+    reason = "the call of the system that names the effective user of this process, which the standard library does not give"
+)]
+mod user {
+    /// The effective user of this process.
+    pub(super) fn effective() -> u32 {
+        // SAFETY: the call takes nothing, reads the user of the process and cannot fail.
+        unsafe { libc::geteuid() }
+    }
+}
+
+/// The token of this process on Windows.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "the calls of Windows that open the token of this process and read its type of elevation and its user, which the standard library does not give"
+)]
+mod token {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, IsWellKnownSid, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER,
+        TokenElevationType, TokenElevationTypeFull, TokenUser, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    /// The most bytes of the user of a token: a `TOKEN_USER` and a SID of at most 68 bytes.
+    const USER_MOST: usize = 128;
+
+    use super::Token;
+
+    /// What the token of this process says ([`super::judged`] judges it): whether it is the full
+    /// token of an administrator that the user asked for (Run as administrator, where User Account
+    /// Control splits the token), and whether it is the token of SYSTEM. An administrator whose
+    /// session has no split token, as where User Account Control is off, runs setup as themselves,
+    /// in their own folders and keys. `None` where the token does not open.
+    pub(super) fn read() -> Option<Token> {
+        let mut raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: the handle of the current process is a pseudo handle that needs no closing, and
+        // the call writes one handle into `raw`.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) } == 0 {
+            return None;
+        }
+        // SAFETY: the call gave a handle of a token, which this value owns and closes.
+        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        Some(Token {
+            full: full(&token),
+            system: system(&token),
+        })
+    }
+
+    /// Whether the token is the full one of a split pair: `None` where it does not read.
+    fn full(token: &OwnedHandle) -> Option<bool> {
+        let mut kind: TOKEN_ELEVATION_TYPE = 0;
+        let mut size = 0_u32;
+        let length = u32::try_from(size_of::<TOKEN_ELEVATION_TYPE>()).unwrap_or(u32::MAX);
+        // SAFETY: the buffer is a TOKEN_ELEVATION_TYPE of the length given, and the token is open.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenElevationType,
+                (&raw mut kind).cast(),
+                length,
+                &raw mut size,
+            )
+        };
+        (read != 0).then_some(kind == TokenElevationTypeFull)
+    }
+
+    /// Whether the user of the token is SYSTEM: `None` where it does not read.
+    fn system(token: &OwnedHandle) -> Option<bool> {
+        // A buffer of pointers' alignment, as TOKEN_USER asks.
+        let mut buffer = [0_usize; USER_MOST / size_of::<usize>()];
+        let mut size = 0_u32;
+        let length = u32::try_from(size_of_val(&buffer)).unwrap_or(u32::MAX);
+        // SAFETY: the buffer is aligned for a TOKEN_USER and of the length given, and the token is
+        // open. The call writes the TOKEN_USER and the SID that it points to into the buffer.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &raw mut size,
+            )
+        };
+        if read == 0 {
+            return None;
+        }
+        // SAFETY: the call wrote a whole TOKEN_USER at the start of the buffer, whose SID lies in
+        // the buffer, which lives until the end of this function.
+        Some(unsafe {
+            let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
+            IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A full path of the system that runs the test, for an invented folder.
+    fn full(parts: &[&str]) -> PathBuf {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        parts
+            .iter()
+            .fold(PathBuf::from(root), |path, part| path.join(part))
+    }
+
+    #[test]
+    fn linux_reaches_the_start_at_logon_where_the_manager_of_the_user_has_its_socket() {
+        let runtime = |named: Option<PathBuf>| {
+            move |name: &str| {
+                (name == "XDG_RUNTIME_DIR").then(|| named.clone().map(OsString::from))?
+            }
+        };
+        let runs = full(&["run", "user", "1000"]);
+        let socket = runs.join("systemd").join("private");
+        let there = |path: &Path| path == socket;
+        let nobody = |_: &Path| None;
+        assert!(logon(
+            System::Linux,
+            &runtime(Some(runs)),
+            &there,
+            &nobody,
+            None
+        ));
+        assert!(
+            !logon(System::Linux, &runtime(None), &there, &nobody, None),
+            "a session without XDG_RUNTIME_DIR, as in a container, reaches no manager"
+        );
+        assert!(
+            !logon(
+                System::Linux,
+                &runtime(Some(full(&["run", "user", "1001"]))),
+                &there,
+                &nobody,
+                None
+            ),
+            "a runtime folder without the socket of systemd is no manager"
+        );
+        assert!(
+            !logon(
+                System::Linux,
+                &runtime(Some(PathBuf::from("run/user/1000"))),
+                &|_| true,
+                &nobody,
+                None
+            ),
+            "a runtime folder that is no full path counts for none"
+        );
+        assert!(logon(
+            System::Windows,
+            &runtime(None),
+            &|_| false,
+            &nobody,
+            None
+        ));
+    }
+
+    #[test]
+    fn macos_reaches_the_start_at_logon_where_the_console_is_the_users() {
+        let none = |_: &str| None;
+        let no_file = |_: &Path| false;
+        let console_of = |uid: u32| move |path: &Path| (path == Path::new(CONSOLE)).then_some(uid);
+        assert!(logon(
+            System::MacOs,
+            &none,
+            &no_file,
+            &console_of(501),
+            Some(501)
+        ));
+        assert!(
+            !logon(System::MacOs, &none, &no_file, &console_of(502), Some(501)),
+            "a console of another user, as over SSH while another user is logged in"
+        );
+        assert!(
+            !logon(System::MacOs, &none, &no_file, &|_| None, Some(501)),
+            "a console that does not read"
+        );
+        assert!(
+            !logon(System::MacOs, &none, &no_file, &console_of(501), None),
+            "a process whose user is not known"
+        );
+    }
+
+    #[test]
+    fn root_and_an_elevated_or_unread_token_are_refused() {
+        assert!(root(0), "root");
+        assert!(!root(1000), "a user");
+        let token = |full, system| Some(Token { full, system });
+        assert!(!judged(token(Some(false), Some(false))), "a user's token");
+        assert!(judged(token(Some(true), Some(false))), "the full token");
+        assert!(judged(token(Some(false), Some(true))), "SYSTEM");
+        assert!(
+            judged(token(None, Some(false))),
+            "an elevation that does not read"
+        );
+        assert!(
+            judged(token(Some(false), None)),
+            "a user that does not read"
+        );
+        assert!(judged(None), "a token that does not open");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_owner_of_a_file_is_its_users_and_a_missing_file_has_none() {
+        let home = hive_testkit::runner::home::Home::new("setup-session-owner")
+            .expect("a folder of the test");
+        let file = home.folder().join("console");
+        std::fs::write(&file, b"").expect("a file is written");
+        assert_eq!(owner(&file), user());
+        assert_eq!(owner(&home.folder().join("missing")), None);
+    }
+}
