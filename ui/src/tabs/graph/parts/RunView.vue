@@ -3,9 +3,11 @@ outside the chosen projects is not drawn: the tab says so, and offers the same r
 project. Else the run is drawn on the canvas as a tree of cards (`../canvas/Canvas.vue`), laid out
 at the width of the canvas divided by its zoom (`../layout/layout.ts`), with the folds of the run
 kept for the life of the page (`../model/folds.ts`). The run card and each agent card say the words of
-`../model/card.ts`, an agent of more than one generation with its strip (`../model/strip.ts`); a card of
-another kind says its own words. Find (`../model/find.ts`) marks the cards whose words hold its
-text, those in a folded subtree too, and goes to the next of them, unfolding the cards above it. -->
+`../model/card.ts`, an agent of more than one generation with its strip (`../model/strip.ts`), and the
+count of the findings that stand on them (`../model/findings.ts`); a card of another kind says its
+own words. The open run card or agent card lists its findings. Find (`../model/find.ts`) marks the
+cards whose words hold its text, those in a folded subtree too, and goes to the next of them,
+unfolding the cards above it. -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
@@ -18,11 +20,13 @@ import { layout } from "../layout/layout.ts";
 import type { RunLoaded } from "../load.ts";
 import { type AgentCardWords, agentCardOf, type Names, runCardOf, wordsOf } from "../model/card.ts";
 import { find, going } from "../model/find.ts";
+import { countOf, countWords, findingsOf } from "../model/findings.ts";
 import { folds } from "../model/folds.ts";
 import { type Strip, stripOf } from "../model/strip.ts";
 import { shown, treeOf } from "../model/tree.ts";
 import AgentCard from "./AgentCard.vue";
 import Find from "./Find.vue";
+import Findings from "./Findings.vue";
 import Inside from "./Inside.vue";
 import NameCard from "./NameCard.vue";
 import RunCard from "./RunCard.vue";
@@ -34,6 +38,13 @@ const view = computed(() => props.loaded.tree.item.run);
 const state = computed(() => runState(view.value));
 const everyProject = computed(() => write({ tab: "graph", projects: null, within: [view.value.run.id] }));
 const openAgent = computed(() => props.loaded.tree.item.agents.find((agent) => agent.agent.id === props.card) ?? null);
+const findings = computed(() =>
+  findingsOf(view.value.run.id, props.loaded.findings, new Set(props.loaded.tree.item.agents.map((agent) => agent.agent.id))),
+);
+/** The findings of the open card, where it is the run card or an agent card. */
+const openFindings = computed(() =>
+  props.card !== null && (props.card === view.value.run.id || openAgent.value !== null) ? (findings.value.byCard.get(props.card) ?? []) : null,
+);
 
 /** The size of the canvas, as it last said it, and a size to lay out in before it has said one. */
 const width = ref(1024);
@@ -97,7 +108,7 @@ const cards = computed(() => {
     folded: null,
     label: `Run ${view.value.run.name}, ${state.value.words}`,
     component: RunCard,
-    props: { words: runCardOf(view.value), open: props.card === run, onOpen: opener(run) },
+    props: { words: runCardOf(view.value), findings: countWords(countOf(findings.value, run)), open: props.card === run, onOpen: opener(run) },
   });
   const agents = new Map(props.loaded.tree.item.agents.map((agent) => [agent.agent.id, agent]));
   const others = new Map(props.loaded.others.map((other) => [other.id, other]));
@@ -117,7 +128,7 @@ const cards = computed(() => {
         ...entry,
         label: `${words.number} ${words.name}, ${words.state}`,
         component: AgentCard,
-        props: { words, strip, open: props.card === id, onOpen: opener(id) },
+        props: { words, strip, findings: countWords(countOf(findings.value, id)), open: props.card === id, onOpen: opener(id) },
       });
     } else {
       const lines = others.get(id)?.words ?? [id];
@@ -179,5 +190,6 @@ function size(across: number, down: number): void {
     <section v-if="openAgent !== null && loaded.inside !== null" class="inside" :aria-label="`Inside ${openAgent.agent.name}`">
       <Inside :loaded="loaded" :inside="loaded.inside" :view="openAgent" @close="emit('open', null)" />
     </section>
+    <Findings v-if="openFindings !== null" :findings="openFindings" :more="findings.more" />
   </section>
 </template>

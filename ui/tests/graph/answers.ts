@@ -1,5 +1,5 @@
 // Answers of the API made in the test, for the tests of what the graph asks and when: a run `r1` of
-// project `p1` with two agents, its lists, and what is inside a card. Each answer bears a cursor of
+// project `p1` with two agents, its lists, its findings, and what is inside a card. Each answer bears a cursor of
 // its own, `c1`, `c2` and so on in the order in which they are asked, so that a test reads which
 // answer a load holds as its oldest. The names are invented.
 
@@ -13,6 +13,8 @@ export interface Made {
   ended?: string;
   /** The `next` of the list of runs: more runs than it holds. */
   next?: string;
+  /** The findings about the run, newest first: none where it names none. */
+  findings?: unknown[];
 }
 
 /** The counter of the cursors given. */
@@ -63,6 +65,7 @@ export function made(made: Made = {}): Answer {
     if (path === "/v1/runs") return page([RUN_VIEW(made)], made.next ?? null);
     if (path === "/v1/runs/r1/tree") return { at, cursor, item: { run: RUN_VIEW(made), agents: [AGENT("a1", null), AGENT("a2", "a1")], sessions: [] } };
     if (path === "/v1/nodes" || path === "/v1/accounts" || path === "/v1/events") return page([]);
+    if (path === "/v1/findings") return page(made.findings ?? []);
     if (path?.startsWith("/v1/agents/")) return { at, cursor, item: { tools: [] } };
     return undefined;
   };

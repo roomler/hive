@@ -326,6 +326,7 @@ function props(view: AgentView, uses: Uses, events: EventItem[], next: string | 
     accounts: ACCOUNTS,
     others: [],
     failed: [],
+    findings: { at: AT, cursor: "c-findings", items: [], narrowed: null, next: null },
     inside,
     chosen: null,
     outside: false,

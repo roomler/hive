@@ -7,13 +7,14 @@
 //   or an agent that the tree does not hold, stands on the run card.
 // - Its numbers are written in the shell's words by their unit: `cost $4.10`, `share 46%`.
 // - A finding whose detector is not shown is kept, and the card says it apart, where the person asks
-//   for it: a card counts the shown findings alone.
+//   for it: a card counts the shown findings alone, and says no count where it shows none.
 // - The page asks the findings of its run alone. A finding of another run that an answer holds is
 //   left out and counted, never drawn on a card of this run.
 
 import type { Api } from "../../../api/client.ts";
 import type { FindingView, FindingViewPage, Measure, RunId } from "../../../api/generated.ts";
 import { money, percent, span } from "../../../shell/words.ts";
+import { count } from "./card.ts";
 
 /** The most findings that one answer gives, which the page asks at once. */
 export const FINDINGS_MOST = 1_000;
@@ -75,6 +76,12 @@ export function countOf(findings: Findings | null, card: string): number {
   return findings?.byCard.get(card)?.filter((one) => one.shown).length ?? 0;
 }
 
+/** What a card says of the findings that it shows: `1 finding`, `3 findings`, or nothing where it
+ * shows none. */
+export function countWords(n: number): string {
+  return n === 0 ? "" : count(n, "finding");
+}
+
 /** The words of one finding. */
 export function wordsOf(view: FindingView): FindingWords {
   return {
@@ -84,7 +91,7 @@ export function wordsOf(view: FindingView): FindingWords {
     about: view.about,
     subject: view.subject ?? null,
     numbers: view.numbers.map((number) => `${number.name} ${measure(number.value)}`),
-    restsOn: view.rests_on === 0 ? "" : view.rests_on === 1 ? "rests on 1 event" : `rests on ${view.rests_on} events`,
+    restsOn: view.rests_on === 0 ? "" : `rests on ${count(view.rests_on, "event")}`,
     shown: view.shown,
   };
 }
