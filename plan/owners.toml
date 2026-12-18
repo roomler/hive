@@ -126,6 +126,10 @@ rule = "A block adds the lines its own tools need."
 paths = [".gitignore"]
 
 [[shared]]
+rule = "The snapshots of the logs of the test kit, which the tests of three blocks hold for every log: what the looks of the command line print, `<log>.txt` and `<log>.json` directly under `crates/hive/fixtures/cli/`, what the terminal cockpit draws, `<log>.<width>.txt` directly under `crates/hive/fixtures/tui/`, and what the detectors find, `findings.txt` in the folder of each log under `crates/hive-analyse/fixtures/detect/`. They are written by `HIVE_SNAPSHOT=write`, through `cargo test -p hive --test cli`, `cargo test -p hive --test tui` and `cargo test -p hive-analyse --test detect`, and never by hand. A change that adds a log to the kit or changes what a log holds writes them again, and so does the block of a test where what it prints changes: B15 for the command line, B16 for the cockpit and B20 for the detectors. Each of those tests refuses a file in these places that is not the snapshot of a log. The rest of the three folders stays the block's own, as the completions of the command line and the cases of the detectors do. A `*` of the map stands for any name, so the findings of a case of B20 are shared as well, and are written in the same way."
+paths = ["crates/hive/fixtures/cli/*", "crates/hive/fixtures/tui/*", "crates/hive-analyse/fixtures/detect/*/findings.txt"]
+
+[[shared]]
 rule = "The design. A block corrects the pages of what it built: an open question it settled, a sketch whose syntax it fixed. The tables between generated markers are written by `node plan/render.mjs`. The page of the coverage ledger, `docs/testing/ledger.md`, is written whole by `node tools/ledger/ledger.mjs write`, in every change that adds a thing which it lists."
 paths = ["docs/**", "README.md", "GLOSSARY.md"]
 
