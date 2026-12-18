@@ -1,0 +1,2 @@
+# A seed is kept byte for byte: a crash that a line ending caused stays the input that crashed.
+fuzz_*/** -text
