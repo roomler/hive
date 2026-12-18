@@ -61,6 +61,14 @@ flowchart LR
 
 Nothing grows without bound by default. Today's tooling already shows what happens otherwise: registries with over a thousand entries that nothing ever deletes.
 
+**The daemon's memory grows with what stands and with the world, never with the log.** What stands is a group of runs that has not ended, and a group that ended within the hold of one day. A run with a session that has no end stands. The world is what the person and the nodes define: the nodes and their last reports, the accounts and the windows of their limits, the projects, and the places of the workspaces. The store on disk grows with the log: the events, their indexes and the rows of folded runs. Memory does not, whether at rest or at the peak of a start, a rebuild or a request.
+
+- **A group** is a run with every run absorbed into it, their agents, the sessions of those agents, the sessions that a lineage joins to them and the sessions that wait on a harness id of one of them. It has ended when every run and every session of it holds an end, and its hold runs from the latest of those ends and of the last event of each session.
+- **A group folds** once its hold has passed by the clock of the hub: on the tick of the ends, and at a batch once that clock has moved an hour since the last fold. Its answers are written as rows of the store, in the form that the API gives them, with the keys that find the group: its runs, agents and sessions, the harness id of each of its sessions with the name of its harness, and the events whose answers it holds. A key finds every group that holds it, since two sessions of two groups may state one harness id. Each row carries the mark of the build, the price table, the zone, the version of each projection and the kinds that wrote it, and rows of another mark are written again. The rows are a projection, dropped and rebuilt from the events as any other.
+- **A late event brings a group back.** An event that names a run, an agent or a session of a folded group brings the group back from the log before it is applied: the events of each of its runs and of each of its sessions, read through the indexes of the store. The group then stands again, and folds again a day after its last event. A read takes a group from memory wherever memory holds it, so no read sees a group twice.
+
+The store has the rows, the keys that find a group and their tests. Until the fold is turned on, no group folds.
+
 ## Measured
 
 The database was measured on `ep-7`, the golden log of the twelve hours of content production that the test kit plays: 10,789 events and 5.06 MB of text, 469 bytes an event. The figures come from one machine under Windows, with the store built for release.

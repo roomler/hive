@@ -184,7 +184,7 @@ mod tests {
     use hive_store::contract::{Counts, Position, Reader, Scope, Store, StoreId, Writer};
     use hive_store::log::writer::Log;
     use hive_store::sqlite::local::Roots;
-    use hive_store::sqlite::{FILE, LOCK, SqliteStore};
+    use hive_store::sqlite::{FILE, LOCK, SqliteStore, schema};
     use hive_testkit::golden::samples::Sample;
     use hive_testkit::runner::home::Home;
 
@@ -529,7 +529,10 @@ mod tests {
         );
         assert_eq!(
             said.output,
-            "schema 1: 0 events held, 0 unread, 0 replaced, 0 kept out, 0 differing, 0 refused, 0 contested\nnothing is wrong\n"
+            format!(
+                "schema {}: 0 events held, 0 unread, 0 replaced, 0 kept out, 0 differing, 0 refused, 0 contested\nnothing is wrong\n",
+                schema::known()
+            )
         );
 
         let other = Home::new("db-check-other").expect("a home of the kit");
@@ -582,8 +585,9 @@ mod tests {
         assert_eq!(
             said.output,
             format!(
-                "{}: schema 1, {size} bytes, the log without the bodies under blobs/\n",
-                into.to_string_lossy()
+                "{}: schema {}, {size} bytes, the log without the bodies under blobs/\n",
+                into.to_string_lossy(),
+                schema::known()
             )
         );
         assert!(!part_of(&into).exists(), "the copy is moved, not copied");

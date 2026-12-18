@@ -44,7 +44,7 @@
 //! a group that changed a row is answered after the sync of its commit, and one that changed none,
 //! whose commit synced nothing, is answered where the commit before it is covered, by a sync that
 //! passed before the failure or by its own sync under `FULL` after it, and otherwise with an error
-//! ([`Syncs::once_covered`]). The store keeps the first failure for whoever says it
+//! (`Syncs::once_covered`). The store keeps the first failure for whoever says it
 //! ([`Syncs::failure`]), and tells it once to what asked to be told ([`Syncs::once_failed`]), so
 //! that the daemon says it once. What waits for a sync ([`Syncs::once_synced`]) is dropped without
 //! a call. The next opening of the store starts afresh.
@@ -134,7 +134,7 @@ struct State {
     /// The last commit that a sync which passed covered: what the store is synced through, and
     /// after a sync that failed also a commit under `FULL` that synced the journal itself, and a
     /// commit under `FULL` right after a covered one. A job handed as synced is answered once its
-    /// commit is covered ([`Syncs::once_covered`]).
+    /// commit is covered (`Syncs::once_covered`).
     covered: u64,
     /// The first sync that failed, where one did.
     failed: Option<String>,
@@ -378,7 +378,7 @@ impl Syncer {
     /// through it where it is synced through the commit before it. A commit under `NORMAL` is
     /// covered by a pass of the syncer alone, since one that changed no row may still have written
     /// a frame. After a sync that failed, such a commit moves what the store is synced through no
-    /// more, and is covered all the same ([`Syncs::once_covered`]).
+    /// more, and is covered all the same (`Syncs::once_covered`).
     pub(super) fn committed(&self, full: bool, changed: bool) -> u64 {
         let mut state = self.shared.lock();
         state.committed += 1;
