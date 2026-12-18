@@ -50,6 +50,15 @@ failure-output = "final"
 # of a change.
 slow-timeout = { period = "300s", terminate-after = 12 }
 
+# The soak plays its simulated week once a night at the scale that holds a million events. It is
+# tried once, so that a week that fails does not take the time of a second, and it is stopped after
+# two hours, where every other test of the profile is stopped after one. On hosted Windows, the
+# slowest system, the week took 3,642 s, and on Linux and macOS 452 to 886 s.
+[[profile.nightly.overrides]]
+filter = 'package(hive) and test(=a_busy_week_through_a_real_daemon_stays_level)'
+retries = 0
+slow-timeout = { period = "300s", terminate-after = 24 }
+
 [profile.nightly.junit]
 # target/nextest/nightly/junit.xml. The report keeps what every test printed, a test that passed
 # included, since the measures of the performance budgets are printed by tests that pass.
