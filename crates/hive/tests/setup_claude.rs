@@ -279,9 +279,7 @@ fn the_hook_and_the_status_line_reach_the_home_of_setup_without_its_variable() {
     hook.stdin.take().unwrap().write_all(STOP).unwrap();
     let ran = hook.wait_with_output().unwrap();
     assert!(ran.status.success(), "{}", text(&ran.stderr));
-    let spooled = std::fs::read_dir(place.home.join("spool").join("claude-code"))
-        .map(|files| files.count())
-        .unwrap_or_default();
+    let spooled = hive::daemon::spool::waiting(&place.home).map_or(0, |hooks| hooks.len());
     assert_eq!(spooled, 1, "the hook keeps its input in the home of setup");
 
     let line = after["statusLine"]["command"].as_str().unwrap();
