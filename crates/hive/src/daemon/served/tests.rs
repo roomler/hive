@@ -1,0 +1,428 @@
+//! The tests of the commands of a served resource and of the writer of the parts. The route of the
+//! router, which the server of phase 1 does not serve, stands in for the route of a command: the
+//! hub hands it to the `Serve` of the test, and the machinery does not look at its method.
+
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hive_api::contract::command::Accepted;
+use hive_api::contract::resource::Resource;
+use hive_api::server::{Answer, Asking};
+use hive_core::actor::Actor;
+use hive_core::event::EventId;
+use hive_core::time::Timestamp;
+use hive_store::contract::MemoryStore;
+use hive_store::contract::{Appended, Position, Projection, Reads, Store, StoreError, Stored};
+use hive_testkit::mock_api::golden::GoldenLog;
+
+use super::{Command, Decided, Found, Ledger, Own, Reply, Serving, Through, Write, Writing};
+use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, hub_with};
+use crate::daemon::hub::{Hub, Request, Served};
+use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
+use crate::daemon::parts::Serve;
+
+/// The path of the route that stands in for a command.
+const ROUTE: &str = "/v1/router/sessions";
+
+/// The id of a command, a UUID of version 7.
+const ID: &str = "019af463-8f9b-7001-8203-040506070809";
+
+/// What the job of the test's command does.
+#[derive(Clone, Copy)]
+enum Does {
+    /// Appends its text and records the command with it.
+    Write,
+    /// Refuses the command, and writes nothing.
+    Refuse,
+    /// Fails, as a store that fails.
+    Fail,
+    /// Counts the events of the writer's own copy, and appends its text.
+    Count,
+}
+
+/// The served resource of a test: each request is a command whose job does `does`.
+struct Commands {
+    does: Does,
+    texts: Arc<Mutex<Vec<String>>>,
+    ran: Arc<AtomicUsize>,
+    actors: Arc<Mutex<Vec<Option<Actor>>>>,
+    counts: Arc<Mutex<Vec<usize>>>,
+    own: Arc<Mutex<Own<Count>>>,
+}
+
+/// A projection that counts the events of the log.
+#[derive(Default)]
+struct Count(usize);
+
+impl Projection for Count {
+    fn name(&self) -> &'static str {
+        "count"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, _event: &Stored) {
+        self.0 += 1;
+    }
+
+    fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+/// The answer of a test with `status`, which a client tells by its status and its body.
+fn answer(status: u16) -> Answer {
+    Answer {
+        status,
+        headers: Vec::new(),
+        body: status.to_string().into_bytes(),
+    }
+}
+
+/// The id of the event of `text`.
+fn event_of(text: &str) -> EventId {
+    let value: serde_json::Value = serde_json::from_str(text).expect("an event is JSON");
+    serde_json::from_value(value["id"].clone()).expect("an event has an id")
+}
+
+/// Appends `text` on the writer, and gives the record of the command with it.
+fn record(writing: &mut dyn Writing, text: String) -> Result<Decided, StoreError> {
+    let event = event_of(&text);
+    match writing.writer().append(vec![text])?.first() {
+        Some(Appended::New(at)) => Ok(Decided::Recorded { event, at: *at }),
+        other => Err(StoreError::new(format!("the text was not new: {other:?}"))),
+    }
+}
+
+impl Serve for Commands {
+    fn resources(&self) -> &'static [Resource] {
+        &[Resource::Router]
+    }
+
+    fn answer(&self, _asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
+        lock(&self.actors).push(serving.actor.cloned());
+        let (does, ran) = (self.does, Arc::clone(&self.ran));
+        let (texts, counts, own) = (
+            Arc::clone(&self.texts),
+            Arc::clone(&self.counts),
+            Arc::clone(&self.own),
+        );
+        Reply::Command(Command::new(
+            move |writing| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                let next = || lock(&texts).remove(0);
+                match does {
+                    Does::Write => record(writing, next()),
+                    Does::Refuse => Ok(Decided::Refused(answer(422))),
+                    Does::Fail => Err(StoreError::new("the store of the test fails")),
+                    Does::Count => {
+                        let seen = lock(&own).caught_up(writing)?.0;
+                        lock(&counts).push(seen);
+                        record(writing, next())
+                    }
+                }
+            },
+            answer(409),
+        ))
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The texts of the golden log of a permission.
+fn golden() -> Vec<String> {
+    GoldenLog::read(&hive_testkit::golden::logs().join("permission"))
+        .unwrap_or_else(|why| panic!("{why}"))
+        .texts
+}
+
+/// A hub of a test that serves the router with commands that do `does`, the texts that the jobs
+/// append, and the served resource's handles.
+struct Test {
+    hubbed: Hubbed,
+    ran: Arc<AtomicUsize>,
+    actors: Arc<Mutex<Vec<Option<Actor>>>>,
+    counts: Arc<Mutex<Vec<usize>>>,
+}
+
+fn serving(does: Does, texts: Vec<String>) -> Test {
+    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let (ran, actors, counts) = (Arc::default(), Arc::default(), Arc::default());
+    hubbed.hub.serving_resource(Box::new(Commands {
+        does,
+        texts: Arc::new(Mutex::new(texts)),
+        ran: Arc::clone(&ran),
+        actors: Arc::clone(&actors),
+        counts: Arc::clone(&counts),
+        own: Arc::default(),
+    }));
+    Test {
+        hubbed,
+        ran,
+        actors,
+        counts,
+    }
+}
+
+impl Test {
+    /// The answer to the command of the route with the id `id`, where one is given, and `body`.
+    fn command(&mut self, id: Option<&str>, body: &[u8]) -> Answer {
+        let token = self.hubbed.token.clone();
+        let more: Vec<(&str, &str)> = id.map(|id| ("Hive-Command", id)).into_iter().collect();
+        self.hubbed.ask("GET", ROUTE, &token, &more, body)
+    }
+
+    fn ran(&self) -> usize {
+        self.ran.load(Ordering::SeqCst)
+    }
+}
+
+fn accepted(answer: &Answer) -> Accepted {
+    assert_eq!(
+        answer.status,
+        202,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    serde_json::from_slice(&answer.body).expect("an accepted command reads")
+}
+
+#[test]
+fn a_command_is_answered_202_with_its_event_once_it_is_kept() {
+    let texts = golden();
+    let mut test = serving(Does::Write, texts.clone());
+    let answer = test.command(Some(ID), b"{}");
+    let accepted = accepted(&answer);
+    assert_eq!(accepted.command.0.to_string(), ID);
+    assert_eq!(accepted.event, event_of(&texts[0]));
+    assert_eq!(test.hubbed.texts(), vec![texts[0].clone()]);
+    // The projections reflect the event before the answer: its cursor is theirs.
+    let at: Position = accepted
+        .cursor
+        .as_str()
+        .parse()
+        .expect("the cursor of an event is its position");
+    assert!(test.hubbed.hub.knows(&at));
+    // The actor of the command is the actor of the credential, which no body names.
+    assert!(matches!(
+        lock(&test.actors).as_slice(),
+        [Some(Actor::Person { .. })]
+    ));
+}
+
+#[test]
+fn the_same_command_twice_writes_once_and_is_answered_alike() {
+    let texts = golden();
+    let mut test = serving(Does::Write, texts.clone());
+    let first = test.command(Some(ID), b"{}");
+    let again = test.command(Some(ID), b"{}");
+    assert_eq!(accepted(&first), accepted(&again));
+    assert_eq!(test.ran(), 1);
+    assert_eq!(test.hubbed.texts(), vec![texts[0].clone()]);
+}
+
+/// Two commands of one id in flight on the keeper at once are judged in the order in which they
+/// were handed: the job of the second finds the first in the ledger, and writes nothing.
+#[test]
+fn the_same_command_twice_in_flight_writes_once() {
+    let texts = golden();
+    let mut test = serving(Does::Write, texts.clone());
+    let running = test
+        .hubbed
+        .hub
+        .hand_over(|store| InMemory::start(store, QUEUE_OF_JOBS))
+        .expect("the keeper starts");
+    let host = format!("127.0.0.1:{}", crate::daemon::hub::testing::PORT);
+    let token = test.hubbed.token.clone();
+    let headers = [
+        ("Host", host.as_str()),
+        ("Authorization", token.as_str()),
+        ("Hive-Command", ID),
+    ];
+    let request = Request {
+        method: "GET",
+        path: ROUTE,
+        query: "",
+        headers: &headers,
+        body: b"{}",
+    };
+    let waits = [
+        test.hubbed.hub.serve(&request),
+        test.hubbed.hub.serve(&request),
+    ];
+    let answers: Vec<Answer> = waits
+        .into_iter()
+        .map(|served| match served {
+            Served::Waits(waiting) => test.hubbed.hub.answer_kept(waiting.kept_now()),
+            other => panic!("a command waits for its job: {other:?}"),
+        })
+        .collect();
+    assert_eq!(accepted(&answers[0]), accepted(&answers[1]));
+    assert_eq!(test.ran(), 1);
+    drop(test.hubbed.hub);
+    let store = running.stop().expect("the keeper stops");
+    assert_eq!(
+        hive_store::contract::Reader::counts(&store.reader())
+            .expect("the store counts")
+            .held,
+        1
+    );
+}
+
+/// A job whose write is not kept leaves no answer under its id, whether its group did not commit or
+/// its answer was dropped: the same command sent again runs its job again, and the log holds what
+/// one run of it wrote.
+#[test]
+fn a_command_whose_write_is_not_kept_runs_again_under_its_id() {
+    for (cut, how) in [(NOT_COMMITTED, "not committed"), (DROPPED, "dropped")] {
+        let texts = golden();
+        let mut test = serving(Does::Write, vec![texts[0].clone(), texts[0].clone()]);
+        let keeper_cut = Arc::new(AtomicU8::new(cut));
+        test.hubbed
+            .hub
+            .hand_over(move |store| {
+                let keeper = Cutting {
+                    store: Arc::new(Mutex::new(store)),
+                    cut: keeper_cut,
+                };
+                Ok((keeper, ()))
+            })
+            .expect("the keeper of the test takes the store");
+        let first = test.command(Some(ID), b"{}");
+        assert_ne!(
+            first.status, 202,
+            "{how}: a command whose write is not kept is not accepted"
+        );
+        assert!(test.hubbed.texts().is_empty(), "{how}: nothing is kept");
+        let again = accepted(&test.command(Some(ID), b"{}"));
+        assert_eq!(again.event, event_of(&texts[0]), "{how}");
+        assert_eq!(test.ran(), 2, "{how}: the job runs again under its id");
+        assert_eq!(test.hubbed.texts(), vec![texts[0].clone()], "{how}");
+    }
+}
+
+#[test]
+fn the_id_again_with_another_body_is_the_conflict_of_its_route() {
+    let texts = golden();
+    let mut test = serving(Does::Write, texts.clone());
+    accepted(&test.command(Some(ID), b"{}"));
+    let other = test.command(Some(ID), br#"{"other":1}"#);
+    assert_eq!(
+        (other.status, other.body.as_slice()),
+        (409, b"409".as_slice())
+    );
+    assert_eq!(test.ran(), 1);
+    assert_eq!(test.hubbed.texts().len(), 1);
+}
+
+#[test]
+fn a_refused_command_writes_nothing_and_its_id_is_answered_alike() {
+    let mut test = serving(Does::Refuse, golden());
+    for _ in 0..2 {
+        let refused = test.command(Some(ID), b"{}");
+        assert_eq!(
+            (refused.status, refused.body.as_slice()),
+            (422, b"422".as_slice())
+        );
+    }
+    assert_eq!(test.ran(), 1);
+    assert!(test.hubbed.texts().is_empty());
+}
+
+#[test]
+fn a_command_without_its_id_runs_nothing() {
+    let mut test = serving(Does::Write, golden());
+    for id in [None, Some("1b4e28ba-2fa1-41d2-883f-0016d3cca427"), Some("")] {
+        let answer = test.command(id, b"{}");
+        assert_eq!(answer.status, 400, "{id:?}");
+        assert!(String::from_utf8_lossy(&answer.body).contains("bad_parameter"));
+    }
+    assert_eq!(test.ran(), 0);
+}
+
+#[test]
+fn a_job_that_fails_keeps_no_answer_under_its_id() {
+    let mut test = serving(Does::Fail, golden());
+    for _ in 0..2 {
+        assert_eq!(test.command(Some(ID), b"{}").status, 500);
+    }
+    assert_eq!(test.ran(), 2);
+}
+
+#[test]
+fn a_route_that_no_serve_names_is_not_built() {
+    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let token = hubbed.token.clone();
+    let answer = hubbed.ask("GET", ROUTE, &token, &[("Hive-Command", ID)], b"");
+    assert_eq!(answer.status, 501);
+}
+
+/// The writer's own copy of a projection holds what the jobs before the job that reads it wrote.
+#[test]
+fn the_own_copy_of_a_projection_follows_the_writes_of_the_jobs_before() {
+    let texts = golden();
+    let mut test = serving(Does::Count, texts[2..].to_vec());
+    test.hubbed
+        .hub
+        .grow(texts[..2].to_vec())
+        .unwrap_or_else(|_| panic!("the store of the hub takes the log"));
+    accepted(&test.command(Some(ID), b"{}"));
+    accepted(&test.command(Some("019af463-8f9b-7001-8203-04050607080a"), b"{}"));
+    assert_eq!(*lock(&test.counts), [2, 3]);
+}
+
+#[test]
+fn an_id_is_kept_for_24_hours_and_a_write_not_kept_is_forgotten() {
+    let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+    let later =
+        |millis: i64| Timestamp::from_unix_millis(at.unix_millis() + millis).expect("a time");
+    let id = ID.parse().expect("an id");
+    let decided = Decided::Refused(answer(422));
+    let mut ledger = Ledger::default();
+    assert_eq!(ledger.find(id, b"a", at), Found::New);
+    ledger.keep(id, b"a".to_vec(), decided.clone(), at);
+    let day = 24 * 3_600_000;
+    assert_eq!(
+        ledger.find(id, b"a", later(day - 1)),
+        Found::Again(decided.clone())
+    );
+    assert_eq!(ledger.find(id, b"b", later(day - 1)), Found::Conflict);
+    assert_eq!(ledger.find(id, b"a", later(day)), Found::New);
+    ledger.keep(id, b"a".to_vec(), decided.clone(), later(day));
+    // A write that was not kept forgets the id that it kept, and no later one.
+    ledger.forget(id, at);
+    assert_eq!(ledger.find(id, b"a", later(day)), Found::Again(decided));
+    ledger.forget(id, later(day));
+    assert_eq!(ledger.find(id, b"a", later(day)), Found::New);
+}
+
+#[test]
+fn a_part_writes_through_the_hub_and_the_projections_follow() {
+    let texts = golden();
+    let hubbed = hub_with(7, |parts, _| Hub::new(parts));
+    let hub: Arc<Mutex<Hub<MemoryStore>>> = Arc::new(Mutex::new(hubbed.hub));
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    let text = texts[0].clone();
+    let wrote = Arc::new(Mutex::new(None));
+    let at = Arc::clone(&wrote);
+    writer
+        .write(Box::new(move |writing| {
+            *lock(&at) = Some(record(writing, text)?);
+            Ok(())
+        }))
+        .unwrap_or_else(|not| panic!("the write is kept: {not}"));
+    let Some(Decided::Recorded { at, .. }) = lock(&wrote).take() else {
+        panic!("the job wrote its event");
+    };
+    assert!(lock(&hub).knows(&at));
+    let failed = writer.write(Box::new(|_| Err(StoreError::new("the part fails"))));
+    assert!(failed.is_err());
+}

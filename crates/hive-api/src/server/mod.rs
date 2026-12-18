@@ -572,7 +572,7 @@ fn ok<T: Serialize>(body: &T) -> Answer {
 }
 
 /// The answer of `status` with `body` and the headers of every answer.
-pub(crate) fn json<T: Serialize>(status: u16, body: &T) -> Answer {
+pub fn json<T: Serialize>(status: u16, body: &T) -> Answer {
     with_body(status, headers(status, &[]), body)
 }
 
