@@ -1331,6 +1331,49 @@
     },
     {
       "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/needs_you.withdrawn"
+        },
+        "kind": {
+          "const": "needs_you.withdrawn"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "data": {
+          "$ref": "#/$defs/needs_you.deferred"
+        },
+        "kind": {
+          "const": "needs_you.deferred"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
         "data": {
           "$ref": "#/$defs/task.created.v1"
         },
@@ -7937,6 +7980,25 @@
         "item"
       ]
     },
+    "needs_you.deferred": {
+      "description": "`needs_you.deferred`: a person put an item aside until a time.\n\nThe item stays open. Until the time it comes last in the inbox, and no standing rule takes it;\na later deferral of the same item replaces an earlier one. Who put it aside and when are the\nenvelope's actor and time. The actor is a person: a rule or an agent never puts an item aside.\nSerialised as `{\"item\":\"<id>\",\"until\":\"2026-12-02T10:30:00.000Z\"}`.",
+      "type": "object",
+      "properties": {
+        "item": {
+          "description": "The item put aside.",
+          "$ref": "#/$defs/NeedsYouId"
+        },
+        "until": {
+          "description": "The time until which the item stays aside.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "item",
+        "until"
+      ]
+    },
     "needs_you.expired": {
       "description": "`needs_you.expired`: an item's deadline passed with no answer, and the item was withdrawn.\n\nNobody acts in it, so it names no actor. Serialised as `{\"item\":\"<id>\"}`.",
       "type": "object",
@@ -8001,6 +8063,25 @@
         "kind",
         "question",
         "options"
+      ]
+    },
+    "needs_you.withdrawn": {
+      "description": "`needs_you.withdrawn`: the cause of an item went away before an answer closed it.\n\nThe cause is the event that took it away: the harness's decision of the permission that the\nitem asked about, the end of the turn or the session that waited, or a new prompt into it. Hive\nwrites it, and nobody acts in it, so it names no actor. Serialised as\n`{\"item\":\"<id>\",\"cause\":\"<event id>\"}`.",
+      "type": "object",
+      "properties": {
+        "cause": {
+          "description": "The event that took the item's cause away.",
+          "$ref": "#/$defs/EventId"
+        },
+        "item": {
+          "description": "The item withdrawn.",
+          "$ref": "#/$defs/NeedsYouId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "item",
+        "cause"
       ]
     },
     "permission.decided": {

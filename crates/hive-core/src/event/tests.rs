@@ -901,6 +901,22 @@ pub(crate) const TABLE: &[Row] = &[
         &[By::Nobody],
     ),
     (
+        "needs_you.withdrawn",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
+        "needs_you.deferred",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Needed,
+        Keying::Unkeyed,
+        &[By::Person],
+    ),
+    (
         "task.created",
         Depth::Run,
         Depth::Turn,

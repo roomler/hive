@@ -1,4 +1,5 @@
-//! The needs-you family: an item was raised, answered, or expired (`docs/concepts/needs-you.md`).
+//! The needs-you family: an item was raised, answered, expired, withdrawn or put aside
+//! (`docs/concepts/needs-you.md`).
 //!
 //! An item belongs to the envelope's run, or to no run, as a held firing of a schedule or a limit
 //! seen while nothing runs. It is raised by the envelope's agent, or by Hive itself for a limit, a
@@ -19,10 +20,12 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
+use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
+use crate::actor::Actor;
 use crate::body::BodyRef;
 use crate::decider::Decider;
 use crate::needs::{Answer, AnswerFields, FailureCause, NeedsYouId, NeedsYouKind, RaisedItem};
+use crate::time::Timestamp;
 
 /// `needs_you.raised`: a point where work cannot go on without the person.
 ///
@@ -116,6 +119,60 @@ impl Kind for Expired {
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `needs_you.withdrawn`: the cause of an item went away before an answer closed it.
+///
+/// The cause is the event that took it away: the harness's decision of the permission that the
+/// item asked about, the end of the turn or the session that waited, or a new prompt into it. Hive
+/// writes it, and nobody acts in it, so it names no actor. Serialised as
+/// `{"item":"<id>","cause":"<event id>"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Withdrawn {
+    /// The item withdrawn.
+    pub item: NeedsYouId,
+    /// The event that took the item's cause away.
+    pub cause: EventId,
+}
+
+impl Kind for Withdrawn {
+    const NAME: &'static str = "needs_you.withdrawn";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `needs_you.deferred`: a person put an item aside until a time.
+///
+/// The item stays open. Until the time it comes last in the inbox, and no standing rule takes it;
+/// a later deferral of the same item replaces an earlier one. Who put it aside and when are the
+/// envelope's actor and time. The actor is a person: a rule or an agent never puts an item aside.
+/// Serialised as `{"item":"<id>","until":"2026-12-02T10:30:00.000Z"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Deferred {
+    /// The item put aside.
+    pub item: NeedsYouId,
+    /// The time until which the item stays aside.
+    pub until: Timestamp,
+}
+
+impl Kind for Deferred {
+    const NAME: &'static str = "needs_you.deferred";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The actor is a person.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        match event.actor {
+            Some(Actor::Person { .. }) => Ok(()),
+            _ => Err(EventError::Actor),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -235,5 +292,41 @@ mod tests {
             answered("0", "null", "null").unwrap_err(),
             EventError::NoActor
         );
+    }
+
+    #[test]
+    fn an_item_is_withdrawn_by_nobody_and_put_aside_by_a_person() {
+        let withdrawn = format!(r#"{{"item":"{OTHER}","cause":"{EVENT}"}}"#);
+        let withdraw = |actor: &str| {
+            read(&text(
+                EVENT,
+                "needs_you.withdrawn",
+                &withdrawn,
+                actor,
+                Depth::Turn,
+            ))
+        };
+        round_trip(&serde_json::to_string(&withdraw("null").unwrap()).unwrap());
+        assert_eq!(withdraw(PERSON).unwrap_err(), EventError::Actor);
+        let deferred = format!(r#"{{"item":"{OTHER}","until":"2026-12-02T10:30:00.000Z"}}"#);
+        let defer = |actor: &str| {
+            read(&text(
+                EVENT,
+                "needs_you.deferred",
+                &deferred,
+                actor,
+                Depth::Run,
+            ))
+        };
+        round_trip(&serde_json::to_string(&defer(PERSON).unwrap()).unwrap());
+        let agent = format!(r#"{{"kind":"agent","agent":"{AGENT}"}}"#);
+        for actor in [RULE, agent.as_str()] {
+            assert_eq!(
+                defer(actor).unwrap_err(),
+                EventError::Actor,
+                "needs_you.deferred with the actor {actor} is read. Only a person puts an item aside: hold that in the kind's check in src/event/needs.rs"
+            );
+        }
+        assert_eq!(defer("null").unwrap_err(), EventError::NoActor);
     }
 }

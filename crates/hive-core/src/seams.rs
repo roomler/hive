@@ -48,10 +48,11 @@ use crate::task::{ChecklistItemId, TaskId};
 /// that it needs one fails the test. Whether a new kind is a command is its author's choice of
 /// `WHO`, which no test can make: a command declared [`Who::Either`] is not named here, and is
 /// not seen.
-const COMMANDS_AND_ANSWERS: [&str; 8] = [
+const COMMANDS_AND_ANSWERS: [&str; 9] = [
     "run.started",
     "schedule.fired",
     "needs_you.answered",
+    "needs_you.deferred",
     "plan.question_answered",
     "plan.approved",
     "plan.rejected",
