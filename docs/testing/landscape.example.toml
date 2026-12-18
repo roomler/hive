@@ -1,0 +1,44 @@
+# A test landscape, with invented names. The real one is kept under ~/.hive/landscapes/test.toml,
+# and its names never enter the repository. `just nodes-check` will read it; the page docs/testing.md
+# says how a node is named, tagged and switched on.
+
+[carrier]
+kind = "roomler"
+program = "roomler"
+limit_s = 300
+
+# A laptop of Windows in daily use, managed by an organisation, behind a proxy that inspects TLS.
+[[node]]
+name = "laptop-a"
+kind = "execution"
+tags = ["hive-test", "system:windows", "arch:x86_64", "session:desktop", "network:proxy", "managed:yes", "use:daily"]
+
+# WSL on that laptop: a node of its own, reached through it.
+[[node]]
+name = "laptop-a-wsl"
+kind = "execution"
+tags = ["hive-test", "system:wsl", "arch:x86_64", "session:none", "network:proxy", "managed:yes", "use:daily"]
+through = "laptop-a"
+distribution = "Ubuntu"
+
+# A Mac in daily use, not managed. The carrier runs commands on it as the superuser, so the
+# landscape names the user that the selftest runs as.
+[[node]]
+name = "desk-b"
+kind = "execution"
+tags = ["hive-test", "system:macos", "arch:aarch64", "session:desktop", "network:open", "managed:no", "use:daily"]
+user = "tester"
+
+# A server of Linux that nobody is logged into.
+[[node]]
+name = "server-c"
+kind = "execution"
+tags = ["hive-test", "system:linux", "arch:aarch64", "session:none", "network:open", "managed:no", "use:daily"]
+user = "tester"
+
+# A throwaway virtual machine of Linux, reset after each run.
+[[node]]
+name = "throwaway-d"
+kind = "execution"
+tags = ["hive-test", "system:linux", "arch:x86_64", "session:none", "network:vpn", "managed:no", "use:throwaway"]
+user = "tester"

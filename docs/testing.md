@@ -288,6 +288,19 @@ Two kinds of nodes take part.
 | a node in daily use | a machine of the person's own that somebody works on, in an organisation of the person's own | everything that leaves the machine as it was |
 | a throwaway virtual machine | a machine that can be reset, in an organisation kept for that | uninstall, restart, sleep and wake, a full disk, an update that is withdrawn |
 
+A test node carries the tag `hive-test`, and one tag of each of the keys below. A tag of one of these keys with another value is refused, so that a typing error never drops a node out of its cell unseen. The repository's example is [`landscape.example.toml`](testing/landscape.example.toml).
+
+| Tag | Values | Says |
+|---|---|---|
+| `system:` | `windows`, `macos`, `linux`, `wsl` | its system, which decides its shell and its release |
+| `arch:` | `x86_64`, `aarch64` | its architecture |
+| `session:` | `desktop`, `none` | whether somebody is logged into it |
+| `network:` | `open`, `proxy`, `vpn` | its own path out: open, through a proxy that inspects TLS, or a VPN that carries all traffic |
+| `managed:` | `yes`, `no` | whether an organisation manages it |
+| `use:` | `daily`, `throwaway` | a node in daily use, or a virtual machine that can be reset |
+
+A file holds the nodes of one organisation, since the carrier runs a command only on a node of the organisation of the node that sends it. The throwaway virtual machines are a second file, run from a node of their organisation. A table that leaves the home names each node by the values of its tags alone, as `windows x86_64 desktop proxy managed daily`.
+
 ### The selftest
 
 `hive-selftest` is a mode of the binary. On a node it sets up a whole Hive under a temporary prefix inside the user's own profile, with a temporary configuration directory for the harness, the fake harness in place of a real one, and no account. It runs setup, `hive doctor`, a scenario session, a hundred hook calls with their timings, a stop and a start of the daemon, and the undo. It prints one JSON report and removes itself, also when it fails.
