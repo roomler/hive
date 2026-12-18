@@ -350,7 +350,7 @@ export default [
   {
     id: "B51",
     title: "Hive's own definitions: Hive builds Hive",
-    phase: 3, area: "repo", klass: "B", mix: "contract", lanes: 2, person: 60, deps: ["B11"], after: ["B43", "B44", "B45", "B46", "B48"],
+    phase: 3, area: "repo", klass: "B", mix: "contract", lanes: 2, person: 60, deps: ["B11"], after: ["B23", "B43", "B44", "B45", "B46", "B48"],
     goal: "This repository gets its `.hive/` folder, so that the blocks still open are run by Hive from their tickets.",
     tasks: [
       [1, "`.hive/project.toml` with the tracker, the roles (coordinator, developer, tester, reviewer, researcher, planner), and `.hive/routes.toml` with the pins of the build plan."],
@@ -373,7 +373,7 @@ export default [
       ["static", "`hive check`, and the docs check on the plan's sketches."],
       ["end to end", "The dry run of `block` in the sandbox repository, with the fake harness, nightly."],
     ],
-    needs: ["B11. Joins with B43, B44, B45, B46 and B48."],
+    needs: ["B11. Joins with B43, B44, B45, B46 and B48, and with B23, after which it holds the `justfile`. B26 does not wait for B23, so the plan orders the two here."],
     open: [
       ["Which gates may a standing rule take here?", "The merge of a block whose checklist has no person line, after green checks and a review with no severe finding. Everything else is asked."],
       ["Do the agents get an identity of their own on the forge?", "Not in this block. The agents act on the forge under the person's account, so a label or a merge by an agent cannot be told from the person's, and the guard is the rule of the house: no agent merges without the person's word or a standing rule. An account of their own for the agents, and an attested verdict of the ownership check, are the long-term answer, and what lets the forge hold an agent to that rule."],

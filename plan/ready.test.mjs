@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { plan as loadPlan, before } from "./lib.mjs";
+import { plan as loadPlan, before, laterProblems } from "./lib.mjs";
 import { blockOfPull, readiness, ticketState, touched } from "./ready.mjs";
 
 const p = loadPlan("ahead");
@@ -129,6 +129,33 @@ test("an acceptance that owns no path is still checked for what comes before it"
   assert.equal(r.ok, true, text(r));
   assert.equal(readiness(p, accept.id, numberOf, tracker({ closed: allBefore(accept.id).slice(1) })).ok, false);
   assert.match(text(r), /Paths\n  ok\s+none of its own\. A fix lands in the block that owns its path/);
+});
+
+test("an acceptance does not wait for the blocks it leaves to the next, and the next one does", () => {
+  const left = p.byId.B26.accept.later;
+  assert.ok(left.length, "B26 leaves blocks to B40");
+  const mine = p.blocks.filter((b) => b.phase === 1 && !b.accept).map((b) => b.id);
+  assert.deepEqual(before(p, p.byId.B26).filter((id) => mine.includes(id)).sort(), mine.filter((id) => !left.includes(id)).sort());
+  for (const id of left) assert.ok(before(p, p.byId.B40).includes(id), `B40 starts after ${id}`);
+  // B26 may start with every block that it leaves still open, and B40 may not.
+  const open = ticketsOf(left);
+  assert.equal(readiness(p, "B26", numberOf, tracker({ closed: allBefore("B26") })).ok, true);
+  assert.ok(allBefore("B26").every((n) => !open.includes(n)));
+  const r = readiness(p, "B40", numberOf, tracker({ closed: allBefore("B40").filter((n) => !open.includes(n)) }));
+  assert.equal(r.ok, false);
+  assert.equal(r.problems, left.length);
+});
+
+test("an acceptance leaves to the next only blocks of its own phase, and the last phase leaves none", () => {
+  assert.deepEqual(laterProblems(p.blocks), []);
+  // The plan with B26 leaving the named blocks to the next acceptance instead, and B68 leaving B67.
+  const leaving = (later, last = []) => p.blocks.map((b) => (b.id === "B26" ? { ...b, accept: { ...b.accept, later } } : b.id === "B68" ? { ...b, accept: { ...b.accept, later: last } } : b));
+  const says = (later, last) => laterProblems(leaving(later, last));
+  assert.deepEqual(says(["B99"]), ["B26: leaves B99 to the next acceptance, which is no block of its phase"]);
+  assert.deepEqual(says(["B27"]), ["B26: leaves B27 to the next acceptance, which is no block of its phase"]);
+  assert.deepEqual(says(["B05"]), ["B26: leaves B05 to the next acceptance, which is no block of its phase"]);
+  assert.deepEqual(says(["B26"]), ["B26: leaves B26 to the next acceptance, which is no block of its phase"]);
+  assert.deepEqual(says(["B23"], ["B67"]), ["B68: leaves blocks to the next acceptance, and its phase is the last"]);
 });
 
 test("without the tracker the answer says that it was not asked", () => {

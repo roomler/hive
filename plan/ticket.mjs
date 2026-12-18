@@ -1,6 +1,6 @@
 // Renders a block of the plan as the text of its ticket, and the "Build plan" ticket that holds them all.
 // Pure functions: nothing here reads a file or calls the tracker.
-import { before, earlier, gateOf, totals, schedule, money, hours, size, dur, personTime, percent } from "./lib.mjs";
+import { before, earlier, gateOf, laterOf, totals, schedule, money, hours, size, dur, personTime, percent } from "./lib.mjs";
 import { MAP, ownerOf } from "./owner.mjs";
 import { MIXES, TIERS, CLASSES, PHASES, RATES, UNIT_HOURS, FINDINGS_SHARE, WIDTHS, PROFILES, PROFILE, DAY_HOURS, REPO, TRIGGER_LABEL } from "./rates.mjs";
 
@@ -207,8 +207,13 @@ export function ticketBody(plan, b, { numberOf = () => null, links = false } = {
 
   out.push("", "## Needs", "");
   if (b.accept) {
-    const mine = plan.blocks.filter((x) => x.phase === b.phase && x.id !== b.id);
-    out.push(`- **Starts after** every block of phase ${b.phase}: ${mine.map((x) => (numberOf(x.id) ? `#${numberOf(x.id)}` : x.id)).join(", ")}.`);
+    const short = (id) => (numberOf(id) ? `#${numberOf(id)}` : id);
+    const but = laterOf(b);
+    const left = laterOf(plan.accept[b.phase - 1]);
+    const mine = plan.blocks.filter((x) => x.phase === b.phase && x.id !== b.id && !but.includes(x.id));
+    out.push(`- **Starts after** every block of phase ${b.phase}${but.length ? " but those below" : ""}: ${mine.map((x) => short(x.id)).join(", ")}.`);
+    if (but.length) out.push(`- **Not waited for:** ${but.map(name).join("; ")}. This acceptance does not wait for them, and each is closed before ${name(plan.accept[b.phase + 1].id)} starts instead.`);
+    if (left.length) out.push(`- **Starts after** as well, from phase ${b.phase - 1}: ${left.map(name).join("; ")}. ${name(plan.accept[b.phase - 1].id)} did not wait for them, and this acceptance does.`);
     if (plan.accept[b.phase - 1]) out.push(`- **Not before** ${name(plan.accept[b.phase - 1].id)}. A phase is switched on only when the one before it is in daily use.`);
   } else {
     out.push(b.depsOwn.length ? `- **Starts after** (merged first): ${b.depsOwn.map(name).join("; ")}.` : "- **Starts after** nothing.");
