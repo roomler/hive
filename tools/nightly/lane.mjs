@@ -19,21 +19,51 @@
 //             the report names
 //
 // A block adds a test to these lanes by a file or a module of that name, never by a line of the
-// workflow. No lane calls a model, and none needs a network but to fetch what cargo installs.
-import { spawnSync } from "node:child_process";
+// workflow. The filter of a lane names a test binary only where the workspace holds one of that
+// name, which `cargo metadata` tells: nextest refuses a filter that names a binary it does not
+// have. No lane calls a model, and none needs a network but to fetch what cargo installs.
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isMain } from "../ci/main.mjs";
 import { flagsOf } from "./plan.mjs";
 
-/** The tests of the soak: a module named `soak` at any depth, or a test binary of that name. */
-export const SOAK = "binary_id(/::soak$/) | test(/(^|::)soak::/)";
+/** The tests of the soak in a module named `soak`, at any depth. */
+export const SOAK = "test(/(^|::)soak::/)";
 /**
- * The tests of the performance budgets: a module named `load` at the root of a test target, or a
- * test binary of that name. A module named `load` in the source of a library is no budget: the
- * loader of the registry is one.
+ * The tests of the performance budgets in a module named `load` at the root of a test target. A
+ * module named `load` in the source of a library is no budget: the loader of the registry is one.
  */
-export const LOAD = "binary_id(/::load$/) | (kind(test) & test(/^load::/))";
+export const LOAD = "kind(test) & test(/^load::/)";
+
+/**
+ * The filter of the tests of a module, and of the test binary of the same name where the
+ * workspace holds one. nextest refuses a filter whose `binary_id` matches no binary.
+ * @param {"load" | "soak"} name
+ * @param {Set<string>} targets the names of the test targets of the workspace
+ */
+export const filterOf = (name, targets) => {
+  const tests = name === "load" ? LOAD : SOAK;
+  return targets.has(name) ? `binary_id(/::${name}$/) | (${tests})` : tests;
+};
+
+/**
+ * The names of the test targets of the workspace, from the metadata that `cargo metadata` gives.
+ * @param {{ packages: { targets: { name: string, kind: string[] }[] }[] }} metadata
+ */
+export const testTargetsOf = (metadata) => new Set(metadata.packages.flatMap((p) => p.targets.filter((t) => t.kind.includes("test")).map((t) => t.name)));
+
+/**
+ * The names of the test targets that a lane needs: those of the workspace for the lane `measure`,
+ * which `cargo metadata` gives, and none for any other lane, which names no binary.
+ * @param {string} lane
+ * @param {string} root the folder of the workspace
+ * @param {(argv: string[], cwd: string) => string} [run] what runs a command and gives its output, which a test replaces
+ */
+export function targetsOf(lane, root, run = (argv, cwd) => execFileSync(argv[0], argv.slice(1), { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })) {
+  if (lane !== "measure") return new Set();
+  return testTargetsOf(JSON.parse(run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], root)));
+}
 
 /** The variable that names the scale of the simulated week of the soak. */
 export const SCALE_VAR = "HIVE_SOAK_SCALE";
@@ -49,17 +79,17 @@ export const OUT = "nightly-out";
 /**
  * The runs of a lane, in their order, each with the ticket that it reports to.
  * @param {string} lane
- * @param {{ scale?: number, tries?: number }} [how]
+ * @param {{ scale?: number, tries?: number, targets?: Set<string> }} [how] `targets` names the test targets of the workspace
  * @returns {{ ticket: string, argv: string[], env: Record<string, string> }[]}
  */
-export function commandsOf(lane, { scale = 16, tries = TRIES } = {}) {
+export function commandsOf(lane, { scale = 16, tries = TRIES, targets = new Set() } = {}) {
   const run = ["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "nightly", "--no-fail-fast"];
   const release = [...run, "--cargo-profile", "release", "--run-ignored", "all", "--test-threads", "1"];
   switch (lane) {
     case "measure":
       return [
-        ...Array.from({ length: tries }, () => ({ ticket: "budgets", argv: [...release, "-E", LOAD], env: { [SECONDS_VAR]: String(LOAD_SECONDS) } })),
-        { ticket: "soak", argv: [...release, "-E", SOAK], env: { [SCALE_VAR]: String(scale) } },
+        ...Array.from({ length: tries }, () => ({ ticket: "budgets", argv: [...release, "-E", filterOf("load", targets)], env: { [SECONDS_VAR]: String(LOAD_SECONDS) } })),
+        { ticket: "soak", argv: [...release, "-E", filterOf("soak", targets)], env: { [SCALE_VAR]: String(scale) } },
       ];
     case "tests":
       return [{ ticket: "tests", argv: run, env: {} }];
@@ -130,7 +160,7 @@ export function resultOf({ lane, ticket, system, night }, runs) {
 /**
  * Runs a lane and writes its results.
  * @param {string} lane
- * @param {{ system: string, night: string, scale?: number, tries?: number, root: string, target: string }} how
+ * @param {{ system: string, night: string, scale?: number, tries?: number, targets?: Set<string>, root: string, target: string }} how
  * @param {(argv: string[], env: Record<string, string>) => number | null} [spawn] what runs a command, which a test replaces
  * @returns {boolean} whether every ticket of the lane passed
  */
@@ -168,6 +198,6 @@ if (isMain(import.meta.url)) {
   const root = process.cwd();
   const target = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, "target");
   const number = (/** @type {string | undefined} */ value, /** @type {number} */ otherwise) => (value === undefined ? otherwise : Number.parseInt(value, 10));
-  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", scale: number(flags.scale, 16), tries: number(flags.tries, TRIES), root, target });
+  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", scale: number(flags.scale, 16), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
   process.exitCode = passed ? 0 : 1;
 }

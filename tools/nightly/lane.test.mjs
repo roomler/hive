@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { casesOf, commandsOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SECONDS_VAR, SOAK } from "./lane.mjs";
+import { casesOf, commandsOf, filterOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
 
 /** A report of nextest, in its form of JUnit, with invented tests. */
 const REPORT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -76,6 +76,35 @@ test("a lane fails on a test that failed every try, and on a run that ended befo
   assert.deepEqual(unbuilt.failures, ["linux-x86_64: nextest ended with code 101, and its report names no test that failed"]);
   assert.deepEqual(unbuilt.reports, []);
   assert.deepEqual(resultOf(of, [{ code: null, cases: [], report: null }]).failures, ["linux-x86_64: nextest ended with a signal, and its report names no test that failed"]);
+});
+
+test("the filter of a lane names a test binary only where the workspace holds one of that name", () => {
+  const metadata = {
+    packages: [
+      { targets: [{ name: "hive", kind: ["lib"] }, { name: "load", kind: ["bin"] }, { name: "daemon", kind: ["test"] }] },
+      { targets: [{ name: "soak", kind: ["test"] }, { name: "soak_bench", kind: ["bench"] }] },
+    ],
+  };
+  const targets = testTargetsOf(metadata);
+  assert.deepEqual([...targets].sort(), ["daemon", "soak"], "only test targets count: a binary named load is none");
+  assert.equal(filterOf("load", targets), LOAD);
+  assert.equal(filterOf("soak", targets), `binary_id(/::soak$/) | (${SOAK})`);
+  assert.deepEqual(commandsOf("measure", { tries: 1, targets }).map((c) => c.argv.at(-1)), [LOAD, `binary_id(/::soak$/) | (${SOAK})`]);
+  assert.deepEqual(commandsOf("measure", { tries: 1 }).map((c) => c.argv.at(-1)), [LOAD, SOAK], "with no test target named, no binary is named");
+  for (const c of commandsOf("measure", { tries: 1 })) assert.doesNotMatch(c.argv.at(-1) ?? "", /binary_id/, "with no test target named, no binary is named");
+  for (const argv of commandsOf("measure", { tries: 1, targets: new Set(["load"]) }).map((c) => c.argv.at(-1) ?? "")) {
+    for (const [, name] of argv.matchAll(/binary_id\(\/::(\w+)\$\//g)) assert.ok(name === "load", `${argv} names only a binary that is there`);
+  }
+});
+
+test("the lane measure reads the test targets of the workspace from cargo metadata, and the lane tests reads none", () => {
+  /** @type {[string[], string][]} */
+  const ran = [];
+  const run = (/** @type {string[]} */ argv, /** @type {string} */ cwd) => (ran.push([argv, cwd]), JSON.stringify({ packages: [{ targets: [{ name: "soak", kind: ["test"] }, { name: "hive", kind: ["bin"] }] }] }));
+  assert.deepEqual([...targetsOf("measure", "work", run)], ["soak"]);
+  assert.deepEqual(ran, [[["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], "work"]]);
+  assert.deepEqual([...targetsOf("tests", "work", run)], []);
+  assert.equal(ran.length, 1, "the lane tests runs no cargo metadata");
 });
 
 test("a lane writes the result of each of its tickets and the report of each run, and says whether it passed", (t) => {
