@@ -4,6 +4,7 @@
 //! ```text
 //! hive-fake-carrier devices [--org <org>] [--page <n>] [--per-page <n>] --json
 //! hive-fake-carrier exec <name> [--shell <shell>] [--timeout <seconds>] [--json] -- <words>...
+//! hive-fake-carrier words <word>...
 //! ```
 //!
 //! It takes its world from the folder that `HIVE_FAKE_CARRIER` names:
@@ -41,6 +42,9 @@
 //!
 //! The words of each answer are those of [`super::roomler::WORDS`], so that the fake and the reader
 //! of the real answers cannot part.
+//!
+//! **`words`** prints each word that it got, in the hex of its UTF-8, one on a line: the small
+//! program of the test of the quoting, whose output no code page of a console changes.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -514,6 +518,17 @@ impl Answer {
 /// The program's `main`, with its words after its name: the exit code.
 pub fn main(words: &[String]) -> i32 {
     let answer = match words.first().map(String::as_str) {
+        Some("words") => Answer {
+            output: words[1..]
+                .iter()
+                .map(|word| {
+                    let hex: String = word.bytes().map(|byte| format!("{byte:02x}")).collect();
+                    format!("{hex}\n")
+                })
+                .collect(),
+            errors: String::new(),
+            code: 0,
+        },
         Some(verb @ ("devices" | "exec")) => match std::env::var_os(WORLD_VAR) {
             Some(folder) => {
                 let world = World {
@@ -527,7 +542,7 @@ pub fn main(words: &[String]) -> i32 {
             }
             None => Answer::usage(&format!("{WORLD_VAR} names no world of the fake carrier")),
         },
-        _ => Answer::usage("the fake carrier takes `devices` or `exec`"),
+        _ => Answer::usage("the fake carrier takes `devices`, `exec` or `words`"),
     };
     let mut output = io::stdout().lock();
     let _ = output.write_all(answer.output.as_bytes());

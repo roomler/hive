@@ -10,6 +10,9 @@
 mod carrier;
 mod cells;
 mod landscape;
+mod probe;
+mod remote;
+mod shell;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
