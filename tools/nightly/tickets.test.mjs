@@ -1,7 +1,7 @@
 // Tests of the keeper of the tickets of the night. No forge: a stand-in keeps the tickets.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { commentOf, failuresOf, ghForge, keepTickets, LABEL, laneOf, markerOf, planOf, textOf } from "./tickets.mjs";
+import { commentOf, failuresOf, ghForge, keepTickets, LABEL, laneOf, markerOf, planOf, textOf, TITLE } from "./tickets.mjs";
 
 const NIGHT = "2027-03-07";
 const RUN = "https://forge.example/runs/1";
@@ -53,6 +53,18 @@ test("the text of a ticket names the lane, the night, the run and the failures",
   assert.deepEqual(failuresOf(body), ["linux-x86_64: hive 'y' z", "macos-arm64: hive x"], "each failure once, on one line, without a backtick, in order");
   assert.deepEqual(failuresOf(body.replace(/\n/g, "\r\n")), ["linux-x86_64: hive 'y' z", "macos-arm64: hive x"]);
   assert.deepEqual(failuresOf("no list"), []);
+});
+
+test("the title of the ticket of a flaky test is cut to what the forge takes, and its marker keeps the whole name", () => {
+  const short = textOf("flaky hive cli::a_test", ["x"], NIGHT, RUN);
+  assert.equal(short.title, "The test hive cli::a_test is flaky");
+  const name = `hive cli::${"a_long_name_".repeat(30)}`;
+  const long = textOf(`flaky ${name}`, ["x"], NIGHT, RUN);
+  assert.equal(long.title.length, TITLE);
+  assert.ok(long.title.startsWith(`The test hive cli::a_long_name_`) && long.title.endsWith("..."), long.title);
+  assert.equal(laneOf(long.body), `flaky ${name}`);
+  assert.equal(textOf(`flaky ${"x".repeat(TITLE - 18)}`, ["x"], NIGHT, RUN).title.length, TITLE, "a title of exactly the cap is kept whole");
+  assert.ok(!textOf(`flaky ${"x".repeat(TITLE - 18)}`, ["x"], NIGHT, RUN).title.endsWith("..."));
 });
 
 test("a lane that fails opens one ticket, and on the next night only writes it again", async () => {

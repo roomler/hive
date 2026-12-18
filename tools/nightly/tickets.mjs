@@ -83,9 +83,12 @@ export function planOf(lane, open, result) {
  * @param {string} run the link of the run
  */
 export function textOf(lane, failures, night, run) {
+  const test = lane.startsWith("flaky ") ? lane.slice("flaky ".length) : null;
   const body = [
     markerOf(lane),
-    `The lane \`${lane}\` of the nightly workflow fails. The record of the night (block B23) keeps this ticket: each night on which the lane fails writes this text again, and the night on which it passes closes the ticket.`,
+    test === null
+      ? `The lane \`${lane}\` of the nightly workflow fails. The record of the night (block B23) keeps this ticket: each night on which the lane fails writes this text again, and the night on which it passes closes the ticket.`
+      : `The test \`${test}\` has failed a try and passed the next on nights of the lane \`tests\` for a week without a week's break. The record of the night (block B23) keeps this ticket, and closes it after a week of nights on which the test was flaky on no system.`,
     "",
     `The last night that failed: ${night}, [the run](${run}), whose artifacts hold the reports.`,
     "",
@@ -93,8 +96,17 @@ export function textOf(lane, failures, night, run) {
     ...setOf(failures).map(lineOf),
     "",
   ].join("\n");
-  return { title: `The nightly lane ${lane} fails`, body };
+  return { title: test === null ? `The nightly lane ${lane} fails` : titleOf(`The test ${test} is flaky`), body };
 }
+
+/** The longest title that the forge takes, in characters. */
+export const TITLE = 256;
+
+/**
+ * A title cut to what the forge takes: a longer one keeps its start and ends with three dots.
+ * @param {string} title
+ */
+const titleOf = (title) => ([...title].length <= TITLE ? title : `${[...title].slice(0, TITLE - 3).join("")}...`);
 
 /**
  * The comment on a ticket whose failures changed.
