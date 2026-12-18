@@ -40,7 +40,8 @@
 //!    ends the pass with the rest in place. The thread drains the spool again every
 //!    [`Bounds::spool`] for as long as the daemon serves, so a hook that its shim spooled while the
 //!    daemon was busy, or after its time ran out, is taken within that time and not at the next
-//!    start. What a pass did is said once. A file that the system does not let the pass read now,
+//!    start, and a read of the API takes it before it is answered (The serving). What a pass did is
+//!    said once. A file that the system does not let the pass read now,
 //!    as while a program that scans files holds it, stays for the next pass, and one that did not
 //!    read in each of `MISSES` passes in a row is said once, and no hook that ends a turn waits for
 //!    it from then on, until it reads (The serving). A pass that a busy keeper ends counts the
@@ -166,6 +167,20 @@
 //! and the count of the spool is made again there (`Ahead`). The harness waits for the answer at
 //! these points, and each of its hooks has a budget of its own, so the answer waits for no write of
 //! the spool.
+//!
+//! A read of the API, a `GET` of a route, comes after every hook that the spool holds: a hook that
+//! its shim spooled was fired before the read, as the harness went on only once the shim ended, so
+//! the views that answer the read hold it. Without that, a read in the time between the keep of a
+//! hook and the next pass showed what the hook would have changed as it was before: `hive tree`
+//! printed the root of a run without its session, its model and its generation, where the shim
+//! spooled the start of the session. So before the hub serves a read, the handler hands every hook
+//! of the spool, of every harness and session, to the hub ahead of it through the drain, as for a
+//! hook that ends a turn (`End::read`), waits for their jobs and for the hooks of the spool that
+//! another hands now, and only then serves the read. That runs as a task of its own, which the
+//! request awaits, as the handing ahead of a hook does. The read waits for the spool within
+//! `READ_BUDGET` at the most: what is not handed or settled by then waits for a pass, and the read
+//! is answered with what was taken. A spool that holds nothing costs a read the listing of its
+//! folders. A page of the web UI, a hook and the other paths of the daemon's own are no such read.
 //!
 //! No read of the whole log holds the lock of the hub, but the catch up of the projections after a
 //! fold that failed, which the next kept job asks for (the module doc of `hub.rs`, A fold that
@@ -350,7 +365,7 @@ use super::paths::Own;
 use super::readings;
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
-use super::stamp::{STAMP, Stamp};
+use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::taken::Taken;
 use super::telemetry::TELEMETRY_MOST;
 use super::ui;
@@ -1556,15 +1571,12 @@ impl HandsAhead<'_> {
 
 impl spool::Handing<Served> for HandsAhead<'_> {
     fn look(&mut self, hook: &Spooled, refused: Option<&io::Error>) -> io::Result<bool> {
-        // The hooks of other harnesses, and those that the drain knows to be of other sessions,
-        // need not come before the end and wait for the passes: they are not read.
-        if hook.harness != HARNESS {
-            return Ok(false);
-        }
         let known = self.drain.session_of(hook);
-        if known
-            .as_ref()
-            .is_some_and(|session| *session != self.end.session)
+        // The hooks of other harnesses, and those that the drain knows to be of other sessions,
+        // need not come before an end and wait for the passes: they are not read. A read comes
+        // after every hook.
+        if let Whose::Session(session) = &self.end.whose
+            && (hook.harness != HARNESS || known.as_ref().is_some_and(|known| known != session))
         {
             return Ok(false);
         }
@@ -1575,16 +1587,22 @@ impl spool::Handing<Served> for HandsAhead<'_> {
         if known.is_none() && self.drain.marked(hook) {
             return Ok(false);
         }
-        // No file is read past the budget. A read that the system refused now may be of a hook of
-        // the session of the end, and is tried again after a pause, within the budget.
+        // No file is read past the budget. A read that the system refused now may be of a hook
+        // that comes before the end, and is tried again after a pause, within the budget.
         if !self.left(refused.map(|_| READ_AGAIN_AFTER)) {
+            let what = self.end.what();
             return Err(io::Error::other(if refused.is_some() {
-                "the system did not let the handing read a hook of the spool within the budget of a hook that ends a turn or a session"
+                format!(
+                    "the system did not let the handing read a hook of the spool within the budget of {what}"
+                )
             } else {
-                "the budget of a hook that ends a turn or a session ran out before the hooks of the spool ahead of it were read"
+                format!(
+                    "the budget of {what} ran out before the hooks of the spool ahead of it were read"
+                )
             }));
         }
-        // A hook of the session that another hands now is waited for, and not read.
+        // A hook that comes before the end and that another hands now is waited for, and not
+        // read.
         if known.is_some()
             && let Some(outcome) = self
                 .drain
@@ -1600,8 +1618,11 @@ impl spool::Handing<Served> for HandsAhead<'_> {
     }
 
     fn hand(&mut self, hook: &Spooled, body: &[u8]) -> io::Result<Option<Served>> {
-        // The hooks of other sessions need not come before the end, and wait for the passes.
-        if self.drain.learned(hook, body) != self.end.session {
+        // The hooks of other sessions need not come before an end, and wait for the passes.
+        let session = self.drain.learned(hook, body);
+        if let Whose::Session(of) = &self.end.whose
+            && session != *of
+        {
             return Ok(None);
         }
         loop {
@@ -1613,9 +1634,10 @@ impl spool::Handing<Served> for HandsAhead<'_> {
                 }
                 Hand::Busy(_) => {
                     if !self.left(Some(ROOM_AFTER)) {
-                        return Err(io::Error::other(
-                            "the budget of a hook that ends a turn or a session ran out while the queue of the store was full",
-                        ));
+                        return Err(io::Error::other(format!(
+                            "the budget of {} ran out while the queue of the store was full",
+                            self.end.what()
+                        )));
                     }
                 }
             }
@@ -1815,17 +1837,58 @@ type Before = Option<HandAhead>;
 /// The handing of [`Before`].
 type HandAhead = Arc<dyn Fn(&End, &mut Deadline) -> Option<Ahead> + Send + Sync>;
 
-/// A hook of Claude Code with a stamp at a point that ends a turn or a session ([`ends`]).
+/// What the drain hands the hooks of the spool ahead of (the module doc, The serving): a hook of
+/// Claude Code with a stamp at a point that ends a turn or a session ([`ends`]), or a read of the
+/// API ([`End::read`]).
 struct End {
-    /// Its stamp.
+    /// Its stamp: the hooks of the spool whose stamps are not later than it come before it.
     stamp: Stamp,
-    /// The harness's own id of its session, where its input names one.
-    session: Option<String>,
+    /// Whose hooks of the spool come before it.
+    whose: Whose,
     /// Its budget, counted from the time of its stamp ([`budget`]).
     budget: Duration,
 }
 
+/// Whose hooks of the spool come before what the drain hands them ahead of ([`End`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Whose {
+    /// The hooks of Claude Code of one session, by the harness's own id of it, where the input of
+    /// a hook that ends a turn or a session names one.
+    Session(Option<String>),
+    /// Every hook of the spool, of every harness and every session: those that a read of the API
+    /// comes after.
+    Every,
+}
+
+/// The most that a read of the API waits for the hooks of the spool that the drain hands ahead of
+/// it (the module doc, The serving): half the wait of a command of the command line for a whole
+/// request (`cli/client`, `WAIT`), so that the read is answered within that wait whatever the spool
+/// holds. Under a disk that other programs kept busy with synced writes, the daemon answered a hook
+/// within half a second, its slowest commit among it (`cli/hook`, `WAITED_ANSWER_WAIT`).
+const READ_BUDGET: Duration = Duration::from_secs(5);
+
 impl End {
+    /// A read of the API, which comes after every hook that the spool holds: its stamp is the
+    /// latest that a stamp can be, and its budget is [`READ_BUDGET`].
+    fn read() -> Self {
+        Self {
+            stamp: Stamp {
+                at: Timestamp::MAX,
+                seed: [u8::MAX; SEED_BYTES],
+            },
+            whose: Whose::Every,
+            budget: READ_BUDGET,
+        }
+    }
+
+    /// What it is, as the daemon says it where its budget ran out.
+    fn what(&self) -> &'static str {
+        match self.whose {
+            Whose::Session(_) => "a hook that ends a turn or a session",
+            Whose::Every => "a read of the API",
+        }
+    }
+
     /// What is left of its budget at `now`, counted as its shim counts it: from the time of its
     /// stamp, the moment at which the system made the shim's process. A stamp whose time is not
     /// before `now` has all of it.
@@ -1872,9 +1935,17 @@ fn ends(own: Option<&Own<'_>>, headers: &[(&str, &str)], body: &[u8]) -> Option<
     let budget = budget(&member(body, "hook_event_name")?)?;
     Some(End {
         stamp,
-        session: member(body, "session_id"),
+        whose: Whose::Session(member(body, "session_id")),
         budget,
     })
+}
+
+/// Whether the request of `method` to a path that is `own`, or no path of the daemon's own, is a
+/// read of the API, which comes after every hook that the spool holds (the module doc, The
+/// serving): a `GET` of a route. A hook, a status line, telemetry, the stop, the key of the hooks
+/// and a page of the web UI are no such read.
+fn reads(own: Option<&Own<'_>>, method: &str) -> bool {
+    own.is_none() && method == "GET"
 }
 
 /// The text of the member `name` of the object `body`, read without the rest of the body: its
@@ -2327,6 +2398,31 @@ where
     }
 }
 
+/// Hands every hook that the spool holds to the hub ahead of a read of the API through `before`, on
+/// a thread that may block, within [`READ_BUDGET`], and waits for their jobs and for the hooks that
+/// another hands now, so that the views that answer the read hold them (the module doc, The
+/// serving). A handing that ended before the last hook, and a hook that another hands and that is
+/// not settled within the budget, are left to a pass, and the read is answered with what was
+/// taken. The files of the spool are settled after, and the read does not wait for them.
+async fn read_after<S>(hub: Arc<Mutex<Hub<S>>>, before: HandAhead)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let mut within = Deadline::after(READ_BUDGET);
+    let Ok((Some(ahead), within)) = tokio::task::spawn_blocking(move || {
+        let ahead = before(&End::read(), &mut within);
+        (ahead, within)
+    })
+    .await
+    else {
+        return;
+    };
+    let mut settling = ahead.kept(&hub).await;
+    let _ = settling.others(Some(within)).await;
+    tokio::spawn(settling.settled());
+}
+
 /// The answer to a hook whose job the hub queued, once its job and those of the hooks handed
 /// ahead of it ended (the module doc, The serving): the answer of the hub, or `503 busy` where a
 /// hook handed ahead of it stays for a later pass, or a hook of its session that another hands is
@@ -2545,6 +2641,17 @@ where
             .map_or_else(|_| over(), |read| read.to_vec())
     };
     let answering = pace.begin(Phase::Answer);
+    // A read of the API comes after every hook that the spool holds, which the drain hands to the
+    // hub ahead of it within the budget of a read (the module doc, The serving). The handing runs
+    // as a task of its own, which the request awaits, as the handing ahead of a hook does.
+    if let Some(before) = before
+        .as_ref()
+        .filter(|_| reads(own.as_ref(), &owned.method))
+    {
+        let _ = tokio::runtime::Handle::current()
+            .spawn(read_after(Arc::clone(hub), Arc::clone(before)))
+            .await;
+    }
     // A hook that ends a turn or a session comes after the hooks of the spool of its session from
     // before it, which the drain hands to the hub ahead of it within the budget of the hook (the
     // module doc, The serving).
@@ -5155,6 +5262,12 @@ mod tests {
         spooled(5, &of_worker("SubagentStop", "ending"));
         spooled(7, &session_start("later"));
         post(6, &session_end("ending"));
+        // Before a read, which comes after every hook that the spool holds.
+        assert!(
+            comes(|| waiting() == [stamp_of(7)]),
+            "the hook from before the SessionEnd was taken and its file went, and the one from after it waits: {:?}",
+            waiting()
+        );
         let log = Client::find(home.folder())
             .and_then(|client| client.ask("GET", "/v1/events?limit=1000", b"", WAIT))
             .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
@@ -5163,12 +5276,82 @@ mod tests {
             ["agent.finished", "session.ended"],
             "the spooled end of the worker is kept ahead of the end of its session"
         );
+        stop_serving(stop, &served);
+    }
+
+    /// A read of the API comes after every hook that the spool holds (the module doc, The
+    /// serving): the start of a session that its shim kept in the spool while the daemon serves,
+    /// as one whose time ran out, is in the views that answer the next read, though no pass of the
+    /// drain came, and its file goes once it is settled. Without it, `hive tree` printed the root
+    /// of a run without its session, and so without its model and its generation, until the next
+    /// tick of the drain.
+    #[test]
+    fn a_read_of_the_api_comes_after_the_hooks_that_the_spool_holds() {
+        let home = TestHome::new("read-after-spool").expect("a home of the test");
+        let spooled = |n: u8, session: &str| {
+            let kept = spool::keep(
+                home.folder(),
+                "claude-code",
+                &stamp_of(n),
+                session_start(session).as_bytes(),
+                &spool::BOUND,
+            );
+            assert!(matches!(kept, Ok(spool::Kept::File(_))), "{kept:?}");
+        };
+        let empty = || spool::waiting(home.folder()).is_ok_and(|hooks| hooks.is_empty());
+        // A hook spooled before the start shows when the first pass ran, and no tick follows it.
+        spooled(1, "early");
+        let started = started(&home);
+        let (stop, served) = serving_within(
+            started,
+            Bounds {
+                spool: NEVER,
+                ..Bounds::DAEMON
+            },
+        );
+        assert!(comes(empty), "the first pass did not drain the spool");
+        spooled(2, "late");
+        let client = Client::find(home.folder())
+            .unwrap_or_else(|why| panic!("the daemon is not found: {why}"));
+        let runs = client
+            .ask("GET", "/v1/runs", b"", WAIT)
+            .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
+        let runs: serde_json::Value =
+            serde_json::from_slice(&runs.body).expect("the page of the runs reads");
+        let names: Vec<&str> = runs["items"]
+            .as_array()
+            .expect("the items of a page")
+            .iter()
+            .filter_map(|item| item["run"]["name"].as_str())
+            .collect();
         assert!(
-            comes(|| waiting() == [stamp_of(7)]),
-            "the hook from before the SessionEnd was taken and its file went, and the one from after it waits: {:?}",
-            waiting()
+            names.contains(&"session-late"),
+            "the read holds the run that the start of a session in the spool opened: {names:?}"
+        );
+        let log = client
+            .ask("GET", "/v1/events?limit=1000", b"", WAIT)
+            .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
+        assert_eq!(
+            of_kind(&log.body, "session.started").len(),
+            2,
+            "each start of a session was taken once"
+        );
+        assert!(
+            comes(empty),
+            "the file of the hook taken ahead of the read goes once it is settled"
         );
         stop_serving(stop, &served);
+    }
+
+    /// A read waits for the hooks of the spool at most its budget, and its answer is still within
+    /// the wait of a command of the command line for a whole request.
+    #[test]
+    fn a_read_is_answered_within_the_wait_of_a_command() {
+        assert!(
+            READ_BUDGET * 2 <= crate::cli::client::WAIT,
+            "a read waits up to {READ_BUDGET:?} for the spool, and a command waits {:?} for a whole request",
+            crate::cli::client::WAIT
+        );
     }
 
     /// A hook that ends a turn or a session, here a `SessionEnd`, is answered once its own job and
@@ -5302,12 +5485,12 @@ mod tests {
         });
         let input = |point: &str| format!(r#"{{"hook_event_name":"{point}","session_id":"s"}}"#);
         let read = |own: Option<&Own<'_>>, headers: &[(&str, &str)], body: &[u8]| {
-            ends(own, headers, body).map(|end| (end.stamp, end.session, end.budget))
+            ends(own, headers, body).map(|end| (end.stamp, end.whose, end.budget))
         };
         let ended = |budget: u64| {
             Some((
                 stamp_of(1),
-                Some("s".to_owned()),
+                Whose::Session(Some("s".to_owned())),
                 Duration::from_millis(budget),
             ))
         };
@@ -5379,7 +5562,7 @@ mod tests {
                 at: at(0),
                 seed: [1; SEED_BYTES],
             },
-            session: None,
+            whose: Whose::Session(None),
             budget: budget(point).expect("a point that ends a turn or a session"),
         };
         let millis = Duration::from_millis;
@@ -6475,7 +6658,7 @@ mod tests {
                 let _entered = runtime.enter();
                 let end = End {
                     stamp: stamp_at(4),
-                    session: Some("s".to_owned()),
+                    whose: Whose::Session(Some("s".to_owned())),
                     budget: WAIT,
                 };
                 let mut within = Deadline::after(WAIT);
@@ -6971,7 +7154,7 @@ mod tests {
             let _entered = runtime.enter();
             let end = End {
                 stamp: stamp_at(2),
-                session: Some("s".to_owned()),
+                whose: Whose::Session(Some("s".to_owned())),
                 budget: WAIT,
             };
             let mut within = Deadline::after(WAIT);
