@@ -40,10 +40,12 @@
 //! again ([`Hub::answer_kept`]). The projections follow the log with one cursor
 //! (`hive_store::log::follow`): the tree and the activity of the run tree, cost, time and limits,
 //! the ledger of shadow mode, from which with cost the list of the router is made (`router.rs`),
-//! and what stands open in each session (`open.rs`), caught up after each commit and before the
-//! answer. The tree of the writer, and what stands open as the writer sees it, are kept apart from
-//! them, on the thread of the keeper: they hold what a group wrote before its commit, which no
-//! reader sees yet, and they follow the writer's own view again where a group is rolled back.
+//! the findings that the analyser recorded, from which with the tree the list of the findings is
+//! made (`findings.rs`), and what stands open in each session (`open.rs`), caught up after each
+//! commit and before the answer. The tree of the writer, and what stands open as the writer sees
+//! it, are kept apart from them, on the thread of the keeper: they hold what a group wrote before
+//! its commit, which no reader sees yet, and they follow the writer's own view again where a group
+//! is rolled back.
 //!
 //! The made ids of a hook are drawn from its stamp: the observation and the ingest draw from the
 //! one clock and source of randomness of the stamp (`stamp.rs`). A hook comes again under its
@@ -139,7 +141,9 @@ use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
 use hive_api::contract::door::{Admitted, Asked, Door, Reached, Token, admit, headers};
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::findings::FindingView;
 use hive_api::contract::live::{CONTENT_TYPE, Frame};
+use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::{Method, ROUTES, Takes};
 use hive_api::server::events::Listing;
@@ -178,6 +182,7 @@ use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, KeptEnd};
+use super::findings::{Found as Findings, Recorded};
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::keep::{Busy, Keeper};
 use super::live::{Growth, OwnReader, Place, Places, Watch};
@@ -289,6 +294,9 @@ pub struct Hub<S: Store> {
     stand_in: Option<Arc<dyn Views + Send + Sync>>,
     /// What the list of the router reads beside the projections (`router.rs`).
     routing: Routing,
+    /// The home whose ratings of the detectors the list of the findings reads at each answer
+    /// (`findings.rs`), or `None` to read none.
+    home: Option<PathBuf>,
     /// The receivers of telemetry, one for each harness (`parts::receivers`).
     receivers: Vec<Arc<dyn Receiver>>,
     /// The files of the web UI that it serves: those of the build (`ui::ASSETS`).
@@ -310,6 +318,10 @@ pub struct Hub<S: Store> {
     hook_keys: Arc<Keys>,
     /// The crates that serve resources beside the server of phase 1 (`parts::serves`).
     serves: Vec<Box<dyn Serve>>,
+    /// The resources of the server of phase 1 whose routes go to the `Serve` that names them all
+    /// the same: none but in a test of `served.rs`, where a route of phase 1 stands in for the
+    /// route of a command, as the server serves every resource of phase 1.
+    handed: Vec<Resource>,
     /// What each command was answered with, by its id (`served.rs`), which the jobs of the
     /// commands read and keep on the thread of the keeper.
     commands: Arc<Mutex<Ledger>>,
@@ -371,6 +383,10 @@ pub struct Given {
     /// alone after the door, and which the daemon shares with its socket. A hub given none holds
     /// no key until `POST /daemon/hook-key` draws one, and keeps no file of it.
     pub hook_keys: Option<Arc<Keys>>,
+    /// The home, whose file of the ratings of the detectors decides which detectors the list of
+    /// the findings shows (`findings.rs`), or `None` to read no rating: each detector is then
+    /// shown as the build puts it by default.
+    pub home: Option<PathBuf>,
 }
 
 /// Where the hub writes (the module doc).
@@ -969,6 +985,7 @@ where
             dev: given.dev,
             stand_in: given.stand_in,
             routing: Routing::new(),
+            home: given.home,
             receivers: parts::receivers(),
             assets: ui::ASSETS,
             places: Places::new(),
@@ -978,6 +995,7 @@ where
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
             serves: parts::serves(),
+            handed: Vec::new(),
             commands: Arc::default(),
             scheduling: None,
         };
@@ -1480,7 +1498,7 @@ where
             return judge(stand_in.as_ref());
         }
         let followers = self.projections();
-        let beside = Beside::of(&followers, &self.routing);
+        let beside = Beside::of(&followers, &self.routing, self.home.as_deref());
         judge(&projected(
             &followers,
             &self.projects,
@@ -1645,7 +1663,7 @@ where
         let followers = Arc::clone(&self.followers);
         let followers = followers.lock().unwrap_or_else(PoisonError::into_inner);
         let cursor = self.cursor_at(followers.at());
-        let beside = Beside::of(&followers, &self.routing);
+        let beside = Beside::of(&followers, &self.routing, self.home.as_deref());
         let projected = projected(
             &followers,
             &self.projects,
@@ -1675,11 +1693,12 @@ where
             headers: request.headers,
             body: request.body,
         };
-        // A route of a resource that the server of phase 1 does not serve is answered by the
-        // `Serve` that names it, where one does (`served.rs`).
+        // A route of a resource that the server of phase 1 does not serve, or that a test handed
+        // to a `Serve`, is answered by the `Serve` that names it, where one does (`served.rs`).
         let served_by = match &reached {
             Reached::Credential { route, .. } | Reached::Code { route, .. }
-                if !server::SERVES.contains(&route.resource) =>
+                if !server::SERVES.contains(&route.resource)
+                    || self.handed.contains(&route.resource) =>
             {
                 self.serves
                     .iter()
@@ -1791,6 +1810,14 @@ where
     /// Serves `serve` beside those of `parts::serves`.
     #[cfg(test)]
     pub(crate) fn serving_resource(&mut self, serve: Box<dyn Serve>) {
+        self.serves.push(serve);
+    }
+
+    /// Serves `serve` in place of the server of phase 1, for the routes of the resources that it
+    /// names: the tests of `served.rs` stand a route of phase 1 in for the route of a command.
+    #[cfg(test)]
+    pub(crate) fn serving_in_place_of_the_server(&mut self, serve: Box<dyn Serve>) {
+        self.handed.extend_from_slice(serve.resources());
         self.serves.push(serve);
     }
 
@@ -2780,11 +2807,12 @@ fn no_prices() -> PriceTable {
 }
 
 /// The projections of the daemon, before the first event: the tree, the activity and every decision
-/// of a placement, cost, time, limits and tasks, the ledger of shadow mode (block B19), what stands
-/// open in each session and the ends of its turns, and those of the scheduler (`scheduler::follow`):
-/// the book of the timers and what its jobs read. Cost counts its days in the zone of the
-/// installation, or in UTC where that is no zone it knows, and prices with `prices`, or with a
-/// table that prices nothing where there is none: every request stays unpriced.
+/// of a placement, cost, time, limits and tasks, the ledger of shadow mode (block B19), the
+/// findings that the analyser recorded (block B20), what stands open in each session and the ends
+/// of its turns, and those of the scheduler (`scheduler::follow`): the book of the timers and what
+/// its jobs read. Cost counts its days in the zone of the installation, or in UTC where that is no
+/// zone it knows, and prices with `prices`, or with a table that prices nothing where there is
+/// none: every request stays unpriced.
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
     let zone = Zone::named(zone).unwrap_or_else(|_| Zone::utc());
     let prices = prices.unwrap_or_else(no_prices);
@@ -2798,6 +2826,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Limits::default())?;
         followers.add(Tasks::default())?;
         followers.add(ShadowLedger::new())?;
+        followers.add(Recorded::default())?;
         followers.add(Outstanding::default())?;
         scheduler::follow(&mut followers)
     })();
@@ -2841,15 +2870,22 @@ fn projected<'a>(
 struct Beside<'a> {
     /// The list of the router (`router.rs`).
     routed: Routed<'a>,
+    /// The list of the findings (`findings.rs`).
+    found: Findings<'a>,
 }
 
 impl<'a> Beside<'a> {
-    fn of(followers: &'a Followers, routing: &'a Routing) -> Self {
+    fn of(followers: &'a Followers, routing: &'a Routing, home: Option<&'a Path>) -> Self {
         Self {
             routed: Routed {
                 ledger: one_of(followers),
                 cost: one_of(followers),
                 routing,
+            },
+            found: Findings {
+                recorded: one_of(followers),
+                tree: tree_of(followers),
+                home,
             },
         }
     }
@@ -2858,6 +2894,10 @@ impl<'a> Beside<'a> {
 impl Made for Beside<'_> {
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
         self.routed.items()
+    }
+
+    fn findings(&self) -> Vec<FindingView> {
+        self.found.items()
     }
 }
 
