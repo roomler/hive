@@ -7,7 +7,7 @@
 //! [`Book::twice`], which a firing made twice with two ids would raise, and the seeded ids of a
 //! firing ([`super::seed`]) keep at 0.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::id::{AgentId, RunId, SessionId};
 use hive_core::time::Timestamp;
@@ -55,6 +55,9 @@ impl End {
 pub struct Book {
     sets: BTreeMap<TimerId, (Entry, [u8; 16])>,
     ends: BTreeMap<TimerId, End>,
+    /// The live timers by due time, then id: those of `sets` that `ends` does not hold, kept
+    /// apart so that a look reads the live timers and not every timer of the log.
+    live: BTreeSet<(Timestamp, TimerId)>,
     twice: u64,
 }
 
@@ -66,19 +69,15 @@ impl Book {
 
     /// The live timers, set and not ended, in the order of their due time, then of their id.
     pub fn live(&self) -> Vec<(TimerId, &Entry)> {
-        let mut live: Vec<_> = self
-            .sets
+        self.live
             .iter()
-            .filter(|(id, _)| !self.ends.contains_key(id))
-            .map(|(id, (entry, _))| (*id, entry))
-            .collect();
-        live.sort_by_key(|(id, entry)| (entry.due, *id));
-        live
+            .filter_map(|(_, id)| self.sets.get(id).map(|(entry, _)| (*id, entry)))
+            .collect()
     }
 
     /// The instant the first live timer is due, or none where no timer is live.
     pub fn next(&self) -> Option<Timestamp> {
-        self.live().first().map(|(_, entry)| entry.due)
+        self.live.first().map(|(due, _)| *due)
     }
 
     /// The live timer of a job at a place with a key, the first by due time where there are
@@ -146,7 +145,13 @@ impl Book {
                     .get(&set.timer)
                     .is_some_and(|(kept, id)| (kept.set, *id) <= (at, event));
                 if !earlier {
-                    self.sets.insert(set.timer, (entry, event));
+                    let due = entry.due;
+                    if let Some((old, _)) = self.sets.insert(set.timer, (entry, event)) {
+                        self.live.remove(&(old.due, set.timer));
+                    }
+                    if !self.ends.contains_key(&set.timer) {
+                        self.live.insert((due, set.timer));
+                    }
                 }
                 return;
             }
@@ -157,6 +162,9 @@ impl Book {
         match self.ends.get(&timer) {
             None => {
                 self.ends.insert(timer, end);
+                if let Some((entry, _)) = self.sets.get(&timer) {
+                    self.live.remove(&(entry.due, timer));
+                }
             }
             Some(kept) => {
                 self.twice += 1;

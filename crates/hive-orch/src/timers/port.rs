@@ -35,6 +35,12 @@ impl<S: Store> Over<S> {
     pub fn new(store: S) -> Self {
         Self { store, at: None }
     }
+
+    /// Has the next catch-up read the store from its start, for a book made again, as a daemon
+    /// that opens again does.
+    pub fn read_again(&mut self) {
+        self.at = None;
+    }
 }
 
 impl<S: Store> Port for Over<S> {
