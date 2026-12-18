@@ -661,6 +661,15 @@ version = "0.0.0"
 [[package]]
 name = "hive-orch"
 version = "0.0.0"
+dependencies = [
+ "hive-core",
+ "hive-store",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
 
 [[package]]
 name = "hive-registry"
