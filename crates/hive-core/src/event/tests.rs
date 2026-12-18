@@ -877,6 +877,14 @@ pub(crate) const TABLE: &[Row] = &[
         &[By::Nobody],
     ),
     (
+        "rule.decided",
+        Depth::Installation,
+        Depth::Turn,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
+    (
         "needs_you.raised",
         Depth::Installation,
         Depth::Turn,

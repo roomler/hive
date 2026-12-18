@@ -1271,6 +1271,27 @@
           "type": "null"
         },
         "data": {
+          "$ref": "#/$defs/rule.decided"
+        },
+        "kind": {
+          "const": "rule.decided"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
           "$ref": "#/$defs/needs_you.raised"
         },
         "kind": {
@@ -2589,6 +2610,46 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "Asked": {
+      "description": "What a rule asked for at a point.\n\nSerialised as `\"allow\"`, `\"deny\"`, `\"hold\"`, `\"rewrite\"`, `\"raise\"`, `\"add_context\"` or\n`\"template\"`.",
+      "oneOf": [
+        {
+          "description": "Let it go on, as the rule decided.",
+          "type": "string",
+          "const": "allow"
+        },
+        {
+          "description": "Refuse it.",
+          "type": "string",
+          "const": "deny"
+        },
+        {
+          "description": "Hold it for the person.",
+          "type": "string",
+          "const": "hold"
+        },
+        {
+          "description": "Rewrite what passes.",
+          "type": "string",
+          "const": "rewrite"
+        },
+        {
+          "description": "Raise a needs-you item and let it go on.",
+          "type": "string",
+          "const": "raise"
+        },
+        {
+          "description": "Add context to what passes.",
+          "type": "string",
+          "const": "add_context"
+        },
+        {
+          "description": "Run a template.",
+          "type": "string",
+          "const": "template"
+        }
+      ]
+    },
     "Attempt": {
       "description": "Which attempt at a request a retry is: a whole number from 2, for the first retry, to\n4294967295. The first attempt is no retry. A leaf type.\n\nSerialised as the number: `2`.",
       "type": "integer",
@@ -2792,6 +2853,31 @@
       "required": [
         "lifetime",
         "tokens"
+      ]
+    },
+    "Call": {
+      "description": "The call that a point of a call is about, as `tool.called` names it. Serialised as\n`{\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"}`.",
+      "type": "object",
+      "properties": {
+        "harness_id": {
+          "description": "The harness's own id of the call, where it has one.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool": {
+          "description": "The tool, as the harness names it.",
+          "$ref": "#/$defs/ExternalId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "tool"
       ]
     },
     "CancelWhy": {
@@ -3314,6 +3400,26 @@
       "maxLength": 128,
       "minLength": 1,
       "pattern": "^[!-~]{1,128}$"
+    },
+    "Done": {
+      "description": "What was done with what a rule asked for.\n\nSerialised as `\"applied\"`, `\"unable\"` or `\"unreached\"`.",
+      "oneOf": [
+        {
+          "description": "It was applied: the answer of the list holds it.",
+          "type": "string",
+          "const": "applied"
+        },
+        {
+          "description": "The point or the harness cannot do it, so the answer goes on without it.",
+          "type": "string",
+          "const": "unable"
+        },
+        {
+          "description": "The list was not reached in time, and the answer is the one that the rule declared for an\nunreachable list.",
+          "type": "string",
+          "const": "unreached"
+        }
+      ]
     },
     "Door": {
       "description": "The six doors of the sanitizer (`docs/concepts/sanitizer.md`).\n\nThe three doors of a call name the call, by the harness's id of it where it has one and by the\ntool as the harness names it, as `tool.called` and `tool.finished` do. The other three name\nnothing more. Serialised with its kind: `{\"kind\":\"composed\"}`, `{\"kind\":\"typed_prompt\"}`,\n`{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"}`,\n`{\"kind\":\"connector_result\",\"harness_id\":\"toolu_01\",\"tool\":\"...\"}`,\n`{\"kind\":\"harness_result\",\"harness_id\":\"toolu_01\",\"tool\":\"Read\"}` or `{\"kind\":\"stored\"}`. A\nkind without fields is an empty struct variant, so that it refuses an unknown field as the\nothers do.",
@@ -8409,6 +8515,62 @@
         "took"
       ]
     },
+    "rule.decided": {
+      "description": "`rule.decided`: a rule of the interceptor's list decided at a point.\n\nOne event for each rule whose answer counted in the answer of the list, in the order of the\nlist. A call that a rule refused names the call, by the harness's id of it where it has one\nand by the tool as the harness names it, so that it joins its `tool.called` and its\n`tool.finished`, whose outcome `refused` is the fact while this event says which rule refused\nit. A refusal for a match of the sanitizer is `secret.caught`, which says which secret. The rule\nis in the data, so the event names no actor, as `secret.caught` has it. The agent and the run\nare the envelope's. Serialised as `{\"rule\":\"no-force-push\",\"project\":null,\"point\":\"tool.before_call\",\n\"call\":{\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"asked\":\"deny\",\"done\":\"applied\",\"took\":3}`.",
+      "type": "object",
+      "properties": {
+        "asked": {
+          "description": "What the rule asked for.",
+          "$ref": "#/$defs/Asked"
+        },
+        "call": {
+          "description": "The call, where the point is one of a call, or `None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Call"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "done": {
+          "description": "What was done with what it asked for.",
+          "$ref": "#/$defs/Done"
+        },
+        "point": {
+          "description": "The point of the interceptor where it decided, by its stored name.",
+          "$ref": "#/$defs/Point"
+        },
+        "project": {
+          "description": "The project whose files declare the rule, or `None` for a rule of the installation's own,\nas the sanitizer's, the rules built into Hive and those of the installation's file are. It\nscopes the rule's name.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rule": {
+          "description": "The rule, by its name in the project that declares it.",
+          "$ref": "#/$defs/RuleName"
+        },
+        "took": {
+          "description": "How long the whole ask of the list took, as the asker measured it. A rule reads no clock,\nso the time is that of the ask and not of the rule alone.",
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rule",
+        "point",
+        "asked",
+        "done",
+        "took"
+      ]
+    },
     "run.ended": {
       "description": "`run.ended`: a run reached its outcome.\n\nThe actor is none, a person, an agent, a schedule or a rule. Where its `outcome` is `met`,\n`given_up` or `failed`, the actor is none, a person, an agent, a schedule or a rule: such an\nend names an actor where one decided it. Where its `outcome` is `stopped`, the actor is a\nperson or a rule. A rule stops a run for a budget that ran out, and no page lets an agent or a\nschedule stop a run; a step of a workflow whose child run was stopped is stopped by the same\nactor, so the two sets are one. Where its `outcome` is `closed`, the actor is none: such a run\nwas closed by nobody, because nothing happened on it for a set time. Where its `outcome` is\n`not_started`, the actor is none, a person or a rule. It names who rejected its plan, and no\nactor where the plan's item expired. One command writes `plan.rejected` and this end, with one\nactor.\n\nThe kind has no key. Hive writes the end of a run that it launched. The end of a run that Hive\nmade up around a session started by hand follows what a harness's source reported, and one\nsource writes it for its occurrence: the one that the adapter of the harness names.\n\nThe end is what the record says now. No event takes it back on its own: a run's end is taken\nback when a session of one of its agents that no template started goes on, by\n`session.resumed` or by a later generation, whatever the outcome was. Serialised as `{\"outcome\":\"met\"}`.",
       "type": "object",
@@ -8536,7 +8698,7 @@
       ]
     },
     "secret.caught": {
-      "description": "`secret.caught`: the sanitizer found a secret's value at a door, and acted.\n\nIt is for a value that a handle or a pattern found. A call that a rule on paths or commands\nrefused is an event of the kind that the block of that rule list adds, which names the call by\nthe harness's id and the tool. What the sanitizer may do differs from door to door\n(`docs/concepts/sanitizer.md`, the doors): a typed prompt is held, a tool call is refused, and\nthe other doors rewrite the text. A rewrite replaces a known value by its handle and masks a\nvalue that a pattern found. A door of a call names the call, so that a refused call joins its\n`tool.finished`, whose outcome `refused` is the fact while this event says why. The sanitizer\nis code and names no actor. The agent and the run are the envelope's. Serialised as\n`{\"secret\":{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\",\"project\":null},\n\"door\":{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"action\":\"refused\"}`.",
+      "description": "`secret.caught`: the sanitizer found a secret's value at a door, and acted.\n\nIt is for a value that a handle or a pattern found. A call that a rule on paths or commands\nrefused is an event of the kind `rule.decided`, which names the call by\nthe harness's id and the tool. What the sanitizer may do differs from door to door\n(`docs/concepts/sanitizer.md`, the doors): a typed prompt is held, a tool call is refused, and\nthe other doors rewrite the text. A rewrite replaces a known value by its handle and masks a\nvalue that a pattern found. A door of a call names the call, so that a refused call joins its\n`tool.finished`, whose outcome `refused` is the fact while this event says why. The sanitizer\nis code and names no actor. The agent and the run are the envelope's. Serialised as\n`{\"secret\":{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\",\"project\":null},\n\"door\":{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"action\":\"refused\"}`.",
       "type": "object",
       "properties": {
         "action": {

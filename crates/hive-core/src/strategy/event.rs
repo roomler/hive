@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::import::import_kinds;
 use super::needs::needs_kinds;
 use super::plan::plan_kinds;
+use super::rule::rule_kinds;
 use super::secret::secret_kinds;
 use super::skill::skill_kinds;
 use super::status::status_kinds;
@@ -706,6 +707,7 @@ pub fn generators() -> Vec<Generator> {
         });
     kinds.push(kind(profile));
     kinds.extend(secret_kinds());
+    kinds.extend(rule_kinds());
     kinds.extend(needs_kinds());
     kinds.extend(task_kinds());
     kinds.extend(plan_kinds());
@@ -730,7 +732,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import and the events of a timer alone hold their
 /// source in their own checks.
-pub const ONLY_HIVE: [&str; 33] = [
+pub const ONLY_HIVE: [&str; 34] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -740,6 +742,7 @@ pub const ONLY_HIVE: [&str; 33] = [
     "secret.denied",
     "secret.caught",
     "secret.exposed",
+    "rule.decided",
     "needs_you.answered",
     "needs_you.expired",
     "needs_you.withdrawn",

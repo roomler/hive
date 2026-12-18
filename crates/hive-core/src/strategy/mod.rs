@@ -56,6 +56,7 @@ mod finding;
 mod import;
 mod needs;
 mod plan;
+mod rule;
 mod secret;
 mod skill;
 mod spine;

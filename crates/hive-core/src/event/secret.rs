@@ -132,7 +132,7 @@ pub enum Delivery {
 /// `secret.caught`: the sanitizer found a secret's value at a door, and acted.
 ///
 /// It is for a value that a handle or a pattern found. A call that a rule on paths or commands
-/// refused is an event of the kind that the block of that rule list adds, which names the call by
+/// refused is an event of the kind `rule.decided`, which names the call by
 /// the harness's id and the tool. What the sanitizer may do differs from door to door
 /// (`docs/concepts/sanitizer.md`, the doors): a typed prompt is held, a tool call is refused, and
 /// the other doors rewrite the text. A rewrite replaces a known value by its handle and masks a

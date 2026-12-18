@@ -164,6 +164,11 @@ secret.exposed /secret(handle)/handle Handle definition of a secret of the vault
 secret.exposed /secret(pattern)/pattern PatternName definition of a pattern of the sanitizer
 secret.exposed /secret(pattern)/project ProjectId
 secret.exposed /tool ExternalId join tool.called /tool
+rule.decided /call/harness_id ExternalId join tool.called /harness_id
+rule.decided /call/tool ExternalId join tool.called /tool
+rule.decided /point Point definition of a point of the interceptor
+rule.decided /project ProjectId
+rule.decided /rule RuleName definition of a rule
 needs_you.raised /id NeedsYouId
 needs_you.raised /kind(budget)/reached EventId
 needs_you.raised /kind(failure)/cause(check_failed_twice)/item ChecklistItemId

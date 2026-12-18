@@ -63,7 +63,7 @@ A value too short to match safely is not guarded by value. A four-digit PIN woul
 
 Every match is an [event](event.md): the door, the action, the handle or the name of the pattern, the agent and the run. A pattern is named with the project that added it, or none for one of the installation's own, the ones that ship with Hive among them, since a project's patterns are in force together with its ancestors' and a pattern's name is unique only within the project that adds it. At the door of a tool call or of a result, it names the call by the harness's id and the tool. It never holds the value.
 
-A match is a value that a handle or a pattern found. A call that a rule on paths or commands refuses is no match: it is an event of the kind that the block of the rule list adds, which names the call by the harness's id and the tool. A call that is refused, for a match or by such a rule, ends as refused, which is the fact, and the event of what refused it says why. The card of the agent in the [execution graph](run.md#the-execution-graph) shows the count.
+A match is a value that a handle or a pattern found. A call that a rule on paths or commands refuses is no match: it is an event of the kind `rule.decided`, which names the call by the harness's id and the tool. A call that is refused, for a match or by such a rule, ends as refused, which is the fact, and the event of what refused it says why. The card of the agent in the [execution graph](run.md#the-execution-graph) shows the count.
 
 A masked value that is not in the vault is a secret nobody manages. It appears in the [secrets view](vault.md#the-secrets-view) as "caught, not in the vault", with an offer to store it.
 
