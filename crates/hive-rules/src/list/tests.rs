@@ -1,0 +1,354 @@
+//! The list of the daemon against the suite of the contract, and what it adds.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use hive_core::id::{NodeId, RANDOM_BYTES};
+use hive_core::name::RuleName;
+use hive_core::strategy::{self as generate, config};
+use hive_core::time::Timestamp;
+use proptest::prelude::*;
+use proptest::sample::{Index, select, subsequence};
+
+use super::{Ordered, Origin, Unreachables, unreached_reason};
+use crate::contract::{
+    Action, Answer, Answered, Ask, Can, Go, ListError, Point, Rule, RuleList, Runner,
+    SanitizerRules, Subject, Through, Unreachable, Verdict,
+};
+
+crate::rules_suite!(Ordered);
+
+/// A rule of code that gives one verdict, or none, at every ask of its points.
+#[derive(Clone, Debug)]
+struct Fixed {
+    name: RuleName,
+    points: Vec<Point>,
+    unreachable: Unreachable,
+    answered: Answered,
+    verdict: Option<Verdict>,
+}
+
+impl Rule for Fixed {
+    fn name(&self) -> &RuleName {
+        &self.name
+    }
+    fn points(&self) -> &[Point] {
+        &self.points
+    }
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+    fn reports_only(&self) -> bool {
+        false
+    }
+    fn unreachable(&self) -> Unreachable {
+        self.unreachable
+    }
+    fn answered(&self) -> Answered {
+        self.answered
+    }
+    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+        self.verdict.clone()
+    }
+}
+
+fn named(text: &str) -> RuleName {
+    text.parse()
+        .unwrap_or_else(|error| panic!("{text} is a name: {error:?}"))
+}
+
+fn arc(rule: Fixed) -> Arc<dyn Rule> {
+    Arc::new(rule)
+}
+
+fn sanitizer(rules: Vec<Arc<dyn Rule>>) -> SanitizerRules {
+    SanitizerRules::new(rules).unwrap_or_else(|error| panic!("the sanitizer's rules: {error}"))
+}
+
+fn context(name: &str, answered: Answered) -> Arc<dyn Rule> {
+    arc(Fixed {
+        name: named(name),
+        points: vec![Point::PromptSubmitted],
+        unreachable: Unreachable::Open,
+        answered,
+        verdict: Some(Verdict::Act(Action::AddContext {
+            text: name.to_owned(),
+        })),
+    })
+}
+
+fn ask_at(point: Point, can: Can) -> Ask {
+    let at =
+        Timestamp::from_unix_millis(1_700_000_000_000).unwrap_or_else(|error| panic!("{error:?}"));
+    let mut ask = Ask::new(
+        point,
+        Through::Hook,
+        at,
+        NodeId::new(at, [3; RANDOM_BYTES]),
+        Subject::Lifecycle,
+    );
+    ask.can = can;
+    ask
+}
+
+#[test]
+fn built_in_rules_come_after_the_sanitizer_and_before_the_file() {
+    let list = Ordered::of(
+        sanitizer(vec![context("cleans", Answered::Node)]),
+        vec![
+            context("built-in-one", Answered::Node),
+            context("built-in-two", Answered::Home),
+        ],
+        vec![
+            context("from-the-file-one", Answered::Home),
+            context("from-the-file-two", Answered::Home),
+        ],
+    )
+    .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let in_order = [
+        ("cleans", Origin::Sanitizer),
+        ("built-in-one", Origin::BuiltIn),
+        ("built-in-two", Origin::BuiltIn),
+        ("from-the-file-one", Origin::File),
+        ("from-the-file-two", Origin::File),
+    ];
+    let rules: Vec<(String, Origin)> = list
+        .rules()
+        .map(|(rule, from)| (rule.name().to_string(), from.clone()))
+        .collect();
+    let expected: Vec<(String, Origin)> = in_order
+        .iter()
+        .map(|(name, from)| ((*name).to_owned(), from.clone()))
+        .collect();
+    assert_eq!(rules, expected);
+    let answer = list.answer(&ask_at(
+        Point::PromptSubmitted,
+        Can::new(false, false, false, true),
+    ));
+    let names: Vec<&str> = in_order.iter().map(|(name, _)| *name).collect();
+    assert_eq!(answer.context, names, "the rules are asked in that order");
+
+    // A rule of the file takes no name that a rule built in holds.
+    let shadow = Ordered::of(
+        SanitizerRules::of_this_build(),
+        vec![context("guard", Answered::Node)],
+        vec![context("guard", Answered::Home)],
+    );
+    assert_eq!(
+        shadow.err(),
+        Some(ListError::SameName(named("guard"))),
+        "a rule of the file with the name of one built in is refused"
+    );
+
+    // The list of the contract counts every rule it is given as built in.
+    let given = <Ordered as RuleList>::new(
+        SanitizerRules::of_this_build(),
+        vec![context("given", Answered::Home)],
+    )
+    .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let from: Vec<Origin> = given.rules().map(|(_, from)| from.clone()).collect();
+    assert_eq!(from, [Origin::BuiltIn]);
+}
+
+/// A rule that names one point twice is asked once at it.
+#[test]
+fn a_rule_that_names_a_point_twice_is_asked_once() {
+    let twice = arc(Fixed {
+        name: named("twice"),
+        points: vec![Point::PromptSubmitted, Point::PromptSubmitted],
+        unreachable: Unreachable::Open,
+        answered: Answered::Home,
+        verdict: Some(Verdict::Act(Action::AddContext {
+            text: "once".to_owned(),
+        })),
+    });
+    let list = Ordered::of(SanitizerRules::of_this_build(), vec![], vec![twice])
+        .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let answer = list.answer(&ask_at(
+        Point::PromptSubmitted,
+        Can::new(false, false, false, true),
+    ));
+    assert_eq!(answer.context, ["once"]);
+}
+
+/// Any verdict of a rule of code: every action that a definition can give, and a template.
+fn verdict() -> BoxedStrategy<Verdict> {
+    let text = generate::reported_text;
+    prop_oneof![
+        Just(Verdict::Act(Action::Allow)),
+        text().prop_map(|reason| Verdict::Act(Action::Deny { reason })),
+        text().prop_map(|reason| Verdict::Act(Action::Hold { reason })),
+        text().prop_map(|text| Verdict::Act(Action::AddContext { text })),
+        generate::name().prop_map(|template| Verdict::Run {
+            template,
+            limit: hive_core::time::Duration::from_millis(1_000)
+                .unwrap_or_else(|error| panic!("{error:?}")),
+        }),
+    ]
+    .boxed()
+}
+
+/// Any rule of code of this name: on some points, failing either way, answered at either place,
+/// with a verdict or none.
+fn fixed(name: RuleName) -> BoxedStrategy<Fixed> {
+    (
+        subsequence(Point::ALL.to_vec(), 1..=Point::ALL.len()),
+        select(vec![Unreachable::Open, Unreachable::Closed]),
+        select(vec![Answered::Node, Answered::Home]),
+        proptest::option::of(verdict()),
+    )
+        .prop_map(move |(points, unreachable, answered, verdict)| Fixed {
+            name: name.clone(),
+            points,
+            unreachable,
+            answered,
+            verdict,
+        })
+        .boxed()
+}
+
+/// Any rules of distinct names, in an order.
+fn rules_of(names: BTreeSet<RuleName>) -> impl Strategy<Value = Vec<Fixed>> {
+    names
+        .into_iter()
+        .map(fixed)
+        .collect::<Vec<_>>()
+        .prop_shuffle()
+}
+
+fn rules() -> impl Strategy<Value = Vec<Fixed>> {
+    proptest::collection::btree_set(generate::name::<RuleName>(), 0..8).prop_flat_map(rules_of)
+}
+
+/// Any ask of a point with nothing to say, and anything that the harness lets an answer do.
+fn ask() -> impl Strategy<Value = Ask> {
+    (select(Point::ALL.to_vec()), any::<[bool; 4]>()).prop_map(
+        |(point, [refuse, hold, rewrite, add_context])| {
+            ask_at(point, Can::new(refuse, hold, rewrite, add_context))
+        },
+    )
+}
+
+fn list_of(rules: &[Fixed]) -> Ordered {
+    Ordered::of(
+        SanitizerRules::of_this_build(),
+        rules.iter().cloned().map(arc).collect(),
+        Vec::new(),
+    )
+    .unwrap_or_else(|error| panic!("rules of code with distinct names make a list: {error}"))
+}
+
+/// The first rule of `rules` that fails closed on the point where `lost` is lost.
+fn first_closed(rules: &[Fixed], point: Point, lost: Answered) -> Option<RuleName> {
+    rules
+        .iter()
+        .find(|rule| {
+            rule.unreachable == Unreachable::Closed
+                && rule.points.contains(&point)
+                && (lost == Answered::Node || rule.answered == Answered::Home)
+        })
+        .map(|rule| rule.name.clone())
+}
+
+#[test]
+fn the_table_of_unreachables_names_the_first_rule_that_fails_closed() {
+    let closed = |name: &str, answered| Fixed {
+        name: named(name),
+        points: vec![Point::ToolAboutToRun, Point::Idle],
+        unreachable: Unreachable::Closed,
+        answered,
+        verdict: None,
+    };
+    let open = Fixed {
+        unreachable: Unreachable::Open,
+        answered: Answered::Home,
+        ..closed("open-first", Answered::Home)
+    };
+    let example = [
+        open,
+        closed("on-the-node", Answered::Node),
+        closed("at-the-home", Answered::Home),
+    ];
+    let table = list_of(&example).unreachables().clone();
+    assert_eq!(
+        table.closed_by(Point::ToolAboutToRun, Answered::Node),
+        Some(&named("on-the-node"))
+    );
+    assert_eq!(
+        table.closed_by(Point::ToolAboutToRun, Answered::Home),
+        Some(&named("at-the-home")),
+        "a rule answered on the node is still asked when only the home is lost"
+    );
+    assert_eq!(
+        table.closed_by(Point::PromptSubmitted, Answered::Node),
+        None
+    );
+
+    proptest!(config(), |(rules in rules())| {
+        let list = list_of(&rules);
+        prop_assert_eq!(list.unreachables(), &Unreachables::of(&list.rules().map(|(rule, _)| Arc::clone(rule)).collect::<Vec<_>>()));
+        for &point in Point::ALL {
+            for lost in [Answered::Node, Answered::Home] {
+                let first = first_closed(&rules, point, lost);
+                let table = list.unreachables();
+                prop_assert_eq!(table.closed_by(point, lost), first.as_ref());
+                let declared = if first.is_some() { Unreachable::Closed } else { Unreachable::Open };
+                prop_assert_eq!(list.unreachable(point, lost), declared);
+                let refused = table.answer(point, lost, true);
+                match &first {
+                    Some(rule) => prop_assert_eq!(
+                        refused.go,
+                        Go::Refused { by: rule.clone(), reason: unreached_reason(rule) }
+                    ),
+                    None => prop_assert_eq!(refused, Answer::go_on()),
+                }
+                prop_assert_eq!(table.answer(point, lost, false), Answer::go_on());
+            }
+        }
+    });
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    #[test]
+    fn a_rule_that_never_matches_changes_no_answer(
+        (rules, extra) in proptest::collection::btree_set(generate::name::<RuleName>(), 1..8)
+            .prop_flat_map(|mut names| {
+                let extra = names.pop_last().unwrap_or_else(|| unreachable!("one name at least"));
+                (rules_of(names), fixed(extra))
+            }),
+        at in any::<Index>(),
+        ask in ask(),
+    ) {
+        let silent = Fixed { verdict: None, ..extra };
+        let mut with = rules.clone();
+        with.insert(at.index(rules.len() + 1), silent);
+        prop_assert_eq!(list_of(&with).answer(&ask), list_of(&rules).answer(&ask));
+    }
+
+    #[test]
+    fn the_answer_depends_only_on_the_ask_and_the_list(
+        rules in rules(),
+        asks in proptest::collection::vec(ask(), 1..8),
+    ) {
+        let first = list_of(&rules);
+        let second = list_of(&rules);
+        let in_order: Vec<Answer> = asks.iter().map(|ask| first.answer(ask)).collect();
+        let mut backwards: Vec<Answer> = asks.iter().rev().map(|ask| second.answer(ask)).collect();
+        backwards.reverse();
+        prop_assert_eq!(&in_order, &backwards);
+        let threads: Vec<Vec<Answer>> = std::thread::scope(|scope| {
+            let asking: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| asks.iter().map(|ask| second.answer(ask)).collect()))
+                .collect();
+            asking
+                .into_iter()
+                .map(|thread| thread.join().unwrap_or_else(|_| panic!("an ask panicked")))
+                .collect()
+        });
+        for answers in threads {
+            prop_assert_eq!(&answers, &in_order);
+        }
+    }
+}
