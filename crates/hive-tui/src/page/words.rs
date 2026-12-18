@@ -171,12 +171,15 @@ pub fn limit_mark(used: Share) -> Option<LimitMark> {
     }
 }
 
-/// What a run's state reads as: `running`, `needs you`, `needs you (3)`, or how it ended.
+/// What a run's state reads as where no zone is at hand: `running`, `needs you`,
+/// `needs you (3)`, `quiet`, or how it ended. [`run_state_in`] gives the times as well.
 pub fn run_state(state: RunState) -> String {
     match state {
         RunState::Running => "running".to_owned(),
         RunState::NeedsYou(1) => "needs you".to_owned(),
         RunState::NeedsYou(n) => format!("needs you ({n})"),
+        RunState::Quiet { .. } => "quiet".to_owned(),
+        RunState::Closed(_) => "closed".to_owned(),
         RunState::Ended(outcome) => match outcome {
             RunOutcome::Met => "met",
             RunOutcome::GivenUp => "given up",
@@ -186,6 +189,21 @@ pub fn run_state(state: RunState) -> String {
             RunOutcome::NotStarted => "not started",
         }
         .to_owned(),
+    }
+}
+
+/// What a run's state reads as, with its times in `zone`: a run started by hand whose sessions
+/// all ended reads `quiet since 14:02, closes 15:02`, and once it closed `closed 15:02`. Every
+/// other state reads as [`run_state`] has it.
+pub fn run_state_in(zone: &Zone, state: RunState) -> String {
+    match state {
+        RunState::Quiet { since, closes_at } => format!(
+            "quiet since {}, closes {}",
+            zone.clock(since),
+            zone.clock(closes_at)
+        ),
+        RunState::Closed(at) => format!("closed {}", zone.clock(at)),
+        _ => run_state(state),
     }
 }
 
@@ -288,6 +306,29 @@ mod tests {
             (RunState::Ended(RunOutcome::NotStarted), "not started"),
         ] {
             assert_eq!(run_state(state), word, "{state:?}");
+            assert_eq!(run_state_in(&Zone::utc(), state), word, "{state:?}");
+        }
+        // A run started by hand that went quiet, and one that closed: with their times in a zone,
+        // and in short where no zone is at hand.
+        let at = |text: &str| text.parse::<Timestamp>().expect("a time of the test");
+        let quiet = RunState::Quiet {
+            since: at("2030-01-04T09:32:00.000Z"),
+            closes_at: at("2030-01-04T10:32:00.000Z"),
+        };
+        let closed = RunState::Closed(at("2030-01-04T08:30:00.000Z"));
+        let vienna = Zone::named("Europe/Vienna").expect("a zone of the database");
+        for (state, short, in_utc, in_vienna) in [
+            (
+                quiet,
+                "quiet",
+                "quiet since 09:32, closes 10:32",
+                "quiet since 10:32, closes 11:32",
+            ),
+            (closed, "closed", "closed 08:30", "closed 09:30"),
+        ] {
+            assert_eq!(run_state(state), short, "{state:?}");
+            assert_eq!(run_state_in(&Zone::utc(), state), in_utc, "{state:?}");
+            assert_eq!(run_state_in(&vienna, state), in_vienna, "{state:?}");
         }
         for (state, word) in [
             (CardState::Starting, "starting"),

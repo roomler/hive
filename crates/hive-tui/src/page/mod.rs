@@ -51,10 +51,13 @@ pub struct Page {
     /// The sessions that need the person, newest first, as `sessions.list?needs_you=true` gives
     /// them. The order by what waiting costs comes with the inbox (B33).
     pub needs_you: Vec<NeedsRow>,
-    /// The runs: the live ones first, newest first, then those that ended today.
+    /// The runs: the live ones first, newest first, the quiet ones among them after those that
+    /// run, then those that ended today.
     pub runs: Vec<RunBlock>,
-    /// How many runs are live.
+    /// How many runs are live and not quiet.
     pub live: u32,
+    /// How many runs are quiet: started by hand, every session of them ended, not yet closed.
+    pub quiet: u32,
     /// The accounts in their order, each with its windows.
     pub limits: Vec<LimitRow>,
     /// Today's cost.
@@ -136,6 +139,8 @@ pub struct RunRow {
     pub tasks: Option<String>,
     /// Where it stands.
     pub state: RunState,
+    /// Where it stands, in words, with its times in the zone of the page ([`words::run_state_in`]).
+    pub words: String,
 }
 
 /// Where a run stands.
@@ -145,19 +150,39 @@ pub enum RunState {
     Running,
     /// This many of its sessions need the person.
     NeedsYou(u32),
+    /// It was started by hand, and every session of it ended: quiet since the last of those ends,
+    /// and it closes at `closes_at` unless a session goes on (`RunView::quiet_since` and
+    /// `RunView::closes_at`).
+    Quiet {
+        /// The last end of its sessions.
+        since: Timestamp,
+        /// When it closes.
+        closes_at: Timestamp,
+    },
+    /// It was started by hand and closed at this time, after it was quiet.
+    Closed(Timestamp),
     /// It ended so.
     Ended(RunOutcome),
 }
 
 impl RunState {
-    /// Where the run of `view` stands: how it ended, else how many of its sessions need the
-    /// person, else running.
+    /// Where the run of `view` stands: how it ended, a run started by hand that closed with the
+    /// time of its close; else how many of its sessions need the person; else quiet, where the
+    /// view says when it went quiet and when it closes; else running.
     pub fn of(view: &RunView) -> Self {
-        match (&view.run.end, view.needs_you) {
-            (Some(end), _) => Self::Ended(end.outcome),
-            (None, 0) => Self::Running,
-            (None, n) => Self::NeedsYou(n),
+        let quiet = view.quiet_since.zip(view.closes_at);
+        match (&view.run.end, view.needs_you, quiet) {
+            (Some(end), _, Some(_)) if end.outcome == RunOutcome::Closed => Self::Closed(end.at),
+            (Some(end), _, _) => Self::Ended(end.outcome),
+            (None, 0, Some((since, closes_at))) => Self::Quiet { since, closes_at },
+            (None, 0, None) => Self::Running,
+            (None, n, _) => Self::NeedsYou(n),
         }
+    }
+
+    /// Whether the run has ended, closed among them.
+    pub fn ended(self) -> bool {
+        matches!(self, Self::Ended(_) | Self::Closed(_))
     }
 }
 
@@ -310,11 +335,25 @@ impl Page {
     pub fn of(loaded: &Loaded, now: Timestamp, zone: &Zone) -> Self {
         let elapsed = now.since(loaded.lists.at).unwrap_or(Duration::ZERO);
         let names = Names { loaded };
-        let runs: Vec<RunBlock> = loaded
-            .live
+        let block = |view: &RunView| {
+            run_block(
+                view,
+                loaded.trees.get(&view.run.id),
+                &names,
+                now,
+                elapsed,
+                zone,
+            )
+        };
+        let quiet = |view: &&RunView| matches!(RunState::of(view), RunState::Quiet { .. });
+        let (quiet_runs, running): (Vec<&RunView>, Vec<&RunView>) =
+            loaded.live.iter().partition(quiet);
+        let runs: Vec<RunBlock> = running
             .iter()
+            .chain(&quiet_runs)
+            .copied()
             .chain(&loaded.ended_today)
-            .map(|view| run_block(view, loaded.trees.get(&view.run.id), &names, now, elapsed))
+            .map(block)
             .collect();
         let needs_you = loaded
             .needs_you
@@ -327,7 +366,8 @@ impl Page {
             head: head(loaded, now, zone),
             needs_you,
             runs,
-            live: u32::try_from(loaded.live.len()).unwrap_or(u32::MAX),
+            live: u32::try_from(running.len()).unwrap_or(u32::MAX),
+            quiet: u32::try_from(quiet_runs.len()).unwrap_or(u32::MAX),
             limits: loaded
                 .accounts
                 .iter()
@@ -518,13 +558,15 @@ fn running(view: &AgentView) -> bool {
 }
 
 /// A run with its tree. `elapsed` is the time from the lists to `now`, and a tree's own time
-/// from the time of its answer.
+/// from the time of its answer. The duration of a quiet run stands at the last end of its
+/// sessions, as the view gives it, and does not run on.
 fn run_block(
     view: &RunView,
     tree: Option<&One<RunTree>>,
     names: &Names<'_>,
     now: Timestamp,
     elapsed: Duration,
+    zone: &Zone,
 ) -> RunBlock {
     let live = view.run.end.is_none();
     let agents = tree.map_or(&[][..], |tree| tree.item.agents.as_slice());
@@ -553,13 +595,18 @@ fn run_block(
         row: RunRow {
             name: view.run.name.as_str().to_owned(),
             project: view.project_path.clone(),
-            duration: words::span(advanced(view.duration, elapsed, live)),
+            duration: words::span(advanced(
+                view.duration,
+                elapsed,
+                live && !matches!(state, RunState::Quiet { .. }),
+            )),
             agent_time: words::span(agent_time),
             cost: words::money(&view.cost),
             tasks: view
                 .tasks
                 .map(|tasks| format!("{}/{}", tasks.done, tasks.of)),
             state,
+            words: words::run_state_in(zone, state),
         },
         cards,
     }
@@ -1293,6 +1340,115 @@ mod tests {
         let page = Page::of(&loaded, loaded.at, &zone);
         assert_eq!(names(&page), ["export", "ep-9", "nightly", "old"]);
         assert_eq!(page.head.time, "Fri 4 Jan  23:00");
+    }
+
+    /// A run started by hand whose sessions all ended reads quiet, with when it went quiet and
+    /// when it closes in the zone of the page, after the live runs that run, and its duration
+    /// stands still; the title of RUNS counts it apart; and one that closed today reads closed at
+    /// its close.
+    #[test]
+    fn a_quiet_run_reads_when_it_went_quiet_and_when_it_closes_after_the_runs_that_run() {
+        let table = Table::new();
+        let mut live = table.answers["/v1/runs?ended=false"].clone();
+        let mut ended = table.answers["/v1/runs?ended=true"].clone();
+        let by_hand = |number: u16, name: &str, (started, since, closes): (&str, &str, &str)| {
+            let mut view = live["items"][1].clone();
+            view["run"]["id"] = serde_json::json!(id(number));
+            view["run"]["name"] = serde_json::json!(name);
+            view["run"]["started_at"] = serde_json::json!(started);
+            view["duration"] = serde_json::json!(32 * 60_000);
+            view["needs_you"] = serde_json::json!(0);
+            view["quiet_since"] = serde_json::json!(since);
+            view["closes_at"] = serde_json::json!(closes);
+            view
+        };
+        let quiet = by_hand(
+            933,
+            "session-a",
+            (
+                "2030-01-04T09:40:00.000Z",
+                "2030-01-04T09:42:00.000Z",
+                "2030-01-04T10:42:00.000Z",
+            ),
+        );
+        let mut closed = by_hand(
+            934,
+            "session-b",
+            (
+                "2030-01-04T07:00:00.000Z",
+                "2030-01-04T07:32:00.000Z",
+                "2030-01-04T08:32:00.000Z",
+            ),
+        );
+        closed["run"]["end"] =
+            serde_json::json!({"at": "2030-01-04T08:32:00.000Z", "outcome": "closed"});
+        let items = live["items"].as_array_mut().expect("a list of runs");
+        items.insert(0, quiet);
+        ended["items"]
+            .as_array_mut()
+            .expect("a list of runs")
+            .push(closed);
+        // Each tree is that of ep-9, which the rows of the runs do not read.
+        let tree = table.answers[&format!("/v1/runs/{}/tree", id(931))].clone();
+        let trees =
+            [933, 934].map(|number| (format!("/v1/runs/{}/tree", id(number)), tree.clone()));
+        let mut put: Vec<(&str, serde_json::Value)> = vec![
+            ("/v1/runs?ended=false", live),
+            ("/v1/runs?ended=true", ended),
+        ];
+        put.extend(
+            trees
+                .iter()
+                .map(|(target, tree)| (target.as_str(), tree.clone())),
+        );
+        let loaded = loaded_with(&put);
+        let page = page_at(&loaded, 0);
+        let rows: Vec<(&str, &str)> = page
+            .runs
+            .iter()
+            .map(|block| (block.row.name.as_str(), block.row.words.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("export", "needs you (2)"),
+                ("ep-9", "running"),
+                ("session-a", "quiet since 09:42, closes 10:42"),
+                ("nightly", "met"),
+                ("session-b", "closed 08:32"),
+            ],
+            "the quiet run after those that run, and the closed one at its close"
+        );
+        assert_eq!((page.live, page.quiet), (2, 1));
+        let text = drawn(&page, 120);
+        assert!(
+            text.contains("RUNS (2 active, 1 quiet)"),
+            "the title counts the quiet run apart:\n{text}"
+        );
+        assert!(
+            run_lines(&text)
+                .iter()
+                .any(|line| line.contains("session-a")
+                    && line.contains("quiet since 09:42, closes 10:42")),
+            "the quiet run is drawn with its times:\n{text}"
+        );
+        let later = page_at(&loaded, 10);
+        let durations: Vec<&str> = later
+            .runs
+            .iter()
+            .map(|block| block.row.duration.as_str())
+            .collect();
+        assert_eq!(
+            durations[1..3],
+            ["40m", "32m"],
+            "ten minutes on, a run that runs has run ten minutes more, and the quiet one stands still"
+        );
+        let kolkata = Zone::named("Asia/Kolkata").expect("a zone of the database");
+        assert_eq!(
+            Page::of(&loaded, loaded.at, &kolkata).runs[2].row.words,
+            "quiet since 15:12, closes 16:12",
+            "its times in the zone of the page"
+        );
     }
 
     /// The sample with these answers put in place of its own.
