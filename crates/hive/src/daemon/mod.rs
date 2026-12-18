@@ -64,6 +64,7 @@ pub mod ids;
 pub mod install;
 pub mod keep;
 pub mod kept;
+pub mod launched;
 pub mod listen;
 pub mod live;
 pub mod lock;

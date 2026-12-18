@@ -105,6 +105,7 @@ paths = [
   "crates/hive-vault/src/lib.rs",
   # files in the folder of one block that name the modules of others
   "crates/hive/src/cli/mod.rs",
+  "crates/hive/src/daemon/mod.rs",
   "crates/hive/src/doctor/mod.rs",
   "crates/hive/src/setup/mod.rs",
   "crates/hive-analyse/src/detectors/mod.rs",
@@ -407,6 +408,10 @@ B32 = [
   "crates/hive-claude/src/carry/**",
   "crates/hive-claude/src/render/**",
   "crates/hive-claude/fixtures/stream/**",
+  # the part of the daemon that holds the sessions Hive launched, and its tests
+  "crates/hive/src/daemon/launched/**",
+  "crates/hive/tests/launched.rs",
+  "crates/hive/tests/launched/**",
 ]
 
 B33 = ["crates/hive-orch/src/inbox/**", "crates/hive/src/cli/answer/**"]
