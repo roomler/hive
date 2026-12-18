@@ -5,7 +5,8 @@
 //! `the_cells_of_the_page_are_the_cells_of_the_code` reads the page and holds that each of its
 //! cells says what [`Cell::says`] says, and that the page has no cell that the code has not.
 //!
-//! A cell that the selftest checks names its checks; one that a later block checks names that
+//! A cell that the selftest checks names its checks, which a test of the selftest holds to the words
+//! of its `--checks` and to their one order; one that a later block checks names that
 //! block, and runs nothing until then. A cell is green for a system where a node of its kind and of
 //! that system passed every check of the cell. The table of results of the runner, which a later
 //! part of this block will build, will say for each cell each system on which it is green, failed or
