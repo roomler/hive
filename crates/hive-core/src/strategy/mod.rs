@@ -61,6 +61,7 @@ mod skill;
 mod spine;
 mod status;
 mod task;
+mod timer;
 mod workspace;
 
 pub use account::*;
@@ -76,6 +77,7 @@ pub use skill::*;
 pub use spine::*;
 pub use status::*;
 pub use task::*;
+pub use timer::*;
 pub use workspace::*;
 mod event;
 pub use event::*;

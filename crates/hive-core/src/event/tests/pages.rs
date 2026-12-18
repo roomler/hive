@@ -1667,6 +1667,54 @@ const IN_PROSE: &[Said] = &[
         page: "docs/concepts/analyser.md",
         words: "What every session carries from its first request",
     },
+    Said {
+        of: "LateCause",
+        value: "down",
+        page: "docs/concepts/event.md",
+        words: "`down` where it came due while no daemon ran",
+    },
+    Said {
+        of: "LateCause",
+        value: "away",
+        page: "docs/concepts/event.md",
+        words: "`away` where the daemon ran and did not look",
+    },
+    Said {
+        of: "TimerOutcome",
+        value: "ran",
+        page: "docs/concepts/event.md",
+        words: "`ran`, `idle` or `failed`",
+    },
+    Said {
+        of: "TimerOutcome",
+        value: "idle",
+        page: "docs/concepts/event.md",
+        words: "`ran`, `idle` or `failed`",
+    },
+    Said {
+        of: "TimerOutcome",
+        value: "failed",
+        page: "docs/concepts/event.md",
+        words: "`ran`, `idle` or `failed`",
+    },
+    Said {
+        of: "CancelWhy",
+        value: "replaced",
+        page: "docs/concepts/event.md",
+        words: "`replaced` by a timer of the same job, place and key",
+    },
+    Said {
+        of: "CancelWhy",
+        value: "unwanted",
+        page: "docs/concepts/event.md",
+        words: "`unwanted` where what the job wished for is gone",
+    },
+    Said {
+        of: "CancelWhy",
+        value: "off",
+        page: "docs/concepts/event.md",
+        words: "`off` where the job is switched off",
+    },
 ];
 
 /// Every list of words of the exported schema, by the name of its type, with its values as they

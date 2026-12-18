@@ -346,6 +346,13 @@ define_id! {
     LoopId
 }
 
+define_id! {
+    /// The id of a timer: one instant at which a job of Hive is to run, from its set to its end
+    /// (`docs/concepts/scheduler.md`). Hive makes it when it sets the timer, and the firing or the
+    /// cancelling that ends the timer names it.
+    TimerId
+}
+
 /// An id or a name that a harness or another outside system gave, such as a harness's own id of a
 /// session or a ticket's id in a tracker.
 ///

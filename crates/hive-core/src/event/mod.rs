@@ -74,6 +74,7 @@ pub mod session;
 pub mod skill;
 pub mod task;
 pub mod template;
+pub mod timer;
 pub mod tool;
 pub mod turn;
 pub mod workspace;
@@ -396,6 +397,12 @@ kinds! {
     SkillLoaded(skill::Loaded),
     /// `import.progressed`
     ImportProgressed(import::Progressed),
+    /// `timer.set`
+    TimerSet(timer::Set),
+    /// `timer.fired`
+    TimerFired(timer::Fired),
+    /// `timer.cancelled`
+    TimerCancelled(timer::Cancelled),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -864,6 +871,10 @@ pub enum EventError {
     /// with bytes and no whole line, or with a head where no whole line was read or none where one
     /// was.
     Import,
+    /// An event of a timer from a source other than Hive, or a firing that began before its timer
+    /// was due or after the time of the event, or that was late by other than the time from when it
+    /// was due to when it began.
+    Timer,
 }
 
 impl fmt::Display for EventError {
@@ -894,6 +905,9 @@ impl fmt::Display for EventError {
             ),
             Self::Import => f.write_str(
                 "only Hive records how far an import read a transcript, with no more whole lines than bytes, bytes only with a whole line, and a head exactly where a whole line was read",
+            ),
+            Self::Timer => f.write_str(
+                "only Hive sets, fires and cancels a timer, and a firing begins no earlier than its timer was due and no later than its event, late by the time between the two",
             ),
             Self::Message => f.write_str("an agent sends a message to another agent"),
             Self::Iteration => f.write_str(

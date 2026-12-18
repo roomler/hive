@@ -1974,6 +1974,78 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/timer.set"
+        },
+        "kind": {
+          "const": "timer.set"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/timer.fired"
+        },
+        "kind": {
+          "const": "timer.fired"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/timer.cancelled"
+        },
+        "kind": {
+          "const": "timer.cancelled"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -2677,6 +2749,26 @@
       "required": [
         "lifetime",
         "tokens"
+      ]
+    },
+    "CancelWhy": {
+      "description": "Why a timer was cancelled.\n\nSerialised as `\"replaced\"`, `\"unwanted\"` or `\"off\"`.",
+      "oneOf": [
+        {
+          "description": "A timer of the same job, place and key, due at another time, took its place.",
+          "type": "string",
+          "const": "replaced"
+        },
+        {
+          "description": "What the job wished for is gone, such as the idle time of a session that took a turn.",
+          "type": "string",
+          "const": "unwanted"
+        },
+        {
+          "description": "The job is switched off, or is unknown to the build or to the settings that read it.",
+          "type": "string",
+          "const": "off"
+        }
       ]
     },
     "Carry": {
@@ -4051,6 +4143,16 @@
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
     },
+    "JobName": {
+      "description": "The name of a job of Hive's own, which the scheduler runs at its times, such as `retention`\nor `limits` (`docs/concepts/scheduler.md`). It is unique among the jobs of a build, and a\ntimer names the job that runs when it fires.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
     "KindName": {
       "description": "The stored name of a kind of event: its family and its kind, as the docs name them, joined by a\ndot, such as `run.started` or `model_request.fell_back`.\n\nEach part is 1 or more of `a` to `z`, `0` to `9` and `_`, with a letter first, and the whole is\nat most 64 characters. A name that this build does not know is kept as it came, so the rule is\nthe rule of every name a later build may write. Serialised as the text.",
       "type": "string",
@@ -4067,6 +4169,40 @@
         "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
       },
       "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Late": {
+      "description": "How late a timer fired, and why.\n\nSerialised as `{\"by\":12731250,\"cause\":\"down\"}`, the time in milliseconds.",
+      "type": "object",
+      "properties": {
+        "by": {
+          "description": "The time from when the timer was due to when its job began.",
+          "$ref": "#/$defs/Duration"
+        },
+        "cause": {
+          "description": "Why it was late.",
+          "$ref": "#/$defs/LateCause"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "by",
+        "cause"
+      ]
+    },
+    "LateCause": {
+      "description": "Why a timer fired late.\n\nSerialised as `\"down\"` or `\"away\"`.",
+      "oneOf": [
+        {
+          "description": "It came due while no daemon ran.",
+          "type": "string",
+          "const": "down"
+        },
+        {
+          "description": "It came due while the daemon ran and did not look: the machine slept, the process stood\nstill, or the clock of the system was moved on.",
+          "type": "string",
+          "const": "away"
+        }
+      ]
     },
     "Level": {
       "description": "The level of control the router decided at (`docs/concepts/router.md`, three levels).\n\nSerialised as `\"shadow\"`, `\"advise\"` or `\"enforce\"`.",
@@ -6484,6 +6620,44 @@
             "kind",
             "person"
           ]
+        }
+      ]
+    },
+    "TimerId": {
+      "description": "The id of a timer: one instant at which a job of Hive is to run, from its set to its end\n(`docs/concepts/scheduler.md`). Hive makes it when it sets the timer, and the firing or the\ncancelling that ends the timer names it.",
+      "type": "string",
+      "format": "uuid",
+      "maxLength": 36,
+      "minLength": 36,
+      "pattern": "^(?:(?:[0-9a-d][0-9a-f]{7}-[0-9a-f]{4}|e[0-5][0-9a-f]{6}-[0-9a-f]{4}|e6[0-6][0-9a-f]{5}-[0-9a-f]{4}|e67[0-6][0-9a-f]{4}-[0-9a-f]{4}|e677[0-9a-c][0-9a-f]{3}-[0-9a-f]{4}|e677d[0-1][0-9a-f]{2}-[0-9a-f]{4}|e677d20[0-9a-f]-[0-9a-f]{4}|e677d21[0-9a-e]-[0-9a-f]{4}|e677d21f-[0-9a-c][0-9a-f]{3}|e677d21f-d[0-9a][0-9a-f]{2}|e677d21f-db[0-9a-e][0-9a-f]|e677d21f-dbf[0-9a-e]|e677d21f-dbff)-7[0-9a-f]{3}|[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3})-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "TimerKey": {
+      "description": "What a job of Hive keys a timer by, past where the timer stands, such as the turn after\nwhich a session is idle: at most one timer of a job is live for one place and one key.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "TimerOutcome": {
+      "description": "What the job of a timer made of its firing.\n\nSerialised as `\"ran\"`, `\"idle\"` or `\"failed\"`.",
+      "oneOf": [
+        {
+          "description": "The job did its work.",
+          "type": "string",
+          "const": "ran"
+        },
+        {
+          "description": "The job found nothing to do.",
+          "type": "string",
+          "const": "idle"
+        },
+        {
+          "description": "The job failed. It says why in its own events, and its next time is set as after a run.",
+          "type": "string",
+          "const": "failed"
         }
       ]
     },
@@ -8970,6 +9144,110 @@
         "rung",
         "outputs",
         "took"
+      ]
+    },
+    "timer.cancelled": {
+      "description": "`timer.cancelled`: a timer will not fire.\n\nA timer that was cancelled is ended, as one that fired. Serialised as\n`{\"timer\":\"0193f4a2-...\",\"job\":\"handoff\",\"why\":\"unwanted\"}`.",
+      "type": "object",
+      "properties": {
+        "job": {
+          "description": "The job it was of.",
+          "$ref": "#/$defs/JobName"
+        },
+        "timer": {
+          "description": "The timer.",
+          "$ref": "#/$defs/TimerId"
+        },
+        "why": {
+          "description": "Why it will not fire.",
+          "$ref": "#/$defs/CancelWhy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "timer",
+        "job",
+        "why"
+      ]
+    },
+    "timer.fired": {
+      "description": "`timer.fired`: the job of a timer ran for it, from `began` to the time of the event.\n\nIt is written once the work of the job is done, in one batch with the events of that work, so\nthat the time it took is the time from `began` to the envelope's time. A timer that fired is\nended: its job sets its next time with a timer of its own. Serialised as\n`{\"timer\":\"0193f4a2-...\",\"job\":\"limits\",\"due\":\"2026-12-06T03:30:00.000Z\",\"began\":\"2026-12-06T07:02:11.250Z\",\"late\":{\"by\":12731250,\"cause\":\"down\"},\"outcome\":\"ran\"}`.",
+      "type": "object",
+      "properties": {
+        "began": {
+          "description": "When the job began its work for it: never before it was due, and never after the time of\nthe event.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "due": {
+          "description": "The instant the timer was due, as it was set.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "job": {
+          "description": "The job that ran.",
+          "$ref": "#/$defs/JobName"
+        },
+        "late": {
+          "description": "How late the job began, and why; none where it began at its time.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Late"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outcome": {
+          "description": "What the job made of it.",
+          "$ref": "#/$defs/TimerOutcome"
+        },
+        "timer": {
+          "description": "The timer.",
+          "$ref": "#/$defs/TimerId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "timer",
+        "job",
+        "due",
+        "began",
+        "outcome"
+      ]
+    },
+    "timer.set": {
+      "description": "`timer.set`: a job is to run at an instant.\n\nAt most one timer of a job is live for one place and one key: a timer set in place of another\nfollows the end of that other. Serialised as\n`{\"timer\":\"0193f4a2-...\",\"job\":\"retention\",\"key\":null,\"due\":\"2026-12-06T03:30:00.000Z\"}`.",
+      "type": "object",
+      "properties": {
+        "due": {
+          "description": "The instant it is due. It is an instant and never a time of day: a job that runs at a time\nof day reads its zone where it sets the timer.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "job": {
+          "description": "The job that runs when it fires.",
+          "$ref": "#/$defs/JobName"
+        },
+        "key": {
+          "description": "What the job keys it by, past where it stands, such as the turn after which a session is\nidle; none where the job keys its timers by their place alone.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimerKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timer": {
+          "description": "The timer, by the id made when it was set.",
+          "$ref": "#/$defs/TimerId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "timer",
+        "job",
+        "due"
       ]
     },
     "tool.called": {
