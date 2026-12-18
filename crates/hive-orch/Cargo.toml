@@ -12,6 +12,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hive-analyse = { path = "../hive-analyse" }
 hive-core = { path = "../hive-core" }
 hive-store = { path = "../hive-store" }
 jiff.workspace = true

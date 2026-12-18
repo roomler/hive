@@ -72,7 +72,7 @@ pub enum Ask {
     KeepWarm(SessionId),
     /// Hand off a session that is idle.
     Handoff(SessionId),
-    /// Run a pass of the analysis.
+    /// Run the pass of the analysis over the run of the place of the firing.
     Analyse,
     /// Roll up these turns.
     RollUp(Vec<TurnId>),

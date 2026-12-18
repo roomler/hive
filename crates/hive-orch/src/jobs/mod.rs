@@ -13,7 +13,9 @@
 //! and a job whose seam has not joined answers its firings with nothing done. A job that is off
 //! wants no timer, so each of its live timers is cancelled as `off` at the next look.
 
+pub mod analysis;
 pub mod limits;
+pub mod retention;
 pub mod settings;
 
 use hive_core::time::Timestamp;
@@ -69,6 +71,14 @@ impl Jobs {
         let mut jobs = Self::default();
         jobs.add(limits::NAME, settings.limits.on, || {
             limits::Limits::of(settings)
+        });
+        // Retention is off until this build reads the kind of the summary, whatever the settings.
+        let rolls_up = settings.retention.on && retention::may_run();
+        jobs.add(retention::NAME, rolls_up, || {
+            retention::Retention::of(settings)
+        });
+        jobs.add(analysis::NAME, settings.analysis.on, || {
+            Ok(analysis::Analysis)
         });
         jobs
     }
