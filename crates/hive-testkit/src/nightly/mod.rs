@@ -14,7 +14,9 @@
 //!   module named `load` under `src/` is no budget: the loader of the registry is one.
 //! - **fuzz**: every file `fuzz_<name>.rs` under the tests of a crate that holds
 //!   `pub fn fuzz(data: &[u8])`. Its seeds lie beside it in the folder `fuzz_<name>/`, which
-//!   [`seeds`] plays on every change, on every system.
+//!   [`seeds`] plays on every change, on every system. The lane runs each under libFuzzer on Linux
+//!   x86_64 (`tools/nightly/fuzz.mjs`), with the dictionary `fuzz/dict/<crate>-<name>.dict` where
+//!   there is one.
 //!
 //! A test of a lane is ignored on a change where it is slow, with a reason that begins with
 //! `every night:`. It asserts what holds on every machine: every hook answered, no event lost, a
