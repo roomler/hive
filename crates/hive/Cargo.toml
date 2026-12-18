@@ -30,6 +30,7 @@ hive-store = { path = "../hive-store" }
 hive-tui = { path = "../hive-tui" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]

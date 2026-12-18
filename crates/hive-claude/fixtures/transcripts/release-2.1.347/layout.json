@@ -1,0 +1,13 @@
+{
+  "h1-base": "a0a0a00a-a0aa-00a0-a0aa-0000aa000001.jsonl",
+  "h2-resume": "a0a0a00a-a0aa-00a0-a0aa-0000aa000001.jsonl",
+  "h3-fork": "0000aaa0-a0aa-0a00-aa00-0000000aa080.jsonl",
+  "h4-failure": "aaa0a000-a000-00a0-aa00-a000a0aaabd4.jsonl",
+  "i1-sitting": "00000a00-aaa0-0a0a-a000-a0a0000aa3df.jsonl",
+  "i1-sitting-clear": "aaa000a0-aa00-0aa0-0000-aa00aa0aa2d6.jsonl",
+  "i1-sitting-worker": "00000a00-aaa0-0a0a-a000-a0a0000aa3df/subagents/agent-a0a0000aaa0000c3d.jsonl",
+  "i1-sitting-worker-meta": "the worker's agent-<id>.meta.json beside its .jsonl, as one line",
+  "i1-sitting-model-calls": "00000a00-aaa0-0a0a-a000-a0a0000aa3df/subagents/model-calls/calls.jsonl.record",
+  "b1-background": "000000a0-00aa-0aa0-aaa0-0000aa0abbe8.jsonl",
+  "b2-background-done": "0aa0aaa0-0aa0-00a0-a0aa-0a0aaaaa1cc9.jsonl"
+}
