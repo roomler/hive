@@ -423,7 +423,7 @@ B32 = [
   "crates/hive/tests/launched/**",
 ]
 
-B33 = ["crates/hive-orch/src/inbox/**", "crates/hive-registry/src/kinds/inbox/**", "crates/hive/src/cli/answer/**"]
+B33 = ["crates/hive-orch/src/inbox/**", "crates/hive-registry/src/kinds/inbox/**", "crates/hive-registry/schemas/hive-inbox.schema.json", "crates/hive/src/cli/answer/**"]
 
 B34 = ["crates/hive-orch/src/timers/**", "crates/hive-orch/src/jobs/**", "crates/hive/src/cli/jobs/**"]
 
