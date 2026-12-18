@@ -363,6 +363,7 @@ use super::logs::{Rotating, Rotation, Stamped};
 use super::parts::{self, Part, With};
 use super::paths::Own;
 use super::readings;
+use super::served::{Through, Write};
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
@@ -1029,7 +1030,7 @@ pub fn serve_within(
     } = started;
     // The record of the hooks taken, which the stop closes before it lets go of the lock.
     let takes = hub.lock().unwrap_or_else(PoisonError::into_inner).takes();
-    let mut parts = match started_parts(&home, &diagnostics) {
+    let mut parts = match started_parts(&home, &diagnostics, &hub) {
         Ok(parts) => parts,
         Err(error) => {
             let _ = remove_api_file(&home);
@@ -2168,10 +2169,22 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
     }
 }
 
-/// Starts the parts of the daemon (`parts.rs`) in the order of their list. A part that does not
-/// start stops those that started before it, in the reverse order, and its error ends the start.
-fn started_parts(home: &Path, diagnostics: &Diagnostics) -> io::Result<Vec<Box<dyn Part>>> {
-    let with = With { home, diagnostics };
+/// Starts the parts of the daemon (`parts.rs`) in the order of their list, each given the writer
+/// of the store through `hub` and the clock of the hub. A part that does not start stops those
+/// that started before it, in the reverse order, and its error ends the start.
+fn started_parts(
+    home: &Path,
+    diagnostics: &Diagnostics,
+    hub: &Arc<Mutex<Hub<SqliteStore>>>,
+) -> io::Result<Vec<Box<dyn Part>>> {
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(hub)));
+    let clock = hub.lock().unwrap_or_else(PoisonError::into_inner).clock();
+    let with = With {
+        home,
+        diagnostics,
+        writer: &writer,
+        clock: &clock,
+    };
     let mut started: Vec<Box<dyn Part>> = Vec::new();
     for mut part in parts::parts() {
         if let Err(error) = part.start(&with) {

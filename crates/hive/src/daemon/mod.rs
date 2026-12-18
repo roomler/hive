@@ -45,6 +45,8 @@
 //! - [`install`]: the start at logon on the three systems.
 //! - [`parts`]: the one list of the parts that run in the daemon and of the crates that serve
 //!   resources of the API.
+//! - [`served`]: what a crate that serves a resource is given, the commands that it runs on the
+//!   writer of the store, answered `202` once they are kept, and the writer of the parts.
 //!
 //! `hive daemon` runs in the foreground: it serves until it is interrupted, or with
 //! `--until-stdin-ends` until its standard input ends, which is how a program that started it
@@ -73,6 +75,7 @@ pub mod open;
 pub mod parts;
 pub mod paths;
 pub mod readings;
+pub mod served;
 #[cfg(windows)]
 pub mod session;
 pub mod sources;

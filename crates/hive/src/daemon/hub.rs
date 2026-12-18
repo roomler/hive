@@ -99,14 +99,16 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use hive_adapter::{
     Adapter, Cx, EndedTurn, Input, Known, ObserveError, Observed, OpenCall, Skipped, Standing,
     Tested, Tree as SessionTree,
 };
-use hive_api::contract::cursor::Cursor;
-use hive_api::contract::door::{Admitted, Asked, Door, Token, admit, headers};
+use hive_api::contract::command::{Accepted, COMMAND, command_id};
+use hive_api::contract::cursor::{AnyUuid, Cursor};
+use hive_api::contract::door::{Admitted, Asked, Door, Reached, Token, admit, headers};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::live::{CONTENT_TYPE, Frame};
 use hive_api::contract::routes::{Method, ROUTES, Takes};
@@ -144,7 +146,9 @@ use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::keep::{Busy, Keeper};
 use super::live::{Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
+use super::parts::Serve;
 use super::paths::{Own, installation_only};
+use super::served::{Command, Decided, Found, Ledger, On, PartJob, Reply, Serving, Viewing};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
 use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
@@ -260,6 +264,11 @@ pub struct Hub<S: Store> {
     ends: Arc<Mutex<Ends>>,
     /// The key of the hooks of the type `http` (`hook_key.rs`).
     hook_keys: Arc<Keys>,
+    /// The crates that serve resources beside the server of phase 1 (`parts::serves`).
+    serves: Vec<Box<dyn Serve>>,
+    /// What each command was answered with, by its id (`served.rs`), which the jobs of the
+    /// commands read and keep on the thread of the keeper.
+    commands: Arc<Mutex<Ledger>>,
 }
 
 /// What the daemon gives its hub beside the parts of the walking skeleton, which a test of block
@@ -301,9 +310,6 @@ enum Writes<S> {
     /// The store went to a keeper that did not start, and the hub writes nothing.
     Gone,
 }
-
-/// How a job of the hub reads the store as the writer sees it ([`Keeper::own_view`]).
-type Viewing<S> = fn(&S, &mut dyn FnMut(&dyn Reader));
 
 /// A write of the hub as a job of a keeper: it gets the writer and the way to read the writer's own
 /// view, and its error drops what it wrote.
@@ -432,6 +438,11 @@ enum Took {
     Closed,
     /// The ends of the sessions whose harness is gone ([`Hub::lose_gone`]).
     Lost,
+    /// A command by its id, and what its job decided, or what the ledger kept of it
+    /// (`served.rs`).
+    Command { id: AnyUuid, decided: Decided },
+    /// The write of a part ([`Hub::write`]).
+    Written,
 }
 
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
@@ -484,6 +495,8 @@ impl std::fmt::Debug for Took {
             Self::Hook { .. } => "Hook",
             Self::Telemetry { .. } => "Telemetry",
             Self::Closed => "Closed",
+            Self::Command { .. } => "Command",
+            Self::Written => "Written",
             Self::Lost => "Lost",
         })
     }
@@ -826,6 +839,8 @@ where
             taken,
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
+            serves: parts::serves(),
+            commands: Arc::default(),
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -1488,17 +1503,129 @@ where
         };
         let entropy = &self.entropy;
         let mut draw = || draw_32(entropy.as_ref());
+        let reached = passed.clone().reach();
         let asking = Asking {
             passed,
             query: request.query,
             headers: request.headers,
             body: request.body,
         };
+        // A route of a resource that the server of phase 1 does not serve is answered by the
+        // `Serve` that names it, where one does (`served.rs`).
+        let served_by = match &reached {
+            Reached::Credential { route, .. } | Reached::Code { route, .. }
+                if !server::SERVES.contains(&route.resource) =>
+            {
+                self.serves
+                    .iter()
+                    .find(|serve| serve.resources().contains(&route.resource))
+            }
+            _ => None,
+        };
+        if let Some(serve) = served_by {
+            let actor = match &reached {
+                Reached::Credential { actor, .. } => Some(actor),
+                _ => None,
+            };
+            let reply = serve.answer(
+                asking,
+                &Serving {
+                    state: &state,
+                    actor,
+                },
+            );
+            drop(followers);
+            return match reply {
+                Reply::Whole(answer) => Served::Whole(answer),
+                Reply::Command(command) => self.command(request, command),
+            };
+        }
         match server::answer(asking, &state, &mut self.door, &mut draw) {
             Answered::Whole(answer) => Served::Whole(answer),
             Answered::Stream(stream) => Served::Stream(stream),
             Answered::List(listing) => Served::List(listing),
         }
+    }
+
+    /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
+    /// commands by its id (`served.rs`, A command): the wait for what it decided, which
+    /// [`Hub::answer_kept`] answers `202` once it is kept, or the answer at once to a command
+    /// without its id, or whose job the keeper does not take.
+    fn command(&mut self, request: &Request<'_>, command: Command) -> Served {
+        let Some(id) = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(COMMAND))
+            .and_then(|(_, value)| command_id(value))
+        else {
+            return Served::Whole(refused(
+                ErrorCode::BadParameter,
+                "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
+            ));
+        };
+        let at = self.clock.now();
+        let asked = [request.path.as_bytes(), b"\n", request.body].concat();
+        let Command { job, conflict } = command;
+        let (ledger, settled) = (Arc::clone(&self.commands), Arc::clone(&self.commands));
+        let wrote = Arc::new(AtomicBool::new(false));
+        let kept_by_this = Arc::clone(&wrote);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let found = lock(&ledger).find(id, &asked, at);
+            let decided = match found {
+                Found::Again(decided) => decided,
+                Found::Conflict => Decided::Refused(conflict),
+                Found::New => {
+                    let decided = job(&mut On { writer, view })?;
+                    lock(&ledger).keep(id, asked, decided.clone(), at);
+                    kept_by_this.store(true, Ordering::Release);
+                    decided
+                }
+            };
+            Ok(Took::Command { id, decided })
+        };
+        // A write that is not kept leaves no answer under its id.
+        let settle = move |kept: bool| {
+            if !kept && wrote.load(Ordering::Acquire) {
+                lock(&settled).forget(id, at);
+            }
+        };
+        match self.hand_off_settled(job, settle) {
+            Ok(waiting) => Served::Waits(waiting),
+            Err(not) => Served::Whole(not_written(&not)),
+        }
+    }
+
+    /// Hands `job` of a part to the writer of the store (`served.rs`, A part that writes): the
+    /// wait for it, which [`Hub::written`] takes back once it is kept.
+    ///
+    /// # Errors
+    ///
+    /// Why the keeper took no job.
+    pub fn write(&mut self, job: PartJob) -> Result<Waiting, NotWritten> {
+        self.hand_off(move |writer: &mut S, view: Viewing<S>| {
+            job(&mut On { writer, view })?;
+            Ok(Took::Written)
+        })
+    }
+
+    /// Brings the projections up to the write of a part, once its job is kept.
+    ///
+    /// # Errors
+    ///
+    /// Why what it wrote is not kept.
+    pub fn written(&mut self, kept: Kept) -> Result<(), NotWritten> {
+        kept.0.map(|_| self.catch_up())
+    }
+
+    /// The clock of the daemon, which a part is given at its start (`parts.rs`).
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
+    }
+
+    /// Serves `serve` beside those of `parts::serves`.
+    #[cfg(test)]
+    pub(crate) fn serving_resource(&mut self, serve: Box<dyn Serve>) {
+        self.serves.push(serve);
     }
 
     /// The rule of a path of the daemon's own, after the door passed its request: the credential of
@@ -2205,6 +2332,18 @@ where
             // The close of the tick answers no request ([`Hub::closed`]), nor its ends
             // ([`Hub::lost`]).
             Took::Closed => refused(ErrorCode::Internal, "A close of runs answers no request."),
+            Took::Command { id, decided } => match decided {
+                Decided::Recorded { event, at } => server::json(
+                    202,
+                    &Accepted {
+                        command: id,
+                        event,
+                        cursor: self.cursor_at(Some(&at)),
+                    },
+                ),
+                Decided::Refused(answer) => answer,
+            },
+            Took::Written => refused(ErrorCode::Internal, "A write of a part answers no request."),
             Took::Lost => refused(
                 ErrorCode::Internal,
                 "An end of the sessions whose harness is gone answers no request.",
@@ -2677,8 +2816,8 @@ impl Known for KnownSessions<'_> {
 #[cfg(test)]
 pub(crate) mod testing {
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use hive_api::contract::door::{Door, OpenRequest, Token};
     use hive_api::contract::error::{ErrorCode, Problem};
@@ -2700,6 +2839,7 @@ pub(crate) mod testing {
 
     use super::{Hub, Outstanding, Parts, Request};
     use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::keep::{Busy, Keeper};
 
     /// The port of the daemon of a test.
     pub(crate) const PORT: u16 = 4317;
@@ -2925,6 +3065,57 @@ pub(crate) mod testing {
             name: &RunName,
         ) -> Result<Option<RunId>, StoreError> {
             self.reader.run_named(project, name)
+        }
+    }
+
+    /// A keeper of a test over the store in memory that runs each job at once, and, where it is told
+    /// to, cuts the job before its commit: it runs it on a copy of the store, which it drops, and
+    /// answers that the group did not commit, or drops the answer without a call, as a keeper drops
+    /// that of a job that panicked.
+    #[derive(Clone)]
+    pub(crate) struct Cutting {
+        pub(crate) store: Arc<Mutex<MemoryStore>>,
+        pub(crate) cut: Arc<AtomicU8>,
+    }
+
+    /// The jobs commit.
+    pub(crate) const COMMITS: u8 = 0;
+    /// The group of the next job does not commit.
+    pub(crate) const NOT_COMMITTED: u8 = 1;
+    /// The answer of the next job is dropped without a call.
+    pub(crate) const DROPPED: u8 = 2;
+
+    impl Keeper for Cutting {
+        type Writer = MemoryStore;
+
+        fn try_run<R, J, D>(&self, job: J, done: D) -> Result<(), Busy>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut MemoryStore) -> Result<R, StoreError> + Send + 'static,
+            D: FnOnce(Result<R, StoreError>) + Send + 'static,
+        {
+            let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            match self.cut.swap(COMMITS, Ordering::SeqCst) {
+                COMMITS => done(job(&mut store)),
+                NOT_COMMITTED => {
+                    let mut copy = store.copy();
+                    let gave = job(&mut copy).map(|_| ());
+                    drop(copy);
+                    done(Err(gave.err().unwrap_or_else(|| {
+                        StoreError::new("the group of the job did not commit")
+                    })));
+                }
+                _ => {
+                    let mut copy = store.copy();
+                    let _ = job(&mut copy);
+                    drop((copy, done));
+                }
+            }
+            Ok(())
+        }
+
+        fn own_view(writer: &MemoryStore, read: &mut dyn FnMut(&dyn Reader)) {
+            read(&writer.reader());
         }
     }
 }

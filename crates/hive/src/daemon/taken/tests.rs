@@ -11,17 +11,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_core::clock::{Clock as _, SimulatedClock};
 use hive_core::time::Duration;
-use hive_store::contract::{
-    Counts, MemoryStore, Position, Reader, Scope, Store as _, StoreError, StoreId,
-};
+use hive_store::contract::{Counts, MemoryStore, Position, Reader, Scope, Store as _, StoreId};
 use hive_testkit::fake::claude::case::{Beat, Case, Fired, Order, Run, Start};
 use hive_testkit::runner::home::Home;
 use uuid::Uuid;
 
 use super::*;
-use crate::daemon::hub::testing::{Hubbed, hub_with};
+use crate::daemon::hub::testing::{COMMITS, Cutting, DROPPED, Hubbed, NOT_COMMITTED, hub_with};
 use crate::daemon::hub::{Given, Hub};
-use crate::daemon::keep::{Busy, Keeper};
 use crate::daemon::spool::{self, BOUND};
 use crate::daemon::stamp::{SEED_BYTES, STAMP};
 
@@ -268,57 +265,6 @@ fn every_input_of_every_case_taken_again_at_any_point_after_it_writes_nothing() 
         offered.len(),
         offered.iter().take(3).collect::<Vec<_>>()
     );
-}
-
-/// A keeper of a test over the store in memory that runs each job at once, and, where it is told
-/// to, cuts the job before its commit: it runs it on a copy of the store, which it drops, and
-/// answers that the group did not commit, or drops the answer without a call, as a keeper drops
-/// that of a job that panicked.
-#[derive(Clone)]
-struct Cutting {
-    store: Arc<Mutex<MemoryStore>>,
-    cut: Arc<AtomicU8>,
-}
-
-/// The jobs commit.
-const COMMITS: u8 = 0;
-/// The group of the next job does not commit.
-const NOT_COMMITTED: u8 = 1;
-/// The answer of the next job is dropped without a call.
-const DROPPED: u8 = 2;
-
-impl Keeper for Cutting {
-    type Writer = MemoryStore;
-
-    fn try_run<R, J, D>(&self, job: J, done: D) -> Result<(), Busy>
-    where
-        R: Send + 'static,
-        J: FnOnce(&mut MemoryStore) -> Result<R, StoreError> + Send + 'static,
-        D: FnOnce(Result<R, StoreError>) + Send + 'static,
-    {
-        let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        match self.cut.swap(COMMITS, Ordering::SeqCst) {
-            COMMITS => done(job(&mut store)),
-            NOT_COMMITTED => {
-                let mut copy = store.copy();
-                let gave = job(&mut copy).map(|_| ());
-                drop(copy);
-                done(Err(gave.err().unwrap_or_else(|| {
-                    StoreError::new("the group of the job did not commit")
-                })));
-            }
-            _ => {
-                let mut copy = store.copy();
-                let _ = job(&mut copy);
-                drop((copy, done));
-            }
-        }
-        Ok(())
-    }
-
-    fn own_view(writer: &MemoryStore, read: &mut dyn FnMut(&dyn Reader)) {
-        read(&writer.reader());
-    }
 }
 
 /// An input whose take was cut before its commit, as a group that is rolled back or a job that
