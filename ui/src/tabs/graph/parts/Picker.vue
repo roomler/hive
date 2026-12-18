@@ -1,6 +1,7 @@
 <!-- The list of runs to pick from, where the address names no run: the live runs, then the runs
 that ended, newest first, a page at a time. Each run is a link to its address in the graph, which
-the tab follows within the page; where it stands is said in words. -->
+the tab follows within the page; where it stands is said in words, its times in the zone of the
+installation. -->
 <script setup lang="ts">
 import { computed } from "vue";
 
@@ -9,7 +10,7 @@ import { write } from "../../../shell/address.ts";
 import { runState } from "../../../shell/words.ts";
 import type { RunsLoaded } from "../load.ts";
 
-const props = defineProps<{ runs: RunsLoaded; chosen: ProjectId[] | null }>();
+const props = defineProps<{ runs: RunsLoaded; chosen: ProjectId[] | null; zone: string }>();
 const emit = defineEmits<{ pick: [run: string]; more: [] }>();
 
 /** A run of the list as the picker shows it. */
@@ -26,7 +27,7 @@ function picked(view: RunView): Picked {
     id: view.run.id,
     name: view.run.name,
     project: view.project_path,
-    state: runState(view).words,
+    state: runState(view, props.zone).words,
     href: write({ tab: "graph", projects: props.chosen, within: [view.run.id] }),
   };
 }

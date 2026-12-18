@@ -24,7 +24,7 @@ after(async () => {
 
 test("a run outside the chosen projects is offered with every project, and not drawn", async () => {
   const loaded = await loadRun(answering(made({ narrowed: ["p2"] })).api, "r1", null, [], ["p2"], null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: null });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.match(html, /The run nightly-docs lies outside the chosen projects, and is not drawn\./);
   assert.match(html, /<a href="\/ui\/graph\/r1">Show it with every project<\/a>/);
   assert.doesNotMatch(html, /worker-a1/);
@@ -33,7 +33,7 @@ test("a run outside the chosen projects is offered with every project, and not d
 test("a kind of card that did not load is named, and the agents are drawn", async () => {
   const kinds: CardKind[] = [{ name: "plan", load: async () => Promise.reject(new Error("no plans")), component: {} }];
   const loaded = await loadRun(answering(made()).api, "r1", null, kinds, null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: null });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.match(html, /The cards of plan did not load\./);
   assert.match(html, /worker-a1/);
   assert.doesNotMatch(html, /Show it with every project/);
@@ -41,7 +41,7 @@ test("a kind of card that did not load is named, and the agents are drawn", asyn
 
 test("the open card says what it loaded", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", "a2", [], null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: "a2" });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: "a2" });
   assert.match(html, /<h3>worker-a2<\/h3>[\s\S]*It called no tool\.[\s\S]*What this agent was given is not recorded/);
   assert.match(html, /aria-pressed="true"[^>]*>#2 worker-a2</);
 });
@@ -50,7 +50,7 @@ test("the run card, each agent card and a card of another kind say their words",
   const plan = { id: "plan:p1", kind: "plan", parent: "a1", at: "2026-03-02T09:30:00Z", ended: false, words: ["plan of the docs", "3 steps"], data: null };
   const kinds: CardKind[] = [{ name: "plan", load: async () => [plan], component: {} }];
   const loaded = await loadRun(answering(made()).api, "r1", null, kinds, null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: null });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.match(html, /<article class="run running" data-id="r1"/);
   assert.match(html, />&lt;1m of agent time<\/span>/);
   assert.equal(html.match(/<article class="agent /g)?.length, 2);
@@ -85,7 +85,7 @@ function finding(event: string, agent: string | null, shown = true) {
 test("each card counts the findings that stand on it, and the open card lists them", async () => {
   const findings = [finding("e4", "a1"), finding("e3", "a2", false), finding("e2", null), finding("e1", "a1")];
   const loaded = await loadRun(answering(made({ findings })).api, "r1", "a1", [], null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: "a1" });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: "a1" });
   const card = (id: string) => html.slice(html.indexOf(`data-id="${id}"`), html.indexOf("</article>", html.indexOf(`data-id="${id}"`)));
   assert.match(card("r1"), /<span class="findings"[^>]*>1 finding<\/span>/);
   assert.match(card("a1"), /<span class="findings"[^>]*>2 findings<\/span>/);
@@ -93,14 +93,23 @@ test("each card counts the findings that stand on it, and the open card lists th
   const open = html.slice(html.indexOf('aria-label="Findings"'));
   assert.match(open, /the sentence of e4[\s\S]*the sentence of e1/);
   assert.doesNotMatch(open, /the sentence of e2|the sentence of e3/);
-  const run = await renderer.render(VIEW, { loaded, card: "r1" });
+  const run = await renderer.render(VIEW, { loaded, zone: "UTC", card: "r1" });
   assert.match(run.slice(run.indexOf('aria-label="Findings"')), /the sentence of e2/);
-  const closed = await renderer.render(VIEW, { loaded, card: null });
+  const closed = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.doesNotMatch(closed, /aria-label="Findings"/, "no card is open, and no findings are listed");
   const plan = { id: "plan:p1", kind: "plan", parent: "a1", at: "2026-03-02T09:30:00Z", ended: false, words: ["plan of the docs"], data: null };
   const kinds: CardKind[] = [{ name: "plan", load: async () => [plan], component: {} }];
   const planned = await loadRun(answering(made({ findings })).api, "r1", null, kinds, null, null, all(), () => 0);
-  const other = await renderer.render(VIEW, { loaded: planned, card: "plan:p1" });
+  const other = await renderer.render(VIEW, { loaded: planned, zone: "UTC", card: "plan:p1" });
   assert.match(other, /aria-pressed="true"[^>]*>plan of the docs</);
   assert.doesNotMatch(other, /aria-label="Findings"/, "a card of another kind lists none");
+});
+
+test("a quiet run says when it went quiet and when it closes, on its heading and its card, in the zone of the installation", async () => {
+  const quiet = { since: "2026-03-02T09:30:00Z", closes: "2026-03-02T10:30:00Z" };
+  const loaded = await loadRun(answering(made({ quiet })).api, "r1", null, [], null, null, all(), () => 0);
+  const html = await renderer.render(VIEW, { loaded, card: null, zone: "Europe/Berlin" });
+  assert.match(html, /<span class="state">quiet since 10:30, closes 11:30<\/span><\/h2>/);
+  assert.match(html, /<article class="run quiet" data-id="r1"/);
+  assert.match(html, /aria-label="Run nightly-docs, quiet since 10:30, closes 11:30"/);
 });

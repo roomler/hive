@@ -1,5 +1,6 @@
 <!-- One run of the graph, followed through the shell (`../follow.ts`), with the card that the
-address names open. What a load gave is drawn by `./RunView.vue`. -->
+address names open. What a load gave is drawn by `./RunView.vue`, its times in the zone of the
+installation. -->
 <script setup lang="ts">
 import { onUnmounted, watch } from "vue";
 
@@ -21,6 +22,11 @@ watch(
 
 <template>
   <p v-if="followed.problem.value !== null" class="problem" role="status">{{ followed.problem.value }}</p>
-  <RunView v-if="followed.loaded.value !== null" :loaded="followed.loaded.value" :card="card" @open="emit('open', $event)" />
+  <RunView
+    v-if="followed.loaded.value !== null"
+    :loaded="followed.loaded.value"
+    :card="card"
+    :zone="followed.zone.value"
+    @open="emit('open', $event)" />
   <p v-else-if="followed.problem.value === null" role="status">Loading</p>
 </template>

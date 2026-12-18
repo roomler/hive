@@ -50,7 +50,7 @@ test("an agent card says its time and its parts: model, tools and waiting", () =
 });
 
 test("the run card says its run time beside its agent time, and what started it", () => {
-  const card = runCardOf(ep7().run);
+  const card = runCardOf(ep7().run, "UTC");
   assert.equal(card.name, "ep-7");
   assert.equal(card.duration, "12h25m");
   assert.equal(card.agentTime, "24h09m of agent time");
@@ -59,7 +59,7 @@ test("the run card says its run time beside its agent time, and what started it"
   assert.equal(card.project, "media");
   assert.equal(card.tasks, "7/8");
   assert.deepEqual([card.shape, card.ticket], ["", ""], "ep-7 has no shape and no ticket");
-  const made = runCardOf(answerOf(fortyCards()).run);
+  const made = runCardOf(answerOf(fortyCards()).run, "UTC");
   assert.equal(made.agents, "40 agents");
   assert.match(made.cost, /^\$\d+\.\d\d( \+\d+ unpriced)?$/);
 });
@@ -69,10 +69,10 @@ test("the run card says the shape of its run and its ticket, and an agent card i
   tree.run.run.shape = { kind: "swarm", swarm: "harbour-lights" };
   tree.run.run.ticket = "214";
   tree.run.run.trigger = "ticket";
-  const card = runCardOf(tree.run);
+  const card = runCardOf(tree.run, "UTC");
   assert.deepEqual([card.shape, card.ticket, card.trigger], ["swarm harbour-lights", "#214", "ticket"]);
   tree.run.run.shape = { kind: "one_agent" };
-  assert.equal(runCardOf(tree.run).shape, "one agent");
+  assert.equal(runCardOf(tree.run, "UTC").shape, "one agent");
   const cards = cardsOf(tree, tree.run.run.started_at);
   assert.equal(cards.find((one) => one.name === "coordinator")!.tasks, "0/1");
   assert.equal(cards.find((one) => one.name === "finish")!.tasks, "1/1");
@@ -83,7 +83,7 @@ test("a card with children says what its subtree adds up to, and a leaf says not
   const tree = ep7();
   const cards = cardsOf(tree, tree.run.run.started_at);
   const coordinator = cards[0]!;
-  assert.deepEqual(coordinator.below, { agents: "15 agents below", cost: runCardOf(tree.run).cost, state: "running" });
+  assert.deepEqual(coordinator.below, { agents: "15 agents below", cost: runCardOf(tree.run, "UTC").cost, state: "running" });
   assert.equal(cards[1]!.below, null);
 });
 
@@ -125,4 +125,12 @@ test("an agent in its parent's session says so, and says no generation, cache or
   view.agent.hosting = "in_session";
   const card = cardsOf(tree, at).find((one) => one.id === view.agent.id)!;
   assert.deepEqual([card.hosting, card.harness, card.generation, card.cache, card.context], ["in-session", "in-session", "", null, null]);
+});
+
+test("the run card of a quiet run says when it went quiet and when it closes, in the zone it is given", () => {
+  const tree = ep7();
+  tree.run.quiet_since = "2026-03-02T09:30:00Z";
+  tree.run.closes_at = "2026-03-02T10:30:00Z";
+  const card = runCardOf(tree.run, "UTC");
+  assert.deepEqual([card.state, card.tone], ["quiet since 09:30, closes 10:30", "quiet"]);
 });

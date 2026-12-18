@@ -77,7 +77,7 @@ test("a state that needs the person is said by its words and its weight, and a c
 });
 
 test("the run card says its run time beside its agent time, and what started it", async () => {
-  const words = runCardOf(ep7().run);
+  const words = runCardOf(ep7().run, "UTC");
   const html = await renderer.render(RUN, { words, findings: "", open: false, onOpen: () => {} });
   const said = text(html);
   assert.ok(said.startsWith(`ep-7 ${words.state}`), said);
