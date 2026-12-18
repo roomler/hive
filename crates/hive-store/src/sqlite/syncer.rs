@@ -25,9 +25,11 @@
 //! on the disk in that file: the checkpoint syncs the database file before it lets the journal
 //! start again, and the first commit after the start syncs the new head of the journal. So the
 //! store is synced through every commit that ended before the sync began: [`Syncs::synced_through`].
-//! A commit under `FULL` that changed a row moves it to itself; one that changed none returns at
-//! once, and writes and syncs nothing (`SqliteStore::commit_group`). A slow sync holds no commit
-//! and no answer.
+//! A commit under `FULL` that changed a row moves it to itself. One that changed none returns at
+//! once, and writes and syncs nothing (`SqliteStore::commit_group`): it moves it to itself where
+//! the store is synced through the commit before it, and otherwise the writer answers the jobs of
+//! its group, which asked for a sync, once a pass of the syncer covered it, and wakes the syncer at
+//! once for it (`crate::log::writer`). A slow sync holds no commit, and no answer but those.
 //!
 //! What a loss of power may take is the observations answered since the last sync: a tail of the
 //! commits, never one in the middle, since SQLite reads the journal up to the first frame that
@@ -38,18 +40,23 @@
 //! A sync that fails, of the syncer or of a commit under `FULL`, does not move
 //! [`Syncs::synced_through`], then or later: after a failed sync the system may have dropped what it
 //! did not write, and a later sync that passes says nothing of it. The writer then commits every
-//! group under `FULL`, so that no answer after the failure is given before a sync of its own, and
-//! the store keeps the first failure for whoever says it ([`Syncs::failure`]), and tells it once
-//! to what asked to be told ([`Syncs::once_failed`]), so that the daemon says it once. What waits
-//! for a sync ([`Syncs::once_synced`]) is dropped without a call. The next opening of the store
-//! starts afresh.
+//! group under `FULL`, so that no answer after the failure rests on a commit that no sync covered:
+//! a group that changed a row is answered after the sync of its commit, and one that changed none,
+//! whose commit synced nothing, is answered where the commit before it is covered, by a sync that
+//! passed before the failure or by its own sync under `FULL` after it, and otherwise with an error
+//! ([`Syncs::once_covered`]). The store keeps the first failure for whoever says it
+//! ([`Syncs::failure`]), and tells it once to what asked to be told ([`Syncs::once_failed`]), so
+//! that the daemon says it once. What waits for a sync ([`Syncs::once_synced`]) is dropped without
+//! a call. The next opening of the store starts afresh.
 //!
 //! # What waits for a sync
 //!
-//! A job that asks for a sync is answered after its commit, which synced. Anything else that must
-//! not go before what a group wrote is on the disk asks [`Syncs::once_synced`], such as the removal
-//! of a file of the spool whose hooks a group took: a loss of power then never takes a hook out of
-//! the spool and out of the log at once. The removal of the file of a body goes once its mark is
+//! A job that asks for a sync is answered once the store is synced through its commit, at the
+//! commit where it synced the journal or the commit before it is synced, and otherwise after a pass
+//! of the syncer (`crate::log::writer`). Anything else that must not go before what a group wrote
+//! is on the disk asks [`Syncs::once_synced`], such as the removal of a file of the spool whose
+//! hooks a group took: a loss of power then never takes a hook out of the spool and out of the log
+//! at once. The removal of the file of a body goes once its mark is
 //! committed, so a group that removes a body is one that syncs (`SqliteStore::remove_body`).
 
 use core::fmt;
@@ -124,6 +131,11 @@ struct State {
     /// The last commit that ended before a sync that passed began: what the store is synced
     /// through. The opening syncs what it writes, so it starts at 0.
     through: u64,
+    /// The last commit that a sync which passed covered: what the store is synced through, and
+    /// after a sync that failed also a commit under `FULL` that synced the journal itself, and a
+    /// commit under `FULL` right after a covered one. A job handed as synced is answered once its
+    /// commit is covered ([`Syncs::once_covered`]).
+    covered: u64,
     /// The first sync that failed, where one did.
     failed: Option<String>,
     /// What runs once the store is synced through a commit, with that commit.
@@ -132,7 +144,8 @@ struct State {
     told: Vec<Told>,
     /// The writer woke the syncer, and no pass began after it.
     wanted: bool,
-    /// The store closes: the syncer ends after one last pass.
+    /// The store closes: the syncer ends once it is synced through the last commit, or a sync
+    /// failed.
     stop: bool,
     /// Whether a pass runs.
     syncing: bool,
@@ -160,6 +173,7 @@ impl State {
             return Vec::new();
         }
         self.through = commit;
+        self.covered = self.covered.max(commit);
         let (due, still): (Vec<_>, Vec<_>) = core::mem::take(&mut self.waiting)
             .into_iter()
             .partition(|(at, _)| *at <= commit);
@@ -198,10 +212,18 @@ impl Fallen {
     /// stops no other.
     fn tell(self) {
         let Self { dropped, told, why } = self;
-        drop(dropped);
+        let_go(dropped);
         for told in told {
             let _ = catch_unwind(AssertUnwindSafe(|| told(&why)));
         }
+    }
+}
+
+/// Drops what waited for a sync without a call, outside the lock of the state. One whose drop
+/// panics, as an answer given at the drop may, stops no other and no thread of the store.
+fn let_go(dropped: Vec<(u64, Then)>) {
+    for (_, then) in dropped {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(then)));
     }
 }
 
@@ -233,9 +255,10 @@ impl Syncs {
 
     /// Calls `then` once the store is synced through every commit that ended before this call: at
     /// once, on this thread, where it is already; otherwise on the thread that syncs, the syncer's
-    /// or the writer's at a commit under `FULL`. Where a sync failed, or the store closed before
-    /// the sync, `then` is dropped without a call. `then` must not block: it runs on a thread of
-    /// the store, which waits for it.
+    /// or the writer's at a commit under `FULL`. The close of the store syncs, in the last passes
+    /// of the syncer, what it is not synced through yet, and calls what waits. Where a sync failed,
+    /// `then` is dropped without a call. `then` must not block: it runs on a thread of the store,
+    /// which waits for it.
     pub fn once_synced(&self, then: impl FnOnce() + Send + 'static) {
         let mut state = self.shared.lock();
         if state.failed.is_some() {
@@ -251,6 +274,29 @@ impl Syncs {
             return;
         }
         state.waiting.push((at, Box::new(then)));
+    }
+
+    /// Calls `then` once the commit `commit` is covered by a sync that passed: at once, on this
+    /// thread, where it is, and otherwise on the thread of the syncer, once its pass covered it.
+    /// Where a sync failed, a commit that is not covered yet is covered only by a commit under
+    /// `FULL` that synced the journal, as its own or one right before it, so `then` is dropped
+    /// without a call, as it is where the store closes. Whether the commit is read covered and
+    /// whether a sync failed is decided under one lock, so a failure that comes at any time is
+    /// never missed. Gives whether `then` waits for the syncer. `then` must not block.
+    pub(crate) fn once_covered(&self, commit: u64, then: impl FnOnce() + Send + 'static) -> bool {
+        let mut state = self.shared.lock();
+        if commit <= state.covered {
+            drop(state);
+            run(vec![Box::new(then)]);
+            return false;
+        }
+        if state.failed.is_some() || state.stop {
+            drop(state);
+            drop(then);
+            return false;
+        }
+        state.waiting.push((commit, Box::new(then)));
+        true
     }
 
     /// Calls `then` once with why, where a sync of the store fails: at once, on this thread, where
@@ -270,8 +316,8 @@ impl Syncs {
 }
 
 /// The syncer of a store: its state, and its thread once it started. Its drop ends the thread
-/// after one last pass, and closes its handle of the journal, before the connection of the writer
-/// closes.
+/// once it is synced through the last commit, or a sync failed, and closes its handle of the
+/// journal, before the connection of the writer closes.
 pub(super) struct Syncer {
     /// The file of the journal.
     journal: PathBuf,
@@ -325,15 +371,23 @@ impl Syncer {
         self.shared.lock().failed.is_some()
     }
 
-    /// Notes a commit that ended: `synced` where it changed a row and committed under `FULL`,
-    /// which synced the journal, so that the store is synced through it.
-    pub(super) fn committed(&self, synced: bool) -> u64 {
+    /// Notes a commit that ended, under `FULL` where `full`, and whether it `changed` a row. A
+    /// commit under `FULL` that changed a row synced the journal, so the store is synced through
+    /// it. One under `FULL` that changed none wrote no frame, or wrote what `total_changes` does
+    /// not count, as a change of the schema does, and synced it: either way the store is synced
+    /// through it where it is synced through the commit before it. A commit under `NORMAL` is
+    /// covered by a pass of the syncer alone, since one that changed no row may still have written
+    /// a frame. After a sync that failed, such a commit moves what the store is synced through no
+    /// more, and is covered all the same ([`Syncs::once_covered`]).
+    pub(super) fn committed(&self, full: bool, changed: bool) -> u64 {
         let mut state = self.shared.lock();
         state.committed += 1;
         let commit = state.committed;
-        let due = match synced {
-            true => state.synced(commit),
-            false => Vec::new(),
+        let due = if full && (changed || state.covered + 1 == commit) {
+            state.covered = commit;
+            state.synced(commit)
+        } else {
+            Vec::new()
         };
         drop(state);
         self.shared.changed.notify_all();
@@ -381,7 +435,11 @@ impl Syncer {
                 (self.journal.clone(), self.synced, Arc::clone(&self.shared));
             self.thread = std::thread::Builder::new()
                 .name("hive-store-syncer".to_owned())
-                .spawn(move || work(&journal, synced, &shared))
+                .spawn(move || {
+                    if catch_unwind(AssertUnwindSafe(|| work(&journal, synced, &shared))).is_err() {
+                        ended(&shared);
+                    }
+                })
                 .ok();
         }
         let mut state = self.shared.lock();
@@ -404,23 +462,25 @@ impl Syncer {
 }
 
 impl Drop for Syncer {
+    /// Ends the thread after its last passes, which call what waits for the sync of the commits
+    /// before the close, and drops what still waits once it ended: what waited for a sync that
+    /// failed, or for a syncer that panicked.
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.stop = true;
-        let dropped = core::mem::take(&mut state.waiting);
-        drop(state);
+        self.shared.lock().stop = true;
         self.shared.changed.notify_all();
         if let Some(thread) = self.thread.take() {
             // A syncer that panicked has ended all the same, and its handle is closed.
             let _ = thread.join();
         }
-        drop(dropped);
+        let dropped = core::mem::take(&mut self.shared.lock().waiting);
+        let_go(dropped);
     }
 }
 
-/// The loop of the syncer: a pass after each wake, and one last pass where the store closes with a
-/// commit that is not synced. Its handle of the journal opens at its first sync and closes as the
-/// thread ends.
+/// The loop of the syncer: a pass after each wake, and where the store closes, passes until it is
+/// synced through the last commit, or a sync failed: a pass that ran as the close came covers only
+/// the commits that ended before it began. Its handle of the journal opens at its first sync and
+/// closes as the thread ends.
 fn work(journal: &Path, synced: bool, shared: &Shared) {
     let mut handle: Option<File> = None;
     loop {
@@ -460,17 +520,26 @@ fn work(journal: &Path, synced: bool, shared: &Shared) {
                 )
             }
         };
-        let last = state.stop;
         drop(state);
         shared.changed.notify_all();
         run(due);
         if let Some(fallen) = fallen {
             fallen.tell();
         }
-        if last {
-            break;
-        }
     }
+}
+
+/// What a syncer whose thread panicked leaves: a sync that failed, so that what waits for a sync is
+/// answered with an error at once, and not at the close, and the writer commits every group under
+/// `FULL`. Its handle closed as the thread unwound.
+fn ended(shared: &Shared) {
+    let fallen = {
+        let mut state = shared.lock();
+        state.syncing = false;
+        state.failed("the syncer of the journal panicked".to_owned())
+    };
+    shared.changed.notify_all();
+    fallen.tell();
 }
 
 /// One sync of the journal through the syncer's own handle, which it opens where it has none. A
@@ -579,6 +648,35 @@ impl Syncs {
         );
     }
 
+    /// Waits until the store closes and has the syncer end, within `wait`, a bound far past what
+    /// it takes, and fails the test past it.
+    pub(crate) fn stopping(&self, wait: core::time::Duration) {
+        let state = self.shared.lock();
+        let (state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, wait, |state| !state.stop)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(state);
+        assert!(!waited.timed_out(), "the store closes within {wait:?}");
+    }
+
+    /// Waits until the commit `commit` ended, within `wait`, a bound far past what it takes, and
+    /// fails the test past it.
+    pub(crate) fn reached(&self, commit: u64, wait: core::time::Duration) {
+        let state = self.shared.lock();
+        let (state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, wait, |state| state.committed < commit)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !waited.timed_out(),
+            "the commit {commit} ends within {wait:?}, and the last that ended is {}",
+            state.committed
+        );
+    }
+
     /// Waits until the syncer ended `passes` passes, within `wait`, a bound far past what they
     /// take, and fails the test past it.
     pub(crate) fn passed(&self, passes: u64, wait: core::time::Duration) {
@@ -671,8 +769,8 @@ mod tests {
 
     /// What waits for a sync runs once the store is synced through every commit that ended before
     /// it asked, on the thread of the syncer, and at once on the thread that asks where the store
-    /// is synced through them already. What still waits as the store closes is dropped without a
-    /// call.
+    /// is synced through them already. What still waits as the store closes, where the last pass
+    /// of the syncer fails, is dropped without a call.
     #[test]
     fn what_waits_for_a_sync_runs_once_the_store_is_synced_through_the_commits_before_it() {
         let (_home, store) = opened("syncer-waits");

@@ -38,7 +38,7 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use hive_core::body::BodyRef;
@@ -55,7 +55,7 @@ use super::local::Roots;
 use super::{Durability, FILE, Opened, SqliteStore, Syncs, moving, set_up};
 use crate::blobs::{FOLDER, clean};
 use crate::contract::{BlobError, Blobs, Reader as _, Store as _, Writer as _};
-use crate::log::writer::Log;
+use crate::log::writer::{Log, Running};
 
 /// The layer of files, the one place of the tests of the crate that calls SQLite through its
 /// interface of C.
@@ -1136,6 +1136,11 @@ impl Gate {
         state.1 -= 1;
     }
 
+    /// The passes that the gate holds now.
+    fn held(&self) -> u32 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).1
+    }
+
     /// Waits until the gate holds a pass, within [`WAIT`], and fails the test past it.
     fn holding(&self) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1299,24 +1304,24 @@ fn a_job_handed_as_synced_is_answered_after_the_sync_of_its_commit() {
         .expect("the store closes");
 }
 
-/// A job handed as synced whose group changes no row, after a job handed as written whose commit
-/// the syncer did not sync yet, moves what the store is synced through past no commit: SQLite's
-/// commit of a group that changed nothing writes no frame and syncs nothing, under `FULL` too. The
-/// syncer syncs the commit before it behind the answer, and a loss of power before that pass
-/// leaves a store that the store never said was synced through it.
-#[test]
-fn a_job_handed_as_synced_that_changes_no_row_moves_synced_through_past_no_commit() {
-    let _one = one_at_a_time();
-    let home = Home::new("unsynced-empty").expect("a home of the kit");
-    let store = opened(&home);
-    let disk = Disk::of(&home);
-    let _kept = layer::keep(Arc::clone(&disk));
-    let gate = Arc::new(Gate::default());
-    watched(&store, &gate, Some(&disk));
-    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
-    let first = seen(&log, &home, 1, Durability::Written);
-    assert_eq!((first.commit, first.through), (Some(1), 0));
+/// What a job handed as synced that reads and changes no row read, and what it saw at its
+/// answer: the commit of its group, `PRAGMA synchronous` of the writer, what the store was synced
+/// through, and the passes of the syncer that had ended.
+type Read = Result<(Option<u64>, i64, u64, u64), String>;
+
+/// Hands a job as synced that reads and changes no row, and gives the wait for its answer.
+fn read_as_synced(log: &Log) -> Receiver<Read> {
+    read_then(log, |read| read)
+}
+
+/// Hands a job as synced that reads and changes no row, and gives the wait for what `then` makes
+/// of its answer on the thread that answers it, at the answer.
+fn read_then<T: Send + 'static>(
+    log: &Log,
+    then: impl FnOnce(Read) -> T + Send + 'static,
+) -> Receiver<T> {
     let (answer, answered) = channel();
+    let syncs = log.syncs().clone();
     log.run(
         |store: &mut SqliteStore| {
             let level: i64 = store
@@ -1326,26 +1331,86 @@ fn a_job_handed_as_synced_that_changes_no_row_moves_synced_through_past_no_commi
             Ok((store.group_commit(), level))
         },
         move |done| {
-            let _ = answer.send(done.map_err(|error| error.to_string()));
+            let read = done
+                .map(|(commit, level)| (commit, level, syncs.synced_through(), syncs.passes()))
+                .map_err(|error| error.to_string());
+            let _ = answer.send(then(read));
         },
     )
     .expect("the writer thread runs");
+    answered
+}
+
+/// Stops the writer thread and closes the store, within [`WAIT`], and fails the test past it: a
+/// close that never ends fails the test that waits for it, and does not hang the run.
+fn closed_in_time(running: Running) {
+    let (closed, closes) = channel();
+    std::thread::spawn(move || {
+        let _ = closed.send(
+            running
+                .stop()
+                .and_then(SqliteStore::close)
+                .map_err(|error| error.to_string()),
+        );
+    });
+    closes
+        .recv_timeout(WAIT)
+        .expect("the store closes within the bound")
+        .expect("the store closes");
+}
+
+/// A job handed as synced whose group changes no row, after a job handed as written whose commit
+/// the syncer did not sync yet, is answered once the store is synced through its commit: SQLite's
+/// commit of a group that changed nothing writes no frame and syncs nothing, under `FULL` too, so
+/// the writer wakes the syncer at once and goes on, and the syncer answers the job once its pass
+/// covered the commit. A loss of power at the answer leaves the commit before it, so an answer
+/// that decides never rests on what a loss of power may still take. The model of the disk takes
+/// the journal as a held pass is let go, so that a pass held at the gate has synced nothing yet.
+#[test]
+fn a_job_handed_as_synced_that_changes_no_row_is_answered_once_the_commits_before_it_are_synced() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty").expect("a home of the kit");
+    let store = opened(&home);
+    let disk = Disk::of(&home);
+    let _kept = layer::keep(Arc::clone(&disk));
+    let gate = Arc::new(Gate::default());
+    {
+        let (gate, disk) = (Arc::clone(&gate), Arc::clone(&disk));
+        store.syncer.seam(move || {
+            gate.pass();
+            disk.synced(&disk.files[1].0);
+            Ok(())
+        });
+    }
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let first = seen(&log, &home, 1, Durability::Written);
+    assert_eq!((first.commit, first.through), (Some(1), 0));
+    let at_the_answer = Arc::clone(&disk);
+    let answered = read_then(&log, move |read| (read, at_the_answer.left(None)));
+    log.syncs().reached(2, WAIT);
+    let third = seen(&log, &home, 3, Durability::Written);
     assert_eq!(
-        answered.recv_timeout(WAIT).expect("the job is answered"),
-        Ok((Some(2), 2)),
+        (third.commit, third.journal),
+        (Some(3), first.journal),
+        "the writer goes on with the next group meanwhile, and no commit synced the journal"
+    );
+    assert!(
+        matches!(answered.try_recv(), Err(TryRecvError::Empty)),
+        "the writer is done with the group of the job, which waits for the sync of the commit \
+         before it while the syncer is held"
+    );
+    gate.set(true);
+    let (read, left) = answered.recv_timeout(WAIT).expect("the job is answered");
+    let (commit, level, through, passes) = read.expect("the job is answered as synced");
+    assert_eq!(
+        (commit, level),
+        (Some(2), 2),
         "the job is of the second commit, under FULL"
     );
-    assert_eq!(
-        layer::syncs_of(&journal_of(&home)),
-        first.journal,
-        "the commit of a group that changed no row syncs no journal"
+    assert!(
+        through >= 2 && passes >= 1,
+        "the syncer answers it once its pass covered the commit: through {through}, {passes} passes"
     );
-    assert_eq!(
-        (log.syncs().committed(), log.syncs().synced_through()),
-        (2, 0),
-        "the store is synced through no commit, the held pass of the syncer aside"
-    );
-    let left = disk.left(None);
     let after = Home::new("unsynced-empty-after").expect("a home of the kit");
     std::fs::write(after.folder().join(FILE), &left[0]).expect("the file is written");
     if !left[1].is_empty() {
@@ -1366,20 +1431,405 @@ fn a_job_handed_as_synced_that_changes_no_row_moves_synced_through_past_no_commi
         .is_some();
     copy.store.close().expect("the copy closes");
     assert!(
-        held || log.syncs().synced_through() < 1,
-        "a loss of power leaves the commit 1 wherever the store said it was synced through it"
+        held,
+        "a loss of power at the answer leaves the commit before it"
+    );
+    closed_in_time(running);
+}
+
+/// A job handed as synced whose group changes no row, where every commit before it is synced, is
+/// answered at once: its answer rests on nothing that a loss of power may take, and waits for no
+/// pass of the syncer. Its commit, under `FULL`, moves what the store is synced through to itself,
+/// so a job after it that changes no row is answered at once too, and the syncer is never woken.
+#[test]
+fn a_job_handed_as_synced_that_changes_no_row_after_synced_commits_is_answered_at_once() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty-synced").expect("a home of the kit");
+    let store = opened(&home);
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let first = seen(&log, &home, 1, Durability::Synced);
+    assert_eq!((first.commit, first.through), (Some(1), 1));
+    assert_eq!(
+        read_as_synced(&log).recv_timeout(WAIT),
+        Ok(Ok((Some(2), 2, 2, 0))),
+        "the job is answered at its commit, which synced nothing and is synced with the one before"
+    );
+    assert_eq!(
+        read_as_synced(&log).recv_timeout(WAIT),
+        Ok(Ok((Some(3), 2, 3, 0))),
+        "a job after it that changes no row is answered at its commit as well"
+    );
+    assert_eq!(log.syncs().wakes(), 0, "the syncer is never woken");
+    assert_eq!(layer::syncs_of(&journal_of(&home)), first.journal);
+    closed_in_time(running);
+}
+
+/// A change of the schema writes frames that `total_changes` does not count. Where a group of jobs
+/// handed as written makes one and changes no row, under `NORMAL`, which syncs nothing, a job
+/// handed as synced that changes no row after it waits for the syncer all the same, though the
+/// store is synced through every commit before that group.
+#[test]
+fn a_job_handed_as_synced_after_a_written_change_of_the_schema_waits_for_the_syncer() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-schema").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    watched(&store, &gate, None);
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let first = seen(&log, &home, 1, Durability::Synced);
+    assert_eq!(first.through, 1);
+    let (made, making) = channel();
+    log.run_as(
+        Durability::Written,
+        |store: &mut SqliteStore| {
+            store
+                .connection
+                .execute_batch("CREATE TABLE made_by_the_test (n INTEGER)")
+                .map_err(crate::contract::StoreError::new)
+        },
+        move |done| {
+            let _ = made.send(done.map_err(|error| error.to_string()));
+        },
+    )
+    .expect("the writer thread runs");
+    making
+        .recv_timeout(WAIT)
+        .expect("the job is answered")
+        .expect("the table is made");
+    let answered = read_as_synced(&log);
+    log.syncs().reached(3, WAIT);
+    seen(&log, &home, 4, Durability::Written);
+    assert!(
+        matches!(answered.try_recv(), Err(TryRecvError::Empty)),
+        "the job waits for a pass of the syncer, which its gate holds"
     );
     gate.set(true);
-    passed(log.syncs(), 1);
+    let (commit, _, through, passes) = answered
+        .recv_timeout(WAIT)
+        .expect("the job is answered")
+        .expect("the job is answered as synced");
+    assert_eq!(commit, Some(3));
     assert!(
-        log.syncs().synced_through() >= 1,
-        "the syncer syncs the written commit behind the answer"
+        through >= 3 && passes >= 1,
+        "a pass of the syncer covered the commit: through {through}, {passes} passes"
     );
+    closed_in_time(running);
+}
+
+/// The writer wakes the syncer at once for a group whose jobs wait for it, and does not wait for
+/// its queue to empty: in a stream of groups, a group of jobs handed as synced that change no row,
+/// after a group of written appends, is answered while the writer runs a later group that holds it.
+#[test]
+fn the_writer_wakes_the_syncer_at_once_for_a_group_that_waits_for_it() {
+    use crate::log::writer::GROUP_MOST;
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty-stream").expect("a home of the kit");
+    let store = opened(&home);
+    let queue = NonZeroUsize::new(3 * GROUP_MOST).expect("a queue");
+    let (log, running) = Log::start(store, queue).expect("the writer thread starts");
+    let hold = |log: &Log| {
+        let (go, gone) = channel::<()>();
+        let (runs, running) = channel::<()>();
+        log.run_as(
+            Durability::Written,
+            move |_: &mut SqliteStore| {
+                let _ = runs.send(());
+                let _ = gone.recv_timeout(WAIT);
+                Ok(())
+            },
+            |_| {},
+        )
+        .expect("the writer thread runs");
+        (go, running)
+    };
+    let (first, held) = hold(&log);
+    held.recv_timeout(WAIT).expect("the first holding job runs");
+    for n in 1..=u32::try_from(GROUP_MOST).expect("a count") {
+        let (_, text) = ended(n);
+        log.run_as(
+            Durability::Written,
+            move |store: &mut SqliteStore| store.append(vec![text]).map(|_| ()),
+            |_| {},
+        )
+        .expect("the writer thread runs");
+    }
+    let reads: Vec<Receiver<Read>> = (0..GROUP_MOST).map(|_| read_as_synced(&log)).collect();
+    let (last, holds) = hold(&log);
+    drop(first);
+    holds.recv_timeout(WAIT).expect("the last holding job runs");
+    for read in &reads {
+        let (commit, _, through, _) = read
+            .recv_timeout(WAIT)
+            .expect("the job is answered while the writer holds a later group")
+            .expect("the job is answered as synced");
+        assert_eq!(commit, Some(3));
+        assert!(through >= 3, "the store is synced through {through}");
+    }
+    drop(last);
     running
         .stop()
         .expect("the writer thread stops")
         .close()
         .expect("the store closes");
+}
+
+/// A job handed as synced that waits for the syncer, as one whose group changed no row after a
+/// commit not synced yet, is answered with an error where the sync of the syncer fails, and is
+/// answered by a pass of the syncer as the store closes, where the store closes first: the pass
+/// that ran as the close came covers only the commit before the job, and the syncer passes again.
+#[test]
+fn a_job_that_waits_for_the_syncer_is_answered_where_its_sync_fails_or_the_store_closes() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty-fails").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    let shut = Arc::clone(&gate);
+    store.syncer.seam(move || {
+        shut.pass();
+        Err(std::io::Error::other(
+            "the test fails the sync of the syncer",
+        ))
+    });
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    seen(&log, &home, 1, Durability::Written);
+    // The pass for the first commit is held, so it is the one that fails, after the job's commit.
+    gate.holding();
+    let answered = read_as_synced(&log);
+    log.syncs().reached(2, WAIT);
+    gate.set(true);
+    let answer = answered.recv_timeout(WAIT).expect("the job is answered");
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|error| error.contains("a sync of the store failed")),
+        "{answer:?}"
+    );
+    closed_in_time(running);
+    let home = Home::new("unsynced-empty-closes").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    let shut = Arc::clone(&gate);
+    let (began, begins) = channel::<()>();
+    let began = Mutex::new(began);
+    store.syncer.seam(move || {
+        let _ = began
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(());
+        shut.pass();
+        Ok(())
+    });
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    let syncs = log.syncs().clone();
+    seen(&log, &home, 1, Durability::Written);
+    begins
+        .recv_timeout(WAIT)
+        .expect("a pass for the first commit begins");
+    let answered = read_as_synced(&log);
+    syncs.reached(2, WAIT);
+    let store = running.stop().expect("the writer thread stops");
+    let (closed, closes) = channel();
+    std::thread::spawn(move || {
+        let _ = closed.send(store.close().map_err(|error| error.to_string()));
+    });
+    syncs.stopping(WAIT);
+    assert_eq!(
+        answered.try_recv(),
+        Err(TryRecvError::Empty),
+        "the job waits for the passes of the close, which the test holds"
+    );
+    gate.set(true);
+    closes
+        .recv_timeout(WAIT)
+        .expect("the close ends within the bound")
+        .expect("the store closes");
+    let (commit, _, through, passes) = answered
+        .recv_timeout(WAIT)
+        .expect("the job is answered")
+        .expect("a pass of the close answers the job as synced");
+    assert_eq!((commit, through, passes), (Some(2), 2, 2));
+}
+
+/// After a sync failed, a job handed as synced whose group changes no row is answered with an
+/// error: its commit synced nothing, and no pass of the syncer covers it any more. Once a group that
+/// changed a row synced its commit under `FULL`, a job after it whose group changes no row is
+/// answered at its commit again, as one whose commit before it is synced.
+#[test]
+fn after_a_failed_sync_a_job_handed_as_synced_that_changes_no_row_waits_for_a_sync_of_its_own() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty-failed").expect("a home of the kit");
+    let store = opened(&home);
+    store.syncer.seam(|| {
+        Err(std::io::Error::other(
+            "the test fails the sync of the syncer",
+        ))
+    });
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    seen(&log, &home, 1, Durability::Written);
+    passed(log.syncs(), 1);
+    assert!(
+        log.syncs().failure().is_some(),
+        "the sync of the syncer failed"
+    );
+    let answer = read_as_synced(&log)
+        .recv_timeout(WAIT)
+        .expect("the job is answered");
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|error| error.contains("a sync of the store failed")),
+        "a job whose commit no sync covered is answered with an error: {answer:?}"
+    );
+    let third = seen(&log, &home, 3, Durability::Synced);
+    assert_eq!((third.level, third.through), (2, 0));
+    assert_eq!(
+        read_as_synced(&log).recv_timeout(WAIT),
+        Ok(Ok((Some(4), 2, 0, 1))),
+        "a job after a commit that synced the journal is answered at its commit, with no pass"
+    );
+    closed_in_time(running);
+}
+
+/// A job handed as synced that waits for the syncer is answered by its pass while the checkpointer
+/// is held in a pass of its own: the two threads share no lock, and the answer waits for no
+/// checkpoint.
+#[test]
+fn a_job_that_waits_for_the_syncer_is_answered_while_the_checkpointer_is_held_in_its_pass() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-empty-copying").expect("a home of the kit");
+    let mut store = opened(&home);
+    store.checkpoints.bound(Bounds {
+        after: 1,
+        most: u32::MAX,
+    });
+    let copying = Arc::new(Gate::default());
+    let held = Arc::clone(&copying);
+    store.checkpoints.hold(move || held.pass());
+    let gate = Arc::new(Gate::default());
+    watched(&store, &gate, None);
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    seen(&log, &home, 1, Durability::Written);
+    copying.holding();
+    let answered = read_as_synced(&log);
+    log.syncs().reached(2, WAIT);
+    seen(&log, &home, 3, Durability::Written);
+    assert!(
+        matches!(answered.try_recv(), Err(TryRecvError::Empty)),
+        "the job waits for a pass of the syncer, which its gate holds"
+    );
+    gate.set(true);
+    let (commit, _, through, _) = answered
+        .recv_timeout(WAIT)
+        .expect("the job is answered while the checkpointer is held")
+        .expect("the job is answered as synced");
+    assert_eq!(commit, Some(2));
+    assert!(through >= 2, "the store is synced through {through}");
+    assert!(
+        copying.held() > 0,
+        "the checkpointer is still held in its pass at the answer"
+    );
+    copying.set(true);
+    closed_in_time(running);
+}
+
+/// A syncer whose thread panics fails as a sync that failed: the job that waits for its pass is
+/// answered with an error at once, not at the close, and the writer commits every later group
+/// under `FULL`.
+#[test]
+fn a_syncer_that_panics_answers_the_job_that_waits_for_it_with_an_error() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-syncer-panics").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    let shut = Arc::clone(&gate);
+    store.syncer.seam(move || {
+        shut.pass();
+        panic!("the test panics in a pass of the syncer")
+    });
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    seen(&log, &home, 1, Durability::Written);
+    gate.holding();
+    let answered = read_as_synced(&log);
+    log.syncs().reached(2, WAIT);
+    gate.set(true);
+    let answer = answered
+        .recv_timeout(WAIT)
+        .expect("the job is answered before the close");
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|error| error.contains("a sync of the store failed")),
+        "{answer:?}"
+    );
+    let failure = log.syncs().failure();
+    assert!(
+        failure
+            .as_ref()
+            .is_some_and(|why| why.contains("the syncer of the journal panicked")),
+        "{failure:?}"
+    );
+    assert_eq!(
+        seen(&log, &home, 3, Durability::Written).level,
+        2,
+        "the writer commits under FULL from then on"
+    );
+    closed_in_time(running);
+}
+
+/// What waits for a sync and panics as it is dropped, where the sync fails, stops no other answer
+/// and no thread of the store: the job that waits beside it is answered with an error, and what
+/// asked to be told of the failure is told.
+#[test]
+fn what_waits_for_a_sync_and_panics_as_it_is_dropped_stops_no_other_answer() {
+    /// What panics as it is dropped.
+    struct Panics;
+    impl Drop for Panics {
+        fn drop(&mut self) {
+            panic!("the test panics as what waits for a sync is dropped");
+        }
+    }
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-drop-panics").expect("a home of the kit");
+    let store = opened(&home);
+    let gate = Arc::new(Gate::default());
+    let shut = Arc::clone(&gate);
+    store.syncer.seam(move || {
+        shut.pass();
+        Err(std::io::Error::other(
+            "the test fails the sync of the syncer",
+        ))
+    });
+    let (log, running) = Log::start(store, NonZeroUsize::MIN).expect("the writer thread starts");
+    seen(&log, &home, 1, Durability::Written);
+    gate.holding();
+    let panics = Panics;
+    log.syncs().once_synced(move || drop(panics));
+    let (tell, told) = channel::<String>();
+    log.syncs().once_failed(move |why| {
+        let _ = tell.send(why.to_owned());
+    });
+    let answered = read_as_synced(&log);
+    log.syncs().reached(2, WAIT);
+    gate.set(true);
+    let answer = answered.recv_timeout(WAIT).expect("the job is answered");
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|error| error.contains("a sync of the store failed")),
+        "{answer:?}"
+    );
+    let why = told.recv_timeout(WAIT);
+    assert!(
+        why.as_ref()
+            .is_ok_and(|why| why.contains("the test fails the sync of the syncer")),
+        "what asked to be told of the failure is told: {why:?}"
+    );
+    assert_eq!(
+        seen(&log, &home, 3, Durability::Written).level,
+        2,
+        "the writer commits under FULL from then on"
+    );
+    closed_in_time(running);
 }
 
 /// The syncer's handle of the journal stays the file of the name of the journal while the journal
@@ -1510,11 +1960,7 @@ fn a_sync_of_the_syncer_that_fails_leaves_synced_through_and_turns_the_writer_to
         Err(RecvTimeoutError::Disconnected),
         "what asks for a sync after the failure is dropped without a call"
     );
-    running
-        .stop()
-        .expect("the writer thread stops")
-        .close()
-        .expect("the store closes");
+    closed_in_time(running);
 }
 
 /// A commit under `synchronous=FULL` whose sync of the journal fails, through the layer, is
@@ -1563,11 +2009,7 @@ fn a_commit_whose_sync_failed_leaves_synced_through_and_turns_the_writer_to_full
         1,
         "the store is synced through what it was before the failure, and no further"
     );
-    running
-        .stop()
-        .expect("the writer thread stops")
-        .close()
-        .expect("the store closes");
+    closed_in_time(running);
 }
 
 /// Who copies the journal into the database file in a round of a loss of power.
