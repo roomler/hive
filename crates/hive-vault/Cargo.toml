@@ -11,11 +11,22 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The files and the keys of the tests, `PlainFiles` and `SeededKeys`, for the tests of other crates.
+# A crate names it under [dev-dependencies] alone, so the binary is built without them.
+testing = []
+
 [dependencies]
+age.workspace = true
 hive-core = { path = "../hive-core" }
 hive-registry = { path = "../hive-registry" }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
 proptest.workspace = true
-serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

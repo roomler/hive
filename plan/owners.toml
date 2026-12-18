@@ -408,6 +408,7 @@ B28 = [
 B29 = [
   "crates/hive-vault/src/handles/**",
   "crates/hive-vault/src/backends/**",
+  "crates/hive-vault/src/folder/**",
   "crates/hive-vault/src/matcher/**",
   "crates/hive-vault/src/scope/**",
   "crates/hive-testkit/src/canary/**",
