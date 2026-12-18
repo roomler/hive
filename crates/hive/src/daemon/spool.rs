@@ -7,10 +7,24 @@
 //! file of its harness, `<home>/spool/<harness>/open.log`, readable by its owner alone, which every
 //! writer appends to ([`keep`]). A frame is written by one call of `write`: a fixed mark of eight
 //! bytes ([`MARK`]), the length of what follows up to the check, the stamp of the hook as its text
-//! with the length of that text, a byte of flags, the body of the hook as the harness gave it, and
-//! a CRC-32C of all of it before the check. The mark and the check let a reader find the next frame
-//! after a torn one. A frame whose flags hold a bit that this build does not know ([`KNOWN_FLAGS`])
-//! is refused for what it holds: it is set aside, and never handed. The stamp draws the ids of a
+//! with the length of that text, a byte of flags, the fields that its flags name, the body of the
+//! hook as the harness gave it, and a CRC-32C of all of it before the check. The mark and the check
+//! let a reader find the next frame after a torn one. A frame whose flags hold a bit that this
+//! build does not know ([`KNOWN_FLAGS`]) is refused for what it holds: it is set aside, and never
+//! handed.
+//!
+//! Each bit of the flags that this build knows names a field, and the fields stand after the flags
+//! in the order of their bits, each as the length of its text in one byte and that text, in UTF-8,
+//! of one byte at least and [`FIELD_MOST`] at most ([`Note`]). [`CLOSED`] names the rule that
+//! closed the point of the hook while the shim reached no daemon: the shim answered the hook as the
+//! rule fails closed, and the field is there for the daemon to record that the answer did not
+//! reach it, which a later change of block B28 does. [`STATED`] names the version of the harness
+//! that the hook stated. A frame without either holds no field, and its flags are [`NO_FLAGS`], as
+//! the frames of earlier builds are. A field holds no control character: the mark holds three
+//! (`\r`, `\n` and `\x1a`), so no field can hold a mark, and a frame cut short after a field
+//! never reads as a frame hidden in that field (the review of #583, F1). A frame whose field does
+//! not read, as one that runs past the frame, one that is empty, one that is no UTF-8 and one that
+//! holds a control character, is refused for what it holds as well. The stamp draws the ids of a
 //! hook taken from the spool as it would have drawn them when it ran (`stamp.rs`), and names its
 //! input, which the daemon takes once (`taken.rs`).
 //!
@@ -232,17 +246,31 @@ pub const MARK: [u8; 8] = *b"\xd7hive\r\n\x1a";
 /// The flags of a frame that says nothing more.
 pub const NO_FLAGS: u8 = 0;
 
-/// The bits of the flags of a frame that this build knows: none yet. A frame with any other bit is
-/// refused for what it holds ([`read`]): a pass or a handing sets it aside and hands it to no
-/// keeper, so that a daemon of this build hands on no frame that a later build wrote with a bit
-/// whose meaning it does not know.
-pub const KNOWN_FLAGS: u8 = NO_FLAGS;
+/// The bit of the flags of a frame that holds the name of the rule that closed the point of its
+/// hook while the shim reached no daemon ([`Note::closed`]).
+pub const CLOSED: u8 = 1;
+
+/// The bit of the flags of a frame that holds the version of the harness that its hook stated
+/// ([`Note::stated`]).
+pub const STATED: u8 = 1 << 1;
+
+/// The bits of the flags of a frame that this build knows, [`CLOSED`] and [`STATED`]. A frame with
+/// any other bit is refused for what it holds ([`read`]): a pass or a handing sets it aside and
+/// hands it to no keeper, so that a daemon of this build hands on no frame that a later build wrote
+/// with a bit whose meaning it does not know.
+pub const KNOWN_FLAGS: u8 = CLOSED | STATED;
+
+/// The most bytes of the text of a field of a frame.
+pub const FIELD_MOST: usize = 255;
+
+/// The most bytes of the fields of a frame: one of each bit that this build knows.
+const FIELDS_MOST: usize = 2 * (1 + FIELD_MOST);
 
 /// The most bytes of a body that a drain reads: the bound of the input of a hook.
 const SPOOLED_MOST: usize = super::hub::HOOK_MOST;
 
-/// The bytes of a frame around its stamp and its body: the mark, the length, the length of the
-/// stamp, the flags and the check.
+/// The bytes of a frame around its stamp, its fields and its body: the mark, the length, the length
+/// of the stamp, the flags and the check.
 const FRAMING: usize = MARK.len() + 4 + 1 + 1 + 4;
 
 /// The most bytes of the text of a stamp.
@@ -251,7 +279,8 @@ const STAMP_MOST: usize = 255;
 /// The most bytes of a segment that a drain reads: the bound of the spool of the shim, and one
 /// frame of the largest body past it. A segment holds what `open.log` held at its rename, about
 /// [`RENAME_AT`], with the frames of the writers that were inside their write then.
-const SEGMENT_MOST: usize = BOUND.bytes as usize + SPOOLED_MOST + FRAMING + STAMP_MOST;
+const SEGMENT_MOST: usize =
+    BOUND.bytes as usize + SPOOLED_MOST + FRAMING + STAMP_MOST + FIELDS_MOST;
 
 /// How often a writer opens `open.log` again where the drain or another writer renamed it between
 /// its open and its lock: far past what two renames in a row give.
@@ -299,6 +328,81 @@ pub enum Kept {
     Full(Full),
 }
 
+/// What the frame of a hook says beside its body, in the fields that its flags name (the module
+/// doc, The appended file). A hook of a file of the form of earlier builds says neither.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Note {
+    /// The name of the rule that closed the point of the hook while the shim reached no daemon, so
+    /// that the shim answered the hook as the rule fails closed ([`CLOSED`]).
+    pub closed: Option<String>,
+    /// The version of the harness that the hook stated ([`STATED`]).
+    pub stated: Option<String>,
+}
+
+impl Note {
+    /// The flags and the fields of a frame of this note.
+    ///
+    /// # Errors
+    ///
+    /// A field that is empty, longer than [`FIELD_MOST`] or that holds a control character, as
+    /// `InvalidInput`.
+    fn framed(&self) -> io::Result<(u8, Vec<u8>)> {
+        let mut flags = NO_FLAGS;
+        let mut fields = Vec::new();
+        for (bit, text) in [(CLOSED, &self.closed), (STATED, &self.stated)] {
+            let Some(text) = text else { continue };
+            let Some(said) = u8::try_from(text.len()).ok().filter(|said| *said > 0) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "a field of the frame holds from 1 to {FIELD_MOST} bytes, not {}",
+                        text.len()
+                    ),
+                ));
+            };
+            if text.chars().any(char::is_control) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a field of the frame holds no control character",
+                ));
+            }
+            flags |= bit;
+            fields.push(said);
+            fields.extend_from_slice(text.as_bytes());
+        }
+        Ok((flags, fields))
+    }
+
+    /// The note of the fields that `flags` name at the start of `rest`, the bytes of a frame after
+    /// its flags, and the body after them. `None` where the flags hold a bit that this build does
+    /// not know, or a field does not read: it runs past the frame, is empty, is no UTF-8, or holds
+    /// a control character.
+    fn read(flags: u8, rest: &[u8]) -> Option<(Self, &[u8])> {
+        if flags & !KNOWN_FLAGS != 0 {
+            return None;
+        }
+        let mut note = Self::default();
+        let mut rest = rest;
+        for (bit, field) in [(CLOSED, &mut note.closed), (STATED, &mut note.stated)] {
+            if flags & bit == 0 {
+                continue;
+            }
+            let (&said, after) = rest.split_first()?;
+            let said = usize::from(said);
+            if said == 0 || after.len() < said {
+                return None;
+            }
+            let text = core::str::from_utf8(&after[..said]).ok()?;
+            if text.chars().any(char::is_control) {
+                return None;
+            }
+            *field = Some(text.to_owned());
+            rest = &after[said..];
+        }
+        Some((note, rest))
+    }
+}
+
 /// One hook of the spool.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Spooled {
@@ -309,6 +413,9 @@ pub struct Spooled {
     /// The name of the hook in the spool: its file in the form of earlier builds, and for a hook of
     /// a segment the name `<the text of its stamp>.hook` that it would have there (the module doc).
     pub file: PathBuf,
+    /// What its frame says beside its body. A frame that does not read says nothing here, and
+    /// its read is refused ([`read`]).
+    pub note: Note,
     /// Where its body is.
     place: Place,
 }
@@ -405,12 +512,32 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 }
 
 /// The frame of one hook: the mark, the length, the stamp, the flags, the body and the check (the
-/// module doc, The appended file).
+/// module doc, The appended file), with no field, whatever `flags` say: a test writes the frame of
+/// another build through it. A frame of a note is made by [`noted`].
 ///
 /// # Errors
 ///
 /// A body larger than the bound of the input of a hook, as `InvalidInput`.
+#[cfg(test)]
 pub fn framed(stamp: &Stamp, flags: u8, body: &[u8]) -> io::Result<Vec<u8>> {
+    frame_of(stamp, flags, &[], body)
+}
+
+/// The frame of one hook and of what `note` says beside it: the flags of the fields of the note,
+/// and the fields before the body (the module doc, The appended file). A note that says nothing
+/// makes the frame of earlier builds.
+///
+/// # Errors
+///
+/// A body larger than the bound of the input of a hook, and a field of the note that is empty,
+/// longer than [`FIELD_MOST`] or that holds a control character, as `InvalidInput`.
+pub fn noted(stamp: &Stamp, note: &Note, body: &[u8]) -> io::Result<Vec<u8>> {
+    let (flags, fields) = note.framed()?;
+    frame_of(stamp, flags, &fields, body)
+}
+
+/// The frame of one hook with the fields `fields` between its flags and its body.
+fn frame_of(stamp: &Stamp, flags: u8, fields: &[u8], body: &[u8]) -> io::Result<Vec<u8>> {
     let text = stamp.text();
     let (Ok(said), true) = (u8::try_from(text.len()), body.len() <= SPOOLED_MOST) else {
         return Err(io::Error::new(
@@ -418,14 +545,15 @@ pub fn framed(stamp: &Stamp, flags: u8, body: &[u8]) -> io::Result<Vec<u8>> {
             "the input is larger than the spool keeps",
         ));
     };
-    let inner = 1 + text.len() + 1 + body.len();
+    let inner = 1 + text.len() + 1 + fields.len() + body.len();
     let length = u32::try_from(inner).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-    let mut frame = Vec::with_capacity(FRAMING + text.len() + body.len());
+    let mut frame = Vec::with_capacity(FRAMING + text.len() + fields.len() + body.len());
     frame.extend_from_slice(&MARK);
     frame.extend_from_slice(&length.to_le_bytes());
     frame.push(said);
     frame.extend_from_slice(text.as_bytes());
     frame.push(flags);
+    frame.extend_from_slice(fields);
     frame.extend_from_slice(body);
     let check = crc32c(&frame);
     frame.extend_from_slice(&check.to_le_bytes());
@@ -443,15 +571,18 @@ pub struct Frame {
     pub stamp: Stamp,
     /// Its flags.
     pub flags: u8,
+    /// What its fields say, where its flags are known and its fields read.
+    pub note: Option<Note>,
 }
 
-/// The whole frame at the start of `bytes`, and its length, where one is there.
+/// The whole frame at the start of `bytes`: its stamp, its flags, its bytes after the flags, which
+/// are its fields and its body ([`Note::read`]), and its length, where one is there.
 fn frame_at(bytes: &[u8]) -> Option<(Stamp, u8, &[u8], usize)> {
     if bytes.len() < FRAMING || bytes[..MARK.len()] != MARK {
         return None;
     }
     let length = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
-    if !(2..=1 + STAMP_MOST + 1 + SPOOLED_MOST).contains(&length) {
+    if !(2..=1 + STAMP_MOST + 1 + FIELDS_MOST + SPOOLED_MOST).contains(&length) {
         return None;
     }
     let end = 12 + length;
@@ -483,7 +614,7 @@ pub fn frames_of(bytes: &[u8]) -> (Vec<Frame>, Vec<(u64, u64)>) {
     let mut at = 0;
     let mut torn_from: Option<usize> = None;
     while at < bytes.len() {
-        if let Some((stamp, flags, _, length)) = frame_at(&bytes[at..]) {
+        if let Some((stamp, flags, rest, length)) = frame_at(&bytes[at..]) {
             if let Some(from) = torn_from.take() {
                 torn.push((from as u64, (at - from) as u64));
             }
@@ -492,6 +623,7 @@ pub fn frames_of(bytes: &[u8]) -> (Vec<Frame>, Vec<(u64, u64)>) {
                 length: length as u64,
                 stamp,
                 flags,
+                note: Note::read(flags, rest).map(|(note, _)| note),
             });
             at += length;
             continue;
@@ -783,16 +915,21 @@ fn read_body(hook: &Spooled) -> io::Result<Vec<u8>> {
             let mut bytes = vec![0; usize::try_from(*length).unwrap_or(usize::MAX)];
             file.read_exact(&mut bytes)?;
             match frame_at(&bytes) {
-                Some((stamp, flags, body, _)) if stamp == hook.stamp => {
-                    if (flags & !KNOWN_FLAGS) == 0 {
-                        Ok(body.to_vec())
-                    } else {
-                        Err(io::Error::new(
+                Some((stamp, flags, rest, _)) if stamp == hook.stamp => {
+                    if (flags & !KNOWN_FLAGS) != 0 {
+                        return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
                                 "the frame of the hook holds flags that this build does not know: {flags:#010b}"
                             ),
-                        ))
+                        ));
+                    }
+                    match Note::read(flags, rest) {
+                        Some((_, body)) => Ok(body.to_vec()),
+                        None => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "a field of the frame of the hook does not read",
+                        )),
                     }
                 }
                 // A frame of another hook at its place: its segment was settled meanwhile, and its
@@ -811,9 +948,9 @@ fn read_body(hook: &Spooled) -> io::Result<Vec<u8>> {
 }
 
 /// Reads the body of the hook `hook` of the spool, as a pass reads it: one whose content does not
-/// read, as a frame whose flags hold a bit that this build does not know ([`KNOWN_FLAGS`]), is an
-/// error of the kind `InvalidData`, and one that the system does not let the daemon read now an
-/// error of another kind.
+/// read, as a frame whose flags hold a bit that this build does not know ([`KNOWN_FLAGS`]) or
+/// whose field does not read, is an error of the kind `InvalidData`, and one that the system does
+/// not let the daemon read now an error of another kind.
 pub fn read(hook: &Spooled) -> io::Result<Vec<u8>> {
     read_body(hook)
 }
@@ -1026,6 +1163,7 @@ fn segment(harness: &str, file: &Path, held: Option<Handle>) -> io::Result<Segme
             harness: harness.to_owned(),
             file: folder.join(format!("{}.{ENDING}", frame.stamp.text())),
             stamp: frame.stamp,
+            note: frame.note.unwrap_or_default(),
             place: Place::Frame {
                 segment: file.to_path_buf(),
                 at: frame.at,
@@ -1110,6 +1248,7 @@ fn found(harness: &str, path: PathBuf) -> Found {
             harness: harness.to_owned(),
             stamp,
             file: path,
+            note: Note::default(),
             place: Place::File,
         }),
         Err(_) => Found::Unread(path),
@@ -1370,11 +1509,31 @@ fn passing(_: &Path, held: bool) -> io::Result<bool> {
 /// Keeps the body of one hook of `harness` in the spool of `home` under its stamp, as the module
 /// doc says: the one writer of the spool, which the shim (block B12) calls where it could not hand
 /// the hook over, so that the form of the spool is said in this module alone. A spool that holds
-/// the bytes of `bound` keeps nothing (the module doc, The bound).
+/// the bytes of `bound` keeps nothing (the module doc, The bound). Its frame says nothing beside
+/// the body; [`keep_noted`] keeps one that does.
 pub fn keep(
     home: &Path,
     harness: &str,
     stamp: &Stamp,
+    body: &[u8],
+    bound: &Bound,
+) -> io::Result<Kept> {
+    keep_noted(home, harness, stamp, &Note::default(), body, bound)
+}
+
+/// Keeps the body of one hook as [`keep`] does, in a frame that says what `note` says beside it:
+/// the rule that closed its point while the shim reached no daemon, and the version of the harness
+/// that the hook stated (the module doc, The appended file).
+///
+/// # Errors
+///
+/// As [`keep`], and a field of the note that is empty, longer than [`FIELD_MOST`] or that holds
+/// a control character, as `InvalidInput`.
+pub fn keep_noted(
+    home: &Path,
+    harness: &str,
+    stamp: &Stamp,
+    note: &Note,
     body: &[u8],
     bound: &Bound,
 ) -> io::Result<Kept> {
@@ -1384,7 +1543,7 @@ pub fn keep(
             format!("{harness:?} names no harness of the spool"),
         ));
     }
-    let frame = framed(stamp, NO_FLAGS, body)?;
+    let frame = noted(stamp, note, body)?;
     let size = u64::try_from(frame.len()).unwrap_or(u64::MAX);
     if size > bound.bytes {
         return Ok(Kept::Full(Full::Bytes));
@@ -3261,6 +3420,7 @@ mod tests {
                     length: frame.len() as u64,
                     stamp: stamp(1),
                     flags: 0x5a,
+                    note: None,
                 }],
                 Vec::new()
             )
@@ -4228,6 +4388,360 @@ mod tests {
         assert!(
             waiting(home.folder()).expect("the spool reads").is_empty(),
             "the spool holds none of them"
+        );
+    }
+
+    /// What the frame of a hook says beside its body reads back as it was kept (the module doc,
+    /// The appended file): the rule that closed its point, the version that it stated, both and
+    /// neither, each beside the body that it was kept with, which is handed as it was given. A note
+    /// that says nothing makes the frame of earlier builds, whose flags are [`NO_FLAGS`].
+    #[test]
+    fn a_note_of_the_frame_reads_back_beside_its_body() {
+        let home = Home::new("spool-note").expect("a home of the test");
+        let note = |closed: Option<&str>, stated: Option<&str>| Note {
+            closed: closed.map(str::to_owned),
+            stated: stated.map(str::to_owned),
+        };
+        let notes = [
+            note(None, None),
+            note(Some("no-push-to-main"), None),
+            note(None, Some("2.1.300")),
+            note(Some("prüfung-der-wabe"), Some("2.1.300")),
+        ];
+        for (n, note) in (1_u8..).zip(&notes) {
+            match keep_noted(
+                home.folder(),
+                "claude-code",
+                &stamp(n),
+                note,
+                &even(n),
+                &BOUND,
+            )
+            .expect("a hook is kept")
+            {
+                Kept::File(_) => {}
+                Kept::Full(full) => panic!("the spool is full: {full}"),
+            }
+        }
+        assert_eq!(
+            waiting(home.folder())
+                .expect("the spool reads")
+                .into_iter()
+                .map(|hook| hook.note)
+                .collect::<Vec<_>>(),
+            notes,
+            "the spool says the note of each hook that waits"
+        );
+        let mut handed = Vec::new();
+        let drained = drain(home.folder(), |hook, body| {
+            handed.push((hook.stamp, hook.note.clone(), body.to_vec()));
+            Ok(())
+        })
+        .expect("the pass drains");
+        let kept: Vec<(Stamp, Note, Vec<u8>)> = (1_u8..)
+            .zip(&notes)
+            .map(|(n, note)| (stamp(n), note.clone(), even(n)))
+            .collect();
+        assert_eq!(
+            handed, kept,
+            "each hook is handed with its note and its body"
+        );
+        assert_eq!((drained.taken, drained.unread), (4, 0));
+        assert_eq!(
+            noted(&stamp(1), &Note::default(), &even(1)).expect("a frame"),
+            framed(&stamp(1), NO_FLAGS, &even(1)).expect("a frame"),
+            "a note that says nothing makes the frame of earlier builds"
+        );
+        let flags =
+            |note: &Note| frames_of(&noted(&stamp(1), note, &even(1)).expect("a frame")).0[0].flags;
+        assert_eq!(
+            notes.iter().map(flags).collect::<Vec<_>>(),
+            [NO_FLAGS, CLOSED, STATED, CLOSED | STATED]
+        );
+    }
+
+    /// A frame whose field does not read is refused for what it holds, as one with a flag that this
+    /// build does not know (the module doc, The appended file): a field that runs past the frame,
+    /// an empty one, one that is no UTF-8, and a second field that runs past the frame after a
+    /// first that reads. A pass sets each aside under the name of its hook and hands it to no
+    /// keeper, and hands the frames before and after them.
+    #[test]
+    fn a_frame_whose_field_does_not_read_is_set_aside_and_those_around_it_handed() {
+        let home = Home::new("spool-fields").expect("a home of the test");
+        let folder = home.folder().join(SPOOL).join("claude-code");
+        let unreadable: [(u8, &[u8]); 4] = [
+            (CLOSED, b""),
+            (CLOSED, b"\x00{}"),
+            (STATED, b"\x02\xff\xfe{}"),
+            (CLOSED | STATED, b"\x01r\x09{}"),
+        ];
+        kept(home.folder(), "claude-code", &stamp(1), &even(1));
+        let mut set_aside = Vec::new();
+        let mut writer = OpenOptions::new()
+            .append(true)
+            .open(folder.join(OPEN))
+            .expect("open.log opens to append");
+        for (n, (flags, rest)) in (2_u8..).zip(unreadable) {
+            let frame = framed(&stamp(n), flags, rest).expect("a frame");
+            assert_eq!(
+                frames_of(&frame).0[0].note,
+                None,
+                "the field of {rest:?} does not read"
+            );
+            writer
+                .write_all(&frame)
+                .expect("a frame whose field does not read");
+            set_aside.push((format!("{}.{ENDING}", stamp(n).text()), frame));
+        }
+        drop(writer);
+        kept(home.folder(), "claude-code", &stamp(6), &even(6));
+        let mut handed = Vec::new();
+        let drained = drain(home.folder(), |hook, body| {
+            handed.push((hook.stamp, body.to_vec()));
+            Ok(())
+        })
+        .expect("the pass drains");
+        assert_eq!(
+            handed,
+            [(stamp(1), even(1)), (stamp(6), even(6))],
+            "the frames before and after those whose field does not read are handed, and those are not"
+        );
+        assert_eq!((drained.taken, drained.unread), (2, 4));
+        set_aside.sort();
+        let unread = folder.join(UNREAD);
+        let aside: Vec<(String, Vec<u8>)> = names(&unread)
+            .into_iter()
+            .map(|name| {
+                let bytes = fs::read(unread.join(&name)).expect("a file set aside");
+                (name, bytes)
+            })
+            .collect();
+        assert_eq!(
+            aside, set_aside,
+            "each lies aside under the name of its hook"
+        );
+    }
+
+    /// A field of a note holds from one byte to [`FIELD_MOST`]: a frame of the longest fields and
+    /// the longest body reads, and a note with an empty field or a longer one makes no frame and
+    /// keeps nothing.
+    #[test]
+    fn a_field_of_a_note_holds_from_one_byte_to_the_most() {
+        let home = Home::new("spool-field-most").expect("a home of the test");
+        let longest = Note {
+            closed: Some("r".repeat(FIELD_MOST)),
+            stated: Some("9".repeat(FIELD_MOST)),
+        };
+        let body = vec![b'x'; SPOOLED_MOST];
+        let frame = noted(&stamp(1), &longest, &body).expect("a frame of the longest fields");
+        let (frames, torn) = frames_of(&frame);
+        assert!(torn.is_empty(), "the frame is whole");
+        assert_eq!(frames[0].note.as_ref(), Some(&longest));
+        assert_eq!(
+            frame_at(&frame).and_then(|(_, flags, rest, _)| Note::read(flags, rest)),
+            Some((longest, &body[..]))
+        );
+        for (closed, stated) in [
+            (Some(String::new()), None),
+            (None, Some(String::new())),
+            (Some("r".repeat(FIELD_MOST + 1)), None),
+            (None, Some("9".repeat(FIELD_MOST + 1))),
+        ] {
+            let note = Note { closed, stated };
+            assert_eq!(
+                noted(&stamp(1), &note, b"{}")
+                    .map_err(|error| error.kind())
+                    .err(),
+                Some(io::ErrorKind::InvalidInput),
+                "{note:?} makes no frame"
+            );
+            assert_eq!(
+                keep_noted(
+                    home.folder(),
+                    "claude-code",
+                    &stamp(1),
+                    &note,
+                    b"{}",
+                    &BOUND
+                )
+                .map_err(|error| error.kind())
+                .err(),
+                Some(io::ErrorKind::InvalidInput),
+                "{note:?} is not kept"
+            );
+        }
+        assert!(
+            waiting(home.folder()).expect("the spool reads").is_empty(),
+            "the spool holds nothing"
+        );
+    }
+
+    /// A field holds no control character (the review of #583, F1). The mark holds three, so a
+    /// field of 215 bytes, whose length is the first byte of the mark, cannot go on with the rest
+    /// of the mark and hide a frame of another stamp, which a cut after it would read: no note
+    /// with such a field makes a frame or is kept, a field with any other control character
+    /// neither, and a frame made by hand with one is set aside, never handed.
+    #[test]
+    fn a_field_holds_no_control_character_and_so_never_a_mark() {
+        let home = Home::new("spool-field-mark").expect("a home of the test");
+        // The text of the field goes on with the rest of the mark; as bytes made by hand it then
+        // holds the rest of a whole frame of another stamp.
+        let mut crafted = MARK[1..].to_vec();
+        crafted.resize(usize::from(MARK[0]), b'x');
+        let crafted = String::from_utf8(crafted).expect("the crafted field is UTF-8");
+        let hidden = framed(&stamp(9), NO_FLAGS, br#"{"m":25}"#).expect("a frame");
+        let mut hiding = MARK[1..].to_vec();
+        hiding.extend_from_slice(&hidden[MARK.len()..]);
+        hiding.resize(usize::from(MARK[0]), b'x');
+        for closed in [
+            crafted.clone(),
+            "no\tpush".to_owned(),
+            "line\nbreak".to_owned(),
+            "bell\u{7}".to_owned(),
+            "next\u{85}line".to_owned(),
+        ] {
+            let note = Note {
+                closed: Some(closed),
+                stated: None,
+            };
+            assert_eq!(
+                noted(&stamp(1), &note, b"{}")
+                    .map_err(|error| error.kind())
+                    .err(),
+                Some(io::ErrorKind::InvalidInput),
+                "{note:?} makes no frame"
+            );
+            assert_eq!(
+                keep_noted(
+                    home.folder(),
+                    "claude-code",
+                    &stamp(1),
+                    &note,
+                    b"{}",
+                    &BOUND
+                )
+                .map_err(|error| error.kind())
+                .err(),
+                Some(io::ErrorKind::InvalidInput),
+                "{note:?} is not kept"
+            );
+            let mut rest = vec![
+                u8::try_from(note.closed.as_ref().map_or(0, String::len))
+                    .expect("a field's length"),
+            ];
+            rest.extend_from_slice(note.closed.as_deref().unwrap_or_default().as_bytes());
+            rest.extend_from_slice(b"{}");
+            assert_eq!(Note::read(CLOSED, &rest), None, "{note:?} does not read");
+        }
+        assert!(
+            waiting(home.folder()).expect("the spool reads").is_empty(),
+            "the spool holds nothing"
+        );
+
+        let mut rest = vec![MARK[0]];
+        rest.extend_from_slice(&hiding);
+        assert_eq!(
+            &rest[..MARK.len()],
+            &MARK[..],
+            "the field begins with a whole mark"
+        );
+        rest.extend_from_slice(b"{}");
+        kept(home.folder(), "claude-code", &stamp(1), &even(1));
+        let folder = home.folder().join(SPOOL).join("claude-code");
+        OpenOptions::new()
+            .append(true)
+            .open(folder.join(OPEN))
+            .expect("open.log opens to append")
+            .write_all(&framed(&stamp(2), CLOSED, &rest).expect("a frame"))
+            .expect("a frame made by hand");
+        kept(home.folder(), "claude-code", &stamp(3), &even(3));
+        let mut handed = Vec::new();
+        let drained = drain(home.folder(), |hook, body| {
+            handed.push((hook.stamp, body.to_vec()));
+            Ok(())
+        })
+        .expect("the pass drains");
+        assert_eq!(
+            handed,
+            [(stamp(1), even(1)), (stamp(3), even(3))],
+            "the frame whose field holds a mark is set aside, and neither it nor the frame hidden in it is handed"
+        );
+        assert_eq!((drained.taken, drained.unread), (2, 1));
+    }
+
+    /// The reading of a note refuses a bit that this build does not know by itself, and not only
+    /// through the reading of the frame around it (the review of #583, low 3).
+    #[test]
+    fn a_note_of_a_bit_that_this_build_does_not_know_does_not_read() {
+        for bit in (0..8)
+            .map(|at| 1_u8 << at)
+            .filter(|bit| KNOWN_FLAGS & bit == 0)
+        {
+            assert_eq!(Note::read(bit, b"{}"), None, "the bit {bit:#04x}");
+            assert_eq!(
+                Note::read(CLOSED | bit, b"\x01r{}"),
+                None,
+                "the bit {bit:#04x} beside a field that reads"
+            );
+        }
+        assert_eq!(
+            Note::read(CLOSED, b"\x01r{}"),
+            Some((
+                Note {
+                    closed: Some("r".to_owned()),
+                    stated: None
+                },
+                &b"{}"[..]
+            ))
+        );
+    }
+
+    /// A note goes with its hook through a handing before a hook that ends a turn, and through the
+    /// settling that writes a hook that it left into a new segment (the review of #583, low 4).
+    #[test]
+    fn a_note_goes_with_its_hook_through_a_handing_and_its_settling() {
+        let home = Home::new("spool-note-until").expect("a home of the test");
+        let note = |n: u8| Note {
+            closed: Some(format!("rule-{n}")),
+            stated: Some(format!("2.1.{n}")),
+        };
+        for n in 1..=3 {
+            keep_noted(
+                home.folder(),
+                "claude-code",
+                &stamp(n),
+                &note(n),
+                &even(n),
+                &BOUND,
+            )
+            .expect("a hook is kept");
+        }
+        let (handed, given) = hand_until(
+            home.folder(),
+            &stamp(2),
+            &mut Every(|hook: &Spooled, body: &[u8]| {
+                Ok(Some((hook.stamp, hook.note.clone(), body.to_vec())))
+            }),
+        )
+        .expect("the spool hands");
+        assert_eq!(
+            given,
+            [(stamp(1), note(1), even(1)), (stamp(2), note(2), even(2))],
+            "each hook up to the stamp is handed with its note"
+        );
+        handed
+            .settle([Ok(()), Err(io::Error::other("the hub answered 503"))])
+            .expect_err("a take that failed is said");
+        let mut left = Vec::new();
+        drain(home.folder(), |hook, body| {
+            left.push((hook.stamp, hook.note.clone(), body.to_vec()));
+            Ok(())
+        })
+        .expect("the pass drains");
+        assert_eq!(
+            left,
+            [(stamp(2), note(2), even(2)), (stamp(3), note(3), even(3))],
+            "the hook that the settling left, written again, and the one after it keep their notes"
         );
     }
 
