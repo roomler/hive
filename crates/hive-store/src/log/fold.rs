@@ -1,12 +1,36 @@
-//! The rows of the fold: a group of runs that ended past the hold leaves the memory of the daemon,
-//! its answers stand as rows of the store, and a late event that names it brings it back from the
-//! log.
+//! The fold: a group of runs that ended past the hold leaves the memory of the daemon, its answers
+//! stand as rows of the store, and a late event that names it brings it back from the log.
 //!
 //! The daemon's memory grows with what stands and with the world, never with the log
 //! (`docs/concepts/storage.md`, under Retention). What stands is a group that has not ended, and
 //! a group that ended within the hold. A [`Group`] is a run with the runs absorbed into it, their
 //! agents, their sessions with those that a lineage joins to them and those that wait on a harness
 //! id of one of them, and the harness ids of those sessions; the run names it.
+//!
+//! - **A projection that parts its state by group** is a [`Parted`] beside the contract's
+//!   `Projection`, which stays as it is: the projection that names the groups gives those that
+//!   ended before a time, and every parted projection forgets a group and says whether it holds a
+//!   run, an agent or a session. It still reads no clock and does no I/O.
+//! - **The hold and the tick** are the hub's: [`Folding`] takes the time from the clock that the
+//!   hub gives, and says before which time a group may fold and whether a batch folds.
+//! - **The fold** (`Followers::fold`) goes group by group: it asks the caller for the answers of
+//!   the group, writes them with the keys of the group and the key of each of its events under a
+//!   [`Mark`] in a unit of its own, and only then makes every parted projection forget the group.
+//!   A group whose answers fail, or whose write the store refuses, stands and blocks no other.
+//! - **The bring-back** (`Followers::bring_back`, `Followers::back`) gives every parted
+//!   projection the events of each run of the group by `Scope::Run` and of each session by
+//!   `Scope::Session`, which the indexes `events_of_run` and `events_of_session` of the store
+//!   read, up to the position of the projections and each id once. The net of
+//!   `Followers::catch_up_folded` brings back the group of an event whose run, agent or session,
+//!   or a key that a parted projection says it names ([`Parted::names`]), no parted projection
+//!   holds, where the keys find it folded at an earlier position. An event that comes again names
+//!   its own id, which the key of an event of a folded group finds. A key of an event that no row
+//!   holds finds its group through the event that the log holds of it (`Reader::get`): so a report
+//!   whose envelope names nothing of the group comes to the group of the event it is about. The
+//!   rows of a group brought back stay until the caller removes them once it stands in memory, and
+//!   a read takes a group from memory where memory holds it. A group that stands while its rows
+//!   stayed, as after a start, is never brought back again: its events would be given twice. A
+//!   parted projection is never rebuilt alone: where one must be rebuilt, every parted one is.
 //!
 //! The rows ([`Row`]) and the keys that find a group are written and read through [`FoldedWrite`]
 //! and [`FoldedRead`]: the store on SQLite holds them in the tables of migration 0002
@@ -17,13 +41,18 @@ use core::num::NonZeroU64;
 use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, BTreeSet};
 
+use hive_core::clock::Clock;
 use hive_core::id::{AgentId, ExternalId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::name::HarnessName;
-use hive_core::time::Timestamp;
+use hive_core::time::{Duration, Timestamp};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use crate::contract::{Position, StoreError};
+use crate::contract::{Position, StoreError, Stored};
+
+/// How far the hub's clock moves between two folds that a batch runs, one hour, so that a
+/// simulated week folds as a real one does.
+pub const EVERY_MS: u64 = 3_600_000;
 
 /// The family of the rows that are keys alone: each finds its group.
 pub const KEYS: &str = "key";
@@ -192,6 +221,92 @@ impl Group {
             }
             Key::Event(_) => {}
         }
+    }
+}
+
+/// The part of a projection that parts its state by group, beside its `Projection`. It reads no
+/// clock and does no I/O: the time before which a group may fold comes from the hub.
+pub trait Parted {
+    /// The groups that ended before `before`: every run and session of each holds an end, and the
+    /// latest of those ends and of the last event of each session came before it. Only the
+    /// projection that names the groups gives any; one that forgets by them gives none.
+    fn ended(&self, before: Timestamp) -> Vec<Group> {
+        let _ = before;
+        Vec::new()
+    }
+
+    /// Forgets every run, agent and session of a group, and what it holds of them alone.
+    fn forget(&mut self, group: &Group);
+
+    /// Whether it holds a run, an agent or a session, or the session of a harness id.
+    fn holds(&self, key: &Key) -> bool;
+
+    /// What an event names beyond the run, the agent and the session of its envelope, such as the
+    /// harness id of a session that a lineage continues, so that the net of the catch-up brings a
+    /// folded group back when a later event names it on every path that folds. None by default.
+    fn names(&self, event: &Stored) -> Vec<Key> {
+        let _ = event;
+        Vec::new()
+    }
+}
+
+/// The hold and the tick of the fold, on the hub's clock. The hold is the daemon's one hold of a
+/// day, which it gives ([`Folding::new`]), so that the hold of the fold and of the takes are one
+/// value. It holds the time of the last fold, so it is never copied: a copy that folded would leave
+/// the original due.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Folding {
+    /// The hold, in milliseconds.
+    hold: u64,
+    /// The step of the hub's clock between two folds of a batch, in milliseconds.
+    every: u64,
+    /// The time of the last fold, by the hub's clock.
+    last: Option<Timestamp>,
+}
+
+impl Folding {
+    /// A hold, and how far the hub's clock moves between two folds that a batch runs, which is
+    /// [`EVERY_MS`] for the daemon.
+    pub fn new(hold: Duration, every: Duration) -> Self {
+        Self {
+            hold: hold.as_millis(),
+            every: every.as_millis(),
+            last: None,
+        }
+    }
+
+    /// The time before which a group may fold, by the hub's clock: its time less the hold.
+    pub fn before(&self, clock: &dyn Clock) -> Timestamp {
+        self.before_at(clock.now())
+    }
+
+    /// The time before which a group may fold at `now`.
+    pub(crate) fn before_at(&self, now: Timestamp) -> Timestamp {
+        let millis = now
+            .unix_millis()
+            .saturating_sub(i64::try_from(self.hold).unwrap_or(i64::MAX));
+        Timestamp::from_unix_millis(millis.max(0)).unwrap_or(Timestamp::MIN)
+    }
+
+    /// Whether a batch folds: no fold ran yet, or the hub's clock moved by the step since the last.
+    /// The tick of the ends folds whatever this says.
+    pub fn due(&self, clock: &dyn Clock) -> bool {
+        self.last.is_none_or(|last| {
+            clock
+                .now()
+                .since(last)
+                .is_some_and(|since| since.as_millis() >= self.every)
+        })
+    }
+
+    /// The time of the last fold, by the hub's clock.
+    pub fn last(&self) -> Option<Timestamp> {
+        self.last
+    }
+
+    /// Notes a fold at `at`.
+    pub(crate) fn folded(&mut self, at: Timestamp) {
+        self.last = Some(at);
     }
 }
 
@@ -579,3 +694,6 @@ impl FoldedWrite for MemoryFolds {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) mod play;
