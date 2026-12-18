@@ -12,16 +12,16 @@
 //! path, its query, its body, and then the route itself. The first step that refuses decides the
 //! answer.
 //!
-//! Every resource of phase 1 is served ([`SERVES`]) but those that it does not serve yet, which
-//! this build answers `501 not_built`: the findings, until the daemon follows the findings of the
-//! analyser (block B20). `GET /v1/installation` names the resources served from that list and from
-//! nothing else. The views come from [`read::Views`], unnarrowed and in the order of each route,
-//! the list of the router among them, which the daemon makes from the ledger of shadow mode of
-//! block B19 ([`read::Made`]), and the server filters, narrows and pages them itself (`lists.rs`).
-//! The events come from the store's reader (`events.rs`), the stream from `stream.rs`, and the two
-//! routes that change the door from `codes.rs`. A route of a resource that a build does not serve
-//! is answered `501 not_built` as soon as the door has found it, before its values, its query and
-//! its body, as a path under a reserved resource is.
+//! Every resource of phase 1 is served ([`SERVES`]). `GET /v1/installation` names the resources
+//! served from that list and from nothing else. The views come from [`read::Views`], unnarrowed
+//! and in the order of each route, the list of the router and the list of the findings among them,
+//! which the daemon makes from the ledger of shadow mode of block B19 and from the findings that
+//! the analyser of block B20 recorded ([`read::Made`]), and the server filters, narrows and pages
+//! them itself (`lists.rs`). The events come from the store's reader (`events.rs`), the stream
+//! from `stream.rs`, and the two routes that change the door from `codes.rs`. A route of a
+//! resource that a build does not serve, such as one that a contract change adds before the daemon
+//! serves it, is answered `501 not_built` as soon as the door has found it, before its values, its
+//! query and its body, as a path under a reserved resource is.
 //!
 //! The routes of a later phase reach the server through the one list of the daemon
 //! (`hive::daemon::parts`): a crate that serves a resource gives a function that answers its
@@ -46,8 +46,8 @@ use crate::contract::cursor::{AnyUuid, Cursor};
 use crate::contract::door::{Door, Passed, Reached, headers, no_body, refusal, refused};
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{
-    self, AgentsQuery, CostQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, PlacementsQuery,
-    ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery,
+    self, AgentsQuery, CostQuery, FindingsQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery,
+    PlacementsQuery, ProjectsQuery, RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery,
 };
 use crate::contract::resource::Resource;
 use crate::contract::routes::{Method, Route, path_value};
@@ -56,9 +56,7 @@ use crate::contract::{MAJOR, REVISION};
 
 use lists::{Order, Place, within};
 
-/// The resources that this build serves, which are every resource of phase 1 but those that it
-/// does not serve yet: the findings ([`Resource::Findings`]). They stand in the order of
-/// [`Resource::ALL`], in which the installation lists them, as the mock lists them.
+/// The resources that this build serves, which are every resource of phase 1.
 pub const SERVES: &[Resource] = &[
     Resource::Installation,
     Resource::Actor,
@@ -74,6 +72,7 @@ pub const SERVES: &[Resource] = &[
     Resource::Codes,
     Resource::Open,
     Resource::Router,
+    Resource::Findings,
     Resource::Tasks,
 ];
 
@@ -447,6 +446,26 @@ fn served(
                 .collect();
             let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
                 Place::of(Some(view.started_at), view.session.as_bytes())
+            })?;
+            Ok(ok(&Page {
+                next,
+                ..whole(state, set, items)
+            }))
+        }
+        "findings.list" => {
+            let query: FindingsQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .findings()
+                .into_iter()
+                .filter(|view| {
+                    query.run.is_none_or(|run| run == view.run)
+                        && within(set.as_ref(), view.project)
+                })
+                .collect();
+            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
+                Place::of(Some(view.at), view.event.as_bytes())
             })?;
             Ok(ok(&Page {
                 next,

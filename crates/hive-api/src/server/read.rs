@@ -11,9 +11,10 @@
 //!   files of the person say ([`World`], block B11);
 //! - in a test, the golden views of a checkpoint, behind a type of the test that holds them.
 //!
-//! The list of the router is made by the daemon's own crate, from projections that this crate does
-//! not know: the ledger of shadow mode (block B19) beside the projection of cost. It reaches
-//! [`Projected`] through [`Made`].
+//! The list of the router and the list of the findings are made by the daemon's own crate, from
+//! projections that this crate does not know: the ledger of shadow mode (block B19) beside the
+//! projection of cost, and the findings that the detectors of the analyser recorded (block B20)
+//! beside the tree. They reach [`Projected`] through [`Made`].
 //!
 //! The events are read from the store itself (`events.rs`), never from a view.
 
@@ -36,6 +37,7 @@ use hive_store::projections::tree::decisions::Decisions;
 use super::views;
 use crate::contract::cost::CostLine;
 use crate::contract::error::Problem;
+use crate::contract::findings::FindingView;
 use crate::contract::query::Day;
 use crate::contract::router::RouterSessionView;
 use crate::contract::tasks::TaskView;
@@ -97,13 +99,22 @@ pub trait Views {
     /// the start of the session and then by its id, as `sessions.list` orders its items. A list
     /// that cannot be made, as one with a sum past what the API holds, is refused.
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+
+    /// The findings of the detectors: one item for each finding about a run whose project the
+    /// server knows, newest first by its time and then by the id of its event, as
+    /// `placements.list` orders its items.
+    fn findings(&self) -> Vec<FindingView>;
 }
 
 /// The lists that the daemon makes beside its projections, from what this crate does not know:
-/// the list of the router, from the ledger of shadow mode (block B19) and the projection of cost.
+/// the list of the router, from the ledger of shadow mode (block B19) and the projection of cost,
+/// and the list of the findings, from the findings that the analyser recorded (block B20).
 pub trait Made {
     /// The list of the router, as [`Views::router_sessions`] gives it.
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+
+    /// The findings, as [`Views::findings`] gives them.
+    fn findings(&self) -> Vec<FindingView>;
 }
 
 /// The lists of a daemon that makes none: each list empty, as before the first event.
@@ -113,6 +124,10 @@ pub struct Unmade;
 impl Made for Unmade {
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
         Ok(Vec::new())
+    }
+
+    fn findings(&self) -> Vec<FindingView> {
+        Vec::new()
     }
 }
 
@@ -290,6 +305,10 @@ impl Views for Projected<'_> {
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
         self.made.router_sessions()
     }
+
+    fn findings(&self) -> Vec<FindingView> {
+        self.made.findings()
+    }
 }
 
 /// What the tests of the server read from: a project tree, the projects of a few runs, and the
@@ -425,6 +444,10 @@ pub(crate) mod fixture {
 
         fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
             Ok(Vec::new())
+        }
+
+        fn findings(&self) -> Vec<FindingView> {
+            Vec::new()
         }
     }
 

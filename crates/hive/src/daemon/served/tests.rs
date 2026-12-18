@@ -1,6 +1,7 @@
 //! The tests of the commands of a served resource and of the writer of the parts. The route of the
-//! findings, which the server of phase 1 does not serve, stands in for the route of a command: the
-//! hub hands it to the `Serve` of the test, and the machinery does not look at its method.
+//! findings stands in for the route of a command, as the server of phase 1 serves every resource of
+//! phase 1: the test hands it to its `Serve` in place of the server
+//! (`Hub::serving_in_place_of_the_server`), and the machinery does not look at its method.
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -154,16 +155,30 @@ struct Test {
 }
 
 fn serving(does: Does, texts: Vec<String>) -> Test {
+    test_of(does, texts, true)
+}
+
+/// A hub of a test whose `Serve` names the findings but is not handed them in place of the server.
+fn beside(does: Does, texts: Vec<String>) -> Test {
+    test_of(does, texts, false)
+}
+
+fn test_of(does: Does, texts: Vec<String>, handed: bool) -> Test {
     let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
     let (ran, actors, counts) = (Arc::default(), Arc::default(), Arc::default());
-    hubbed.hub.serving_resource(Box::new(Commands {
+    let commands = Box::new(Commands {
         does,
         texts: Arc::new(Mutex::new(texts)),
         ran: Arc::clone(&ran),
         actors: Arc::clone(&actors),
         counts: Arc::clone(&counts),
         own: Arc::default(),
-    }));
+    });
+    if handed {
+        hubbed.hub.serving_in_place_of_the_server(commands);
+    } else {
+        hubbed.hub.serving_resource(commands);
+    }
     Test {
         hubbed,
         ran,
@@ -357,12 +372,19 @@ fn a_job_that_fails_keeps_no_answer_under_its_id() {
     assert_eq!(test.ran(), 2);
 }
 
+/// A route of the server stays the server's beside a `Serve` that names its resource but was not
+/// handed it: the list of the findings answers, and the `Serve` runs nothing.
 #[test]
-fn a_route_that_no_serve_names_is_not_built() {
-    let mut hubbed = hub_with(7, |parts, _| Hub::new(parts));
-    let token = hubbed.token.clone();
-    let answer = hubbed.ask("GET", ROUTE, &token, &[("Hive-Command", ID)], b"");
-    assert_eq!(answer.status, 501);
+fn a_route_of_the_server_stays_its_own_beside_a_serve_that_names_it() {
+    let mut test = beside(Does::Write, golden());
+    let answer = test.command(Some(ID), b"");
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(test.ran(), 0);
 }
 
 /// The writer's own copy of a projection holds what the jobs before the job that reads it wrote.

@@ -724,6 +724,7 @@ fn start_from(
         token: Some(token.clone()),
         dev: config.dev.clone(),
         hook_keys: Some(hook_keys),
+        home: Some(config.home.clone()),
         ..beside
     };
     let started_at = clock.now();
@@ -4010,6 +4011,7 @@ mod tests {
             dev: None,
             stand_in: None,
             hook_keys: None,
+            home: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }

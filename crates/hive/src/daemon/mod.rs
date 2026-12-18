@@ -37,6 +37,8 @@
 //! - [`live`]: the live stream on a connection.
 //! - [`router`]: the list of the router, made from the ledger of shadow mode and the projection of
 //!   cost.
+//! - [`findings`]: the list of the findings, made from the findings that the analyser recorded,
+//!   the tree and the ratings of the home.
 //! - [`ui`]: the web UI from inside the binary, and the dev server in the mode of development.
 //! - [`assets`]: which files of the built web UI the build embeds, and their types.
 //! - [`listen`]: the socket, the start and the clean stop.
@@ -67,6 +69,7 @@ pub mod defined;
 pub mod diagnostics;
 pub mod ends;
 pub mod export;
+pub mod findings;
 pub mod holder;
 pub mod home;
 pub mod hook_key;
