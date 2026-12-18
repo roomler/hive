@@ -184,9 +184,13 @@
 //! - **The states of the sessions**, with the projection [`activity::Activity`] beside the tree.
 //! - **Every decision of a placement**, whatever its level, with the projection
 //!   [`decisions::Decisions`] beside the tree: the tree takes those at the level `enforce` alone.
+//! - **The fold** ([`fold`]): the tree names the groups of runs that ended before a time, and the
+//!   tree, the activity and the decisions forget a group and take it back from the log, so that
+//!   memory holds what stands and the world, never the log.
 
 pub mod activity;
 pub mod decisions;
+pub mod fold;
 mod numbers;
 pub mod places;
 
@@ -323,6 +327,17 @@ pub struct Tree {
     named_in: Map<RunId, BTreeSet<AgentId>>,
     /// The agents whose start names each parent.
     children: Map<AgentId, BTreeSet<AgentId>>,
+    /// The agents whose `agent.finished` names each run, so that the end of an agent whose start
+    /// never comes folds with its run ([`fold`]).
+    ends_in: Map<RunId, BTreeSet<AgentId>>,
+    /// The runs that the `agent.finished` of each agent names: `ends_in` read the other way.
+    ended_in: Map<AgentId, BTreeSet<RunId>>,
+    /// The sessions that the envelope of an event names with each run, so that a session whose
+    /// start never comes folds with its run ([`fold`]).
+    sessions_in: Map<RunId, BTreeSet<SessionId>>,
+    /// The runs that the envelope of an event names with each session: `sessions_in` read the
+    /// other way.
+    in_runs: Map<SessionId, BTreeSet<RunId>>,
     /// The sessions whose start names each agent, by their starts and then by their ids.
     own: Map<AgentId, BTreeSet<(Timestamp, SessionId)>>,
     /// The sessions that state each id of a harness, in the same order.
@@ -367,6 +382,9 @@ pub struct Tree {
     numbers: Numbers,
     /// The places of the workspaces.
     places: Places,
+    /// The harnesses that a start named: the world, kept whatever folds, so that the lineage of a
+    /// session whose start memory does not hold names its ids under each of them ([`fold`]).
+    harnesses: BTreeSet<HarnessName>,
 }
 
 /// What a change of facts reaches, to be made again.
@@ -2201,11 +2219,24 @@ impl Projection for Tree {
         let said = (event.at, stored.event.id());
         let mut dirty = Dirty::default();
         self.take_going_on(event, &mut dirty);
+        if let (Some(run), Some(session)) = (event.run, event.session) {
+            self.sessions_in.entry(run).or_default().insert(session);
+            self.in_runs.entry(session).or_default().insert(run);
+        }
+        if let Data::SessionStarted(data) = &event.data
+            && !self.harnesses.contains(&data.harness)
+        {
+            self.harnesses.insert(data.harness.clone());
+        }
         match &event.data {
             Data::RunStarted(data) => self.run_started(said, event, data, &mut dirty),
             Data::AgentStarted(data) => self.agent_started(said, event, data, &mut dirty),
             Data::AgentFinished(data) => {
                 if let Some(agent) = event.agent {
+                    if let Some(run) = event.run {
+                        self.ends_in.entry(run).or_default().insert(agent);
+                        self.ended_in.entry(agent).or_default().insert(run);
+                    }
                     let end = AgentEnd {
                         at: event.at,
                         outcome: data.outcome,
@@ -2278,6 +2309,8 @@ mod tests {
     use super::*;
     use crate::contract::suite::check_order_of_arrival;
     use crate::contract::{MemoryStore, Position, Store, StoreId, Writer, catch_up};
+
+    mod fold;
 
     /// Where the order of the tree is made.
     const ORDER: &str = "Tree::agents in crates/hive-store/src/projections/tree/mod.rs";
