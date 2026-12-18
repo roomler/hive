@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use hive::cli::client::Client;
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::hub::{Hub, Parts, Request};
 use hive_adapter::Adapter;
@@ -37,6 +38,7 @@ use hive_api::server::InstallationFacts;
 use hive_claude::adapter::ClaudeCode;
 use hive_core::actor::Actor;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::id::AgentId;
 use hive_core::time::Timestamp;
 use hive_store::contract::{MemoryStore, StoreId, Writer as _};
 use hive_store::ingest::{Home, Ingest};
@@ -53,7 +55,7 @@ use hive_testkit::runner::conductor::END_WAIT;
 use hive_testkit::runner::home::REMOVE_WAIT;
 use hive_testkit::runner::play::{Hooks, Setup, play};
 use hive_testkit::runner::process::{Deadline, Ended, KILLED_WAIT, REAP_WAIT};
-use hive_testkit::runner::server::{Daemon, Stopped};
+use hive_testkit::runner::server::{Daemon, Server as _, Stopped};
 use hive_testkit::scenario::Scenario;
 use hive_testkit::scenario::expand::{Plan, expand};
 use hive_testkit::scenario::read::read;
@@ -97,9 +99,9 @@ const LIVE: Duration = Duration::from_secs(165);
 /// The waits of a live play that fails at one of them, each of [`WAIT`] at the most: the start
 /// of the daemon, a place whose grant came at the end of its wait and whose end did not come,
 /// which is two, the end of the processes of the play, the wait for the connections of its
-/// sessions to end, and the stop of the daemon. A start of the daemon that fails ends the play
-/// there, and counts all the same.
-const WAITS: u32 = 6;
+/// sessions to end, the read of the tree from the daemon ([`workers`]), and the stop of the
+/// daemon. A start of the daemon that fails ends the play there, and counts all the same.
+const WAITS: u32 = 7;
 
 /// The ends of a live play that fails, each of which gives the system [`KILLED_WAIT`] to end what
 /// still runs after its wait, and the kit a [`REAP_WAIT`] for each program that it ends: of a
@@ -382,8 +384,22 @@ fn the_tree_of_the_golden_log_is_its_views() {
 struct Live {
     /// What each drive that ran `hive tree` printed, or why the play failed.
     printed: Result<Vec<String>, String>,
+    /// The workers of the run as the daemon answered its tree after the play ([`workers`]), or
+    /// why it did not.
+    workers: Result<Vec<Worker>, String>,
     /// How the daemon stopped, or why it did not.
     stopped: Result<Stopped, String>,
+}
+
+/// A worker of the run, as the daemon's answer to the tree of the run gives it.
+#[derive(Debug)]
+struct Worker {
+    /// Its name, which its row of the printed tree shows.
+    name: String,
+    /// Its id, which orders two siblings that start at one time.
+    id: AgentId,
+    /// Its start, which orders siblings.
+    started: Option<Timestamp>,
 }
 
 /// The live play of the skeleton (the module doc), played once in this process.
@@ -410,6 +426,7 @@ fn live() -> &'static Live {
                 let said = format!("the daemon does not start: {why}");
                 return Live {
                     printed: Err(said.clone()),
+                    workers: Err(said.clone()),
                     stopped: Err(said),
                 };
             }
@@ -432,11 +449,63 @@ fn live() -> &'static Live {
         let printed = play(&plan, &daemon, &setup)
             .map(|played| played.printed)
             .map_err(|why| format!("{why:?}"));
+        let workers = match &printed {
+            Ok(_) => workers(&daemon, wait),
+            Err(why) => Err(format!("the play failed before the tree was read: {why}")),
+        };
         let stopped = daemon
             .stop(wait)
             .map_err(|why| format!("the daemon does not stop: {why}"));
-        Live { printed, stopped }
+        Live {
+            printed,
+            workers,
+            stopped,
+        }
     })
+}
+
+/// The workers of the newest run of the daemon, in the order of its answer to the tree of that run
+/// after the play. It asks as `hive tree` asks, through the client of the command line, the
+/// newest run and then its tree, both within `wait`: one wait of the play.
+fn workers(daemon: &Daemon, wait: Duration) -> Result<Vec<Worker>, String> {
+    let by = Deadline::after(wait);
+    let client = Client::find(daemon.home())
+        .map_err(|why| format!("the home of the daemon names no daemon: {why}"))?;
+    let runs: Page<RunView> = asked(&client, "/v1/runs?limit=1", by.left())?;
+    let [run] = runs.items.as_slice() else {
+        return Err(format!(
+            "the daemon holds one run, and it gave {:?}",
+            runs.items
+        ));
+    };
+    let tree: One<RunTree> = asked(&client, &format!("/v1/runs/{}/tree", run.run.id), by.left())?;
+    Ok(tree
+        .item
+        .agents
+        .iter()
+        .filter(|view| view.agent.parent.is_some())
+        .map(|view| Worker {
+            name: view.agent.name.to_string(),
+            id: view.agent.id,
+            started: view.started_at,
+        })
+        .collect())
+}
+
+/// The body of the answer of the daemon to `GET <target>` within `wait`, read as a `T`.
+fn asked<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    target: &str,
+    wait: Duration,
+) -> Result<T, String> {
+    let answer = client
+        .ask("GET", target, b"", wait)
+        .map_err(|why| format!("GET {target} within {wait:?}: {why}"))?;
+    let body = String::from_utf8_lossy(&answer.body);
+    if answer.status != 200 {
+        return Err(format!("GET {target} answered {}: {body}", answer.status));
+    }
+    serde_json::from_slice(&answer.body).map_err(|why| format!("GET {target} gave {body}: {why}"))
 }
 
 /// The live play that fails at any one of its waits ends within [`LIVE`], and so before nextest
@@ -559,9 +628,37 @@ fn the_skeleton_prints_the_tree_of_one_coordinator_and_two_workers() {
         panic!("one drive runs hive tree, and it printed {printed:?}");
     };
     // Siblings stand by their start and then by id, as the projection of the tree orders them.
-    // End to end the time of a start is what the clock of the daemon, the system's, read as its
-    // hook came, and two starts never share one: each hook is answered before the next one is
-    // sent, and a process starts between the two.
+    // End to end the start of a worker is the time at which the system started the process of
+    // its hook, which Linux counts in ticks of 10 ms, and the pause of the scenario between the
+    // two spawns is on the simulated clock of the play. The two hooks run milliseconds apart, so
+    // their starts may be one time, and then the ids decide. The order of the two rows is held to
+    // the starts and the ids that the daemon answered, and the rest of the output to the file,
+    // with the rows in the order of the spawns of the scenario.
+    let workers = live()
+        .workers
+        .as_ref()
+        .unwrap_or_else(|why| panic!("the daemon does not answer the tree: {why}"));
+    let rows = rows(tree);
+    let shown: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    let mut seen = shown.clone();
+    seen.sort_unstable();
+    let mut answered: Vec<&str> = workers.iter().map(|worker| worker.name.as_str()).collect();
+    answered.sort_unstable();
+    assert_eq!(
+        seen, answered,
+        "the printed tree shows a row for each worker that the daemon answers after the play:\n{tree}"
+    );
+    let order = order(workers);
+    assert_eq!(
+        shown, order,
+        "the rows of the workers stand by their starts, and by their ids where the starts are one time, as the daemon answered them: {workers:?}\n{tree}"
+    );
+    let spawned: Vec<&str> = scenario
+        .sessions
+        .iter()
+        .filter(|session| session.parent.is_some())
+        .map(|session| session.id.as_str())
+        .collect();
     let file = fixtures().join(
         scenario
             .expect
@@ -569,7 +666,78 @@ fn the_skeleton_prints_the_tree_of_one_coordinator_and_two_workers() {
             .as_deref()
             .expect("the scenario names the file of its tree"),
     );
-    hold::snapshot(&file, tree).unwrap_or_else(|why| panic!("{why}"));
+    hold::snapshot(&file, &put(tree, &rows, &spawned)).unwrap_or_else(|why| panic!("{why}"));
+}
+
+/// The names of the two workers in the order in which the tree puts siblings: by their start, and
+/// by their id where the two starts are one time.
+fn order(workers: &[Worker]) -> [&str; 2] {
+    let [one, two] = workers else {
+        panic!("the daemon answers two workers, and it gave {workers:?}");
+    };
+    let (Some(one_started), Some(two_started)) = (one.started, two.started) else {
+        panic!("each worker has a start in the answer of the daemon: {workers:?}");
+    };
+    let one_first = if one_started == two_started {
+        one.id < two.id
+    } else {
+        one_started < two_started
+    };
+    if one_first {
+        [one.name.as_str(), two.name.as_str()]
+    } else {
+        [two.name.as_str(), one.name.as_str()]
+    }
+}
+
+/// The row of a worker in a printed tree.
+struct Row {
+    /// The place of its line in the output.
+    line: usize,
+    /// The column at which its name starts, after its number and its branch.
+    tail: usize,
+    /// The name that it shows.
+    name: String,
+}
+
+/// The rows of the workers in a printed tree, top down: each line whose agent hangs on a branch,
+/// `|- ` or `` `- ``.
+fn rows(tree: &str) -> Vec<Row> {
+    tree.split('\n')
+        .enumerate()
+        .filter_map(|(line, text)| {
+            let tail = ["|- ", "`- "]
+                .iter()
+                .find_map(|branch| text.find(branch).map(|at| at + branch.len()))?;
+            let name = text[tail..].split_whitespace().next()?.to_owned();
+            Some(Row { line, tail, name })
+        })
+        .collect()
+}
+
+/// The printed tree with the rows of the workers in the order of `names`: each row keeps its
+/// number and its branch, and takes the name and the columns of the worker that stands at its
+/// place in that order.
+fn put(tree: &str, rows: &[Row], names: &[&str]) -> String {
+    assert_eq!(
+        rows.len(),
+        names.len(),
+        "the tree shows a row for each worker of the scenario, {names:?}:\n{tree}"
+    );
+    let lines: Vec<&str> = tree.split('\n').collect();
+    let mut put: Vec<String> = lines.iter().map(|&line| line.to_owned()).collect();
+    for (row, name) in rows.iter().zip(names) {
+        let from = rows
+            .iter()
+            .find(|other| other.name == *name)
+            .unwrap_or_else(|| panic!("the tree shows no row of {name}:\n{tree}"));
+        put[row.line] = format!(
+            "{}{}",
+            &lines[row.line][..row.tail],
+            &lines[from.line][from.tail..]
+        );
+    }
+    put.join("\n")
 }
 
 #[test]
