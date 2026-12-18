@@ -17,13 +17,19 @@
 //! are among them.
 //!
 //! A test that holds a store is a function of the store that it is given, `case`, which its
-//! `#[test]` calls once for each store: the store in memory, and the store of block B08 once it
-//! joins.
+//! `#[test]` calls once for each store: the store in memory, and the store on SQLite of block B08.
+//! Each store on SQLite that a case makes lies in a home of the kit of its own, so that no store
+//! reads what another wrote. The reference is read on the store in memory for both. A property
+//! test runs fewer cases on SQLite than in memory ([`on_disk`]), and the first draws every sample
+//! on both.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, mpsc};
 
 use core::num::NonZeroUsize;
 
+use hive_core::body::BodyRef;
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReadEvent, Source, agent, session,
@@ -34,24 +40,33 @@ use hive_core::id::{
     WorkspaceId,
 };
 use hive_core::name::HarnessName;
+use hive_core::name::RunName;
 use hive_core::placement::Placement;
 use hive_core::spine::{Agent, AgentEnd, Run, Session};
 use hive_core::strategy::config;
 use hive_core::time::{Duration, Timestamp};
-use hive_store::contract::{Entry, MemoryStore, Position, Reader, Scope, Store, StoreId, catch_up};
+use hive_store::contract::{
+    Appended, BlobError, Blobs, Claim, Counts, Difference, Entry, MemoryStore, Page, Passed,
+    Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer, catch_up,
+};
 use hive_store::ingest::{Around, Given, Home, Ingest, Seen};
+use hive_store::log::writer::{Log, Running};
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::{Activity, Online, State, StateAt};
+use hive_store::sqlite::local::Roots;
+use hive_store::sqlite::moving::Pause;
+use hive_store::sqlite::{Durability, SqliteReader, SqliteStore};
 use hive_testkit::fake::engine::{Surface, Surfaces};
 use hive_testkit::golden::samples::Sample;
 use hive_testkit::proxy::{Core, Fault, Faults, Unit};
 use hive_testkit::runner::bench::play;
+use hive_testkit::runner::home;
 use hive_testkit::scenario::expand::expand;
 use hive_testkit::scenario::read::read_file;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, prop_assert_eq, prop_oneof};
 use proptest::strategy::ValueTree;
-use proptest::test_runner::{TestCaseError, TestRunner};
+use proptest::test_runner::{Config, TestCaseError, TestRunner};
 use serde_json::value::RawValue;
 use uuid::Uuid;
 
@@ -78,6 +93,162 @@ fn later(at: Timestamp, millis: u64) -> Timestamp {
 /// A new store in memory.
 fn memory() -> MemoryStore {
     MemoryStore::new(StoreId::new(Draw::given(made_at(), [7; RANDOM_BYTES])))
+}
+
+/// A store on SQLite in a home of the kit of its own, which no other store of the tests reads or
+/// writes. Its writer runs on the writer thread of the daemon's log ([`Log`]), and each write is a
+/// job that asks only that what it wrote be written ([`Durability::Written`]): the tests hold what
+/// the store keeps, and not the disk, so no commit waits for a sync of the journal. It reads
+/// through one reader of its own, made as it opens, so that a read waits for no job. Its drop
+/// lets the reader go, stops the writer thread and closes the store that the thread gives back,
+/// before the home is removed.
+struct OnDisk {
+    log: Log,
+    running: Option<Running>,
+    reader: Option<Shared>,
+    id: StoreId,
+    _home: home::Home,
+}
+
+/// The reader of an [`OnDisk`], which each call of `reader` gives again.
+#[derive(Clone)]
+struct Shared(Arc<SqliteReader>);
+
+/// A new store on SQLite, in a new home of the kit. It opens as the daemon opens its store, in a
+/// home that no synced folder holds, with a pause that waits for nothing.
+fn sqlite() -> OnDisk {
+    let home = home::Home::new("gaps").expect("a home of the kit");
+    let made = Draw::given(made_at(), [7; RANDOM_BYTES]);
+    let opened = SqliteStore::open(home.folder(), made, &Roots::default(), Pause::none())
+        .unwrap_or_else(|why| panic!("a new store opens: {why}"));
+    let id = Writer::store(&opened.store);
+    let reader = Shared(Arc::new(opened.store.reader()));
+    let (log, running) =
+        Log::start(opened.store, NonZeroUsize::MIN).expect("the writer thread starts");
+    OnDisk {
+        log,
+        running: Some(running),
+        reader: Some(reader),
+        id,
+        _home: home,
+    }
+}
+
+impl OnDisk {
+    /// Runs a job on the writer thread, and gives its answer once what it wrote is written.
+    fn job<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
+    ) -> Result<R, StoreError> {
+        let (answer, answered) = mpsc::channel();
+        self.log
+            .run_as(Durability::Written, job, move |result| {
+                answer.send(result).expect("the job waits for its answer");
+            })
+            .unwrap_or_else(|why| panic!("the writer thread takes a job: {why}"));
+        answered
+            .recv()
+            .expect("the writer thread answers every job")
+    }
+}
+
+impl Drop for OnDisk {
+    /// Lets the reader go, stops the writer thread and closes the store, before the home goes.
+    fn drop(&mut self) {
+        drop(self.reader.take());
+        if let Some(running) = self.running.take() {
+            let closed = running.stop().and_then(SqliteStore::close);
+            if !std::thread::panicking() {
+                closed.expect("the store closes");
+            }
+        }
+    }
+}
+
+impl Writer for OnDisk {
+    fn store(&self) -> StoreId {
+        self.id
+    }
+
+    fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError> {
+        self.job(move |store| store.append(batch))
+    }
+
+    fn claim(
+        &mut self,
+        project: ProjectId,
+        name: &RunName,
+        run: RunId,
+    ) -> Result<Claim, StoreError> {
+        let name = name.clone();
+        self.job(move |store| store.claim(project, &name, run))
+    }
+}
+
+impl Blobs for OnDisk {
+    fn put(&mut self, body: Passed) -> Result<BodyRef, BlobError> {
+        self.job(move |store| Ok(store.put(body)))
+            .map_err(BlobError::Store)
+            .and_then(|put| put)
+    }
+
+    fn get(&self, body: &BodyRef) -> Result<Vec<u8>, BlobError> {
+        let body = body.clone();
+        self.job(move |store| Ok(Blobs::get(store, &body)))
+            .map_err(BlobError::Store)
+            .and_then(|got| got)
+    }
+}
+
+impl Store for OnDisk {
+    type Reader = Shared;
+
+    fn reader(&self) -> Shared {
+        self.reader.clone().expect("the store is open")
+    }
+}
+
+impl Reader for Shared {
+    fn store(&self) -> StoreId {
+        self.0.store()
+    }
+
+    fn read(
+        &self,
+        scope: &Scope,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        self.0.read(scope, after, limit)
+    }
+
+    fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
+        self.0.get(id)
+    }
+
+    fn counts(&self) -> Result<Counts, StoreError> {
+        self.0.counts()
+    }
+
+    fn difference(&self, id: Uuid) -> Result<Option<Difference>, StoreError> {
+        self.0.difference(id)
+    }
+
+    fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError> {
+        self.0.run_named(project, name)
+    }
+}
+
+/// The configuration of a property test on SQLite: that of `hive_core::strategy::config()`, its
+/// seed and its settings, with `cases` cases and not 256. An event costs the store on SQLite a
+/// commit of its own, twenty to seventy times what it costs the store in memory on Windows, and a
+/// case takes thousands of them: 256 cases would hold a test far past the bound of three minutes
+/// of nextest (#164). Each test gives the number that keeps it within the bound together with its
+/// 256 cases in memory, measured on Windows and on Linux: 16 where the cases draw among the
+/// samples, which draws each sample in one case at least, as the first test holds, and 8 where
+/// they draw the faults of one play.
+fn on_disk(cases: u32) -> Config {
+    Config { cases, ..config() }
 }
 
 /// When a node counts as online in these tests: for the hour after its last report, every node
@@ -214,10 +385,12 @@ impl Play {
         daemon
     }
 
-    /// The tree and the states after the hook texts that the plan delivers, against the
-    /// reference: what the whole play shows where the plan dropped nothing that only a hook
-    /// states, and what the texts that reached the ingest show otherwise, each taken in the order
-    /// of the log.
+    /// The tree and the states after the hook texts that the plan delivers, on a store of `make`,
+    /// against the reference: what the whole play shows where the plan dropped nothing that only a
+    /// hook states, and what the texts that reached the ingest show otherwise, each taken in the
+    /// order of the log. The reference is read on the store in memory, whatever the store under
+    /// test: it is the tree of the texts, which no store changes, and the store under test is held
+    /// to it.
     fn recovers<S: Store>(
         &self,
         make: &impl Fn() -> S,
@@ -246,7 +419,7 @@ impl Play {
                 .filter(|event| event.source != Source::Hook || reached.contains(&event.id))
                 .cloned()
                 .collect();
-            let reference = fed(make(), &survived, &self.seen).shown(self.end);
+            let reference = fed(memory(), &survived, &self.seen).shown(self.end);
             prop_assert_eq!(
                 &after,
                 &reference,
@@ -463,8 +636,8 @@ impl<S: Store> Daemon<S> {
         self.tree.state(session, &self.activity, at, online())
     }
 
-    /// What the daemon shows: the records of its tree, and the states that each session went
-    /// through with its state at a time.
+    /// What the daemon shows: the records of its tree, the states that each session went through
+    /// with its state at a time, and the ids of the events that its store holds.
     fn shown(&self, at: Timestamp) -> Shown {
         let records = Records::of(&self.tree);
         let states = records
@@ -475,7 +648,12 @@ impl<S: Store> Daemon<S> {
                 (id, self.tree.states(id, &self.activity), self.state(id, at))
             })
             .collect();
-        Shown { records, states }
+        let held = self.held().into_keys().collect();
+        Shown {
+            records,
+            states,
+            held,
+        }
     }
 }
 
@@ -523,22 +701,25 @@ impl Records {
     }
 }
 
-/// What a daemon shows at a time: the records of its tree, and for each session the states that
-/// it went through and its state at that time.
+/// What a daemon shows at a time: the records of its tree, for each session the states that it
+/// went through and its state at that time, and the ids of the events that its store holds, one
+/// event of each id, which a repeat of a text leaves as they were.
 #[derive(PartialEq, Debug)]
 struct Shown {
     records: Records,
     states: Vec<(SessionId, Vec<StateAt>, Option<StateAt>)>,
+    held: Vec<EventId>,
 }
 
 /// The checklist's second line: with the fault proxy dropping, repeating and reordering any
 /// subset of hook events, the tree after gap recovery equals the reference. A property test, from
-/// `hive_core::strategy::config()`: the strategy draws a sample of the kit and a plan of faults
-/// for its hook texts. `ep-7`, whose size makes one case cost seconds, runs as one case with a
-/// plan drawn from the fixed seed.
+/// `hive_core::strategy::config()` on the store in memory and from [`on_disk`] on the store on
+/// SQLite: the strategy draws a sample of the kit and a plan of faults for its hook texts, and
+/// every sample is drawn in a case on each store. `ep-7`, whose size makes one case cost seconds,
+/// runs as one case with a plan drawn from the fixed seed.
 #[test]
 fn the_tree_after_gap_recovery_equals_the_reference() {
-    fn case<S: Store>(make: impl Fn() -> S) {
+    fn case<S: Store>(make: impl Fn() -> S, cases: Config) {
         let plays: Vec<Play> = Sample::ALL
             .iter()
             .filter(|sample| **sample != Sample::Ep7)
@@ -546,16 +727,23 @@ fn the_tree_after_gap_recovery_equals_the_reference() {
             .collect();
         let wholes: Vec<Shown> = plays
             .iter()
-            .map(|play| fed(make(), &play.log, &play.seen).shown(play.end))
+            .map(|play| fed(memory(), &play.log, &play.seen).shown(play.end))
             .collect();
         let drawn = (0..plays.len()).prop_flat_map(|index| (Just(index), plays[index].faults()));
-        TestRunner::new(config())
+        let played = RefCell::new(BTreeSet::new());
+        TestRunner::new(cases)
             .run(&drawn, |(index, faults)| {
+                played.borrow_mut().insert(index);
                 plays[index].recovers(&make, faults, &wholes[index])
             })
             .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(
+            played.into_inner().len(),
+            plays.len(),
+            "every sample of the kit is drawn in a case"
+        );
         let ep7 = Play::of(Sample::Ep7.name());
-        let whole = fed(make(), &ep7.log, &ep7.seen).shown(ep7.end);
+        let whole = fed(memory(), &ep7.log, &ep7.seen).shown(ep7.end);
         let mut runner = TestRunner::new(config());
         let faults = ep7
             .faults()
@@ -565,20 +753,22 @@ fn the_tree_after_gap_recovery_equals_the_reference() {
         ep7.recovers(&make, faults, &whole)
             .unwrap_or_else(|why| panic!("ep-7: {why}"));
     }
-    case(memory);
+    case(memory, config());
+    case(sqlite, on_disk(16));
 }
 
 /// The checklist's second line for a log with two workers of one type: the play of `export-214`,
 /// with a twin of its worker that a hook started a second after it, recovers the reference tree
 /// under any plan of faults, the dropped, repeated and held starts of the two workers among them.
 /// The twin takes `<name>-2` in the reference. A property test, from
-/// `hive_core::strategy::config()`.
+/// `hive_core::strategy::config()` on the store in memory and from [`on_disk`] on the store on
+/// SQLite.
 #[test]
 fn the_tree_after_gap_recovery_equals_the_reference_with_two_workers_of_one_type() {
-    fn case<S: Store>(make: impl Fn() -> S) {
+    fn case<S: Store>(make: impl Fn() -> S, cases: Config) {
         let mut play = Play::of(Sample::Export214.name());
         let (first, twin, name) = play.twin_a_worker();
-        let whole = fed(make(), &play.log, &play.seen).shown(play.end);
+        let whole = fed(memory(), &play.log, &play.seen).shown(play.end);
         let address = |id: AgentId| {
             whole
                 .records
@@ -592,13 +782,14 @@ fn the_tree_after_gap_recovery_equals_the_reference_with_two_workers_of_one_type
             (Some(name.clone()), Some(format!("{name}-2"))),
             "the worker keeps its name and its twin takes <name>-2"
         );
-        TestRunner::new(config())
+        TestRunner::new(cases)
             .run(&play.faults(), |faults| {
                 play.recovers(&make, faults, &whole)
             })
             .unwrap_or_else(|why| panic!("{why}"));
     }
-    case(memory);
+    case(memory, config());
+    case(sqlite, on_disk(8));
 }
 
 /// A dropped end that only a hook reports leaves the session live, and lost from the moment that
@@ -674,6 +865,7 @@ fn a_dropped_end_that_only_a_hook_reports_leaves_the_session_live_until_its_node
         );
     }
     case(memory);
+    case(sqlite);
 }
 
 /// The harness of the sessions that a test of this file starts by hand.
@@ -824,4 +1016,5 @@ fn the_sessions_that_events_name_without_a_start_are_asked_of_the_importer() {
         );
     }
     case(memory);
+    case(sqlite);
 }
