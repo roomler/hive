@@ -1,1 +1,268 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! The rule list of the daemon: one ordered list, asked at every point.
+//!
+//! [`Ordered`] is the list of the contract ([`RuleList`]). It holds the rules in the order in
+//! which they are asked: the sanitizer's first, then the rules that it is given, in their order.
+//! The daemon gives it the rules built into Hive first and then the rules of the installation's
+//! file, in the order of the file (`crates/hive/src/rules/order.rs`). Each rule is checked once,
+//! when the list is made ([`crate::points::stands`] and the names), and a list that refuses one
+//! rule is no list: the caller keeps the list it had.
+//!
+//! An answer asks only the rules that stand on the asked point, in their order, through an index
+//! made with the list. A rule's verdict is applied by what the harness lets the answer do at the
+//! point and the most that the point lets an answer do (`ask.can.and(point.most())`). A verdict
+//! that cannot be applied is recorded as `Done::Unable`, and a rule that fails closed then
+//! refuses, where the point can refuse. A refusal or a hold ends the answer. The list reads no
+//! clock and catches no panic: whoever asks it does both.
+//!
+//! What a point does when the list cannot be asked is made once with the list, as an
+//! [`Unreachables`]: for each point, the first rule that fails closed when the node is lost and
+//! when the home is lost. The daemon publishes it beside the list (`crates/hive/src/rules/table.rs`)
+//! for the shim, which reads it where the daemon does not answer.
+
+pub mod defined;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use hive_core::name::RuleName;
+
+use crate::contract::{
+    Action, Answer, Answered, Ask, Done, Go, ListError, Matched, Point, Rule, RuleList,
+    SanitizerRules, Unreachable, Verdict,
+};
+
+/// Where a rule of the list comes from, as `hive rules` prints it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Origin {
+    /// The sanitizer's rules of this build (block B30).
+    Sanitizer,
+    /// A rule built into Hive.
+    BuiltIn,
+    /// A rule defined in the installation's file of rules, `rules.toml`.
+    File,
+}
+
+/// The rule list of the daemon.
+pub struct Ordered {
+    /// Every rule, in the order in which it is asked.
+    rules: Vec<Arc<dyn Rule>>,
+    /// Where each rule of `rules` comes from, at the same place.
+    from: Vec<Origin>,
+    /// For each point, the places in `rules` of the rules that stand on it, in order.
+    on: BTreeMap<Point, Vec<usize>>,
+    /// What each point does when the list cannot be asked.
+    unreachables: Unreachables,
+}
+
+impl Ordered {
+    /// The list of the sanitizer's rules, then the rules built into Hive, then the rules of the
+    /// file: the list in force. `RuleList::new` is this with every rule given counted as built in.
+    pub fn of(
+        sanitizer: SanitizerRules,
+        built_in: Vec<Arc<dyn Rule>>,
+        file: Vec<Arc<dyn Rule>>,
+    ) -> Result<Self, ListError> {
+        let mut rules = sanitizer.rules().to_vec();
+        let mut from = vec![Origin::Sanitizer; rules.len()];
+        from.extend(std::iter::repeat_n(Origin::BuiltIn, built_in.len()));
+        rules.extend(built_in);
+        from.extend(std::iter::repeat_n(Origin::File, file.len()));
+        rules.extend(file);
+        let mut names = BTreeSet::new();
+        let mut on: BTreeMap<Point, Vec<usize>> = BTreeMap::new();
+        for (at, rule) in rules.iter().enumerate() {
+            if !names.insert(rule.name().clone()) {
+                return Err(ListError::SameName(rule.name().clone()));
+            }
+            crate::points::stands(rule.as_ref())?;
+            for &point in rule.points() {
+                let places = on.entry(point).or_default();
+                if places.last() != Some(&at) {
+                    places.push(at);
+                }
+            }
+        }
+        let unreachables = Unreachables::of(&rules);
+        Ok(Self {
+            rules,
+            from,
+            on,
+            unreachables,
+        })
+    }
+
+    /// Every rule with where it comes from, in the order in which it is asked.
+    pub fn rules(&self) -> impl Iterator<Item = (&Arc<dyn Rule>, &Origin)> {
+        self.rules.iter().zip(&self.from)
+    }
+
+    /// What each point does when the list cannot be asked.
+    pub fn unreachables(&self) -> &Unreachables {
+        &self.unreachables
+    }
+}
+
+impl RuleList for Ordered {
+    fn new(sanitizer: SanitizerRules, rules: Vec<Arc<dyn Rule>>) -> Result<Self, ListError> {
+        Self::of(sanitizer, rules, Vec::new())
+    }
+
+    fn answer(&self, ask: &Ask) -> Answer {
+        let mut ask = ask.clone();
+        let mut answer = Answer::go_on();
+        let point = ask.point;
+        let places = self.on.get(&point).map_or(&[][..], Vec::as_slice);
+        for &at in places {
+            let rule = &self.rules[at];
+            let Some(verdict) = rule.evaluate(&ask) else {
+                continue;
+            };
+            let end = apply(rule.as_ref(), &verdict, &mut ask, &mut answer);
+            let done = if end.is_ok() {
+                Done::Applied
+            } else {
+                Done::Unable
+            };
+            answer.matched.push(Matched {
+                rule: rule.name().clone(),
+                verdict,
+                done,
+            });
+            let end = end.unwrap_or_else(|()| {
+                (rule.unreachable() == Unreachable::Closed && ask.can.and(point.most()).refuse)
+                    .then(|| Go::closed(rule.name().clone()))
+            });
+            if let Some(go) = end {
+                answer.go = go;
+                break;
+            }
+        }
+        answer
+    }
+
+    fn unreachable(&self, point: Point, lost: Answered) -> Unreachable {
+        if self.unreachables.closed_by(point, lost).is_some() {
+            Unreachable::Closed
+        } else {
+            Unreachable::Open
+        }
+    }
+}
+
+/// Applies a verdict: `Ok` with the end of the answer where it ends it, and `Err` where the point
+/// or the rule cannot take it. A template is run by block B46, so in this block a verdict that
+/// runs one cannot be applied.
+fn apply(
+    rule: &dyn Rule,
+    verdict: &Verdict,
+    ask: &mut Ask,
+    answer: &mut Answer,
+) -> Result<Option<Go>, ()> {
+    let Verdict::Act(action) = verdict else {
+        return Err(());
+    };
+    if rule.reports_only() && *action != Action::Allow {
+        return Err(());
+    }
+    let by = rule.name().clone();
+    let can = ask.can.and(ask.point.most());
+    match action {
+        Action::Allow => Ok(None),
+        Action::Deny { reason } if can.refuse => Ok(Some(Go::Refused {
+            by,
+            reason: reason.clone(),
+        })),
+        Action::Hold { reason } if can.hold => Ok(Some(Go::Held {
+            by,
+            reason: reason.clone(),
+            item: None,
+        })),
+        Action::Raise { item, reason } if can.hold => Ok(Some(Go::Held {
+            by,
+            reason: reason.clone(),
+            item: Some(item.clone()),
+        })),
+        Action::Rewrite { with } if can.rewrite => {
+            ask.subject = ask.subject.rewritten(with).ok_or(())?;
+            answer.rewritten = Some(with.clone());
+            Ok(None)
+        }
+        Action::AddContext { text } if can.add_context => {
+            answer.context.push(text.clone());
+            Ok(None)
+        }
+        _ => Err(()),
+    }
+}
+
+/// What each point does when the list cannot be asked: for each point, the first rule on it that
+/// fails closed, when the node is lost and when the home is lost. A point with none fails open.
+///
+/// When the node is lost, every rule on the point is lost with it. When only the home is lost,
+/// the rules answered on the node are still asked, and only those answered at the home count.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Unreachables {
+    /// For each point that fails closed when the node is lost, the first rule that makes it.
+    pub node: BTreeMap<Point, RuleName>,
+    /// For each point that fails closed when the home is lost, the first rule that makes it.
+    pub home: BTreeMap<Point, RuleName>,
+}
+
+impl Unreachables {
+    /// The table of a list's rules, in their order.
+    pub fn of(rules: &[Arc<dyn Rule>]) -> Self {
+        let mut table = Self::default();
+        for rule in rules {
+            if rule.unreachable() != Unreachable::Closed {
+                continue;
+            }
+            for &point in rule.points() {
+                table
+                    .node
+                    .entry(point)
+                    .or_insert_with(|| rule.name().clone());
+                if rule.answered() == Answered::Home {
+                    table
+                        .home
+                        .entry(point)
+                        .or_insert_with(|| rule.name().clone());
+                }
+            }
+        }
+        table
+    }
+
+    /// The rule that makes the point fail closed where `lost` cannot be reached, if any.
+    pub fn closed_by(&self, point: Point, lost: Answered) -> Option<&RuleName> {
+        match lost {
+            Answered::Node => self.node.get(&point),
+            Answered::Home => self.home.get(&point),
+        }
+    }
+
+    /// The answer at a point where the list could not be asked: a refusal by the first rule that
+    /// fails closed, where the point can refuse, and otherwise the answer that goes on. Its
+    /// reason says that the rule could not be asked.
+    pub fn answer(&self, point: Point, lost: Answered, can_refuse: bool) -> Answer {
+        match self.closed_by(point, lost) {
+            Some(rule) if can_refuse => Answer {
+                go: Go::Refused {
+                    by: rule.clone(),
+                    reason: unreached_reason(rule),
+                },
+                ..Answer::go_on()
+            },
+            _ => Answer::go_on(),
+        }
+    }
+}
+
+/// The reason of a refusal by a rule that fails closed and could not be asked.
+pub fn unreached_reason(rule: &RuleName) -> String {
+    format!(
+        "Hive could not ask the rule {rule} in time, and it fails closed, so what passes is refused"
+    )
+}
+
+#[cfg(test)]
+mod tests;
