@@ -14,6 +14,7 @@ import type { Mark } from "../../src/shell/live/marks.ts";
 import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
 import { type LiveHub, RETRY_MS } from "../../src/shell/live/store.ts";
 import { failedWords, follow, followRuns, nextAsk } from "../../src/tabs/graph/follow.ts";
+import { runCardOf } from "../../src/tabs/graph/model/card.ts";
 import { Refused } from "../../src/api/client.ts";
 import type { Problem } from "../../src/api/generated.ts";
 import { HandClock } from "../kit/clock.ts";
@@ -311,4 +312,22 @@ test("a retry asks what every load that failed before it asked, joined", async (
 test("a refusal whose message ends in a full stop is said with one", () => {
   const refused = new Refused(404, { error: "not_found", message: "No such run." } as Problem);
   assert.equal(failedWords(refused, null, "UTC"), "The daemon refused a request of this tab: No such run.");
+});
+
+test("the run and the list of runs say their times in the zone of the installation", async () => {
+  const quiet = { since: "2026-03-02T09:30:00Z", closes: "2026-03-02T10:30:00Z" };
+  const { shell, clock } = rig({ quiet });
+  shell.installation.value = { ...shell.installation.value, zone: "Europe/Berlin" };
+  const followed = follow(shell, "r1", null, []);
+  const runs = followRuns(shell);
+  clock.move(0);
+  await settle();
+  assert.equal(followed.zone.value, "Europe/Berlin");
+  assert.equal(runs.zone.value, "Europe/Berlin");
+  const card = runCardOf(followed.loaded.value!.tree.item.run, followed.zone.value);
+  assert.equal(card.state, "quiet since 10:30, closes 11:30");
+  shell.installation.value = { ...shell.installation.value, zone: "Nowhere/Known" };
+  assert.equal(followed.zone.value, "UTC", "a zone that the browser does not know is read in UTC, as the Cockpit reads it");
+  followed.stop();
+  runs.stop();
 });

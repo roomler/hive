@@ -19,7 +19,7 @@
 // The run of the address is followed by one `follow`: a change of run stops it and follows the
 // new run, so that no answer of the run before is shown.
 
-import { type Ref, ref, type ShallowRef, shallowRef, watch } from "vue";
+import { type ComputedRef, computed, type Ref, ref, type ShallowRef, shallowRef, watch } from "vue";
 
 import { Refused } from "../../api/client.ts";
 import type { AgentId, RunId } from "../../api/generated.ts";
@@ -37,6 +37,8 @@ export interface Followed {
   loaded: ShallowRef<RunLoaded | null>;
   /** What went wrong with the last load, where it failed. */
   problem: Ref<string | null>;
+  /** The zone of the installation, in which the run's times are said. */
+  zone: ComputedRef<string>;
   /** Opens a card, which loads what is inside it, or closes the open one with `null`. */
   open(card: AgentId | null): void;
   /** Stops following: no load and no timer is left. */
@@ -47,6 +49,8 @@ export interface Followed {
 export interface FollowedRuns {
   loaded: ShallowRef<RunsLoaded | null>;
   problem: Ref<string | null>;
+  /** The zone of the installation, in which the times of the runs are said. */
+  zone: ComputedRef<string>;
   /** Asks the next page of the ended runs, where the API says that more ended and the list does
    * not ask the most that it gives. */
   more(): void;
@@ -122,6 +126,7 @@ function following(shell: Shell, wanted: (mark: Mark) => boolean, ask: (mark: Ma
   );
   return {
     problem,
+    zone: computed(() => zoneOr(shell.installation.value.zone)),
     pacer,
     stopped: () => stopped,
     stop() {
@@ -165,6 +170,7 @@ export function follow(shell: Shell, run: RunId, open: AgentId | null, kinds: re
   return {
     loaded,
     problem: base.problem,
+    zone: base.zone,
     open(card) {
       if (card === opened) return;
       opened = card;
@@ -199,6 +205,7 @@ export function followRuns(shell: Shell): FollowedRuns {
   return {
     loaded,
     problem: base.problem,
+    zone: base.zone,
     more() {
       if (loaded.value?.more !== true) return;
       pages += 1;

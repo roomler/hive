@@ -65,4 +65,7 @@ span {
   color: var(--alarm-text);
   font-weight: 600;
 }
+.quiet .state {
+  color: var(--muted);
+}
 </style>

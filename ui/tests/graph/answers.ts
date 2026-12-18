@@ -13,6 +13,8 @@ export interface Made {
   ended?: string;
   /** The `next` of the list of runs: more runs than it holds. */
   next?: string;
+  /** The `quiet_since` and the `closes_at` of a run opened around a session started by hand. */
+  quiet?: { since: string; closes: string };
   /** The findings about the run, newest first: none where it names none. */
   findings?: unknown[];
 }
@@ -32,6 +34,8 @@ const RUN_VIEW = (made: Made) => ({
   duration: 0,
   needs_you: 0,
   project_path: "acme/app",
+  quiet_since: made.quiet?.since ?? null,
+  closes_at: made.quiet?.closes ?? null,
   requests: 0,
   run: {
     id: "r1",
