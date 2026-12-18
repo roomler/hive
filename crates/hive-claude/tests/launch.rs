@@ -2,30 +2,50 @@
 //! flags and the widening rule, the session's ids, the profile it runs on, and the one place of
 //! the model and the effort.
 //!
-//! The process that runs the plan, over the test kit's fake harness, joins this file once the fake
-//! speaks the stream of Claude Code (a change of the contract in B06's name).
+//! The control is held over a seam that records what reaches it, and over the fake harness of the
+//! test kit, which speaks the stream of Claude Code ([`KitSpawn`]): the process that runs the plan
+//! reports its version, takes the flags, the brief and an interrupt, and ends.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use hive_adapter::Launch;
-use hive_claude::adapter::harness;
+use hive_adapter::{
+    AdapterLevel, Capability, CarryOver, Control, ControlError, HarnessVersion, Launch, Observed,
+    Reach, Sink, Steer, Tested,
+};
+use hive_claude::adapter::{declaration, harness};
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
+use hive_claude::launch::control::{
+    ClaudeControl, Definitions, Logins, Seams, repository_root, settings,
+};
 use hive_claude::launch::env::{
-    ANTHROPIC_CONFIG, CONFIG_DIR, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
+    ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
     make_anthropic_folder, only_its_user,
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
+use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
 use hive_claude::launch::{COMMAND_LINE_MOST, Refused, Start, command_line_length, is_uuid, plan};
 use hive_claude::render::{RoleDefinition, agents};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
+use hive_core::event::session::CarryHow;
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId, WorkspaceId};
 use hive_core::name::RoleName;
-use hive_core::placement::{DialSetting, Placement, PlacementFields};
+use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::strategy::config;
 use hive_core::time::Timestamp;
+use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
+use hive_testkit::fake::claude::HARNESS;
+use hive_testkit::fake::install::Folder;
+use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
+use hive_testkit::runner::process::Deadline;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -556,8 +576,11 @@ proptest! {
             .iter()
             .filter_map(widening_of_arg)
             .find(|widening| !asked.contains(widening));
+        let unpaired = args.iter().any(|arg| matches!(arg, Arg::Agent(_)))
+            != args.iter().any(|arg| matches!(arg, Arg::Agents(_)));
         match (render(&args, &Asked::by(&definition)), unasked) {
-            (Ok(words), None) => {
+            (Err(Refused::Unpaired), None) if unpaired => {}
+            (Ok(words), None) if !unpaired => {
                 let expected: Vec<String> =
                     args.iter().flat_map(|arg| arg.words().unwrap()).collect();
                 prop_assert_eq!(words, expected);
@@ -585,7 +608,10 @@ proptest! {
                     prop_assert_eq!(widening_of(word, value), None);
                 }
             }
-            Err(refused) => prop_assert!(widens, "{refused}"),
+            Err(refused) => prop_assert!(
+                widens || refused == Refused::Unpaired,
+                "{refused}"
+            ),
         }
     }
 
@@ -1103,8 +1129,12 @@ fn a_role_reaches_the_process_as_one_argument_with_its_quotes_spaces_and_letters
         widens: Vec::new(),
     };
     let json = agents(&reviewer);
-    let words = render(&[Arg::Agents(json.clone())], &Asked::by(&definition)).unwrap();
-    assert_eq!(words, ["--agents", json.as_str()]);
+    let words = render(
+        &[Arg::Agents(json.clone()), Arg::Agent(role("reviewer"))],
+        &Asked::by(&definition),
+    )
+    .unwrap();
+    assert_eq!(words, ["--agents", json.as_str(), "--agent", "reviewer"]);
     let output = Command::new(std::env::current_exe().unwrap())
         .args(AGAIN)
         .arg(&words[1])
@@ -1155,4 +1185,896 @@ fn a_command_line_at_the_bound_starts_on_windows_and_one_past_it_does_not() {
         start(&past).is_err(),
         "a line one past the bound does not start"
     );
+}
+
+/// `--agent` and `--agents` come together or not at all: `--agent` alone would run the session
+/// as an agent that Hive did not render, and `--agents` alone hands it a role it does not run as.
+#[test]
+fn the_agent_and_its_definition_come_together_or_not_at_all() {
+    let asked = Asked::by(&Definition {
+        role: Some(RoleDefinition {
+            name: role("reviewer"),
+            description: "Reviews a change".into(),
+            body: "Review the diff.".into(),
+            model: None,
+            effort: None,
+            tools: None,
+        }),
+        widens: Vec::new(),
+    });
+    let agent = Arg::Agent(role("reviewer"));
+    let agents = Arg::Agents(r#"{"reviewer":{"description":"d","prompt":"p"}}"#.into());
+    assert_eq!(
+        render(std::slice::from_ref(&agent), &asked),
+        Err(Refused::Unpaired)
+    );
+    assert_eq!(
+        render(std::slice::from_ref(&agents), &asked),
+        Err(Refused::Unpaired)
+    );
+    assert_eq!(
+        render(&[agents, Arg::Print, agent], &asked).map(|words| words.len()),
+        Ok(5)
+    );
+}
+
+// The control of a launch, over a seam that records what reaches it.
+
+/// What reached the recording seam, in order.
+#[derive(Default)]
+struct Recorder {
+    /// The version that the program reports.
+    version: Option<String>,
+    /// What reached it.
+    seen: Mutex<Vec<String>>,
+    /// Whether a send to it fails, as to a process whose input closed.
+    deaf: bool,
+}
+
+impl Recorder {
+    fn reporting(version: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            version: version.map(str::to_owned),
+            seen: Mutex::default(),
+            deaf: false,
+        })
+    }
+
+    /// A seam as [`Recorder::reporting`] gives it, to which every send fails.
+    fn deaf(version: Option<&str>) -> Arc<Self> {
+        Arc::new(Self {
+            version: version.map(str::to_owned),
+            seen: Mutex::default(),
+            deaf: true,
+        })
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn see(&self, what: String) {
+        self.seen.lock().unwrap().push(what);
+    }
+}
+
+impl Spawn for Recorder {
+    fn version(&self, _program: &Path, env: &EnvPlan) -> std::io::Result<Option<String>> {
+        let folder = env.set.iter().find_map(|(name, value)| match value {
+            EnvValue::Path(path) if *name == ANTHROPIC_CONFIG => Some(path.clone()),
+            _ => None,
+        });
+        // The folder of Anthropic profiles is there, for its user alone and empty, before the
+        // program is asked anything.
+        let made = folder.is_some_and(|folder| {
+            only_its_user(&folder).unwrap_or(false)
+                && fs::read_dir(&folder).is_ok_and(|mut read| read.next().is_none())
+        });
+        self.see(format!("version, folder made: {made}"));
+        Ok(self.version.clone())
+    }
+
+    fn start(&self, plan: &SpawnPlan, _lines: Arc<dyn Lines>) -> std::io::Result<String> {
+        self.see(format!("start {}", plan.args.join(" ")));
+        Ok("process-1".into())
+    }
+
+    fn send(&self, process: &str, line: &str) -> std::io::Result<()> {
+        self.see(format!("send {process} {line}"));
+        if self.deaf {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
+    }
+
+    fn end(&self, process: &str) -> std::io::Result<()> {
+        self.see(format!("end {process}"));
+        Ok(())
+    }
+
+    fn attach(&self, process: &str, from: u64, _lines: Arc<dyn Lines>) -> std::io::Result<()> {
+        self.see(format!("attach {process} {from}"));
+        Ok(())
+    }
+}
+
+/// The login of every account is the profile's own.
+struct OwnLogin;
+
+impl Logins for OwnLogin {
+    fn login(&self, _account: Option<&AccountRef>) -> std::io::Result<Login> {
+        Ok(Login::Profile)
+    }
+}
+
+/// The person's definitions ask for nothing and give no role.
+struct NoRole;
+
+impl Definitions for NoRole {
+    fn definition(&self, _launch: &Launch) -> std::io::Result<Definition> {
+        Ok(Definition::default())
+    }
+}
+
+/// A sink that takes nothing.
+struct Nowhere;
+
+impl Sink for Nowhere {
+    fn take(&self, _observed: Observed) {}
+}
+
+/// The version that the tokens of these tests are for.
+const VERSION: &str = "2.1.347";
+
+/// A token of this version.
+fn token(version: &str) -> Tested {
+    declaration()
+        .tested(&HarnessVersion::from_reported(version).unwrap())
+        .unwrap()
+}
+
+/// A control over a recording seam, in a scratch folder that holds a profile set up for Hive and
+/// a workspace, with the capabilities of a launched session that this part steers.
+fn control(scratch: &Scratch, spawn: Arc<Recorder>) -> ClaudeControl {
+    control_over(scratch, spawn, program())
+}
+
+/// A control as [`control`] makes it, over this seam and this program.
+fn control_over(scratch: &Scratch, spawn: Arc<dyn Spawn>, program: PathBuf) -> ClaudeControl {
+    let mut declared = declaration();
+    for capability in [Capability::FollowUp, Capability::Interrupt] {
+        declared
+            .capabilities
+            .insert(capability, BTreeSet::from([AdapterLevel::Exec]));
+    }
+    fs::create_dir_all(scratch.0.join("profile")).unwrap();
+    fs::create_dir_all(scratch.0.join("workspace")).unwrap();
+    fs::write(
+        scratch.0.join("profile").join("settings.json"),
+        set_up(&json!({})),
+    )
+    .unwrap();
+    ClaudeControl::new(
+        declared,
+        Seams {
+            spawn,
+            logins: Arc::new(OwnLogin),
+            definitions: Arc::new(NoRole),
+            program,
+            sessions: scratch.0.join("sessions"),
+        },
+    )
+}
+
+/// A launch in the scratch folder, under the harness id `NEW`, whose brief has the id `OLD`.
+fn launch_in(scratch: &Scratch) -> Launch {
+    let mut launch = launch(Some("high"));
+    launch.workspace = scratch.0.join("workspace");
+    launch.profile = scratch.0.join("profile");
+    launch.harness_id = Some(id(NEW));
+    launch.prompt = Some(id(OLD));
+    launch
+}
+
+/// The line of a `send`, as JSON.
+fn sent(seen: &str) -> Value {
+    let line = seen.splitn(3, ' ').nth(2).unwrap();
+    serde_json::from_str(line).unwrap()
+}
+
+/// A launch makes the session's folder of Anthropic profiles before it asks the program anything,
+/// holds the version of the program against the token, starts the process with the plan's flags,
+/// and sends the brief as the first prompt under the id that Hive gave it.
+#[test]
+fn a_launch_makes_its_folder_first_and_sends_the_brief_under_its_id() {
+    let scratch = Scratch::new("control-launch");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let launched = control
+        .launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere))
+        .unwrap();
+    assert_eq!(launched.harness_id, id(NEW));
+    let seen = spawn.seen();
+    assert_eq!(seen.len(), 3, "{seen:#?}");
+    assert_eq!(
+        seen[0], "version, folder made: true",
+        "the folder of Anthropic profiles was not made, for its user alone and empty, before the program was asked: look at start in crates/hive-claude/src/launch/control.rs"
+    );
+    assert!(
+        seen[1].starts_with("start -p ") && seen[1].contains(&format!("--session-id {NEW}")),
+        "{}",
+        seen[1]
+    );
+    assert!(seen[2].starts_with("send process-1 "), "{}", seen[2]);
+    let brief = sent(&seen[2]);
+    assert_eq!(
+        (
+            brief["type"].as_str(),
+            brief["message"]["content"].as_str(),
+            brief["uuid"].as_str()
+        ),
+        (Some("user"), Some("the brief"), Some(OLD)),
+        "the brief is the first prompt, under the id that Hive gave it"
+    );
+    let held: Held = serde_json::from_str(launched.reach.as_str()).unwrap();
+    assert_eq!(
+        held,
+        Held {
+            session: NEW.into(),
+            version: VERSION.into(),
+            process: "process-1".into(),
+        }
+    );
+}
+
+/// A program that reports another version than the token's, or none, starts no process of the
+/// session, and a launch that the plan refuses asks the program nothing and makes no folder.
+#[test]
+fn a_launch_of_another_version_or_a_refused_plan_starts_nothing() {
+    let scratch = Scratch::new("control-refused");
+    let other = Recorder::reporting(Some("2.1.346"));
+    let refused = control(&scratch, Arc::clone(&other))
+        .launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere))
+        .unwrap_err();
+    assert!(
+        matches!(&refused, ControlError::Untested(untested) if untested.version.to_string() == "2.1.346"),
+        "{refused:?}"
+    );
+    assert_eq!(other.seen(), ["version, folder made: true"]);
+
+    let none = Recorder::reporting(None);
+    let refused = control(&scratch, Arc::clone(&none))
+        .launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere))
+        .unwrap_err();
+    assert!(matches!(refused, ControlError::Harness(_)), "{refused:?}");
+    assert_eq!(none.seen(), ["version, folder made: true"]);
+
+    let helper = Scratch::new("control-helper");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&helper, Arc::clone(&spawn));
+    fs::create_dir_all(helper.0.join("workspace").join(".claude")).unwrap();
+    fs::write(
+        helper.0.join("workspace").join(PROJECT),
+        br#"{"apiKeyHelper":"/opt/tools/key"}"#,
+    )
+    .unwrap();
+    let refused = control
+        .launch(launch_in(&helper), &token(VERSION), Arc::new(Nowhere))
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("apiKeyHelper"),
+        "the refusal names what refused it: {refused}"
+    );
+    assert_eq!(spawn.seen(), Vec::<String>::new());
+    assert!(
+        !helper.0.join("sessions").exists(),
+        "a refused plan makes no folder"
+    );
+}
+
+/// A follow-up is a prompt, a prompt under an id carries its id, and an interrupt is a control
+/// request: each one line. A steer of another version than the session's, one whose capability is
+/// not declared, one that waits for the fourth part, and one of a reach that does not read send
+/// nothing.
+#[test]
+fn a_steer_sends_one_line_and_a_prompt_carries_its_id() {
+    let scratch = Scratch::new("control-steer");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(VERSION);
+    let reach = control
+        .launch(launch_in(&scratch), &tested, Arc::new(Nowhere))
+        .unwrap()
+        .reach;
+    let before = spawn.seen().len();
+    control
+        .steer(&reach, Steer::FollowUp("Add the tests.".into()), &tested)
+        .unwrap();
+    control
+        .steer(
+            &reach,
+            Steer::Prompt {
+                text: "Go on.".into(),
+                prompt: id(NEW),
+            },
+            &tested,
+        )
+        .unwrap();
+    control.steer(&reach, Steer::Interrupt, &tested).unwrap();
+    let lines: Vec<Value> = spawn.seen()[before..]
+        .iter()
+        .map(|seen| sent(seen))
+        .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["message"]["content"], "Add the tests.");
+    assert_eq!(lines[0].get("uuid"), None);
+    assert_eq!(
+        (
+            lines[1]["message"]["content"].as_str(),
+            lines[1]["uuid"].as_str()
+        ),
+        (Some("Go on."), Some(NEW)),
+        "a prompt under an id is sent with its id: look at steer in crates/hive-claude/src/launch/control.rs"
+    );
+    let interrupt = lines[2]["request_id"].as_str().unwrap_or_default();
+    assert_eq!(
+        (
+            lines[2]["type"].as_str(),
+            lines[2]["request"]["subtype"].as_str(),
+            interrupt.starts_with("hive-") && interrupt.ends_with("-1")
+        ),
+        (Some("control_request"), Some("interrupt"), true),
+        "{interrupt}"
+    );
+    let again = crate::control(&scratch, Arc::clone(&spawn));
+    again.steer(&reach, Steer::Interrupt, &tested).unwrap();
+    let seen = spawn.seen();
+    let other = sent(seen.last().expect("a line was sent"));
+    assert_ne!(
+        other["request_id"].as_str(),
+        Some(interrupt),
+        "a control made again, as after a restart, repeats the id of a request: look at request in crates/hive-claude/src/launch/control.rs"
+    );
+
+    let sent_before = spawn.seen().len();
+    let question = Steer::AnswerQuestion {
+        question: id(OLD),
+        text: "Yes.".into(),
+    };
+    assert!(matches!(
+        control.steer(&reach, question, &tested),
+        Err(ControlError::Cannot)
+    ));
+    let other = token("2.1.346");
+    assert!(matches!(
+        control.steer(&reach, Steer::Interrupt, &other),
+        Err(ControlError::Untested(_))
+    ));
+    assert!(matches!(
+        control.steer(&Reach::new("no reach".into()), Steer::Interrupt, &tested),
+        Err(ControlError::Gone)
+    ));
+    assert_eq!(
+        spawn.seen().len(),
+        sent_before,
+        "a refused steer sent nothing"
+    );
+
+    // A prompt under an id needs what a follow-up needs (#475): where the declaration does not
+    // name it, it is refused and sends nothing.
+    let plain = ClaudeControl::new(
+        declaration(),
+        Seams {
+            spawn: Arc::clone(&spawn) as Arc<dyn Spawn>,
+            logins: Arc::new(OwnLogin),
+            definitions: Arc::new(NoRole),
+            program: program(),
+            sessions: scratch.0.join("sessions"),
+        },
+    );
+    let prompt = Steer::Prompt {
+        text: "Go on.".into(),
+        prompt: id(NEW),
+    };
+    assert!(matches!(
+        plain.steer(&reach, prompt, &tested),
+        Err(ControlError::Cannot)
+    ));
+    assert_eq!(spawn.seen().len(), sent_before);
+}
+
+/// A stop ends the process of the session, and a reattach takes it up again from the start of its
+/// stream.
+#[test]
+fn a_stop_ends_the_process_and_a_reattach_takes_it_up() {
+    let scratch = Scratch::new("control-stop");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(VERSION);
+    let reach = control
+        .launch(launch_in(&scratch), &tested, Arc::new(Nowhere))
+        .unwrap()
+        .reach;
+    control.reattach(&reach, Arc::new(Nowhere)).unwrap();
+    control.stop(&reach, &tested).unwrap();
+    let seen = spawn.seen();
+    assert_eq!(
+        seen[seen.len() - 2..],
+        ["attach process-1 0", "end process-1"]
+    );
+}
+
+/// A resume goes on under the id of the session resumed, a fork under the new id, and a fresh
+/// session from a handoff under its own.
+#[test]
+fn a_carry_over_resumes_forks_or_starts_fresh() {
+    let scratch = Scratch::new("control-carry");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(VERSION);
+    let mut cases = Vec::new();
+    for (fork, how) in [
+        (Some(false), None),
+        (Some(true), None),
+        (None, Some(CarryHow::Handoff)),
+    ] {
+        let launch = launch_in(&scratch);
+        let carry = match (fork, how) {
+            (Some(fork), _) => CarryOver::Resume {
+                launch,
+                from: id(OLD),
+                fork,
+            },
+            (None, Some(how)) => CarryOver::Fresh { launch, how },
+            _ => unreachable!(),
+        };
+        let launched = control.carry(carry, &tested, Arc::new(Nowhere)).unwrap();
+        let start = spawn
+            .seen()
+            .into_iter()
+            .rev()
+            .find(|seen| seen.starts_with("start "))
+            .unwrap();
+        let words: Vec<String> = start.split(' ').map(str::to_owned).collect();
+        cases.push((
+            launched.harness_id.reported().into_owned(),
+            values(&words, "--resume").join(","),
+            values(&words, "--session-id").join(","),
+            words.iter().any(|word| word == "--fork-session"),
+        ));
+    }
+    assert_eq!(
+        cases,
+        [
+            (OLD.to_owned(), OLD.to_owned(), String::new(), false),
+            (NEW.to_owned(), OLD.to_owned(), NEW.to_owned(), true),
+            (NEW.to_owned(), String::new(), NEW.to_owned(), false),
+        ]
+    );
+}
+
+/// A brief that does not reach the process ends the process, and the launch fails.
+#[test]
+fn a_brief_that_does_not_reach_the_process_ends_it() {
+    let scratch = Scratch::new("control-deaf");
+    let spawn = Recorder::deaf(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let failed = control
+        .launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere))
+        .is_err();
+    let seen = spawn.seen();
+    assert_eq!(
+        (failed, seen.last().and_then(|last| last.split(' ').next())),
+        (true, Some("end")),
+        "a launch whose brief did not reach the process left the process: look at start in crates/hive-claude/src/launch/control.rs: {seen:?}"
+    );
+}
+
+/// The control reads the local settings at the root of the workspace's repository, the main
+/// checkout's where the workspace is a worktree, beside the one under the workspace, so a helper
+/// there refuses the launch; a folder below the root of a checkout reads the root's file, and a
+/// folder outside a repository reads none.
+#[test]
+fn the_control_reads_the_local_settings_at_the_root_of_the_repository() {
+    let scratch = Scratch::new("control-root");
+    let main = scratch.0.join("main");
+    let worktree = scratch.0.join("worktree");
+    let below = main.join("below");
+    fs::create_dir_all(main.join(".git").join("worktrees").join("w")).unwrap();
+    fs::create_dir_all(main.join(".claude")).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    fs::create_dir_all(&below).unwrap();
+    fs::write(
+        main.join(".git")
+            .join("worktrees")
+            .join("w")
+            .join("commondir"),
+        "../..\n",
+    )
+    .unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main.join(".git").join("worktrees").join("w").display()
+        ),
+    )
+    .unwrap();
+    fs::write(main.join(LOCAL), br#"{"apiKeyHelper":"/opt/tools/key"}"#).unwrap();
+    let main = fs::canonicalize(&main).unwrap();
+    assert_eq!(
+        repository_root(&worktree)
+            .unwrap()
+            .map(|root| fs::canonicalize(root).unwrap()),
+        Some(main.clone())
+    );
+    assert_eq!(
+        repository_root(&below).unwrap(),
+        Some(scratch.0.join("main"))
+    );
+    for workspace in [&worktree, &below] {
+        let read = settings(&scratch.0.join("no profile"), workspace).unwrap();
+        assert!(read.root_local.is_some(), "{}", workspace.display());
+        assert_eq!(read.local, None);
+    }
+    let outside = scratch.0.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    assert_eq!(settings(&outside, &outside).unwrap().root_local, None);
+
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let mut launch = launch_in(&scratch);
+    launch.workspace = worktree;
+    let refused = control
+        .launch(launch, &token(VERSION), Arc::new(Nowhere))
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("root of the workspace's repository"),
+        "{refused}"
+    );
+    assert_eq!(spawn.seen(), Vec::<String>::new());
+
+    // A `.git` file whose folder of git has no `commondir`, as in a submodule: the root is the
+    // folder that holds the file, and its local settings refuse a launch from a folder below it.
+    let module = scratch.0.join("module");
+    let module_git = scratch.0.join("module-git");
+    fs::create_dir_all(module.join(".claude")).unwrap();
+    fs::create_dir_all(module.join("below")).unwrap();
+    fs::create_dir_all(&module_git).unwrap();
+    fs::write(
+        module.join(".git"),
+        format!("gitdir: {}\n", module_git.display()),
+    )
+    .unwrap();
+    fs::write(module.join(LOCAL), br#"{"apiKeyHelper":"/opt/tools/key"}"#).unwrap();
+    assert_eq!(
+        repository_root(&module.join("below")).unwrap(),
+        Some(module.clone()),
+        "a .git file without commondir gives no root: look at repository_root in crates/hive-claude/src/launch/control.rs"
+    );
+    let mut launch = launch_in(&scratch);
+    launch.workspace = module.join("below");
+    let refused = control
+        .launch(launch, &token(VERSION), Arc::new(Nowhere))
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("root of the workspace's repository"),
+        "{refused}"
+    );
+    assert_eq!(spawn.seen(), Vec::<String>::new());
+
+    // A `.git` file that does not read leaves the root unknown, and is refused as the local
+    // settings at the root that do not read.
+    let unread = scratch.0.join("unread");
+    fs::create_dir_all(unread.join("below")).unwrap();
+    fs::write(unread.join(".git"), [0xff_u8, 0xfe, 0x00]).unwrap();
+    assert!(
+        matches!(
+            settings(&outside, &unread.join("below")),
+            Err(Refused::Unread(Where::RootLocal))
+        ),
+        "a .git file that does not read lets the launch through: look at settings in crates/hive-claude/src/launch/control.rs"
+    );
+}
+
+/// A seam over the fake harness of the test kit, installed in a folder and speaking the dialect of
+/// Claude Code: each process of a session is the kit's program, started with the plan's flags,
+/// environment and folder, and with a home of the kit of its own. Each line that the process
+/// writes on its standard output goes to the lines of its launch and to the test.
+struct KitSpawn {
+    /// The folder of the installed fake harness.
+    home: PathBuf,
+    /// The processes that it started, by what it gave for each.
+    processes: Mutex<BTreeMap<String, KitProcess>>,
+    /// The count of the processes that it started, which names the next one.
+    count: AtomicU64,
+    /// Where the test hears each line that a process wrote, as JSON.
+    heard: Mutex<Sender<Value>>,
+    /// The exit codes of the processes that it ended.
+    ended: Mutex<Vec<Option<i32>>>,
+    /// The lines that it sent, in their order.
+    sent: Mutex<Vec<String>>,
+}
+
+/// The bound of each wait of the test over the fake harness: a line of the session, and the end of
+/// its process.
+const KIT_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits for `child` to end within [`KIT_WAIT`], looking again after each short pause, and kills
+/// one that has not ended by then.
+fn ended_within(child: &mut Child) -> std::io::Result<std::process::ExitStatus> {
+    let deadline = Deadline::after(KIT_WAIT);
+    let (_open, pause) = mpsc::channel::<()>();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if deadline.passed() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("the kit's program did not end within {KIT_WAIT:?} of its stop"),
+            ));
+        }
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+impl Drop for KitSpawn {
+    /// Ends every process that it started and did not end, as a test that fails leaves them.
+    fn drop(&mut self) {
+        let processes = std::mem::take(
+            self.processes
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (_, mut kit) in processes {
+            let _ = kit.child.kill();
+            let _ = kit.child.wait();
+            if let Some(reader) = kit.reader.take() {
+                let _ = reader.join();
+            }
+        }
+    }
+}
+
+/// One process of the kit's program that [`KitSpawn`] started.
+struct KitProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    /// Reads its standard output to its end.
+    reader: Option<JoinHandle<()>>,
+}
+
+impl KitSpawn {
+    /// A seam over the harness installed in `home`, and what the test hears of it.
+    fn new(home: PathBuf) -> (Arc<Self>, Receiver<Value>) {
+        let (heard, hears) = mpsc::channel();
+        let spawn = Arc::new(Self {
+            home,
+            processes: Mutex::default(),
+            count: AtomicU64::new(0),
+            heard: Mutex::new(heard),
+            ended: Mutex::default(),
+            sent: Mutex::default(),
+        });
+        (spawn, hears)
+    }
+
+    /// The program, with the environment of the plan, the home and the dialect of the kit, and
+    /// none of the kit's variables that the test inherited.
+    fn command(&self, program: &Path, env: &EnvPlan) -> Command {
+        let mut command = Command::new(program);
+        for name in VARIABLES {
+            command.env_remove(name);
+        }
+        env.apply(&mut command);
+        command.env(HOME, &self.home).env(DIALECT, HARNESS);
+        command
+    }
+}
+
+impl Spawn for KitSpawn {
+    fn version(&self, program: &Path, env: &EnvPlan) -> std::io::Result<Option<String>> {
+        let output = self
+            .command(program, env)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        // The word of the answer that reads as a version, wherever the program puts its name.
+        Ok(text
+            .split_whitespace()
+            .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
+            .map(str::to_owned))
+    }
+
+    fn start(&self, plan: &SpawnPlan, lines: Arc<dyn Lines>) -> std::io::Result<String> {
+        let mut child = self
+            .command(&plan.program, &plan.env)
+            .args(&plan.args)
+            .current_dir(&plan.dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdin = child.stdin.take();
+        let output = child.stdout.take().map(BufReader::new);
+        let heard = self.heard.lock().unwrap().clone();
+        let reader = thread::spawn(move || {
+            let Some(mut output) = output else {
+                return;
+            };
+            let mut at = 0_u64;
+            let mut line = Vec::new();
+            while output
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|read| read > 0)
+            {
+                let text = line.trim_ascii_end();
+                lines.line(at, text);
+                if let Ok(value) = serde_json::from_slice(text) {
+                    let _ = heard.send(value);
+                }
+                at += line.len() as u64;
+                line.clear();
+            }
+        });
+        let process = format!("kit-{}", self.count.fetch_add(1, Ordering::Relaxed) + 1);
+        self.processes.lock().unwrap().insert(
+            process.clone(),
+            KitProcess {
+                child,
+                stdin,
+                reader: Some(reader),
+            },
+        );
+        Ok(process)
+    }
+
+    fn send(&self, process: &str, line: &str) -> std::io::Result<()> {
+        let mut processes = self.processes.lock().unwrap();
+        let stdin = processes
+            .get_mut(process)
+            .and_then(|kit| kit.stdin.as_mut())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        stdin.write_all(format!("{line}\n").as_bytes())?;
+        stdin.flush()?;
+        self.sent.lock().unwrap().push(line.to_owned());
+        Ok(())
+    }
+
+    fn end(&self, process: &str) -> std::io::Result<()> {
+        let Some(mut kit) = self.processes.lock().unwrap().remove(process) else {
+            return Err(std::io::ErrorKind::NotFound.into());
+        };
+        if let Some(mut stdin) = kit.stdin.take() {
+            // The kit's own stop, which the dialect of Claude Code takes; a process that ended
+            // already takes nothing.
+            let _ = stdin.write_all(b"{\"stop\":true}\n");
+        }
+        let status = ended_within(&mut kit.child)?;
+        if let Some(reader) = kit.reader.take() {
+            let _ = reader.join();
+        }
+        self.ended.lock().unwrap().push(status.code());
+        Ok(())
+    }
+
+    fn attach(&self, _process: &str, _from: u64, _lines: Arc<dyn Lines>) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// A launch over the fake harness of the test kit, which speaks the stream of Claude Code: the
+/// program reports the version of the token, takes the plan's flags, takes the brief as the
+/// prompt that its session waits for, and answers the interrupt that a steer sends under the id
+/// of its request; a stop ends it with the code of its script.
+#[test]
+fn a_launch_over_the_fake_harness_sends_the_brief_and_its_interrupt_is_answered() {
+    let scratch = Scratch::new("control-kit");
+    let kit = hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"));
+    let folder = Folder::with_dialect(scratch.0.join("kit"), kit.clone(), HARNESS)
+        .unwrap_or_else(|error| panic!("the installed harness of the test: {error}"));
+    let installed = folder.installed();
+    installed.install(Some(VERSION)).unwrap();
+    let steps = [
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+        Step::Await(Awaited::Interrupt),
+        Step::End { exit: 0 },
+    ];
+    installed
+        .put(&Script {
+            script: SCRIPT,
+            harness: HARNESS.into(),
+            version: Some(VERSION.into()),
+            session: NEW.into(),
+            parent: None,
+            model: "claude-orchard-1".into(),
+            workspace: "orchard".into(),
+            start_ms: 1_790_000_000_000,
+            steps: steps
+                .into_iter()
+                .zip(0..)
+                .map(|(step, turn_of)| Timed {
+                    at_ms: turn_of * 1000,
+                    turn_of,
+                    step,
+                })
+                .collect(),
+        })
+        .unwrap();
+    let (spawn, heard) = KitSpawn::new(installed.folder().to_path_buf());
+    let control = control_over(&scratch, Arc::clone(&spawn) as Arc<dyn Spawn>, kit);
+    let tested = token(VERSION);
+    let mut launch = launch_in(&scratch);
+    launch.brief = "Review the change.".into();
+    let reach = control
+        .launch(launch, &tested, Arc::new(Nowhere))
+        .unwrap_or_else(|error| panic!("the launch over the fake harness: {error}"))
+        .reach;
+    let next = |what: &str| {
+        heard.recv_timeout(KIT_WAIT).unwrap_or_else(|why| {
+            panic!("the session wrote no {what} within {KIT_WAIT:?} ({why}): look at the fake harness of the test kit and at start in crates/hive-claude/src/launch/control.rs")
+        })
+    };
+    let init = next("`init` line");
+    assert_eq!(
+        (
+            init["type"].as_str(),
+            init["subtype"].as_str(),
+            init["session_id"].as_str()
+        ),
+        (Some("system"), Some("init"), Some(NEW))
+    );
+    let prompt = next("replay of the brief");
+    assert_eq!(
+        (
+            prompt["type"].as_str(),
+            prompt["message"]["content"].as_str()
+        ),
+        (Some("user"), Some("Review the change.")),
+        "the session did not take the brief as its prompt: look at start in crates/hive-claude/src/launch/control.rs"
+    );
+    let brief = spawn
+        .sent
+        .lock()
+        .unwrap()
+        .first()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok());
+    assert_eq!(
+        brief.as_ref().and_then(|line| line["uuid"].as_str()),
+        Some(OLD),
+        "the brief was not sent under the id that Hive gave it: look at start in crates/hive-claude/src/launch/control.rs"
+    );
+    control.steer(&reach, Steer::Interrupt, &tested).unwrap();
+    let interrupt = spawn
+        .sent
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok());
+    let answered = next("answer to the interrupt");
+    assert_eq!(
+        (
+            answered["type"].as_str(),
+            answered["response"]["subtype"].as_str(),
+            answered["response"]["request_id"].as_str()
+        ),
+        (
+            Some("control_response"),
+            Some("success"),
+            interrupt
+                .as_ref()
+                .and_then(|line| line["request_id"].as_str())
+        )
+    );
+    control.stop(&reach, &tested).unwrap();
+    assert_eq!(*spawn.ended.lock().unwrap(), [Some(0)]);
 }
