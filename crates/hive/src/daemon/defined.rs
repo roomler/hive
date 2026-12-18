@@ -9,11 +9,17 @@
 //! what the files define ([`Defined`]):
 //!
 //! - the world of the views: the project tree of the registry, with the project that the home
-//!   keeps for unfiled work first, as the views of the kit hold it; the context window of each
-//!   model that the price table names, by which the context of a session has its share; and the
-//!   time for which a node counts as online after its last report, which no file names
-//!   (`hub::ONLINE_AFTER_REPORT_MS`). A model whose window no table names gives its session no
-//!   share, as before;
+//!   keeps for unfiled work first, as the views of the kit hold it; the accounts of the person's
+//!   accounts file, in the person's order (`hive_registry::kinds::accounts`), and the account of
+//!   each of their profiles by its key, derived from the folder of the profile as the daemon
+//!   resolves a folder (`places`), below the person's folder where the file writes `~`, so that
+//!   the readings of the status line of a session started by hand reach the account of its
+//!   profile (block B10). A profile whose folder does not resolve on the node, or which names a
+//!   folder by `~` where the person's folder is not known, has no key, and the daemon says how
+//!   many have none. Then the context window of each model that the price table names, by which
+//!   the context of a session has its share; and the time for which a node counts as online after
+//!   its last report, which no file names (`hub::ONLINE_AFTER_REPORT_MS`). A model whose window
+//!   no table names gives its session no share, as before;
 //! - the price table: the home's laid over the shipped one (`hive_registry::kinds::prices::of`),
 //!   by which cost prices each request;
 //! - the folders that declare a project, by which the ingest files the run of a session that the
@@ -84,7 +90,7 @@ use hive_core::place::Folder;
 use hive_core::place::Spelling;
 use hive_core::placement::DialSetting;
 use hive_registry::file::{Files, Standing, repository_of};
-use hive_registry::kinds::{self, prices, project};
+use hive_registry::kinds::{self, accounts, prices, project};
 use hive_registry::registry::{Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
 use hive_store::ingest::Home;
@@ -107,8 +113,9 @@ pub struct Defined {
 
 impl Defined {
     /// What `snapshot` defines for the home `ids`, its folders resolved and spelled on `places`,
-    /// the file system of the node of the home.
-    pub fn of(snapshot: &Snapshot, ids: Home, places: &dyn Resolve) -> Self {
+    /// the file system of the node of the home, for the person whose folder is `person`, below
+    /// which the accounts file names a folder by `~`.
+    pub fn of(snapshot: &Snapshot, ids: Home, places: &dyn Resolve, person: Option<&Path>) -> Self {
         let home = unfiled(ids.unfiled);
         let mut projects = vec![home];
         projects.extend(
@@ -134,6 +141,10 @@ impl Defined {
         Self {
             world: World {
                 projects: vec![(None, projects)],
+                accounts: accounts::accounts(snapshot),
+                profiles: accounts::keys(snapshot, ids.node, person, &|folder| {
+                    places.resolve(folder).resolved
+                }),
                 windows,
                 ..first_world()
             },
@@ -193,6 +204,8 @@ pub struct Watching {
     files: Arc<dyn Files>,
     places: Arc<dyn Resolve>,
     home: PathBuf,
+    /// The person's folder, below which the accounts file names a folder by `~`.
+    person: Option<PathBuf>,
     /// How many checkouts the registry was given since its load ([`Watching::checkouts`]).
     added: Arc<AtomicU64>,
     /// How many of them the last scan gave the hub.
@@ -201,13 +214,15 @@ pub struct Watching {
 
 impl Watching {
     /// Loads the registry over the home `home` at the time of `clock`, reading the files through
-    /// `files` and resolving the folders that they declare on `places`.
+    /// `files` and resolving the folders that they declare on `places`, for the person whose
+    /// folder is `person`.
     pub fn load(
         home: &Path,
         ids: Home,
         clock: Arc<dyn Clock>,
         files: Arc<dyn Files>,
         places: Arc<dyn Resolve>,
+        person: Option<PathBuf>,
     ) -> Self {
         let mut registry = Registry::new(kinds::every(), home);
         registry.load(files.as_ref(), clock.now());
@@ -218,6 +233,7 @@ impl Watching {
             files,
             places,
             home: home.to_owned(),
+            person,
             added: Arc::default(),
             given: 0,
         }
@@ -236,13 +252,27 @@ impl Watching {
 
     /// What the files define now.
     pub fn defined(&self) -> Defined {
-        Defined::of(&self.current(), self.ids, self.places.as_ref())
+        Defined::of(
+            &self.current(),
+            self.ids,
+            self.places.as_ref(),
+            self.person.as_deref(),
+        )
     }
 
-    /// What the daemon says of the files as they stand, at the start: their problems where they
-    /// have any, and nothing where they have none.
+    /// What the daemon says of the files as they stand, at the start: their problems, and the
+    /// profiles of the accounts file that have no key, where there are any, and nothing where
+    /// there are none.
     pub fn said(&self) -> Option<String> {
-        problems_line(&self.current())
+        let snapshot = self.current();
+        let lines: Vec<String> = [
+            problems_line(&snapshot),
+            keyless_line(&snapshot, self.places.as_ref(), self.person.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!lines.is_empty()).then(|| lines.join("; "))
     }
 
     /// The checkouts that sessions start in, which the hub asks before it files a run (the module
@@ -297,7 +327,19 @@ impl Watching {
         if let Some(problems) = problems_line(&snapshot) {
             line = format!("{line}; {problems}");
         }
-        Some((Defined::of(&snapshot, self.ids, self.places.as_ref()), line))
+        if let Some(keyless) = keyless_line(&snapshot, self.places.as_ref(), self.person.as_deref())
+        {
+            line = format!("{line}; {keyless}");
+        }
+        Some((
+            Defined::of(
+                &snapshot,
+                self.ids,
+                self.places.as_ref(),
+                self.person.as_deref(),
+            ),
+            line,
+        ))
     }
 }
 
@@ -353,6 +395,36 @@ fn problems_line(snapshot: &Snapshot) -> Option<String> {
         0 => None,
         problems => Some(format!(
             "hive daemon: the definition files have {problems} problems, which hive check names; a file that no longer loads keeps its last good definition"
+        )),
+    }
+}
+
+/// What the daemon says of the profiles of the accounts file that have no key on the node of the
+/// home, their folders resolved on `places` below the person's folder `person`
+/// (`accounts::keys`), or `None` where every profile has one. It names how many there are, and
+/// never a folder.
+fn keyless_line(
+    snapshot: &Snapshot,
+    places: &dyn Resolve,
+    person: Option<&Path>,
+) -> Option<String> {
+    let keyless = accounts::of(snapshot).map_or(0, |file| {
+        file.listed
+            .iter()
+            .flat_map(|listed| &listed.profiles)
+            .filter(|profile| {
+                profile
+                    .config_dir
+                    .folder(person)
+                    .and_then(|folder| places.resolve(&folder).resolved)
+                    .is_none()
+            })
+            .count()
+    });
+    match keyless {
+        0 => None,
+        keyless => Some(format!(
+            "hive daemon: {keyless} profiles of the accounts file have no key, as their folder does not resolve on this node or the person's folder is not known, so the readings of their status lines reach no account"
         )),
     }
 }
@@ -426,6 +498,7 @@ mod tests {
             Arc::clone(clock) as Arc<dyn Clock>,
             Arc::new(FilesOnDisk),
             Arc::new(Disk),
+            None,
         )
     }
 
@@ -672,5 +745,57 @@ mod tests {
             .expect("a file with an error is said");
         assert!(said.contains("problems"), "{said}");
         assert!(!said.contains("secret-word"), "{said}");
+    }
+
+    #[test]
+    fn the_profiles_of_the_accounts_file_that_have_no_key_are_said_by_their_count_alone() {
+        let home = TestHome::new("keyless").expect("a home of the test");
+        let there = home.folder().join("profile there");
+        std::fs::create_dir_all(&there).expect("the folder of a profile");
+        let absent = home.folder().join("profile absent");
+        let profile = |folder: &str| {
+            format!(
+                "\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = {folder}\n"
+            )
+        };
+        let file = format!(
+            "[[account]]\nid = \"{}\"\nname = \"personal-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n{}{}{}",
+            project_id(1),
+            profile(&toml_text(&there)),
+            profile(&toml_text(&absent)),
+            profile("'~/profile elsewhere'"),
+        );
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let mut watching = watching(home.folder(), &clock);
+        assert_eq!(watching.said(), None, "no accounts file, nothing said");
+
+        write(home.folder(), "accounts.toml", &file);
+        clock.advance(Duration::from_millis(SCAN_EVERY_MS).expect("an interval"));
+        let mut scanned = None;
+        for _ in 0..VERIFY_EVERY {
+            if let Some(changed) = watching.scan() {
+                scanned = Some(changed);
+                break;
+            }
+        }
+        let (defined, scan_said) = scanned.expect("a scan finds the accounts file");
+        assert_eq!(
+            defined.world.profiles.len(),
+            1,
+            "the folder that is there has its key"
+        );
+        let said = watching
+            .said()
+            .expect("the profiles without a key are said");
+        for line in [&said, &scan_said] {
+            assert!(
+                line.contains("2 profiles of the accounts file have no key"),
+                "a folder that is not there and a folder below an unknown person's folder: {line}"
+            );
+            assert!(
+                !line.contains("profile absent") && !line.contains("profile elsewhere"),
+                "what the daemon says names no folder: {line}"
+            );
+        }
     }
 }

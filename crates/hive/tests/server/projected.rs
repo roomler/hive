@@ -105,6 +105,7 @@ pub fn world_of(log: &GoldenLog, checkpoint: &Checkpoint) -> World {
             .iter()
             .filter_map(|view| view.account.clone())
             .collect(),
+        profiles: Vec::new(),
         nodes: first
             .views
             .nodes
@@ -507,6 +508,7 @@ fn the_views_of_the_seed_are_its_golden_views() {
     let world = World {
         projects: vec![(None, stated.projects.clone())],
         accounts: stated.accounts.clone(),
+        profiles: Vec::new(),
         nodes: stated
             .nodes
             .iter()

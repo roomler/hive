@@ -617,6 +617,7 @@ fn start_from(
                 Arc::clone(&clock),
                 Arc::new(FilesOnDisk),
                 Arc::new(Disk),
+                std::env::home_dir(),
             );
             if let Some(line) = watching.said() {
                 diagnostics.say(line);

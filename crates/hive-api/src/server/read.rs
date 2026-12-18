@@ -15,8 +15,8 @@
 
 use hive_core::account::Account;
 use hive_core::cost::{Count, PriceTable, PriceTableFields};
-use hive_core::id::{AgentId, NodeId, ProjectId, RunId};
-use hive_core::placement::DialSetting;
+use hive_core::id::{AgentId, NodeId, ProfileKey, ProjectId, RunId};
+use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::spine::Project;
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::Position;
@@ -89,7 +89,8 @@ pub trait Views {
 pub type Lend<'l> = dyn Fn(&mut dyn FnMut(&dyn Views)) + 'l;
 
 /// What the files of the person say, which no event says: the project tree with its moves, the
-/// accounts in the person's order, the names of the nodes and the context windows of the models.
+/// accounts in the person's order with the account of each profile by its key, the names of the
+/// nodes and the context windows of the models.
 /// The daemon builds it from the definition files of the person (block B11), the project of the
 /// home for unfiled work first in its tree; a world that names no project and no node holds that
 /// project and the home's node alone.
@@ -101,6 +102,11 @@ pub struct World {
     pub projects: Vec<(Option<Position>, Vec<Project>)>,
     /// The accounts, in the person's order.
     pub accounts: Vec<Account>,
+    /// The account of each profile of the node of the home, by the key by which a reading of a
+    /// status names its profile, as the person's accounts file gives it (block B11), the first of a
+    /// key standing. The limits of a reading of a session that neither a report nor a placement
+    /// gives an account are read as those of the account of its profile by this map (block B10).
+    pub profiles: Vec<(ProfileKey, AccountRef)>,
     /// The nodes that the home knows, the home first, with the names the person gave them.
     pub nodes: Vec<(NodeId, Option<String>)>,
     /// How long a node counts as online after its last report (`Online::after_report` of the run

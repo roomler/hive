@@ -2949,8 +2949,8 @@ mod tests {
     use hive_api::contract::resource::Resource;
     use hive_api::contract::routes::ROUTES;
     use hive_api::contract::views::{
-        ApiVersion, Installation, NodeState, NodeView, One, Page, RunTree, RunView, SessionView,
-        Uses,
+        AccountView, ApiVersion, Installation, NodeState, NodeView, One, Page, RunTree, RunView,
+        SessionView, Uses,
     };
     use hive_api::contract::{MAJOR, REVISION};
     use hive_api::server::read::World;
@@ -3565,6 +3565,195 @@ mod tests {
         assert!(
             nodes.items.iter().any(|view| view.home),
             "the world of the registry, which names no node, keeps the node of the home"
+        );
+    }
+
+    /// The text of a reading of the status of a session that hooks alone report, from its status
+    /// line, that names the profile `profile` and reads the five-hour window at `used` parts per
+    /// million, at `at`, with invented ids.
+    fn status_of_a_profile(
+        at: Timestamp,
+        node: NodeId,
+        profile: hive_core::id::ProfileKey,
+        used: u32,
+    ) -> String {
+        use hive_core::account::{LimitReading, LimitWindow, Share};
+        use hive_core::event::{Data, Event, EventFields, EventId, Source};
+        let made = |of: u8| {
+            let mut random = [0; hive_core::id::RANDOM_BYTES];
+            random[0] = of;
+            random
+        };
+        let resets = at
+            .checked_add(hive_core::time::Duration::from_millis(3_600_000).expect("an hour"))
+            .expect("a time");
+        let read = hive_core::event::session::StatusRead {
+            harness_version: None,
+            model: None,
+            effort: None,
+            harness_cost: None,
+            context: None,
+            context_window: None,
+            limits: vec![LimitReading {
+                window: LimitWindow::FiveHour {},
+                used: Share::per_million(used).expect("a share"),
+                resets_at: Some(resets),
+            }],
+            cache: None,
+            profile: Some(profile),
+        };
+        let event = Event::new(EventFields {
+            id: EventId::new(at, made(0x71)),
+            at,
+            node,
+            source: Source::StatusLine,
+            run: Some(RunId::new(at, made(0x72))),
+            agent: Some(hive_core::id::AgentId::new(at, made(0x73))),
+            session: Some(hive_core::id::SessionId::new(at, made(0x74))),
+            turn: None,
+            actor: None,
+            data: Data::SessionStatusRead(read),
+        })
+        .expect("the reading keeps the rules of its kind");
+        serde_json::to_string(&event).expect("an event is written as JSON")
+    }
+
+    /// The accounts file of a home of the tests: the account `id`, named `name`, holds the profile
+    /// in `folder`.
+    fn accounts_file(id: &str, name: &str, folder: &std::path::Path) -> String {
+        format!(
+            "[[account]]\nid = \"{id}\"\nname = \"{name}\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = '{}'\n",
+            folder.display()
+        )
+    }
+
+    /// The windows that the account view of each listed account shows, by the id of the account:
+    /// the share used of each.
+    fn windows_of_accounts(hub: &mut Hub<MemoryStore>, bearer: &str) -> Vec<(String, Vec<u32>)> {
+        let accounts: Page<AccountView> = get!(hub, bearer, "/v1/accounts");
+        accounts
+            .items
+            .iter()
+            .filter_map(|view| {
+                let account = view.account.as_ref()?;
+                Some((
+                    account.id.to_string(),
+                    view.limits
+                        .iter()
+                        .map(|limit| u32::from(limit.used_now))
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
+    /// A reading of the status line of a session that hooks alone report names its profile by
+    /// its key, and no report names its account. Taken before the accounts file names the
+    /// profile, it shows on no account; once the registry of the daemon reads the file, the world
+    /// of the views maps the key to its account, and the account view shows the window; when the
+    /// file gives the profile to another account, the scan moves the window there (blocks B11, B10
+    /// and B14). The key of the reading is the one that setup writes for the folder, and the
+    /// daemon derives its own from the file through the resolver of the node: on Windows and macOS
+    /// the file spells the folder in another case, which the resolver reads as the same folder.
+    /// A second profile, of a second account, is written below the person's folder by `~`, which
+    /// the daemon reads below the folder that it is given as the person's.
+    #[test]
+    fn a_reading_of_a_profile_reaches_the_account_that_the_accounts_file_gives_it() {
+        use crate::daemon::defined::Watching;
+        let made = hive_testkit::runner::home::Home::new("hub-accounts")
+            .unwrap_or_else(|error| panic!("{error}"));
+        let hive_home = made.folder().join("hive home");
+        let profile = made.folder().join("claude profile");
+        let below_person = made.folder().join("tilde profile");
+        for folder in [&hive_home, &profile, &below_person] {
+            std::fs::create_dir_all(folder).unwrap_or_else(|error| panic!("{error}"));
+        }
+        let written = if cfg!(any(windows, target_os = "macos")) {
+            made.folder().join("CLAUDE PROFILE")
+        } else {
+            profile.clone()
+        };
+        let start = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let clock = Arc::new(SimulatedClock::new(start));
+        let (mut hub, bearer) = hub_in(&clock, 7, super::first_world());
+        let node = hub.installation.node;
+        let key = crate::setup::claude::profile_key(&crate::setup::claude::OsFiles, node, &profile)
+            .expect("setup derives the key of the folder");
+        let tilde_key =
+            crate::setup::claude::profile_key(&crate::setup::claude::OsFiles, node, &below_person)
+                .expect("setup derives the key of the folder below the person's");
+        hub.grow(vec![status_of_a_profile(start, node, key, 250_000)])
+            .unwrap_or_else(|_| panic!("the store of the hub takes the reading"));
+        let second = hive_core::time::Duration::from_millis(1_000).expect("a second");
+        clock.advance(second);
+        let later = start.checked_add(second).expect("a time");
+        hub.grow(vec![status_of_a_profile(later, node, tilde_key, 400_000)])
+            .unwrap_or_else(|_| panic!("the store of the hub takes the second reading"));
+        let accounts: Page<AccountView> = get!(&mut hub, &bearer, "/v1/accounts");
+        assert!(
+            accounts.items.iter().all(|view| view.limits.is_empty()),
+            "before the file, the reading shows on no account"
+        );
+
+        let (one, other) = (
+            "019af463-8f9b-7001-8203-040506070809",
+            "019af463-8f9b-7002-8203-040506070809",
+        );
+        let file = hive_home.join("accounts.toml");
+        let first = format!(
+            "{}\n[[account]]\nid = \"{other}\"\nname = \"second-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n\n  [[account.profile]]\n  harness = \"claude-code\"\n  config_dir = '~/tilde profile'\n",
+            accounts_file(one, "personal-max", &written)
+        );
+        std::fs::write(&file, first).unwrap_or_else(|error| panic!("{error}"));
+        let ids = Home {
+            node,
+            person: hub.installation.person,
+            unfiled: ProjectId::new(start, [0x75; hive_core::id::RANDOM_BYTES]),
+        };
+        let mut watching = Watching::load(
+            &hive_home,
+            ids,
+            Arc::clone(&clock) as _,
+            Arc::new(hive_registry::file::Disk),
+            Arc::new(hive_store::ingest::places::Disk),
+            Some(made.folder().to_path_buf()),
+        );
+        let defined = watching.defined();
+        assert_eq!(defined.world.profiles.len(), 2, "each profile has its key");
+        hub.define(defined.world, defined.prices);
+        assert_eq!(
+            windows_of_accounts(&mut hub, &bearer),
+            [
+                (one.to_owned(), vec![250_000]),
+                (other.to_owned(), vec![400_000])
+            ],
+            "the account of each profile shows the window of its reading"
+        );
+
+        let both = format!(
+            "{}\n[[account]]\nid = \"{one}\"\nname = \"personal-max\"\nprovider = \"anthropic\"\nkind = \"subscription\"\n",
+            accounts_file(other, "second-max", &written)
+        );
+        std::fs::write(&file, both).unwrap_or_else(|error| panic!("{error}"));
+        clock.advance(
+            hive_core::time::Duration::from_millis(hive_registry::version::SCAN_EVERY_MS)
+                .expect("an interval"),
+        );
+        // A file written within the same tick of the file system is found by the full reading of
+        // every VERIFY_EVERYth scan at the latest.
+        let mut scanned = None;
+        for _ in 0..hive_registry::version::VERIFY_EVERY {
+            if let Some((defined, _)) = watching.scan() {
+                scanned = Some(defined);
+                break;
+            }
+        }
+        let defined = scanned.expect("the scan finds the changed file");
+        hub.define(defined.world, defined.prices);
+        assert_eq!(
+            windows_of_accounts(&mut hub, &bearer),
+            [(other.to_owned(), vec![250_000]), (one.to_owned(), vec![])],
+            "the window moves to the account that holds the profile now, in the person's order, and a profile that the file no longer names reaches no account"
         );
     }
 
@@ -5859,6 +6048,7 @@ mod tests {
                 Arc::clone(clock) as _,
                 Arc::clone(&files) as _,
                 Arc::new(hive_store::ingest::places::Unresolved),
+                None,
             );
             hub.watch_checkouts(watching.checkouts(None));
             Beside {
