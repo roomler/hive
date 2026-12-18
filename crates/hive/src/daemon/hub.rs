@@ -39,6 +39,7 @@
 //! the run of a new session once. Once the job is kept, the hub answers the request under its lock
 //! again ([`Hub::answer_kept`]). The projections follow the log with one cursor
 //! (`hive_store::log::follow`): the tree and the activity of the run tree, cost, time and limits,
+//! the ledger of shadow mode, from which with cost the list of the router is made (`router.rs`),
 //! and what stands open in each session (`open.rs`), caught up after each commit and before the
 //! answer. The tree of the writer, and what stands open as the writer sees it, are kept apart from
 //! them, on the thread of the keeper: they hold what a group wrote before its commit, which no
@@ -120,9 +121,10 @@ use hive_api::contract::cursor::{AnyUuid, Cursor};
 use hive_api::contract::door::{Admitted, Asked, Door, Reached, Token, admit, headers};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::live::{CONTENT_TYPE, Frame};
+use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::{Method, ROUTES, Takes};
 use hive_api::server::events::Listing;
-use hive_api::server::read::{Projected, Views, World};
+use hive_api::server::read::{Made, Projected, Views, World};
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
 use hive_core::clock::{Clock, Entropy};
@@ -131,6 +133,7 @@ use hive_core::event::{Data, Event, Source};
 use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
+use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
 use hive_store::contract::{
     Appended, Position, ReadError, Reader, Scope, Stale, Store, StoreError, catch_up,
@@ -159,6 +162,7 @@ use super::live::{Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
+use super::router::{Routed, Routing};
 use super::served::{Command, Decided, Found, Ledger, On, PartJob, Reply, Serving, Viewing};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
@@ -256,6 +260,8 @@ pub struct Hub<S: Store> {
     dev: Option<String>,
     /// Views that stand in for the projections.
     stand_in: Option<Arc<dyn Views + Send + Sync>>,
+    /// What the list of the router reads beside the projections (`router.rs`).
+    routing: Routing,
     /// The receivers of telemetry, one for each harness (`parts::receivers`).
     receivers: Vec<Arc<dyn Receiver>>,
     /// The files of the web UI that it serves: those of the build (`ui::ASSETS`).
@@ -858,6 +864,7 @@ where
             checkouts: None,
             dev: given.dev,
             stand_in: given.stand_in,
+            routing: Routing::new(),
             receivers: parts::receivers(),
             assets: ui::ASSETS,
             places: Places::new(),
@@ -1368,12 +1375,14 @@ where
             return judge(stand_in.as_ref());
         }
         let followers = self.projections();
+        let beside = Beside::of(&followers, &self.routing);
         judge(&projected(
             &followers,
             &self.projects,
             &self.world,
             self.installation.node,
             self.clock.now(),
+            &beside,
         ))
     }
 
@@ -1531,12 +1540,14 @@ where
         let followers = Arc::clone(&self.followers);
         let followers = followers.lock().unwrap_or_else(PoisonError::into_inner);
         let cursor = self.cursor_at(followers.at());
+        let beside = Beside::of(&followers, &self.routing);
         let projected = projected(
             &followers,
             &self.projects,
             &self.world,
             self.installation.node,
             at,
+            &beside,
         );
         let views: &dyn Views = match &self.stand_in {
             Some(stand_in) => stand_in.as_ref(),
@@ -2490,10 +2501,10 @@ fn no_prices() -> PriceTable {
 }
 
 /// The projections of the daemon, before the first event: the tree, the activity and every decision
-/// of a placement, cost, time, limits and tasks, what stands open in each session and the ends of
-/// its turns. Cost counts its days in the zone of the installation, or in UTC where that is no zone it
-/// knows, and prices with `prices`, or with a table that prices nothing where there is none: every
-/// request stays unpriced.
+/// of a placement, cost, time, limits and tasks, the ledger of shadow mode (block B19), what stands
+/// open in each session and the ends of its turns. Cost counts its days in the zone of the
+/// installation, or in UTC where that is no zone it knows, and prices with `prices`, or with a
+/// table that prices nothing where there is none: every request stays unpriced.
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
     let zone = Zone::named(zone).unwrap_or_else(|_| Zone::utc());
     let prices = prices.unwrap_or_else(no_prices);
@@ -2506,6 +2517,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(Time::default())?;
         followers.add(Limits::default())?;
         followers.add(Tasks::default())?;
+        followers.add(ShadowLedger::new())?;
         followers.add(Outstanding::default())
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -2513,15 +2525,16 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
 }
 
 /// The daemon's views over its projections and its world at `at`, with `here` the node of the home,
-/// which counts as online for as long as it answers (`Projected::here`). The project tree is the
-/// newest tree of the world where the registry gives one, and `projects`, the hub's own, where it
-/// gives none.
+/// which counts as online for as long as it answers (`Projected::here`), and `made` the lists that
+/// it makes beside them. The project tree is the newest tree of the world where the registry gives
+/// one, and `projects`, the hub's own, where it gives none.
 fn projected<'a>(
     followers: &'a Followers,
     projects: &'a [Project],
     world: &'a World,
     here: NodeId,
     at: Timestamp,
+    made: &'a dyn Made,
 ) -> Projected<'a> {
     let projects = world
         .projects
@@ -2537,8 +2550,33 @@ fn projected<'a>(
         tasks: one_of(followers),
         projects,
         world,
+        made,
         here: Some(here),
         at,
+    }
+}
+
+/// The lists that the hub makes beside its projections, over them and what the hub keeps for them.
+struct Beside<'a> {
+    /// The list of the router (`router.rs`).
+    routed: Routed<'a>,
+}
+
+impl<'a> Beside<'a> {
+    fn of(followers: &'a Followers, routing: &'a Routing) -> Self {
+        Self {
+            routed: Routed {
+                ledger: one_of(followers),
+                cost: one_of(followers),
+                routing,
+            },
+        }
+    }
+}
+
+impl Made for Beside<'_> {
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+        self.routed.items()
     }
 }
 

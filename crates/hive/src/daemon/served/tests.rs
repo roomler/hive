@@ -1,5 +1,5 @@
 //! The tests of the commands of a served resource and of the writer of the parts. The route of the
-//! router, which the server of phase 1 does not serve, stands in for the route of a command: the
+//! findings, which the server of phase 1 does not serve, stands in for the route of a command: the
 //! hub hands it to the `Serve` of the test, and the machinery does not look at its method.
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -22,7 +22,7 @@ use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::parts::Serve;
 
 /// The path of the route that stands in for a command.
-const ROUTE: &str = "/v1/router/sessions";
+const ROUTE: &str = "/v1/findings";
 
 /// The id of a command, a UUID of version 7.
 const ID: &str = "019af463-8f9b-7001-8203-040506070809";
@@ -102,7 +102,7 @@ fn record(writing: &mut dyn Writing, text: String) -> Result<Decided, StoreError
 
 impl Serve for Commands {
     fn resources(&self) -> &'static [Resource] {
-        &[Resource::Router]
+        &[Resource::Findings]
     }
 
     fn answer(&self, _asking: Asking<'_>, serving: &Serving<'_>) -> Reply {
@@ -144,7 +144,7 @@ fn golden() -> Vec<String> {
         .texts
 }
 
-/// A hub of a test that serves the router with commands that do `does`, the texts that the jobs
+/// A hub of a test that serves the findings with commands that do `does`, the texts that the jobs
 /// append, and the served resource's handles.
 struct Test {
     hubbed: Hubbed,

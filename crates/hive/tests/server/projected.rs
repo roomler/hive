@@ -31,7 +31,7 @@ use hive_api::contract::views::{
     AccountView, CostSum, IdleFor, NodeState, NodeView, Page, Progress, SessionState, SessionView,
 };
 use hive_api::server::Answered;
-use hive_api::server::read::{Projected, Views, World};
+use hive_api::server::read::{Projected, Unmade, Views, World};
 use hive_core::cost::{Count, PriceTable};
 use hive_core::event::placement::Level;
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId};
@@ -181,6 +181,7 @@ impl Rebuilt {
                 .first()
                 .map_or(&[], |(_, projects)| projects.as_slice()),
             world,
+            made: &Unmade,
             here,
             at,
         }

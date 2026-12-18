@@ -11,6 +11,10 @@
 //!   files of the person say ([`World`], block B11);
 //! - in a test, the golden views of a checkpoint, behind a type of the test that holds them.
 //!
+//! The list of the router is made by the daemon's own crate, from projections that this crate does
+//! not know: the ledger of shadow mode (block B19) beside the projection of cost. It reaches
+//! [`Projected`] through [`Made`].
+//!
 //! The events are read from the store itself (`events.rs`), never from a view.
 
 use hive_core::account::Account;
@@ -31,7 +35,9 @@ use hive_store::projections::tree::decisions::Decisions;
 
 use super::views;
 use crate::contract::cost::CostLine;
+use crate::contract::error::Problem;
 use crate::contract::query::Day;
+use crate::contract::router::RouterSessionView;
 use crate::contract::tasks::TaskView;
 use crate::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionView,
@@ -86,6 +92,28 @@ pub trait Views {
     /// The day of the answer in the zone of the installation, in which the share of a day is
     /// counted (`narrowed_today`).
     fn today(&self) -> Day;
+
+    /// The list of the router: one item for each session that the server knows, newest first by
+    /// the start of the session and then by its id, as `sessions.list` orders its items. A list
+    /// that cannot be made, as one with a sum past what the API holds, is refused.
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+}
+
+/// The lists that the daemon makes beside its projections, from what this crate does not know:
+/// the list of the router, from the ledger of shadow mode (block B19) and the projection of cost.
+pub trait Made {
+    /// The list of the router, as [`Views::router_sessions`] gives it.
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+}
+
+/// The lists of a daemon that makes none: each list empty, as before the first event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Unmade;
+
+impl Made for Unmade {
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+        Ok(Vec::new())
+    }
 }
 
 /// The views lent for one judgement: called with what judges by them, which it calls once, so that
@@ -123,7 +151,7 @@ pub struct World {
 }
 
 /// The daemon's views: its projections and its world as of one cursor, at the time of the answer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Projected<'a> {
     /// The tree (block B09).
     pub tree: &'a Tree,
@@ -144,6 +172,8 @@ pub struct Projected<'a> {
     pub projects: &'a [Project],
     /// The world.
     pub world: &'a World,
+    /// The lists that the daemon makes beside its projections ([`Made`]).
+    pub made: &'a dyn Made,
     /// The node of the daemon that answers, online for as long as it answers (`Online::here` of
     /// the run tree), or `None` to judge every node by its reports alone, as the reading of the
     /// test kit does.
@@ -255,6 +285,10 @@ impl Views for Projected<'_> {
     /// The day of the answer in the zone in which the projection of cost counts its days.
     fn today(&self) -> Day {
         views::day(self.cost.zone().day(self.at))
+    }
+
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+        self.made.router_sessions()
     }
 }
 
@@ -387,6 +421,10 @@ pub(crate) mod fixture {
 
         fn today(&self) -> Day {
             "2026-12-06".parse().expect("a day")
+        }
+
+        fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+            Ok(Vec::new())
         }
     }
 
