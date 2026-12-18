@@ -15,6 +15,7 @@ use hive_core::clock::Draw;
 use hive_core::event::ReadEvent;
 use hive_core::strategy::config;
 use hive_core::time::Timestamp;
+use hive_router::shadow::ledger::Ledger;
 use hive_store::contract::{
     MemoryStore, Position, Projection, Store as _, StoreId, Writer as _, catch_up,
 };
@@ -156,6 +157,7 @@ proptest! {
         let mut decisions = Following::new(Decisions::default());
         let mut cost = Following::new(Cost::new(prices(), played.zone.clone()));
         let mut time = Following::new(Time::default());
+        let mut ledger = Following::new(Ledger::new());
         for batch in cuts.windows(2) {
             store
                 .append(played.texts[batch[0]..batch[1]].to_vec())
@@ -165,6 +167,7 @@ proptest! {
             decisions.follow(&store);
             cost.follow(&store);
             time.follow(&store);
+            ledger.follow(&store);
         }
         let folded = Folded {
             store,
@@ -173,6 +176,7 @@ proptest! {
             decisions: decisions.projection,
             cost: cost.projection,
             time: time.projection,
+            ledger: ledger.projection,
         };
         prop_assert_eq!(&passes_of(&folded), &played.passes, "{}", LOGS[at].name());
     }

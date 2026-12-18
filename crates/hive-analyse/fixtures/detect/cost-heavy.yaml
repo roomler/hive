@@ -10,9 +10,9 @@
 # - cold-start: the coordinator writes its context to the cache at its first prompt, and writes it
 #   again after a pause of six minutes, when the five minutes that a write lives have passed;
 # - unpriced: the run `odd` runs on `model-without-a-price`, which no row of the price table names;
-# - shadow-tier: the router's shadow rules would have placed the coordinator on the tier `fast`, a
-#   decision that the seam to the router prices, so that a test gives the seam a double; the replay,
-#   with no seam, finds nothing;
+# - shadow-tier: the router's shadow rules would have placed the coordinator on the tier `fast`,
+#   at haiku-5.5, a fifth of the price of opus-5.5: a saving of $2.033, which the seam to the router
+#   prices from the ledger of shadow mode;
 # - cost-above-norm: the log holds no earlier run of its project, so no norm stands.
 #
 # What the other detectors do not find: the pause of six minutes is the only stretch of the tree

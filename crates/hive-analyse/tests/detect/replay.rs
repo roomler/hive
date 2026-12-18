@@ -25,11 +25,11 @@ use hive_testkit::golden::samples::Sample;
 use super::cases::all_cases;
 use super::world::{Log, cases, every_case, folded_log, passed, passes};
 
-/// The detectors whose facts come through a seam that no log fills in phase 1: what the shadow
-/// rules of the router would have cost, and what a session was given. They are silent on every
-/// log, have no row in the case table, and are held by the tests of their modules with a double
-/// of the seam.
-const SEAMED: &[&str] = &["given-unused", "shadow-tier"];
+/// The detectors whose facts come through a seam that no log fills in phase 1: what a session was
+/// given, which waits on a kind that holds it. They are silent on every log, have no row in the
+/// case table, and are held by the tests of their modules with a double of the seam. The seam to
+/// the router is filled from the log (`detectors::shadow`), and `shadow-tier` has its row.
+const SEAMED: &[&str] = &["given-unused"];
 
 /// The samples whose snapshots stand in the folder of the cases before the sample is in the kit:
 /// a change of the kit adds a sample after its snapshot, so that the change that adds it finds it
@@ -203,7 +203,7 @@ fn number(found: &Found, name: &str) -> Measure {
 ///    sessions, resent at 98.6 % of their prompts. The page says about 62,000 and a third: in the
 ///    sample every request of a worker is as large as its first, so nearly all of it is resent.
 /// 4. The effort level the same everywhere: no finding. The log holds no effort and no
-///    `placement.decided`, and `shadow-tier` is silent while the seam to the router is empty.
+///    `placement.decided`, so the seam to the router prices no session and `shadow-tier` is silent.
 /// 5. The caches that lived five minutes: no finding. ep-7 writes no cache. The sample `cache`
 ///    holds a cold start after a pause of ten minutes, where `cold-start` fires.
 /// 6. The tree idle before the six follow-ups: `tree-idle`, 1 hour 31 minutes in 4 stretches. The

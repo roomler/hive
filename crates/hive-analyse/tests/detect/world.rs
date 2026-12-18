@@ -11,15 +11,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use hive_analyse::detectors::cost::Spent;
+use hive_analyse::detectors::facts::{Predicted, Shadow};
 use hive_analyse::detectors::index::Index;
+use hive_analyse::detectors::shadow::ShadowMode;
 use hive_analyse::detectors::{Detector, Facts};
 use hive_analyse::findings::Found;
 use hive_analyse::findings::pass::{self, Followed, Passed};
 use hive_analyse::norms::{Measured, Norms};
 use hive_core::clock::Draw;
 use hive_core::cost::PriceTable;
+use hive_core::id::SessionId;
 use hive_core::spine::Run;
 use hive_core::time::Timestamp;
+use hive_router::shadow::ledger::Ledger;
 use hive_store::contract::{MemoryStore, Projection, Store, StoreId, Writer, rebuild};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
@@ -138,6 +142,20 @@ pub struct Folded {
     pub cost: Cost,
     /// Time.
     pub time: Time,
+    /// The ledger of shadow mode, which the seam to the router reads.
+    pub ledger: Ledger,
+}
+
+/// The seam to the router over the log, as the daemon is to give it to the pass: the ledger of
+/// shadow mode and the projection of cost, read by [`ShadowMode`].
+impl Shadow for Folded {
+    fn predicted(&self, session: SessionId) -> Option<Predicted> {
+        ShadowMode {
+            ledger: &self.ledger,
+            cost: &self.cost,
+        }
+        .predicted(session)
+    }
 }
 
 impl Folded {
@@ -184,6 +202,7 @@ pub fn folded(texts: &[String], zone: Zone) -> Folded {
         decisions: rebuilt(Decisions::default(), &store),
         cost: rebuilt(Cost::new(prices(), zone), &store),
         time: rebuilt(Time::default(), &store),
+        ledger: rebuilt(Ledger::new(), &store),
         store,
     }
 }
@@ -231,8 +250,9 @@ pub fn found_by(detector: &dyn Detector, log: Log) -> Vec<Found> {
 }
 
 /// The pass over one run of a folded log, as the daemon makes it at the end of the run
-/// (`pass::analyse`): every detector, the norms of the earlier runs of its project in the log, no
-/// seam, the facts taken at its end or its last event.
+/// (`pass::analyse`): every detector, the norms of the earlier runs of its project in the log, the
+/// seam to the router over the log and no seam of what a session was given, the facts taken at its
+/// end or its last event.
 pub fn passed(folded: &Folded, run: &Run) -> Passed {
     passed_with(folded, run, &mut Measured::default())
 }
@@ -247,7 +267,7 @@ pub fn passed_with(folded: &Folded, run: &Run, measured: &mut Measured) -> Passe
         cost: &folded.cost,
         time: &folded.time,
         accounts: &[],
-        shadow: None,
+        shadow: Some(folded),
         given: None,
     };
     pass::analyse(run, &followed, measured, &folded.store.reader())

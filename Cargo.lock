@@ -596,6 +596,7 @@ name = "hive-analyse"
 version = "0.0.0"
 dependencies = [
  "hive-core",
+ "hive-router",
  "hive-store",
  "hive-testkit",
  "proptest",
