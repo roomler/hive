@@ -1410,7 +1410,7 @@ impl Control for NativeControl {
                 fork,
                 model: model_of(&launch.placement),
                 prompt: Some(launch.brief),
-                version_only: false,
+                ..Started::default()
             },
             CarryOver::Fresh { launch, .. } => Started {
                 session: Some(id_of(&launch)),

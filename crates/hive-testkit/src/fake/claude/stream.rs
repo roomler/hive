@@ -1,0 +1,535 @@
+//! The stream of Claude Code: what a headless session that Hive starts writes on its standard
+//! output, one JSON object to a line.
+//!
+//! Hive starts Claude Code headless with `-p`, `--input-format stream-json`, `--output-format
+//! stream-json`, `--verbose` and `--replay-user-messages`, and reads the session from its stream.
+//! The dialect of Claude Code ([`super::Claude`]) takes those flags, and holds them to the rules
+//! that Claude Code holds them to ([`check`]). Where the output is the stream, the program plays
+//! the session in the dialect of this module ([`Stream`]): it says on the hooks what
+//! [`super::Claude`] says, and writes the lines of the stream beside them.
+//!
+//! The shapes of the lines are taken from the pages "Run Claude Code programmatically"
+//! (<https://code.claude.com/docs/en/headless>) and "Agent SDK reference" of the documentation of
+//! Claude Code, until the recording of the live sitting replaces them, scrubbed. Every id, text
+//! and number in them that the script does not give is invented.
+//!
+//! # The lines of a script
+//!
+//! | Step | Line |
+//! |---|---|
+//! | the first step that the process says | `system` `init`: the session, the model of the script, `permissionMode` from `--permission-mode` or `default`, `apiKeySource` (`ANTHROPIC_API_KEY` where that variable holds a value, else `none`), `claude_code_version`, its tools, servers, skills and roles |
+//! | a prompt, where `--replay-user-messages` is given | `user`, the text of the prompt |
+//! | a model request | `assistant`, a text under a message id, with its usage |
+//! | a tool call | `assistant` with the `tool_use`, then `user` with its `tool_result`, an error where it failed or was refused |
+//! | a permission, where `--permission-prompt-tool stdio` is given | `control_request` `can_use_tool`, with the `tool_use_id` |
+//! | a question, where `--permission-prompt-tool stdio` is given | `control_request` `can_use_tool` of the tool `AskUserQuestion` |
+//! | a permission that the harness denies | `system` `permission_denied`, with the tool and the `tool_use_id` |
+//! | a limit | `rate_limit_event` |
+//! | the end of a turn | `result` `success`: the time of the turn, its requests, the sum of their usage and the denials of the turn |
+//!
+//! Every other step writes no line. A session with a parent writes none at all: Claude Code hosts a
+//! sub-agent inside the session of its parent, and the stream of that session is the parent's.
+//! The `init` line comes at the first step that a process says, so a process that takes a session
+//! up again says it as well. A tool call says both of its lines once it ran.
+//!
+//! A line on standard input is a line of the kit's own form ([`super::super::native`]), as in the
+//! dialect of Claude Code.
+
+use std::ffi::OsStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Map, Value, json};
+
+use super::{Claude, HARNESS};
+use crate::fake::dialect::{Dialect, Moment, Said, Started, Verdict};
+use crate::fake::engine::{Came, Emitted, Surface, Surfaces};
+use crate::fake::script::{Decision, Script, Step, ToolEnd, Usage};
+
+/// The flags of the stream that the dialect of Claude Code takes, beside those of a start.
+pub const FLAGS: &[&str] = &[
+    "--input-format",
+    "--output-format",
+    "--verbose",
+    "--replay-user-messages",
+    "--permission-prompt-tool",
+    "--permission-mode",
+    "--effort",
+    "--agents",
+    "--agent",
+];
+
+/// The one form of the standard input and of the standard output that the dialect takes.
+pub const FORMAT: &str = "stream-json";
+
+/// The one tool that answers a call that asks: the standard input of the session.
+pub const PROMPT_TOOL: &str = "stdio";
+
+/// The modes of the permissions, in Claude Code's own spelling.
+pub const MODES: &[&str] = &[
+    "default",
+    "plan",
+    "acceptEdits",
+    "auto",
+    "dontAsk",
+    "bypassPermissions",
+];
+
+/// The variable that holds the key of an API account.
+pub const KEY: &str = "ANTHROPIC_API_KEY";
+
+/// The tools that `init` names: invented, in the names of Claude Code's own tools.
+const TOOLS: &[&str] = &["Bash", "Edit", "Glob", "Grep", "Read", "Write"];
+
+/// The text of every answer of the model: invented.
+const ANSWER: &str = "The work goes on.";
+
+/// The tool through which Claude Code asks the person a question.
+const ASK_TOOL: &str = "AskUserQuestion";
+
+/// Whether the flags of a start ask for the stream of output.
+pub fn speaks(started: &Started) -> bool {
+    started.output_format.as_deref() == Some(FORMAT)
+}
+
+/// Holds the flags of the stream to the rules that Claude Code holds them to: each form is the
+/// stream, the stream of input needs the stream of output, the stream of output needs `-p` and
+/// `--verbose`, a replay needs both streams, the prompt tool is the standard input and needs the
+/// stream of input, a mode is one of [`MODES`], the roles are a JSON object of roles each with a
+/// description and a prompt, and the role taken is one of them.
+pub fn check(started: &Started) -> Result<(), String> {
+    for (flag, form) in [
+        ("--input-format", &started.input_format),
+        ("--output-format", &started.output_format),
+    ] {
+        if let Some(form) = form
+            && form != FORMAT
+        {
+            return Err(format!(
+                "`{flag} {form}` is no form that the fake harness speaks: it speaks `{FORMAT}`"
+            ));
+        }
+    }
+    let input = started.input_format.is_some();
+    let output = speaks(started);
+    if input && !output {
+        return Err("`--input-format stream-json` needs `--output-format stream-json`".into());
+    }
+    if output && !(started.print && started.verbose) {
+        return Err("`--output-format stream-json` needs `-p` and `--verbose`".into());
+    }
+    if started.replay && !(input && output) {
+        return Err(
+            "`--replay-user-messages` needs `--input-format stream-json` and `--output-format \
+             stream-json`"
+                .into(),
+        );
+    }
+    if let Some(tool) = &started.prompt_tool {
+        if tool != PROMPT_TOOL {
+            return Err(format!(
+                "`--permission-prompt-tool {tool}` names no tool that the fake harness has: it \
+                 has `{PROMPT_TOOL}`"
+            ));
+        }
+        if !input {
+            return Err(
+                "`--permission-prompt-tool stdio` is answered on the stream of input, and \
+                 `--input-format stream-json` is not given"
+                    .into(),
+            );
+        }
+    }
+    if let Some(mode) = &started.permission_mode
+        && !MODES.contains(&mode.as_str())
+    {
+        return Err(format!(
+            "`--permission-mode {mode}` is no mode: the modes are {}",
+            MODES.join(", ")
+        ));
+    }
+    let roles = roles(started)?;
+    if let Some(agent) = &started.agent
+        && !roles.contains(agent)
+    {
+        return Err(format!(
+            "`--agent {agent}` names no role that `--agents` gives"
+        ));
+    }
+    Ok(())
+}
+
+/// The names of the roles that `--agents` gives, in their order, or why its text is no roles.
+fn roles(started: &Started) -> Result<Vec<String>, String> {
+    let Some(text) = &started.agents else {
+        return Ok(Vec::new());
+    };
+    let refused = |why: &str| format!("`--agents` {why}");
+    let Ok(Value::Object(roles)) = serde_json::from_str::<Value>(text) else {
+        return Err(refused("is no JSON object of roles"));
+    };
+    roles
+        .iter()
+        .map(|(name, role)| {
+            let text_of = |field: &str| role.get(field).and_then(Value::as_str);
+            match (text_of("description"), text_of("prompt")) {
+                (Some(_), Some(_)) => Ok(name.clone()),
+                _ => Err(refused(&format!(
+                    "gives the role `{name}` without a description and a prompt"
+                ))),
+            }
+        })
+        .collect()
+}
+
+/// Where the key of a session comes from, as `init` says it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeySource {
+    /// No key: the person's own login.
+    None,
+    /// The variable [`KEY`].
+    Variable,
+}
+
+impl KeySource {
+    /// The source of the key, from the value of [`KEY`] in the environment of the process. An
+    /// empty value is no key.
+    pub fn of(value: Option<&OsStr>) -> Self {
+        if value.is_some_and(|value| !value.is_empty()) {
+            Self::Variable
+        } else {
+            Self::None
+        }
+    }
+
+    /// The source as `apiKeySource` says it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Variable => KEY,
+        }
+    }
+}
+
+/// The dialect of Claude Code that writes the stream: one process of a headless session.
+#[derive(Debug)]
+pub struct Stream {
+    started: Started,
+    key: KeySource,
+    /// Whether the process has said `init`.
+    initialised: AtomicBool,
+}
+
+impl Stream {
+    /// The stream of a process started so, with its key from this source.
+    pub fn new(started: Started, key: KeySource) -> Self {
+        Self {
+            started,
+            key,
+            initialised: AtomicBool::new(false),
+        }
+    }
+
+    /// The lines that one step writes, in their order, `init` first where it is the first.
+    fn lines(&self, said: &Said<'_>) -> Vec<Value> {
+        let script = said.script;
+        let mut lines = Vec::new();
+        if !self.initialised.swap(true, Ordering::SeqCst) {
+            lines.push(self.init(script, said.count));
+        }
+        let session = script.session.as_str();
+        let line = |kind: &str, n: u64, mut fields: Map<String, Value>| {
+            fields.insert("type".into(), json!(kind));
+            fields.insert("session_id".into(), json!(session));
+            fields.insert("uuid".into(), json!(uuid(session, said.count, n)));
+            Value::Object(fields)
+        };
+        let asks = self.started.prompt_tool.is_some();
+        match said.step {
+            Step::Prompt { text } if self.started.replay => {
+                lines.push(line("user", 0, user(json!(text))));
+            }
+            Step::Request(usage) => {
+                let content = json!([{ "type": "text", "text": ANSWER }]);
+                let message = message(script, said.count, usage.model.as_deref(), content);
+                let mut fields = assistant(message);
+                if let Some(Value::Object(message)) = fields.get_mut("message") {
+                    message.insert("usage".into(), usage_of(&[usage]));
+                }
+                lines.push(line("assistant", 0, fields));
+            }
+            Step::Tool {
+                id,
+                name,
+                input,
+                ends,
+                ..
+            } => {
+                let content = json!([{
+                    "type": "tool_use",
+                    "id": id,
+                    "name": name,
+                    "input": input_of(input),
+                }]);
+                let message = message(script, said.count, None, content);
+                lines.push(line("assistant", 0, assistant(message)));
+                let (text, error) = match ends {
+                    ToolEnd::Result { text } => (text, false),
+                    ToolEnd::Failure { text } | ToolEnd::Refused { text } => (text, true),
+                };
+                let result = json!([{
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": text,
+                    "is_error": error,
+                }]);
+                lines.push(line("user", 1, user(result)));
+            }
+            Step::Permission { id, tool, input } if asks => {
+                lines.push(asked(session, said.count, tool, input_of(input), id));
+            }
+            Step::Question { id, text } if asks => {
+                let input = json!({ "questions": [{ "question": text, "options": [] }] });
+                lines.push(asked(session, said.count, ASK_TOOL, input, id));
+            }
+            Step::Decided {
+                id,
+                tool,
+                verdict: Decision::Deny,
+            } => {
+                let mut fields = Map::new();
+                fields.insert("subtype".into(), json!("permission_denied"));
+                fields.insert("tool_name".into(), json!(tool));
+                fields.insert("tool_use_id".into(), json!(id));
+                lines.push(line("system", 0, fields));
+            }
+            Step::Limit {
+                window,
+                used_percent,
+                resets_at_ms,
+            } => {
+                let resets = script
+                    .start_ms
+                    .saturating_add(i64::try_from(*resets_at_ms).unwrap_or(i64::MAX))
+                    / 1000;
+                let status = if *used_percent >= 100 {
+                    "rejected"
+                } else {
+                    "allowed_warning"
+                };
+                let mut fields = Map::new();
+                fields.insert(
+                    "rate_limit_info".into(),
+                    json!({
+                        "status": status,
+                        "resetsAt": resets,
+                        "rateLimitType": window,
+                        "utilization": f64::from(*used_percent) / 100.0,
+                    }),
+                );
+                lines.push(line("rate_limit_event", 0, fields));
+            }
+            Step::Stop => lines.push(line("result", 0, result(said))),
+            _ => {}
+        }
+        lines
+    }
+
+    /// The line `init` of the process.
+    fn init(&self, script: &Script, count: u64) -> Value {
+        let mode = self.started.permission_mode.as_deref().unwrap_or("default");
+        json!({
+            "type": "system",
+            "subtype": "init",
+            "cwd": script.workspace,
+            "session_id": script.session,
+            "tools": TOOLS,
+            "mcp_servers": [],
+            "model": script.model,
+            "permissionMode": mode,
+            "slash_commands": [],
+            "apiKeySource": self.key.word(),
+            "claude_code_version": script.version.as_deref().unwrap_or_default(),
+            "output_style": "default",
+            "agents": roles(&self.started).unwrap_or_default(),
+            "skills": [],
+            "plugins": [],
+            "uuid": uuid(&script.session, count, 9),
+        })
+    }
+}
+
+/// The fields of a line `user` of this content.
+fn user(content: Value) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert(
+        "message".into(),
+        json!({ "role": "user", "content": content }),
+    );
+    fields.insert("parent_tool_use_id".into(), Value::Null);
+    fields
+}
+
+/// The fields of a line `assistant` of this message.
+fn assistant(message: Value) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert("message".into(), message);
+    fields.insert("parent_tool_use_id".into(), Value::Null);
+    fields
+}
+
+/// A message of the model, under the id of the step that says it.
+fn message(script: &Script, count: u64, model: Option<&str>, content: Value) -> Value {
+    json!({
+        "id": format!("msg_{:024}", count),
+        "type": "message",
+        "role": "assistant",
+        "model": model.unwrap_or(&script.model),
+        "content": content,
+        "stop_reason": null,
+        "stop_sequence": null,
+    })
+}
+
+/// The input of a tool call as Claude Code states it, an object: the input itself where it is a
+/// JSON object, and else the text under `input`.
+fn input_of(input: &str) -> Value {
+    match serde_json::from_str::<Value>(input) {
+        Ok(object @ Value::Object(_)) => object,
+        _ => json!({ "input": input }),
+    }
+}
+
+/// The line that asks the standard input whether a tool call may run.
+fn asked(session: &str, count: u64, tool: &str, input: Value, id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": uuid(session, count, 2),
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": tool,
+            "input": input,
+            "permission_suggestions": [],
+            "tool_use_id": id,
+        },
+    })
+}
+
+/// The usage of these requests, summed, in Claude Code's fields.
+fn usage_of(usages: &[&Usage]) -> Value {
+    let sum = |field: fn(&Usage) -> u64| usages.iter().map(|usage| field(usage)).sum::<u64>();
+    json!({
+        "input_tokens": sum(|usage| usage.input),
+        "cache_creation_input_tokens": sum(|usage| usage.cache_write),
+        "cache_read_input_tokens": sum(|usage| usage.cache_read),
+        "output_tokens": sum(|usage| usage.output),
+    })
+}
+
+/// The fields of the line `result` of the turn that this step ends.
+fn result(said: &Said<'_>) -> Map<String, Value> {
+    let steps = &said.script.steps;
+    let at = |count: u64| {
+        usize::try_from(count)
+            .ok()
+            .and_then(|index| steps.get(index))
+            .map_or(0, |timed| timed.at_ms)
+    };
+    let from = said.turn.unwrap_or(said.count);
+    let turn: Vec<&Step> = (from..=said.count)
+        .filter_map(|count| usize::try_from(count).ok())
+        .filter_map(|index| steps.get(index))
+        .map(|timed| &timed.step)
+        .collect();
+    let usages: Vec<&Usage> = turn
+        .iter()
+        .filter_map(|step| match step {
+            Step::Request(usage) => Some(usage),
+            _ => None,
+        })
+        .collect();
+    let denials: Vec<Value> = turn
+        .iter()
+        .filter_map(|step| match step {
+            Step::Decided {
+                id,
+                tool,
+                verdict: Decision::Deny,
+            } => Some(json!({ "tool_name": tool, "tool_use_id": id })),
+            _ => None,
+        })
+        .collect();
+    let mut fields = Map::new();
+    fields.insert("subtype".into(), json!("success"));
+    fields.insert("is_error".into(), json!(false));
+    fields.insert(
+        "duration_ms".into(),
+        json!(at(said.count).saturating_sub(at(from))),
+    );
+    fields.insert(
+        "duration_api_ms".into(),
+        json!(usages.iter().map(|usage| usage.takes_ms).sum::<u64>()),
+    );
+    fields.insert("num_turns".into(), json!(usages.len()));
+    fields.insert("result".into(), json!(ANSWER));
+    fields.insert("stop_reason".into(), json!("end_turn"));
+    fields.insert("total_cost_usd".into(), json!(0));
+    fields.insert("usage".into(), usage_of(&usages));
+    fields.insert("permission_denials".into(), Value::Array(denials));
+    fields
+}
+
+/// An id in the form of a UUID, the same for the same session, step and line wherever it is
+/// made: the FNV-1a hash of the session, then the line within its step, then the place of the
+/// step.
+fn uuid(session: &str, count: u64, n: u64) -> String {
+    let hash = session
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        hash >> 32,
+        (hash >> 16) & 0xffff,
+        hash & 0xfff,
+        n & 0xfff,
+        count & 0xffff_ffff_ffff
+    )
+}
+
+impl Dialect for Stream {
+    fn harness(&self) -> &str {
+        HARNESS
+    }
+
+    fn says(&self, said: &Said<'_>, surfaces: &Surfaces) -> Vec<Emitted> {
+        let mut emitted = Claude.says(said, surfaces);
+        if said.moment != Moment::After
+            || said.script.parent.is_some()
+            || !surfaces.0.contains(&Surface::Stream)
+        {
+            return emitted;
+        }
+        emitted.extend(self.lines(said).into_iter().map(|line| Emitted {
+            surface: Surface::Stream,
+            bytes: format!("{line}\n").into_bytes(),
+            answered: false,
+        }));
+        emitted
+    }
+
+    fn reads(&self, surface: Surface, answer: &[u8]) -> Verdict {
+        Claude.reads(surface, answer)
+    }
+
+    fn started(&self, args: &[String]) -> Result<Started, String> {
+        Claude.started(args)
+    }
+
+    fn takes(&self, line: &[u8]) -> Option<Came> {
+        Claude.takes(line)
+    }
+}
+
+#[cfg(test)]
+mod tests;

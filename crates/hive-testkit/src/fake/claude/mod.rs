@@ -49,7 +49,10 @@
 //! It takes the flags of Claude Code that a start of a session needs: `--version`, `--session-id`,
 //! `--resume`, `--fork-session`, `--model` and `-p` (or `--print`), each at most once,
 //! `--fork-session` only with `--resume`, and one word that is no flag, the prompt. `-p` makes a
-//! case headless, and a script plays alike with it and without it. A line on the standard input of
+//! case headless, and a script plays alike with it and without it. It takes the flags of the
+//! stream as well, each at most once and held to the rules of [`stream::check`]: where the output
+//! is the stream, a script plays in the dialect of [`stream`], which writes the lines of Claude
+//! Code's stream beside the hooks. A line on the standard input of
 //! a script is a line of the kit's own form ([`super::native`]), which a runner writes to every
 //! session whatever its dialect. A case reads its standard input for the answer to its question
 //! of trust alone.
@@ -61,6 +64,7 @@ pub mod play;
 #[cfg(test)]
 mod played;
 pub mod settings;
+pub mod stream;
 pub mod telemetry;
 pub mod transcript;
 
@@ -210,7 +214,18 @@ impl Dialect for Claude {
                     continue;
                 }
                 // Headless, which a case plays (`play.rs`) and a script does not tell apart.
-                "-p" | "--print" => continue,
+                "-p" | "--print" => {
+                    started.print = true;
+                    continue;
+                }
+                "--verbose" => {
+                    started.verbose = true;
+                    continue;
+                }
+                "--replay-user-messages" => {
+                    started.replay = true;
+                    continue;
+                }
                 word if !word.starts_with('-') && started.prompt.is_none() => {
                     started.prompt = Some(word.to_owned());
                     continue;
@@ -218,11 +233,19 @@ impl Dialect for Claude {
                 "--session-id" => &mut started.session,
                 "--resume" => &mut started.resume,
                 "--model" => &mut started.model,
+                "--input-format" => &mut started.input_format,
+                "--output-format" => &mut started.output_format,
+                "--permission-prompt-tool" => &mut started.prompt_tool,
+                "--permission-mode" => &mut started.permission_mode,
+                "--effort" => &mut started.effort,
+                "--agents" => &mut started.agents,
+                "--agent" => &mut started.agent,
                 other => {
                     return Err(format!(
                         "`{other}` is no flag that the dialect of Claude Code takes: it takes \
-                         --version, --session-id, --resume, --fork-session, --model, -p and a \
-                         prompt"
+                         --version, --session-id, --resume, --fork-session, --model, -p, the \
+                         flags of the stream ({}) and a prompt",
+                        stream::FLAGS.join(", ")
                     ));
                 }
             };
@@ -237,6 +260,7 @@ impl Dialect for Claude {
                     .into(),
             );
         }
+        stream::check(&started)?;
         Ok(started)
     }
 
