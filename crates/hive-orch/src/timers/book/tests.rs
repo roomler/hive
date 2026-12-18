@@ -234,10 +234,10 @@ proptest! {
     }
 }
 
-/// The stand-ins read only what the core reads: the canonical text of a UUID of version 7 or 8,
+/// A record reads only what the core reads: the canonical text of a UUID of version 7 or 8,
 /// and a name of the core, which no name that Windows reserves for a device is.
 #[test]
-fn the_stand_ins_refuse_what_the_core_refuses() {
+fn a_record_reads_only_what_the_core_reads() {
     let id = timer(1).to_string();
     let data = |timer: &str, job: &str| serde_json::json!({ "timer": timer, "job": job, "key": null, "due": "2026-12-06T15:25:00.000Z" });
     assert!(Record::of("timer.set", &data(&id, "limits")).is_some());
