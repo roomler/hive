@@ -648,7 +648,10 @@ mod tests {
         assert!(
             findings[0].contains("the project books/clips")
                 && findings[0].contains("at media/clips and at books/clips")
-                && findings[0].contains("after 17 and after 51"),
+                && findings[0].contains(&format!(
+                    "after 17 and after {}",
+                    log.views.checkpoints[last].after
+                )),
             "{findings:#?}"
         );
         let mut log = seed_log();
