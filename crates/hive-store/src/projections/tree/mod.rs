@@ -34,7 +34,16 @@
 //! - **A start, an end, a resume, a launch or a join** makes its agent again with every session of
 //!   it, and its run with every agent of it: the end of an agent reads its sessions, the addresses
 //!   of a run read its agents, and the end of a run and the close of an opened run read the
-//!   sessions of every agent of the run.
+//!   sessions of every agent of the run, where the run or a run absorbed into it holds an end. A
+//!   start walks only the agents of its run whose starts stand after it: it takes its address
+//!   from what the run kept, and gives those agents theirs again (the module `numbers`), a run
+//!   that holds no end reads nothing of its agents for its end, and the end of a run that Hive
+//!   made reads no session. So the starts of the workers of one session, which come in the order
+//!   of their times, cost each a time that does not grow with the workers before them, and so do
+//!   the starts that the spool kept while the daemon restarted, which come after the few that the
+//!   daemon took since. A start in a run that Hive opened and that holds an end, a stop or a
+//!   close that a resume took back, still walks every agent of the run for the end of the run
+//!   (`Tree::live_in` and `Tree::quiet`): there its cost grows with the run.
 //! - **A report on a session and a decision of its placement** make the record of that session
 //!   alone, at its place among the sessions of its agent: a placement is read by neither the agent
 //!   nor the run.
@@ -76,6 +85,13 @@
 //! same whatever the order in which the starts arrive, from whichever source, after a gap is
 //! filled and after a session is joined to the run that it continues. Every list and lookup of
 //! the tree gives an agent with its address.
+//!
+//! The tree keeps, for each run, what the pass over its agents left: the names that the run holds
+//! and the numbers given to each name, with the address of each agent. A start that comes into the
+//! run takes back what the agents after it added, takes its address, and gives them theirs again,
+//! as the pass over the run with it would give them (the module `numbers`). The whole pass runs
+//! again where an agent leaves its run or its start changes, and where a start is the first to
+//! state a name that an agent before it holds as its address.
 //!
 //! # What block B09 adds
 //!
@@ -171,6 +187,7 @@
 
 pub mod activity;
 pub mod decisions;
+mod numbers;
 pub mod places;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -180,7 +197,7 @@ use hive_core::event::{
     Data, Event, Keying, Kind, ReadEvent, Source, agent, placement, run, session, workspace,
 };
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId, WorkspaceId};
-use hive_core::name::{AgentName, HarnessName, MAX_LEN, RunName};
+use hive_core::name::{AgentName, HarnessName, RunName};
 use hive_core::placement::{AccountSource, Placement, PlacementFields, Reason};
 use hive_core::spine::{
     Agent, AgentEnd, AgentFields, AgentOutcome, EndCause, Generation, Hosting, Run, RunEnd,
@@ -190,6 +207,7 @@ use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
 
 use self::activity::{Activity, Ends, Idle, Online, State, StateAt};
+use self::numbers::{Numbering, Numbers, Start};
 use self::places::{Place, Places};
 use crate::contract::{Projection, Reader, Reads, StoreError, Stored};
 
@@ -345,6 +363,8 @@ pub struct Tree {
     /// The sessions that stand under each agent, by their starts and then by their ids: the order
     /// of their generations.
     of_agent: Map<AgentId, BTreeSet<(Timestamp, SessionId)>>,
+    /// What the last pass over the agents of each run left for the addresses, where it holds.
+    numbers: Numbers,
     /// The places of the workspaces.
     places: Places,
 }
@@ -654,6 +674,7 @@ impl Tree {
             .of_run
             .get(&run)?
             .iter()
+            .inspect(|_| visited(1))
             .filter_map(|agent| self.agents.get(agent))
             .filter(|node| node.agent.template.is_none())
             .flat_map(|node| self.of_agent.get(&node.agent.id).into_iter().flatten())
@@ -1256,64 +1277,52 @@ impl Tree {
 
     /// Gives each agent of a run its address, as the module doc says: by the time of their starts
     /// and then by their ids, the first agent of each name keeps it, and each after it takes the
-    /// first `<name>-<n>` from 2 on that no agent of the run holds yet. One pass gives them: a
-    /// number below the next number kept for a name was held when that number was found, and
-    /// what is held stays held, so the search for a name goes on where the last one ended.
+    /// first `<name>-<n>` from 2 on that no agent of the run holds yet. Where the run kept what its
+    /// last pass left ([`numbers`]), the agents that came into it since take their addresses from
+    /// that, and the agents whose starts stand after the first of them take theirs again: so a
+    /// start walks only the agents of its run that stand after it. Otherwise the full pass gives
+    /// every address again, in one pass over the agents of the run: a number below the next number
+    /// kept for a name was held when that number was found, and what is held stays held, so the
+    /// search for a name goes on where the last one ended.
     fn address(&mut self, run: RunId) {
-        let Some(ids) = self.of_run.get(&run) else {
-            return;
-        };
-        let mut starts: Vec<(Timestamp, AgentId, &AgentName)> = ids
-            .iter()
-            .filter_map(|id| {
-                let ((at, _), fields) = self.agent_starts.get(id)?;
-                Some((*at, *id, &fields.name))
-            })
-            .collect();
-        starts.sort_unstable();
-        let mut held: BTreeSet<AgentName> = BTreeSet::new();
-        let firsts: Vec<bool> = starts
-            .iter()
-            .map(|(_, _, name)| held.insert((*name).clone()))
-            .collect();
-        let mut addresses = Vec::with_capacity(starts.len());
-        let mut next: BTreeMap<&AgentName, usize> = BTreeMap::new();
-        for ((_, id, name), first) in starts.iter().zip(firsts) {
-            visited(1);
-            if first {
-                addresses.push((*id, (*name).clone()));
-                continue;
-            }
-            // Of `held.len() + 1` names, one is free: the run holds `held.len()` names.
-            let from = next.get(name).copied().unwrap_or(2);
-            let found = (from..held.len() + 3)
-                .filter_map(|n| numbered(name, n).map(|address| (n, address)))
-                .find(|(_, address)| !held.contains(address));
-            let address = match found {
-                Some((n, address)) => {
-                    next.insert(*name, n + 1);
-                    address
-                }
-                None => (*name).clone(),
-            };
-            held.insert(address.clone());
-            addresses.push((*id, address));
-        }
+        // An agent noted as come into the run is in it with its start: its record is made, moved
+        // and taken away only by `Tree::make_agent`, through `Numbers::moved`, which takes out of
+        // the note an agent that leaves the run, and a record is made only from a start.
+        let inserted = self.numbers.joined(run).and_then(|joined| {
+            let starts: Option<Vec<Start>> = joined
+                .into_iter()
+                .map(|id| {
+                    let ((at, _), fields) = self.agent_starts.get(&id)?;
+                    Some((*at, id, fields.name.clone()))
+                })
+                .collect();
+            self.numbers.insert(run, starts?)
+        });
+        let addresses = inserted.unwrap_or_else(|| {
+            let (addresses, numbering) = Numbering::full(self.starts_of(run));
+            self.numbers.keep(run, numbering);
+            addresses
+        });
         for (id, address) in addresses {
-            let Some(node) = self.agents.get_mut(&id) else {
-                continue;
-            };
-            if node.agent.name == address {
-                continue;
-            }
-            let fields = AgentFields {
-                name: address,
-                ..node.agent.clone().into_fields()
-            };
-            if let Ok(agent) = Agent::new(fields) {
+            if let Some(node) = self.agents.get_mut(&id)
+                && let Some(agent) = renamed(&node.agent, address)
+            {
                 node.agent = agent;
             }
         }
+    }
+
+    /// The starts of the agents of a run, by which the full pass gives their addresses.
+    fn starts_of(&self, run: RunId) -> Vec<Start> {
+        self.of_run
+            .get(&run)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                let ((at, _), fields) = self.agent_starts.get(id)?;
+                Some((*at, *id, fields.name.clone()))
+            })
+            .collect()
     }
 
     /// Finds the join of a session again, and marks its agent to find again where it moved.
@@ -1547,6 +1556,11 @@ impl Tree {
                 self.absorbed_runs.remove(&around);
             }
         }
+        // A run that is absorbed gives no address, and one that stands again gives every address
+        // by the full pass; so what the run kept holds no more either way. An agent that keeps
+        // the run of its start where its parent is absorbed into it (`Tree::agent_record`)
+        // would take the address kept for it otherwise.
+        self.numbers.keep(around, None);
         for run in self.through(around) {
             dirty.runs.insert(run);
             dirty
@@ -1577,15 +1591,27 @@ impl Tree {
 
     /// Makes the record of an agent again from its facts, unless it is absorbed, and moves it to
     /// the run that its record names. Its runs before and now are marked to be made again, since
-    /// the sessions of the agent may take back their ends.
+    /// the sessions of the agent may take back their ends. The record keeps its address where its
+    /// run kept its numbering and the agent stays in the run with the start that the address was
+    /// given for; otherwise [`Tree::address`] gives it ([`numbers`]).
     fn make_agent(&mut self, id: AgentId, runs: &mut BTreeSet<RunId>) {
-        let record = if self.absorbed.contains_key(&id) {
+        let mut record = if self.absorbed.contains_key(&id) {
             None
         } else {
             self.agent_record(id)
         };
         let before = self.agents.get(&id).map(|node| node.agent.run);
         let after = record.as_ref().map(|node| node.agent.run);
+        let start = self
+            .agent_starts
+            .get(&id)
+            .map(|((at, _), fields)| (*at, &fields.name));
+        let kept = self.numbers.moved(id, (before, after), start);
+        if let (Some(node), Some(address)) = (record.as_mut(), kept)
+            && let Some(agent) = renamed(&node.agent, address)
+        {
+            node.agent = agent;
+        }
         match record {
             Some(node) => self.agents.insert(id, node),
             None => self.agents.remove(&id),
@@ -1916,20 +1942,33 @@ impl Tree {
     /// [`Tree::closes_at`]. So such a close gives way where a later event takes back the end that
     /// it followed, whatever the time of that event, where another end stands in place of that
     /// end, and where an end of another outcome stands, such as a stop ([`Tree::quiet`]).
+    ///
+    /// A run whose ends the log does not hold, nor those of a run absorbed into it, has none, and
+    /// nothing of its sessions is read for it: so a start in a run that has not ended costs its
+    /// record no walk of the run.
     fn run_end(&self, run: RunId) -> Option<RunEnd> {
+        if !self
+            .through(run)
+            .iter()
+            .any(|named| self.run_ends.contains_key(named))
+        {
+            return None;
+        }
         self.ends_that_stand(run, self.closes_at(run))
             .max_by_key(|(said, _)| **said)
             .map(|(_, end)| end.clone())
     }
 
     /// The ends of a run and of the runs absorbed into it that stand, as [`Tree::run_end`] reads
-    /// them, a close of a run that Hive opened standing only at `closes`.
+    /// them, a close of a run that Hive opened standing only at `closes`. The last sign of life
+    /// of the run ([`Tree::live_in`]) is read where an end of a run that Hive opened asks for it,
+    /// and once: the end of a run that Hive made reads no session.
     fn ends_that_stand(
         &self,
         run: RunId,
         closes: Option<Timestamp>,
     ) -> impl Iterator<Item = (&Said, &RunEnd)> + '_ {
-        let live = self.live_in(run);
+        let live = core::cell::OnceCell::new();
         self.through(run)
             .into_iter()
             .filter_map(|named| self.run_ends.get(&named).map(|ends| (named, ends)))
@@ -1937,7 +1976,11 @@ impl Tree {
             .filter(move |(named, (at, _), end)| {
                 let opened = self.opened.contains_key(named);
                 let follows = end.outcome != RunOutcome::Closed || !opened || closes == Some(*at);
-                follows && (!opened || live.is_none_or(|live| live <= *at))
+                follows
+                    && (!opened
+                        || live
+                            .get_or_init(|| self.live_in(run))
+                            .is_none_or(|live| live <= *at))
             })
             .map(|(_, said, end)| (said, end))
     }
@@ -2007,6 +2050,19 @@ fn visited(count: u64) {
 #[cfg(not(test))]
 fn visited(_count: u64) {}
 
+/// The record of an agent under an address: `None` where it holds that address already, or where
+/// the address would break a rule of an agent.
+fn renamed(agent: &Agent, address: AgentName) -> Option<Agent> {
+    if agent.name == address {
+        return None;
+    }
+    let fields = AgentFields {
+        name: address,
+        ..agent.clone().into_fields()
+    };
+    Agent::new(fields).ok()
+}
+
 /// A map of the facts or the records of the tree: a [`BTreeMap`] whose walks over its entries the
 /// tests count ([`visited`]), so that a walk of a whole map as the tree takes an event shows in the
 /// test of the cost, wherever it is written. A lookup is not counted.
@@ -2063,15 +2119,6 @@ impl<'a, K, V> IntoIterator for &'a Map<K, V> {
     fn into_iter(self) -> Self::IntoIter {
         self.0.iter().inspect(|_| visited(1))
     }
-}
-
-/// `<name>-<n>`, with the name cut where the whole would pass the longest name.
-fn numbered(name: &AgentName, n: usize) -> Option<AgentName> {
-    visited(1);
-    let suffix = format!("-{n}");
-    let keep = MAX_LEN.checked_sub(suffix.len())?;
-    let base: String = name.as_str().chars().take(keep).collect();
-    format!("{base}{suffix}").parse().ok()
 }
 
 /// Whether an event says that its session went on: a resume of it, from any source, or an event
@@ -4854,5 +4901,409 @@ mod tests {
             "a call, a report and a placement in a session of a run of 20 and of 40 workers: \
              Tree::take_going_on, Tree::session_reported and Tree::placement_decided in {ORDER}"
         );
+    }
+
+    /// Where the addresses kept as the starts come are given, for the messages of the tests.
+    const NUMBERS: &str = "Tree::address and Numbering::insert in \
+                           crates/hive-store/src/projections/tree/numbers.rs";
+
+    /// The rule of the module doc, "The address of an agent", written plainly and apart from the
+    /// code of the tree: by the time of the starts and then by the ids of their agents, the first
+    /// start of each name keeps it, and each after it takes the first `<name>-<n>` from 2 on, cut
+    /// to the longest name, that no agent of the run holds yet, where every name that a start
+    /// states is held from the outset. A name that finds no such number is kept.
+    fn by_the_rule(mut starts: Vec<Start>) -> BTreeMap<AgentId, AgentName> {
+        fn numbered(name: &AgentName, number: usize) -> Option<AgentName> {
+            let suffix = format!("-{number}");
+            let keep = hive_core::name::MAX_LEN.checked_sub(suffix.len())?;
+            let cut: String = name.as_str().chars().take(keep).collect();
+            format!("{cut}{suffix}").parse().ok()
+        }
+        starts.sort();
+        let mut held: BTreeSet<AgentName> = starts.iter().map(|(.., name)| name.clone()).collect();
+        let mut seen = BTreeSet::new();
+        let mut addresses = BTreeMap::new();
+        for (_, id, name) in &starts {
+            let address = if seen.insert(name.clone()) {
+                name.clone()
+            } else {
+                let found = (2..100_000)
+                    .filter_map(|number| numbered(name, number))
+                    .find(|address| !held.contains(address));
+                found.unwrap_or_else(|| name.clone())
+            };
+            held.insert(address.clone());
+            addresses.insert(*id, address);
+        }
+        addresses
+    }
+
+    /// Each agent of each run that stands as itself, with the name that its record holds, the
+    /// address that the rule gives it now ([`by_the_rule`]), and the address that the full pass
+    /// over its run gives it now ([`Numbering::full`]).
+    fn beside_the_rule(
+        tree: &Tree,
+    ) -> Vec<(AgentId, Option<AgentName>, Option<AgentName>, AgentName)> {
+        let runs: Vec<RunId> = tree
+            .of_run
+            .keys()
+            .copied()
+            .filter(|run| tree.run_as(*run) == *run)
+            .collect();
+        runs.into_iter()
+            .flat_map(|run| {
+                let rule = by_the_rule(tree.starts_of(run));
+                Numbering::full(tree.starts_of(run))
+                    .0
+                    .into_iter()
+                    .map(move |(id, full)| (id, rule.get(&id).cloned(), full))
+            })
+            .map(|(id, rule, full)| {
+                let holds = tree.agents.get(&id).map(|node| node.agent.name.clone());
+                (id, holds, rule, full)
+            })
+            .collect()
+    }
+
+    /// A property, from `hive_core::strategy::config()`: on a log of two sessions by hand, the
+    /// second of which starts a second after the first and may continue it, so that its run is
+    /// absorbed into the run of the first, and of a run that Hive made, with workers in each whose
+    /// names are drawn from a few that clash (a name and its own number, and the longest names,
+    /// whose numbers are cut to one address), at seconds drawn so that starts share a time, some
+    /// with a second start of another name, time and run, so that an agent moves between runs, a
+    /// session of their own and an end, and with a stop of one of the runs, taken in any order of
+    /// arrival, or in the order of their times with any of them held back to the end, as the spool
+    /// holds the hooks of a daemon that restarts, so that most starts land before others, and in
+    /// any batches: after each batch every agent of every run that stands holds the address that
+    /// the rule gives it ([`by_the_rule`]), and so does the full pass over its run; once every
+    /// event has come, the tree, with what it keeps of the numbers of each run, equals the tree of
+    /// the log taken whole.
+    #[test]
+    fn the_addresses_kept_as_the_starts_come_equal_those_of_the_full_pass() {
+        use proptest::collection::vec;
+        use proptest::prelude::{Just, Strategy, any};
+        use proptest::test_runner::TestRunner;
+
+        /// A worker: the run that its start names (the two sessions by hand, then the run that
+        /// Hive made), its name, the second of its start, whether it has a session of its own, a
+        /// second start at a second, of a name and in a run, and the second of its end.
+        type Worker = (
+            usize,
+            usize,
+            u64,
+            bool,
+            Option<(u64, usize, usize)>,
+            Option<u64>,
+        );
+        /// The log: the second at which the second session says that it continues the first, the
+        /// workers, and a stop of a run at a second.
+        type Drawn = (Option<u64>, Vec<Worker>, Option<(usize, u64)>);
+
+        fn names() -> [String; 6] {
+            [
+                "explore".to_owned(),
+                "explore-2".to_owned(),
+                "review".to_owned(),
+                "a".repeat(hive_core::name::MAX_LEN),
+                format!("{}b", "a".repeat(hive_core::name::MAX_LEN - 1)),
+                format!("{}-2", "a".repeat(hive_core::name::MAX_LEN - 2)),
+            ]
+        }
+
+        /// The texts of the log, the workers by the seconds of their starts.
+        fn texts_of((continues, workers, stop): &Drawn) -> Vec<String> {
+            let mut workers = workers.clone();
+            workers.sort_by_key(|(_, _, at, ..)| *at);
+            let names = names();
+            let mut log = Log::new();
+            let first = log.by_hand(0, "s0");
+            let second = log.by_hand(1, "s1");
+            let made = (run_id(1), agent_id(1));
+            log.run(0, made.0, "made");
+            log.agent(0, made, None, "coordinator", Hosting::OwnSession);
+            let roots = [(first.0, first.1), (second.0, second.1), made];
+            if let Some(at) = continues {
+                let lineage = [(DerivedHow::Resumed, "s0")];
+                log.report(
+                    *at,
+                    second,
+                    Source::Hook,
+                    on(None, None, Some(&lineage[..])),
+                );
+            }
+            for (number, (run, name, at, own, again, end)) in (10_u8..).zip(&workers) {
+                let (run, root) = roots[*run];
+                let hosted = (run, agent_id(number));
+                let hosting = if *own {
+                    Hosting::OwnSession
+                } else {
+                    Hosting::InSession
+                };
+                log.agent(*at, hosted, Some(root), &names[*name], hosting);
+                if let Some((at, name, run)) = again {
+                    let (run, root) = roots[*run];
+                    log.agent(*at, (run, hosted.1), Some(root), &names[*name], hosting);
+                }
+                if *own {
+                    log.session(*at, hosted, session_id(number));
+                }
+                if let Some(end) = end {
+                    log.finished(*end, hosted);
+                    if *own {
+                        log.ended(*end, hosted, session_id(number));
+                    }
+                }
+            }
+            if let Some((run, at)) = stop {
+                log.stopped(*at, roots[*run].0);
+            }
+            log.texts
+        }
+
+        let worker = (
+            0..3_usize,
+            0..6_usize,
+            1..30_u64,
+            any::<bool>(),
+            proptest::option::of((1..30_u64, 0..6_usize, 0..3_usize)),
+            proptest::option::of(30..60_u64),
+        );
+        let drawn = (
+            proptest::option::of(1..40_u64),
+            vec(worker, 0..14),
+            proptest::option::of((0..3_usize, 1..60_u64)),
+        )
+            .prop_flat_map(|drawn| {
+                let texts = texts_of(&drawn).len();
+                let order: Vec<usize> = (0..texts).collect();
+                (
+                    Just(drawn),
+                    Just(order).prop_shuffle(),
+                    vec(any::<bool>(), texts),
+                    proptest::option::of(vec(any::<bool>(), texts)),
+                )
+            });
+        TestRunner::new(hive_core::strategy::config())
+            .run(&drawn, |(drawn, shuffled, cuts, held_back)| {
+                let texts = texts_of(&drawn);
+                let order: Vec<usize> = match held_back {
+                    Some(back) => {
+                        let (now, late): (Vec<usize>, Vec<usize>) =
+                            (0..texts.len()).partition(|at| !back[*at]);
+                        now.into_iter().chain(late).collect()
+                    }
+                    None => shuffled,
+                };
+                let mut follower = Follower::new();
+                let mut batch = Vec::new();
+                for (at, cut) in order.iter().zip(&cuts) {
+                    batch.push(texts[*at].clone());
+                    if *cut {
+                        follower.take(&core::mem::take(&mut batch));
+                        for (id, holds, rule, full) in beside_the_rule(&follower.tree) {
+                            proptest::prop_assert_eq!(&rule, &Some(full), "{}: {}", id, NUMBERS);
+                            proptest::prop_assert_eq!(holds, rule, "{}: {}", id, NUMBERS);
+                        }
+                    }
+                }
+                if !batch.is_empty() {
+                    follower.take(&batch);
+                }
+                for (id, holds, rule, full) in beside_the_rule(&follower.tree) {
+                    proptest::prop_assert_eq!(&rule, &Some(full), "{}: {}", id, NUMBERS);
+                    proptest::prop_assert_eq!(holds, rule, "{}: {}", id, NUMBERS);
+                }
+                let mut whole = Follower::new();
+                whole.take(&texts);
+                let names = |tree: &Tree| -> Vec<(AgentId, AgentName)> {
+                    tree.agents
+                        .iter()
+                        .map(|(id, node)| (*id, node.agent.name.clone()))
+                        .collect()
+                };
+                proptest::prop_assert_eq!(names(&follower.tree), names(&whole.tree), "{}", NUMBERS);
+                proptest::prop_assert!(follower.tree == whole.tree, "{}", NUMBERS);
+                Ok(())
+            })
+            .unwrap_or_else(|why| panic!("{why}"));
+    }
+
+    /// Agents whose parent is absorbed into the agent itself keep the run that their starts name
+    /// ([`Tree::agent_record`]), and that run is then absorbed into the run of a session that it
+    /// continues. Four events that come late, the start of the root agent of that run, the report
+    /// that absorbs it, and the ends of two such agents that state one name, give one tree in each
+    /// of their 24 orders of arrival, with what it keeps of the numbers of each run, and in each the
+    /// two hold the name that they state, as the agents of a run that does not stand do.
+    #[test]
+    fn agents_left_in_an_absorbed_run_hold_their_names_in_every_order_of_arrival() {
+        let mut log = Log::new();
+        log.by_hand(0, "sy");
+        let continuing = ExternalId::from_reported("sx").expect("an id");
+        let session = SessionId::derived(&log.harness, None, &continuing);
+        let (run, root) = (RunId::derived(session), AgentId::derived(session));
+        log.run(1, run, "session-sx");
+        log.agent(1, (run, root), None, "root", Hosting::OwnSession);
+        let mut late = vec![log.texts.pop().expect("a start")];
+        log.named(1, (run, root), "sx", false);
+        let mut left = Vec::new();
+        for (number, (own, parents)) in (0_u32..).zip([("c", "p"), ("c2", "p2")]) {
+            let parent = AgentId::new(time(0), wide(21, number));
+            let agent = AgentId::new(time(0), wide(22, number));
+            log.agent(2, (run, parent), Some(root), "parent", Hosting::OwnSession);
+            log.agent(
+                2,
+                (run, agent),
+                Some(parent),
+                "explore",
+                Hosting::OwnSession,
+            );
+            log.named(2, (run, agent), own, false);
+            let of_parent = log.named(3, (run, parent), parents, false);
+            let lineage = [(DerivedHow::Resumed, own)];
+            let on_parent = on(None, None, Some(&lineage[..]));
+            log.report(4, (run, parent, of_parent), Source::Hook, on_parent);
+            left.push(agent);
+        }
+        let lineage = [(DerivedHow::Resumed, "sy")];
+        let on_root = on(None, None, Some(&lineage[..]));
+        log.report(5, (run, root, session), Source::Hook, on_root);
+        late.push(log.texts.pop().expect("a report"));
+        for agent in &left {
+            log.finished(6, (run, *agent));
+            late.push(log.texts.pop().expect("an end"));
+        }
+
+        let mut first: Option<Tree> = None;
+        for order in 0..24_usize {
+            let mut rest: Vec<usize> = (0..4).collect();
+            let mut code = order;
+            let mut follower = Follower::new();
+            follower.take(&log.texts);
+            for left_over in (1..=4).rev() {
+                let at = rest.remove(code % left_over);
+                code /= left_over;
+                follower.take(&[late[at].clone()]);
+            }
+            assert_ne!(
+                follower.tree.run_as(run),
+                run,
+                "order {order}: the run is absorbed"
+            );
+            for agent in &left {
+                let holds = follower
+                    .tree
+                    .agent(*agent)
+                    .map(|node| node.agent.name.to_string());
+                assert_eq!(
+                    holds.as_deref(),
+                    Some("explore"),
+                    "order {order}: {NUMBERS}"
+                );
+            }
+            match &first {
+                None => first = Some(follower.tree),
+                Some(first) => assert!(*first == follower.tree, "order {order}: {NUMBERS}"),
+            }
+        }
+    }
+
+    /// The entries visited for the start of one more worker of a run, which stands after every other
+    /// agent of the run: no more in a run of 5000 workers than in a run of 5, and a few. So it is
+    /// in a run that Hive opened around a session by hand, whether the workers share one name or
+    /// each has its own, and whether they are hosted in the session of the root or have sessions
+    /// of their own that go on, and in a run that Hive made and that was stopped. The address of
+    /// the start is given from what its run kept, neither the record of a run that holds no end nor
+    /// the end of its root agent reads an agent of it, and the end of a run that Hive made reads no
+    /// session.
+    #[test]
+    fn a_start_after_every_other_agent_of_its_run_costs_the_same_in_a_run_of_thousands() {
+        for (opened, one_name, hosting) in [
+            (true, true, Hosting::InSession),
+            (true, false, Hosting::InSession),
+            (true, true, Hosting::OwnSession),
+            (false, true, Hosting::InSession),
+        ] {
+            let cost = |workers: u32| {
+                let mut log = Log::new();
+                let root = if opened {
+                    let root = log.by_hand(0, "root");
+                    (root.0, root.1)
+                } else {
+                    let made = (run_id(1), agent_id(1));
+                    log.run(0, made.0, "made");
+                    log.agent(0, made, None, "coordinator", Hosting::OwnSession);
+                    log.stopped(0, made.0);
+                    made
+                };
+                let mut last = 0;
+                for n in 0..=workers {
+                    last = log.texts.len();
+                    let agent = AgentId::new(time(0), wide(11, n));
+                    let name = if one_name {
+                        "explore".to_owned()
+                    } else {
+                        format!("explore-{n}x")
+                    };
+                    let second = 1 + u64::from(n);
+                    log.agent(second, (root.0, agent), Some(root.1), &name, hosting);
+                    if hosting == Hosting::OwnSession && n < workers {
+                        let session = SessionId::new(time(0), wide(12, n));
+                        log.session(second, (root.0, agent), session);
+                    }
+                }
+                visits(&log.texts[..last], &log.texts[last..])
+            };
+            let (few, many) = (cost(5), cost(5000));
+            assert!(
+                many == few && many <= 4,
+                "the start of the last worker of 5 and of 5000, in a run opened: {opened}, of one \
+                 name: {one_name}, hosted {hosting:?}: {few} and {many} entries: {NUMBERS}, and \
+                 Tree::run_end and Tree::ends_that_stand"
+            );
+        }
+    }
+
+    /// The entries visited for the start of a worker that lands before the last 40 workers of its
+    /// run, as a hook that the spool kept while the daemon restarted lands before those that the
+    /// daemon took since: no more in a run of 5000 workers than in a run of 1000, and in line with
+    /// the 40, whether the workers share one name or each has its own. The 40 take back what they
+    /// added, and take their addresses again after it.
+    #[test]
+    fn a_start_before_the_last_forty_agents_of_its_run_costs_in_line_with_the_forty() {
+        const LATE: u32 = 40;
+        for one_name in [true, false] {
+            let cost = |workers: u32| {
+                let mut log = Log::new();
+                let root = log.by_hand(0, "root");
+                let mut late = None;
+                for n in 0..=workers {
+                    if n == workers - LATE {
+                        late = Some(log.texts.len());
+                    }
+                    let agent = AgentId::new(time(0), wide(11, n));
+                    let name = if one_name {
+                        "explore".to_owned()
+                    } else {
+                        format!("explore-{n}x")
+                    };
+                    let hosted = (root.0, agent);
+                    log.agent(
+                        1 + u64::from(n),
+                        hosted,
+                        Some(root.1),
+                        &name,
+                        Hosting::InSession,
+                    );
+                }
+                let late = log.texts.remove(late.expect("a late start"));
+                visits(&log.texts, &[late])
+            };
+            let (few, many) = (cost(1000), cost(5000));
+            assert!(
+                many == few && many <= 4 * (u64::from(LATE) + 1),
+                "the start before the last {LATE} workers of 1000 and of 5000, of one name: \
+                 {one_name}: {few} and {many} entries: {NUMBERS}"
+            );
+        }
     }
 }
