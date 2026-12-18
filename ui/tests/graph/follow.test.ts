@@ -152,7 +152,7 @@ test("opening a card loads its uses and its events, and nothing else", async () 
   followed.open("a2");
   clock.move(RELOAD_GAP_MS);
   await settle();
-  assert.deepEqual(asked, ["/v1/agents/a2/uses", "/v1/events?agent=a2&kind=session.compacted,skill.loaded&limit=1000"]);
+  assert.deepEqual(asked, ["/v1/agents/a2/uses", "/v1/events?agent=a2&kind=session.compacted,skill.loaded,session.given,session.started&limit=1000"]);
   assert.equal(followed.loaded.value?.inside?.agent, "a2");
   followed.open(null);
   clock.move(RELOAD_GAP_MS);

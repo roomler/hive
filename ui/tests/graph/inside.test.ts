@@ -11,7 +11,7 @@ import { after, before, test } from "node:test";
 
 import type { AccountViewPage, AgentView, Event, EventItem, EventPage, NodeViewPage, RunTreeOne, Uses, UsesOne } from "../../src/api/generated.ts";
 import type { RunLoaded } from "../../src/tabs/graph/load.ts";
-import { GIVEN_NOT_RECORDED, listsOf, timelineOf, tokensOf, tokenWords, UNCLASSIFIED } from "../../src/tabs/graph/model/inside.ts";
+import { GIVEN_NOT_RECORDED, listsOf, NOT_REPORTED, timelineOf, tokensOf, tokenWords, UNCLASSIFIED } from "../../src/tabs/graph/model/inside.ts";
 import { Renderer, UI } from "../kit/render.ts";
 
 const INSIDE = "/src/tabs/graph/parts/Inside.vue";
@@ -278,6 +278,64 @@ test("what the agent was given is said as not recorded and never as an empty lis
     assert.ok(given.includes(GIVEN_NOT_RECORDED.replaceAll("'", "&#39;")), given);
     assert.doesNotMatch(given, /<ul|<ol|<table|<li/);
   }
+});
+
+/** The sessions of finish in the tree, by their generation, and the generation of each by its id. */
+const FINISH_SESSIONS = TREE.item.sessions.filter((one) => one.session.agent === FINISH.agent.id).map((one) => one.session);
+const FINISH_GENERATIONS = new Map(FINISH_SESSIONS.map((one) => [one.id as string, one.generation]));
+const sessionOf = (generation: number) => FINISH_SESSIONS.find((one) => one.generation === generation)!;
+/** The start of the session of finish of `generation`, and a report of `source` on a start. */
+const startOf = (generation: number) => made(`start-g${generation}`, "session.started", sessionOf(generation).started_at, {}, FINISH, sessionOf(generation).id);
+const report = (id: string, about: string, at: string, on: Record<string, unknown>, session?: string) =>
+  made(id, "session.given", at, { about, on: { kind: "started", ...on } }, FINISH, session);
+
+test("the reports on one start add: each list is what any of them states, and a fact one leaves out takes nothing away", async () => {
+  const events = [
+    startOf(1),
+    startOf(2),
+    // The hook states every fact of g2; a second source, a minute later, states its tools alone.
+    report("g2-hook", "start-g2", "2030-01-07T14:00:00.000Z", { tools: ["Bash"], servers: ["tracker"], skills: ["review"], permission_mode: "default" }),
+    report("g2-otel", "start-g2", "2030-01-07T14:01:00.000Z", { tools: ["Read", "Bash"] }),
+    // g1 is reported after g2, and states its tools and servers empty, its skills and mode not at all.
+    report("g1-hook", "start-g1", "2030-01-07T14:02:00.000Z", { tools: [], servers: [] }),
+    report("g1-otel", "start-g1", "2030-01-07T14:03:00.000Z", { tools: [] }),
+    ...SKILLS,
+  ];
+  const lists = listsOf(USES, events, false, AT, "UTC", FINISH_GENERATIONS);
+  assert.deepEqual(
+    lists.given!.map(({ at: _, ...line }) => line),
+    [
+      { session: "g1", tools: "none", servers: "none", skills: NOT_REPORTED, mode: NOT_REPORTED },
+      { session: "g2", tools: "Bash, Read", servers: "tracker", skills: "review", mode: "default" },
+    ],
+    "in the order of the generations, the lists added, none only where every stated list is empty",
+  );
+  assert.deepEqual(lists.unreported, FINISH_SESSIONS.map((one) => one.generation).filter((generation) => generation > 2).sort((a, b) => a - b).map((generation) => `g${generation}`));
+  const later = listsOf(USES, [...events, report("g2-late", "start-g2", "2030-01-07T14:05:00.000Z", { permission_mode: "plan" })], false, AT, "UTC", FINISH_GENERATIONS);
+  assert.equal(later.given![1]!.mode, "plan", "the mode is that of the latest report that states it");
+  assert.equal(later.given![1]!.tools, "Bash, Read");
+  assert.equal(lists.skills.length, 2, "the skills are read beside it");
+  const html = await renderer.render(INSIDE, props(FINISH, USES, events, null));
+  const section = /<section class="given"[^>]*>([\s\S]*?)<\/section>/.exec(html)?.[1] ?? "";
+  assert.match(section, /<li>\s*g2, reported at [^:]+:[^:]*: tools Bash, Read; MCP servers tracker; skills review; permission mode default\s*<\/li>/);
+  assert.match(section, /<li>\s*g1, reported at [^:]+:[^:]*: tools none; MCP servers none; skills not reported; permission mode not reported\s*<\/li>/);
+  assert.match(section, /No report says what g3, [^<]* were given\./);
+  assert.doesNotMatch(section, /is not recorded/);
+});
+
+test("a report is joined to its start by about, and adds nothing where its start is absent or it is about no start", () => {
+  const events = [
+    startOf(1),
+    // The envelope of the report names the session of g3, its start that of g1: the start decides.
+    report("g1-hook", "start-g1", "2030-01-07T14:00:00.000Z", { tools: ["Bash"] }, sessionOf(3).id),
+    report("lost", "start-g9", "2030-01-07T14:01:00.000Z", { tools: ["Write"] }),
+    made("other", "session.given", "2030-01-07T14:02:00.000Z", { about: "start-g1", on: { kind: "compacted", tools: ["Edit"] } }),
+  ];
+  const lists = listsOf(USES, events, false, AT, "UTC", FINISH_GENERATIONS);
+  assert.deepEqual(lists.given!.map((line) => [line.session, line.tools]), [["g1", "Bash"]]);
+  assert.ok(lists.unreported.includes("g3"), "the session in the envelope is not the one reported on");
+  assert.equal(listsOf(USES, events, false, AT, "UTC").given![0]!.session, "a session", "a session that the tree does not hold");
+  assert.equal(listsOf(USES, events.slice(1), false, AT, "UTC", FINISH_GENERATIONS).given, null, "no report adds where its start is absent");
 });
 
 test("the open card says its tokens by class, its generations and what it used", async () => {

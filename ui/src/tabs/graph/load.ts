@@ -8,7 +8,7 @@
 // | 3 | `nodes.list` and `accounts.list` | the names of the nodes and the accounts on the cards |
 // | 4 | the cards of other kinds, each kind its own (`./kinds.ts`) | the cards of B50 |
 // | 5 | `agents.uses` of the open card | what it used |
-// | 6 | `events.list?agent=<id>&kind=session.compacted,skill.loaded&limit=1000` of the open card | its compactions and its skills |
+// | 6 | `events.list?agent=<id>&kind=session.compacted,skill.loaded,session.given&limit=1000` of the open card | its compactions, its skills and what its sessions were given |
 // | 7 | `findings.list?run=<id>&limit=1000` | the findings on the cards that they concern (`./model/findings.ts`) |
 //
 // Routes 1 and 3 are narrowed to the chosen projects with `project=`, as the Cockpit narrows them.
@@ -50,7 +50,7 @@ export const ENDED_PAGE = 50;
 export const EVENTS_MOST = 1_000;
 
 /** The kinds of events that the open card reads. */
-export const INSIDE_KINDS = ["session.compacted", "skill.loaded"] as const;
+export const INSIDE_KINDS = ["session.compacted", "skill.loaded", "session.given", "session.started"] as const;
 
 /** The list of runs to pick from. */
 export interface RunsLoaded {
