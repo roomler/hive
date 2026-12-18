@@ -14,6 +14,7 @@ pub mod prices;
 pub mod project;
 pub mod role;
 pub mod router;
+pub mod rules;
 pub mod sanitizer;
 pub mod schedule;
 pub mod swarm;
