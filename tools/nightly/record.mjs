@@ -28,7 +28,7 @@ import { flagsOf, LANES, systemsOf } from "./plan.mjs";
 import { ghForge, keepTickets, LABEL, laneOf } from "./tickets.mjs";
 
 /** The tickets of each lane: a lane may report to more than one. */
-export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests"], fuzz: ["fuzz"], mutants: ["mutants"] };
+export const TICKETS = { measure: ["budgets", "soak"], tests: ["tests"], fuzz: ["fuzz"], mutants: ["mutants"], schema: ["schema"] };
 
 /**
  * The results that the lanes wrote, read from every file `<ticket>-<system>.json` under a folder,
