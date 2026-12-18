@@ -1,7 +1,7 @@
 // The routes that the page asks, by their id: the method and the path of each, held by the type
 // check to what the document says of that id. A route that the document gains needs no line here
-// until a tab of the page asks it. `agents.uses` and `events.list` stand here for the graph of
-// B18 before it is built, and no tab asks them yet.
+// until a tab of the page asks it. `agents.uses`, `events.list` and `findings.list` stand here for the
+// graph of B18 before it asks them.
 
 import type { Operations } from "./generated.ts";
 
@@ -23,6 +23,7 @@ export const ROUTES = {
   "runs.tree": { method: "GET", path: "/v1/runs/{run}/tree" },
   "agents.uses": { method: "GET", path: "/v1/agents/{agent}/uses" },
   "events.list": { method: "GET", path: "/v1/events" },
+  "findings.list": { method: "GET", path: "/v1/findings" },
   "sessions.list": { method: "GET", path: "/v1/sessions" },
   "accounts.list": { method: "GET", path: "/v1/accounts" },
   "cost.get": { method: "GET", path: "/v1/cost" },

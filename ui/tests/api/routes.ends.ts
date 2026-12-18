@@ -3,8 +3,8 @@
 // page asks each by its id (`../../src/api/routes.ts`), with the credential that a code of an
 // opening gave, through the origin of the page, and each answer is the one that the oracle's own
 // request of the same target gives. These are the routes that stand in `ROUTES` for the graph of
-// B18 before it is built: the uses of every agent of a run, and the events of a run, narrowed to
-// kinds and read page by page after a cursor. No browser runs here: the client is the page's, and
+// B18 before it is built: the uses of every agent of a run, the events of a run, narrowed to kinds
+// and read page by page after a cursor, and the findings about a run. No browser runs here: the client is the page's, and
 // `fetch` is the one of the process.
 
 import assert from "node:assert/strict";
@@ -31,7 +31,7 @@ function last(log: string): number {
   return views.checkpoints.at(-1)!.after;
 }
 
-test("the server answers the routes of the graph, agents.uses and events.list, as the client of the page asks them", async () => {
+test("the server answers the routes of the graph, agents.uses, events.list and findings.list, as the client of the page asks them", async () => {
   const running = await server(LOG);
   try {
     await running.release?.(last(LOG));
@@ -60,6 +60,10 @@ test("the server answers the routes of the graph, agents.uses and events.list, a
     const second = await api.get("events.list", { query: { run, after, limit: 100 } });
     assert.deepEqual(second, await running.ask(`/v1/events?run=${run}&after=${encodeURIComponent(after)}&limit=100`));
     assert.notDeepEqual(second.items[0], first.items[0], "the page after the cursor goes on from it");
+
+    const findings = await api.get("findings.list", { query: { run } });
+    assert.deepEqual(findings, await running.ask(`/v1/findings?run=${run}`));
+    assert.ok(findings.items.every((finding) => finding.run === run), "the findings about the run asked alone");
   } finally {
     await running.stop();
   }
