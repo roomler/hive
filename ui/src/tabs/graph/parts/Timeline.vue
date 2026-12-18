@@ -4,6 +4,7 @@ compaction, and beside it a table of the generations and a list of the compactio
 same to a reader and hold the figures. -->
 <script setup lang="ts">
 import type { Timeline } from "../model/inside.ts";
+import { generationTitle } from "../model/strip.ts";
 
 defineProps<{ timeline: Timeline; name: string; hosted: boolean }>();
 </script>
@@ -22,7 +23,7 @@ defineProps<{ timeline: Timeline; name: string; hosted: boolean }>();
           class="bar"
           :class="{ live: bar.live, rotated: bar.rotation !== null }"
           :style="{ left: `${bar.left}%`, width: `${bar.width}%` }"
-          :title="bar.rotation === null ? bar.generation : `${bar.generation}, after a rotation for its ${bar.rotation}`"
+          :title="generationTitle(bar.generation, bar.rotation)"
           >{{ bar.generation }}</span
         >
         <span v-for="mark in timeline.compactions" :key="`${mark.session}-${mark.at}`" class="mark" :style="{ left: `${mark.left}%` }" :title="mark.words" />

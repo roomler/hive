@@ -60,4 +60,5 @@ test("the run card, each agent card and a card of another kind say their words",
   assert.match(html, /<p[^>]*>3 steps<\/p>/);
   assert.doesNotMatch(html, /<p[^>]*>plan of the docs<\/p>/, "the title of a card of another kind is not one of its lines");
   assert.doesNotMatch(html, /NaN|undefined/);
+  assert.match(html, /<form class="find" role="search"/);
 });

@@ -53,7 +53,7 @@ test("each card stands at its box, and the open card is selected", async () => {
   const drawn = cards(html);
   assert.deepEqual(
     drawn.map((card) => card.style),
-    ["left:16px;top:16px;width:992px;height:112px;", "left:40px;top:144px;width:264px;height:184px;", "left:64px;top:344px;width:264px;height:184px;"],
+    ["left:16px;top:16px;width:992px;height:112px;", "left:40px;top:144px;width:264px;height:208px;", "left:64px;top:368px;width:264px;height:208px;"],
   );
   assert.deepEqual(
     drawn.map((card) => card["aria-selected"]),
@@ -66,7 +66,7 @@ test("the lines stand in one SVG that no reader hears, and only a card with chil
   const loaded = await loadRun(answering(made()).api, "r1", null, [], null, null, all(), () => 0);
   const html = await renderer.render(VIEW, { loaded, card: null });
   assert.equal([...html.matchAll(/<svg /g)].length, 1);
-  assert.match(html, /<svg class="lines" width="1024" height="544" aria-hidden="true"/);
+  assert.match(html, /<svg class="lines" width="1024" height="592" aria-hidden="true"/);
   assert.equal([...html.matchAll(/<polyline /g)].length, 2, "one line under the run and one under a1");
   assert.equal([...html.matchAll(/>Fold<\/button>/g)].length, 1, "a1 alone has a child");
   assert.deepEqual(
