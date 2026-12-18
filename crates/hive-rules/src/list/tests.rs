@@ -20,7 +20,7 @@ crate::rules_suite!(Ordered);
 
 /// A rule of code that gives one verdict, or none, at every ask of its points.
 #[derive(Clone, Debug)]
-struct Fixed {
+pub(super) struct Fixed {
     name: RuleName,
     points: Vec<Point>,
     unreachable: Unreachable,
@@ -216,12 +216,12 @@ fn rules_of(names: BTreeSet<RuleName>) -> impl Strategy<Value = Vec<Fixed>> {
         .prop_shuffle()
 }
 
-fn rules() -> impl Strategy<Value = Vec<Fixed>> {
+pub(super) fn rules() -> impl Strategy<Value = Vec<Fixed>> {
     proptest::collection::btree_set(generate::name::<RuleName>(), 0..8).prop_flat_map(rules_of)
 }
 
 /// Any ask of a point with nothing to say, and anything that the harness lets an answer do.
-fn ask() -> impl Strategy<Value = Ask> {
+pub(super) fn ask() -> impl Strategy<Value = Ask> {
     (select(Point::ALL.to_vec()), any::<[bool; 4]>()).prop_map(
         |(point, [refuse, hold, rewrite, add_context])| {
             ask_at(point, Can::new(refuse, hold, rewrite, add_context))
@@ -229,7 +229,7 @@ fn ask() -> impl Strategy<Value = Ask> {
     )
 }
 
-fn list_of(rules: &[Fixed]) -> Ordered {
+pub(super) fn list_of(rules: &[Fixed]) -> Ordered {
     Ordered::of(
         SanitizerRules::of_this_build(),
         rules.iter().cloned().map(arc).collect(),
