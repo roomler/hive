@@ -12,3 +12,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+hive-core = { path = "../hive-core" }
+hive-registry = { path = "../hive-registry" }
+
+[dev-dependencies]
+hive-core = { path = "../hive-core", features = ["testing"] }
+proptest.workspace = true
+serde_json.workspace = true
