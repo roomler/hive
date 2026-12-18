@@ -410,6 +410,12 @@ kinds! {
     TimerFired(timer::Fired),
     /// `timer.cancelled`
     TimerCancelled(timer::Cancelled),
+    /// `session.prompted`
+    SessionPrompted(session::Prompted),
+    /// `session.interrupted`
+    SessionInterrupted(session::Interrupted),
+    /// `session.given`
+    SessionGiven(session::Given),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

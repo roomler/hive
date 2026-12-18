@@ -34,7 +34,7 @@ Two words carry the result:
 | structure | steps that ran in sequence with nothing between them that required it; a fan-out held back by its concurrency cap; a gate answered the same way every time; a permission asked repeatedly for the same pattern |
 | work a script could do | an agent step that ran the same commands in the same order in each of its last runs; a model kept in a loop only to read a status; a template whose agent rung answered what its code rung could have |
 | the plan | the estimate against the outcome; a question that came up in the middle of the run and could have been asked at its start; an assumption that turned out wrong; an input the run had to go and find |
-| what was carried | tools, MCP servers and skills that a session was given and never used. These go to the [optimizer](optimizer.md). What a session was given [no kind holds yet](event.md#what-no-kind-holds-yet) |
+| what was carried | tools, MCP servers and skills that a session was given and never used. These go to the [optimizer](optimizer.md). What a session was given is `session.given`, and what it used the calls of its tools and the loads of its skills |
 
 The list under "What the picture shows" in [the content production example](../examples/content-production.md) is such a pass, done by hand. Detectors make it the default, and it is there when the run ends.
 
