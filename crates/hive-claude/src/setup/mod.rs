@@ -26,6 +26,17 @@
 //!   that command and prints what it prints, so the person sees what they saw. Where there is none,
 //!   setup adds `{"type":"command","command":...}`.
 //!
+//! **The form `http`** ([`Form::Http`]): at each point but the start of a session the group holds
+//! a hook of the type `http`, `{"type":"http","url":"http://127.0.0.1:<port>/hooks/claude-code",
+//! "headers":{"Authorization":"Bearer <key>"},"timeout":1}`, which the harness posts itself, with
+//! the key of the daemon that admits the path of a hook alone. Its `timeout` is [`HTTP_TIMEOUT`],
+//! and [`TIMEOUT`] at the ends of a turn and an interrupt, which hand the spool of their session
+//! ahead; there is none at the end of a session, as in the command. Such a hook has no `async`:
+//! the harness waits for each, whatever it says. The start of a session stays the command, as the
+//! status line does, since the harness takes no hook of the type `http` there and the start names
+//! the process of the harness. The address is `127.0.0.1` and not `localhost`, which may resolve
+//! to `::1`, where the daemon does not listen.
+//!
 //! The home is written in so that a harness that runs without the `HIVE_HOME` that setup ran
 //! under still reaches that home, where the record holds the person's command: a status line that
 //! found another home would find no command there, and print nothing.
@@ -95,6 +106,18 @@ pub const STATUS_WORDS: &str = " statusline --profile ";
 /// The path on which the daemon takes the hooks of this harness.
 const HOOK_PATH: &str = "/hooks/claude-code";
 
+/// The seconds that the harness gives a hook of the form `http` before it cancels it, at every
+/// point but the ends of a turn and an interrupt, which take [`TIMEOUT`], and the end of a session,
+/// which names none (the module doc, The form `http`). It bounds the wait of the person for a
+/// daemon that takes the connection and never answers, and for a connect that Windows refuses
+/// only after its tries.
+pub const HTTP_TIMEOUT: u32 = 1;
+
+/// The address that a hook of the form `http` posts to, for the daemon at `port`.
+pub fn hook_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}{HOOK_PATH}")
+}
+
 /// What setup writes for one profile.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Entries {
@@ -116,12 +139,14 @@ pub struct Entries {
 pub enum Form {
     /// A command hook that runs the binary: the default.
     Command,
-    /// A hook of the type `http`, which the harness posts itself, measured beside the command. The
-    /// key that admits the path of the hooks alone comes with the join of block B14; until then the
-    /// command refuses this form.
+    /// A hook of the type `http`, which the harness posts itself, at every point but the start of a
+    /// session, which stays the command (the module doc, The form `http`).
     Http {
-        /// The address that the harness posts to.
+        /// The address that the harness posts to ([`hook_url`]).
         url: String,
+        /// The key of the daemon that admits the path of a hook alone, which each such hook names
+        /// in its header `Authorization`.
+        key: String,
     },
 }
 
@@ -339,6 +364,39 @@ pub fn is_hive_handler(handler: &Value) -> bool {
     }
 }
 
+/// Where each of Hive's hooks of the type `http` in a settings file posts, and the value of its
+/// header `Authorization`, the empty text where it has none: the address and the key that the file
+/// names, whatever else it holds. `None` where the file does not read as JSON.
+pub fn http_named(text: &[u8]) -> Option<std::collections::BTreeSet<(String, String)>> {
+    let root: Value = serde_json::from_slice(text).ok()?;
+    let mut named = std::collections::BTreeSet::new();
+    let points = root.get(HOOKS).and_then(Value::as_object);
+    let groups = points
+        .into_iter()
+        .flat_map(|points| points.values())
+        .filter_map(Value::as_array)
+        .flatten();
+    let handlers = groups
+        .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+        .flatten();
+    for handler in handlers {
+        if handler.get("type").and_then(Value::as_str) == Some("http") && is_hive_handler(handler) {
+            let text = |value: Option<&Value>| {
+                value.and_then(Value::as_str).unwrap_or_default().to_owned()
+            };
+            named.insert((
+                text(handler.get("url")),
+                text(
+                    handler
+                        .get("headers")
+                        .and_then(|headers| headers.get("Authorization")),
+                ),
+            ));
+        }
+    }
+    Some(named)
+}
+
 /// Whether a group of a point's list holds a handler of Hive's.
 fn holds_hive_handler(group: &Value) -> bool {
     group
@@ -351,7 +409,25 @@ fn holds_hive_handler(group: &Value) -> bool {
 fn handler(point: HookPoint, entries: &Entries) -> Write {
     let text = |text: &str| Write::String(text.to_owned());
     let mut members = match &entries.form {
-        Form::Command => {
+        Form::Http { url, key } if point != HookPoint::SessionStart => {
+            let mut members = vec![
+                ("type".to_owned(), text("http")),
+                ("url".to_owned(), text(url)),
+                (
+                    "headers".to_owned(),
+                    Write::Object(vec![(
+                        "Authorization".to_owned(),
+                        text(&format!("Bearer {key}")),
+                    )]),
+                ),
+            ];
+            if point != HookPoint::SessionEnd {
+                let timeout = if point.waits() { TIMEOUT } else { HTTP_TIMEOUT };
+                members.push(("timeout".to_owned(), Write::Plain(timeout.to_string())));
+            }
+            return Write::Object(members);
+        }
+        Form::Command | Form::Http { .. } => {
             let mut args: Vec<Write> = HOOK_ARGS.iter().map(|word| text(word)).collect();
             if let Some(home) = &entries.home {
                 args.extend([text(HOME_WORD), text(home)]);
@@ -366,10 +442,6 @@ fn handler(point: HookPoint, entries: &Entries) -> Write {
             }
             members
         }
-        Form::Http { url } => vec![
-            ("type".to_owned(), text("http")),
-            ("url".to_owned(), text(url)),
-        ],
     };
     if point != HookPoint::SessionEnd {
         members.push(("timeout".to_owned(), Write::Plain(TIMEOUT.to_string())));

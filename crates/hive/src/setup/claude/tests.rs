@@ -1,7 +1,7 @@
 //! The tests of `hive setup claude` on files: each test makes its own home of Hive and its own
 //! folder of a profile through the test kit, and writes its own invented settings into it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use hive_core::id::NodeId;
 use hive_core::place::System;
 use hive_testkit::runner::home::Home;
 
+use super::files::Rights;
 use super::*;
 
 /// The node of the tests.
@@ -41,6 +42,9 @@ enum Call {
     RemoveFolder,
     Resolve,
     IsFile,
+    Rights,
+    PutRights,
+    Folders,
 }
 
 /// The files of the system, with each call written down, and something done where setup makes a
@@ -110,6 +114,87 @@ impl Files for Watched<'_> {
         self.saw(Call::IsFile, path);
         OsFiles.is_file(path)
     }
+    fn rights(&self, path: &Path) -> std::io::Result<Option<Rights>> {
+        self.saw(Call::Rights, path);
+        OsFiles.rights(path)
+    }
+    fn create_own(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.saw(Call::Create, path);
+        (self.on_create)(path);
+        OsFiles.create_own(path, bytes)
+    }
+    fn put_rights(&self, path: &Path, rights: &Rights) -> std::io::Result<()> {
+        self.saw(Call::PutRights, path);
+        OsFiles.put_rights(path, rights)
+    }
+    fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
+        self.saw(Call::Folders, folder);
+        OsFiles.folders(folder)
+    }
+}
+
+/// The daemon of the tests: what it says of the start at logon and of lingering, and the keys
+/// that it gives, each ask written down. It holds the file of the key in no home.
+struct FakeDaemon {
+    at_logon: Result<bool, String>,
+    lingering: Option<bool>,
+    key: RefCell<Option<String>>,
+    turns: RefCell<u32>,
+    asked: RefCell<Vec<String>>,
+    /// The port that it listens on.
+    listens: Cell<u16>,
+}
+
+impl FakeDaemon {
+    fn new() -> Self {
+        Self {
+            at_logon: Ok(true),
+            lingering: Some(true),
+            key: RefCell::new(None),
+            turns: RefCell::new(0),
+            asked: RefCell::new(Vec::new()),
+            listens: Cell::new(4317),
+        }
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.borrow().clone()
+    }
+
+    fn key(&self) -> Option<String> {
+        self.key.borrow().clone()
+    }
+}
+
+impl Daemon for FakeDaemon {
+    fn at_logon(&self) -> Result<bool, String> {
+        self.at_logon.clone()
+    }
+    fn lingering(&self) -> Option<bool> {
+        self.lingering
+    }
+    fn port(&self) -> Option<u16> {
+        Some(self.listens.get())
+    }
+    fn hook_key(&self, ask: &str) -> Result<(Option<String>, u16), String> {
+        self.asked.borrow_mut().push(ask.to_owned());
+        let mut key = self.key.borrow_mut();
+        let drawn = |turn: u32| format!("an-invented-key-{turn:027}");
+        match ask {
+            "{}" => {
+                if key.is_none() {
+                    *key = Some(drawn(0));
+                }
+            }
+            r#"{"turn":true}"# => {
+                *self.turns.borrow_mut() += 1;
+                *key = Some(drawn(*self.turns.borrow()));
+            }
+            r#"{"forget":true}"# => *key = None,
+            other => return Err(format!("an ask that the daemon does not read: {other}")),
+        }
+        Ok((key.clone(), self.listens.get()))
+    }
 }
 
 /// A home of Hive and a folder of a profile, made for one test through the kit. The profile's
@@ -153,8 +238,25 @@ impl Place {
     /// Runs the command with these words and these files, with no variable of the environment set,
     /// in the default home, and gives its code, its output and its errors.
     fn run(&self, words: &[&str], files: &dyn Files) -> (ExitCode, String, String) {
+        self.run_with(words, files, &FakeDaemon::new())
+    }
+
+    /// Runs the command as [`Place::run`] does, with this daemon.
+    fn run_with(
+        &self,
+        words: &[&str],
+        files: &dyn Files,
+        daemon: &dyn Daemon,
+    ) -> (ExitCode, String, String) {
         let none = |_: &str| -> Option<OsString> { None };
-        self.run_as(words, files, &none, Path::new(BINARY), Some(&self.root))
+        self.run_in(
+            words,
+            files,
+            &none,
+            Path::new(BINARY),
+            Some(&self.root),
+            daemon,
+        )
     }
 
     /// Runs the command as [`Place::run`] does, with this environment, this binary and this
@@ -167,6 +269,18 @@ impl Place {
         binary: &Path,
         user: Option<&Path>,
     ) -> (ExitCode, String, String) {
+        self.run_in(words, files, env, binary, user, &FakeDaemon::new())
+    }
+
+    fn run_in(
+        &self,
+        words: &[&str],
+        files: &dyn Files,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        binary: &Path,
+        user: Option<&Path>,
+        daemon: &dyn Daemon,
+    ) -> (ExitCode, String, String) {
         let cx = Context {
             home: &self.home,
             files,
@@ -175,6 +289,7 @@ impl Place {
             binary,
             node: Some(node()),
             system: System::here(),
+            daemon,
         };
         let (mut output, mut errors) = (Vec::new(), Vec::new());
         let code = run(words, &cx, &mut output, &mut errors);
@@ -550,15 +665,18 @@ fn two_profiles_give_two_keys_and_one_folder_one_key() {
     std::fs::remove_dir(&linked).ok();
 }
 
-/// The form http, words that do not read, a home with no node, and a folder that is not there are
+/// Words that do not read or clash, a home with no node, and a folder that is not there are
 /// refused, and nothing is written.
 #[test]
 fn what_setup_refuses_it_leaves_unwritten() {
     let place = Place::new("setup-refuses");
     let watched = Watched::new();
     for (words, code) in [
-        (named_words(&place, &["--http"]), 2),
         (named_words(&place, &["--yes"]), 2),
+        (named_words(&place, &["--undo", "--http"]), 2),
+        (named_words(&place, &["--undo", "--turn-key"]), 2),
+        (named_words(&place, &["--turn-key"]), 2),
+        (vec!["--turn-key", "--dry-run"], 2),
     ] {
         let (got, _, _) = place.run(&words, &watched);
         assert_eq!(got, ExitCode::from(code), "{words:?}");
@@ -577,6 +695,7 @@ fn what_setup_refuses_it_leaves_unwritten() {
         binary: Path::new(BINARY),
         node: None,
         system: System::here(),
+        daemon: &FakeDaemon::new(),
     };
     let mut errors = Vec::new();
     let code = run(&named_words(&place, &[]), &cx, &mut Vec::new(), &mut errors);
@@ -589,6 +708,378 @@ fn what_setup_refuses_it_leaves_unwritten() {
             .all(|(call, _)| matches!(call, Call::Resolve))
     );
     assert!(!place.settings().exists());
+}
+
+/// The files of the system, but that the settings file reads as a link.
+struct Linked;
+
+impl Files for Linked {
+    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        OsFiles.read(path)
+    }
+    fn link(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        Ok(path
+            .ends_with("settings.json")
+            .then(|| PathBuf::from("dotfiles/settings.json")))
+    }
+    fn create(&self, path: &Path, bytes: &[u8], like: Option<&Path>) -> std::io::Result<()> {
+        OsFiles.create(path, bytes, like)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        OsFiles.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        OsFiles.remove(path)
+    }
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        OsFiles.folder(path)
+    }
+    fn remove_folder(&self, path: &Path) -> std::io::Result<()> {
+        OsFiles.remove_folder(path)
+    }
+    fn resolve(&self, folder: &Path) -> Option<PathBuf> {
+        OsFiles.resolve(folder)
+    }
+    fn is_file(&self, path: &Path) -> bool {
+        OsFiles.is_file(path)
+    }
+    fn rights(&self, path: &Path) -> std::io::Result<Option<Rights>> {
+        OsFiles.rights(path)
+    }
+    fn create_own(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        OsFiles.create_own(path, bytes)
+    }
+    fn put_rights(&self, path: &Path, rights: &Rights) -> std::io::Result<()> {
+        OsFiles.put_rights(path, rights)
+    }
+    fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
+        OsFiles.folders(folder)
+    }
+}
+
+/// The mode of a file on a system of modes, and `None` on Windows.
+fn mode_of(path: &Path) -> Option<u32> {
+    match OsFiles
+        .rights(path)
+        .unwrap_or_else(|error| panic!("{error}"))
+    {
+        Some(Rights::Mode(mode)) => Some(mode),
+        _ => None,
+    }
+}
+
+/// Sets the mode of a file on a system of modes.
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// The form http writes the key of the daemon into the hooks but the start, the file readable by
+/// its owner alone, and says what the form trusts; undo gives the bytes before with their mode,
+/// and the last undo of the form asks the daemon to forget the key.
+#[test]
+fn the_form_http_holds_the_key_for_its_owner_alone_and_undo_puts_the_file_back() {
+    let place = Place::new("setup-http");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    set_mode(&place.settings(), 0o644);
+    let daemon = FakeDaemon::new();
+    let (code, output, errors) =
+        place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let key = daemon.key().expect("the daemon drew a key");
+    let after: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    let hooks = &after["hooks"];
+    assert_eq!(hooks["SessionStart"][0]["hooks"][0]["type"], "command");
+    assert_eq!(
+        hooks["PreToolUse"][0]["hooks"][0],
+        serde_json::json!({
+            "type": "http",
+            "url": "http://127.0.0.1:4317/hooks/claude-code",
+            "headers": {"Authorization": format!("Bearer {key}")},
+            "timeout": 1,
+        })
+    );
+    assert_eq!(after["statusLine"]["type"], "command");
+    if cfg!(unix) {
+        assert_eq!(
+            mode_of(&place.settings()),
+            Some(0o600),
+            "the file that holds the key is its owner's alone: look at set_up in crates/hive/src/setup/claude/mod.rs"
+        );
+    }
+    assert!(
+        output.contains("whatever listens on 127.0.0.1:4317"),
+        "setup says what the form trusts: {output}"
+    );
+    let (code, _, errors) = place.run_with(&named_words(&place, &["--undo"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(
+        read(&place.settings()),
+        SETTINGS,
+        "undo gives the bytes before"
+    );
+    if cfg!(unix) {
+        assert_eq!(
+            mode_of(&place.settings()),
+            Some(0o644),
+            "undo puts the mode before back: look at undo in crates/hive/src/setup/claude/mod.rs"
+        );
+    }
+    assert_eq!(
+        daemon.asked(),
+        ["{}", r#"{"forget":true}"#],
+        "the last undo of the form asks the daemon to forget the key"
+    );
+    assert!(!record_folder(&place.home, &place.key()).exists());
+}
+
+/// Setup refuses the form http where the daemon does not start at logon, where lingering is off or
+/// not known, and where the settings file is a link, and writes nothing.
+#[test]
+fn the_form_http_is_refused_where_its_hooks_would_be_lost_or_its_key_shared() {
+    let place = Place::new("setup-http-guards");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let words = named_words(&place, &["--http"]);
+    let cases: [(&str, FakeDaemon, &dyn Files, &str); 5] = [
+        (
+            "not at logon",
+            FakeDaemon {
+                at_logon: Ok(false),
+                ..FakeDaemon::new()
+            },
+            &OsFiles,
+            "hive daemon install",
+        ),
+        (
+            "not known whether at logon",
+            FakeDaemon {
+                at_logon: Err("the entry does not read".into()),
+                ..FakeDaemon::new()
+            },
+            &OsFiles,
+            "is not known",
+        ),
+        (
+            "lingering off",
+            FakeDaemon {
+                lingering: Some(false),
+                ..FakeDaemon::new()
+            },
+            &OsFiles,
+            "lingering is off",
+        ),
+        (
+            "lingering not known",
+            FakeDaemon {
+                lingering: None,
+                ..FakeDaemon::new()
+            },
+            &OsFiles,
+            "lingering",
+        ),
+        ("a link", FakeDaemon::new(), &Linked, "is a link"),
+    ];
+    for (case, daemon, files, said) in cases {
+        let (code, _, errors) = place.run_with(&words, files, &daemon);
+        assert_eq!(code, ExitCode::FAILURE, "{case}: {errors}");
+        assert!(
+            errors.contains(said),
+            "{case}: {errors}: look at http_form and set_up in crates/hive/src/setup/claude/mod.rs"
+        );
+        assert_eq!(
+            read(&place.settings()),
+            SETTINGS,
+            "{case}: nothing is written"
+        );
+        assert!(
+            !record_folder(&place.home, &place.key()).exists(),
+            "{case}: no record is written"
+        );
+        assert!(daemon.asked().is_empty(), "{case}: no key is drawn");
+    }
+}
+
+/// A turn of the key writes the entries of each profile in the form http again with the turned
+/// key, keeps the person's change, and undo still gives the bytes before with that change.
+#[test]
+fn a_turn_of_the_key_writes_each_profile_of_the_form_again() {
+    let place = Place::new("setup-turn");
+    let other = place.root.join("another profile");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    for profile in [&place.profile, &other] {
+        let words = ["--config-dir", profile.to_str().unwrap(), "--http"];
+        let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    }
+    let first = daemon.key().expect("a key");
+    // The person changes the file after setup.
+    let changed = String::from_utf8(read(&place.settings()))
+        .unwrap()
+        .replacen("\"model\": \"sonnet\"", "\"model\": \"opus\"", 1);
+    std::fs::write(place.settings(), &changed).unwrap();
+    // The words that the daemon names where it could not bind the port of the hooks.
+    let (code, output, errors) = place.run_with(&["--http", "--turn-key"], &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let turned = daemon.key().expect("a turned key");
+    assert_ne!(turned, first);
+    for file in [place.settings(), settings(&other)] {
+        let text = String::from_utf8(read(&file)).unwrap();
+        assert!(
+            text.contains(&turned) && !text.contains(&first),
+            "{}: the entries name the turned key alone: {text}",
+            file.display()
+        );
+        assert!(output.contains(&file.display().to_string()), "{output}");
+    }
+    assert!(
+        String::from_utf8(read(&place.settings()))
+            .unwrap()
+            .contains("\"model\": \"opus\"")
+    );
+    for profile in [&place.profile, &other] {
+        let words = ["--config-dir", profile.to_str().unwrap(), "--undo"];
+        let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    }
+    assert_eq!(
+        String::from_utf8(read(&place.settings())).unwrap(),
+        String::from_utf8(SETTINGS.to_vec()).unwrap().replacen(
+            "\"model\": \"sonnet\"",
+            "\"model\": \"opus\"",
+            1
+        ),
+        "undo after a turn gives the bytes before with the person's change"
+    );
+    assert!(
+        !settings(&other).exists(),
+        "a file that setup made goes with undo"
+    );
+    assert_eq!(
+        daemon.asked(),
+        ["{}", "{}", r#"{"turn":true}"#, r#"{"forget":true}"#],
+        "the key is forgotten once, after the last profile of the form"
+    );
+    // A turn names no profile, so it needs no profile that the environment or the user's folder
+    // would name, and says where the home holds none of the form.
+    let none = |_: &str| -> Option<OsString> { None };
+    let (code, output, errors) = place.run_in(
+        &["--turn-key"],
+        &OsFiles,
+        &none,
+        Path::new(BINARY),
+        None,
+        &daemon,
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(output.contains("holds no record"), "{output}");
+}
+
+/// Where the daemon gives another port than a profile of the form http set up before names, setup
+/// of another profile writes that profile again with the port of now, and leaves a profile that
+/// names it; so does a second setup of that profile itself, which it refuses as set up; undo still
+/// gives the bytes before.
+#[test]
+fn setup_writes_again_a_profile_of_the_form_http_whose_port_the_daemon_left() {
+    let place = Place::new("setup-moved");
+    let other = place.root.join("another profile");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    let words = ["--config-dir", place.profile.to_str().unwrap(), "--http"];
+    let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let names = |file: &Path, port: u16| {
+        String::from_utf8(read(file))
+            .unwrap()
+            .contains(&format!("http://127.0.0.1:{port}/hooks/claude-code"))
+    };
+    assert!(names(&place.settings(), 4317));
+    // The daemon moved to another port, as where another program took its port.
+    daemon.listens.set(4318);
+    let words = ["--config-dir", other.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    for file in [place.settings(), settings(&other)] {
+        assert!(
+            names(&file, 4318) && !names(&file, 4317),
+            "{}: the hooks name the port of now alone: look at run in crates/hive/src/setup/claude/mod.rs: {output}",
+            file.display()
+        );
+    }
+    let again = |file: &Path| {
+        output.lines().any(|line| {
+            line.starts_with(&file.display().to_string()) && line.contains("written again")
+        })
+    };
+    assert!(again(&place.settings()), "{output}");
+    assert!(!again(&settings(&other)), "{output}");
+    assert!(
+        output.lines().any(
+            |line| line.starts_with(&place.settings().display().to_string())
+                && line.contains("port 4317")
+                && line.contains("turn the key")
+        ),
+        "where the port moved, setup says that a turn of the key is due: {output}"
+    );
+    // A setup that finds each profile as the daemon gives it writes none again.
+    let third = place.root.join("a third profile");
+    std::fs::create_dir_all(&third).unwrap();
+    let words = ["--config-dir", third.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(!output.contains("written again"), "{output}");
+    // The daemon moves again, and the person runs `--http` again on the profile set up first: it
+    // is refused as set up, and still written again with the port of now.
+    daemon.listens.set(4319);
+    let words = ["--config-dir", place.profile.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::FAILURE, "{errors}");
+    assert!(errors.contains("--undo first"), "{errors}");
+    assert!(
+        names(&place.settings(), 4319) && !names(&place.settings(), 4318),
+        "a second --http on a profile set up writes it again with the port of now: look at open in run in crates/hive/src/setup/claude/mod.rs: {errors}"
+    );
+    assert!(
+        output.lines().any(
+            |line| line.starts_with(&place.settings().display().to_string())
+                && line.contains("port 4318")
+                && line.contains("turn the key")
+        ),
+        "{output}"
+    );
+    for profile in [&place.profile, &other, &third] {
+        let words = ["--config-dir", profile.to_str().unwrap(), "--undo"];
+        let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    }
+    assert_eq!(read(&place.settings()), SETTINGS.to_vec());
+    assert!(!settings(&other).exists() && !settings(&third).exists());
+}
+
+/// A dry run of the form http asks the daemon nothing, names the key as a placeholder and writes
+/// nothing.
+#[test]
+fn a_dry_run_of_the_form_http_asks_the_daemon_nothing() {
+    let place = Place::new("setup-http-dry");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    let (code, output, errors) = place.run_with(
+        &named_words(&place, &["--http", "--dry-run"]),
+        &OsFiles,
+        &daemon,
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(output.contains(&format!("Bearer {DRY_KEY}")), "{output}");
+    assert!(daemon.asked().is_empty());
+    assert_eq!(read(&place.settings()), SETTINGS);
 }
 
 /// The node of a home is the one that the daemon wrote into its file of ids, a home without one
@@ -792,6 +1283,18 @@ fn the_status_line_runs_in_git_bash_where_the_harness_finds_it() {
         fn is_file(&self, path: &Path) -> bool {
             self.0.iter().any(|present| present == path)
         }
+        fn rights(&self, _: &Path) -> std::io::Result<Option<Rights>> {
+            unreachable!()
+        }
+        fn create_own(&self, _: &Path, _: &[u8]) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn put_rights(&self, _: &Path, _: &Rights) -> std::io::Result<()> {
+            unreachable!()
+        }
+        fn folders(&self, _: &Path) -> std::io::Result<Vec<String>> {
+            unreachable!()
+        }
     }
     let none = |_: &str| -> Option<OsString> { None };
     assert_eq!(
@@ -830,4 +1333,433 @@ fn the_status_line_runs_in_git_bash_where_the_harness_finds_it() {
         shell(&Present(vec![installed]), &root, System::Windows),
         Shell::Posix
     );
+}
+
+/// A refused form http asks the daemon for no key: the guards of the profiles, a link and a file
+/// that holds Hive's entries already, come before the key is drawn, so that none is left behind.
+#[test]
+fn a_form_http_that_every_profile_refuses_draws_no_key() {
+    let place = Place::new("setup-http-no-key");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let words = named_words(&place, &["--http"]);
+    let daemon = FakeDaemon::new();
+    let (code, _, errors) = place.run_with(&words, &Linked, &daemon);
+    assert_eq!(code, ExitCode::FAILURE, "{errors}");
+    assert!(errors.contains("is a link"), "{errors}");
+    assert!(
+        daemon.asked().is_empty(),
+        "a link is refused before the key is drawn: look at http_form in crates/hive/src/setup/claude/mod.rs"
+    );
+    let (code, _, errors) = place.run_with(&named_words(&place, &[]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let set_up = read(&place.settings());
+    let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::FAILURE, "{errors}");
+    assert!(errors.contains("--undo first"), "{errors}");
+    assert!(
+        daemon.asked().is_empty(),
+        "a file that holds Hive's entries already is refused before the key is drawn: look at http_form in crates/hive/src/setup/claude/mod.rs"
+    );
+    assert_eq!(read(&place.settings()), set_up, "nothing is written");
+}
+
+/// The dry run of undo names the key `<key>`, as that of setup does, with a record and without
+/// one, and writes nothing.
+#[test]
+fn a_dry_run_of_undo_does_not_show_the_key() {
+    let place = Place::new("setup-http-undo-dry");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    let (code, _, errors) = place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let key = daemon.key().expect("the daemon drew a key");
+    let set_up = read(&place.settings());
+    let record = record_folder(&place.home, &place.key());
+    let kept = record::read(&OsFiles, &record).unwrap();
+    let (code, output, errors) = place.run_with(
+        &named_words(&place, &["--undo", "--dry-run"]),
+        &OsFiles,
+        &daemon,
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(output.contains(&format!("Bearer {DRY_KEY}")), "{output}");
+    assert!(
+        !output.contains(&key),
+        "the dry run of undo shows no key: look at shown_diff in crates/hive/src/setup/claude/mod.rs: {output}"
+    );
+    assert_eq!(read(&place.settings()), set_up, "nothing is written");
+    assert_eq!(record::read(&OsFiles, &record).unwrap(), kept);
+    // Without the record, as under another home.
+    std::fs::remove_dir_all(&record).unwrap();
+    let (_, output, _) = place.run_with(
+        &named_words(&place, &["--undo", "--dry-run"]),
+        &OsFiles,
+        &daemon,
+    );
+    assert!(output.contains(&format!("Bearer {DRY_KEY}")), "{output}");
+    assert!(
+        !output.contains(&key),
+        "the dry run of undo without a record shows no key: look at unrecorded in crates/hive/src/setup/claude/mod.rs: {output}"
+    );
+    assert_eq!(read(&place.settings()), set_up, "nothing is written");
+}
+
+/// No dry run shows the value of a header `Authorization`, whatever its scheme, nor the token after
+/// a `Bearer` elsewhere in the file.
+#[test]
+fn a_dry_run_shows_no_value_of_a_header_authorization() {
+    let text = br#"{"headers": {"Authorization" : "Basic aW52ZW50ZWQ6a2V5"}, "a": {"authorization":"Bearer an.invented-key"}, "b": {"AUTHORIZATION":"an\"invented key"}, "c": {"Authorization":""}, "command": "curl -H 'X: Bearer invented'"}"#;
+    assert_eq!(
+        String::from_utf8(masked(text)).unwrap(),
+        r#"{"headers": {"Authorization" : "Basic <key>"}, "a": {"authorization":"Bearer <key>"}, "b": {"AUTHORIZATION":"an\"invented <key>"}, "c": {"Authorization":""}, "command": "curl -H 'X: Bearer <key>'"}"#,
+        "look at masked in crates/hive/src/setup/claude/mod.rs"
+    );
+    // A hook of the person's of the type http, with a header of the scheme Basic.
+    let place = Place::new("setup-http-basic");
+    let person = br#"{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "http",
+            "url": "http://127.0.0.1:9/invented",
+            "headers": { "Authorization": "Basic aW52ZW50ZWQ6a2V5" }
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+    std::fs::write(place.settings(), person).unwrap();
+    let daemon = FakeDaemon::new();
+    for more in [&["--dry-run"][..], &["--http", "--dry-run"]] {
+        let (code, output, errors) = place.run_with(&named_words(&place, more), &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert!(output.contains("Basic <key>"), "{output}");
+        assert!(!output.contains("aW52ZW50ZWQ6a2V5"), "{more:?}: {output}");
+    }
+    let (code, _, errors) = place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let (code, output, errors) = place.run_with(
+        &named_words(&place, &["--undo", "--dry-run"]),
+        &OsFiles,
+        &daemon,
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(output.contains("Basic <key>"), "{output}");
+    assert!(!output.contains("aW52ZW50ZWQ6a2V5"), "{output}");
+}
+
+/// Setup writes a profile of the form again where the key that its hooks name is not the one that
+/// the daemon gives, and not where only the bytes of the file differ, as after the harness wrote
+/// it again in its own layout.
+#[test]
+fn setup_writes_again_a_profile_whose_key_differs_and_not_one_whose_bytes_alone_do() {
+    let place = Place::new("setup-key-moved");
+    let other = place.root.join("another profile");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    let words = ["--config-dir", place.profile.to_str().unwrap(), "--http"];
+    let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    // The harness writes the file again, in its own layout, with a value of the person's.
+    let mut value: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+    value["theme"] = serde_json::json!("dark");
+    let laid_out = serde_json::to_vec(&value).unwrap();
+    std::fs::write(place.settings(), &laid_out).unwrap();
+    let words = ["--config-dir", other.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(
+        !output.contains("written again"),
+        "a file whose hooks name the port and the key of now is not written again: look at rewrite in crates/hive/src/setup/claude/mod.rs: {output}"
+    );
+    assert_eq!(read(&place.settings()), laid_out);
+    // The daemon gives another key on the same port, as after its file was lost.
+    *daemon.key.borrow_mut() = Some("another-invented-key-0000000000000".to_owned());
+    let third = place.root.join("a third profile");
+    std::fs::create_dir_all(&third).unwrap();
+    let words = ["--config-dir", third.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let line = output
+        .lines()
+        .find(|line| line.starts_with(&place.settings().display().to_string()))
+        .unwrap_or_else(|| panic!("the profile is written again: {output}"));
+    assert!(line.contains("with the key"), "{line}");
+    assert!(!line.contains("turn the key"), "{line}");
+    assert!(
+        String::from_utf8(read(&place.settings()))
+            .unwrap()
+            .contains("Bearer another-invented-key-0000000000000")
+    );
+}
+
+/// The files of the system, but that the system refuses to put the rights of a file back.
+struct Refusing;
+
+impl Files for Refusing {
+    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        OsFiles.read(path)
+    }
+    fn link(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        OsFiles.link(path)
+    }
+    fn create(&self, path: &Path, bytes: &[u8], like: Option<&Path>) -> std::io::Result<()> {
+        OsFiles.create(path, bytes, like)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        OsFiles.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        OsFiles.remove(path)
+    }
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        OsFiles.folder(path)
+    }
+    fn remove_folder(&self, path: &Path) -> std::io::Result<()> {
+        OsFiles.remove_folder(path)
+    }
+    fn resolve(&self, folder: &Path) -> Option<PathBuf> {
+        OsFiles.resolve(folder)
+    }
+    fn is_file(&self, path: &Path) -> bool {
+        OsFiles.is_file(path)
+    }
+    fn rights(&self, path: &Path) -> std::io::Result<Option<Rights>> {
+        OsFiles.rights(path)
+    }
+    fn create_own(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        OsFiles.create_own(path, bytes)
+    }
+    fn put_rights(&self, _: &Path, _: &Rights) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "an invented refusal",
+        ))
+    }
+    fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
+        OsFiles.folders(folder)
+    }
+}
+
+/// Where the system refuses the rights before setup, undo writes the file all the same, readable
+/// by its owner alone, and says that they are not put back.
+#[test]
+fn undo_says_where_the_rights_before_are_not_put_back() {
+    let place = Place::new("setup-http-refused");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    let (code, _, errors) = place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let (code, output, errors) =
+        place.run_with(&named_words(&place, &["--undo"]), &Refusing, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(
+        read(&place.settings()),
+        SETTINGS,
+        "undo gives the bytes before"
+    );
+    assert!(
+        output.contains("are not put back (an invented refusal)"),
+        "undo says that the rights are not put back: look at undo in crates/hive/src/setup/claude/mod.rs: {output}"
+    );
+    assert!(!output.contains("hands down"), "{output}");
+    // The file keeps the rights that undo made it with, its owner's alone, which are never wider
+    // than those found or those of setup.
+    #[cfg(unix)]
+    assert_eq!(
+        mode_of(&place.settings()),
+        Some(0o600),
+        "look at write_whole_as in crates/hive/src/setup/claude/files.rs"
+    );
+    #[cfg(windows)]
+    {
+        let kept = crate::daemon::home::testing::acl::dacl_of(&place.settings());
+        assert!(
+            kept.protected && kept.others.is_empty(),
+            "look at write_whole_as in crates/hive/src/setup/claude/files.rs: {kept:?}"
+        );
+    }
+}
+
+/// The owner, whether the DACL is protected, and the entries of the DACL in order, of the rights
+/// of a file on Windows: what a test compares, and not the text, whose marks of control the system
+/// works out again.
+#[cfg(windows)]
+fn entries_of(rights: Option<Rights>) -> (String, bool, Vec<String>) {
+    let Some(Rights::Descriptor(text)) = rights else {
+        panic!("the rights of a file on Windows are a descriptor: {rights:?}");
+    };
+    let dacl = text.find("D:").expect("the rights hold a DACL");
+    let owner = text[..dacl].trim_start_matches("O:").to_owned();
+    let rest = &text[dacl + 2..];
+    let marks = &rest[..rest.find('(').unwrap_or(rest.len())];
+    let mut entries: Vec<String> = rest[marks.len()..]
+        .split_inclusive(')')
+        .map(str::to_owned)
+        .collect();
+    entries.sort();
+    (owner, marks.contains('P'), entries)
+}
+
+/// On Windows the settings file that holds the key admits no account but its owner and SYSTEM,
+/// whatever its folder hands down, and undo gives back the owner and the DACL that it had: its own
+/// entries, and where it was not protected, those that its folder hands down at the undo.
+#[cfg(windows)]
+#[test]
+fn on_windows_the_form_http_holds_the_key_for_its_owner_alone_and_undo_puts_the_rights_back() {
+    use crate::daemon::home::testing::acl;
+    let place = Place::new("setup-http-dacl");
+    // A profile in a folder that every user of the computer reads.
+    let shared = place.root.join("shared profile");
+    acl::read_by_every_user(&shared);
+    let file = settings(&shared);
+    std::fs::write(&file, SETTINGS).unwrap();
+    assert!(
+        !acl::dacl_of(&file).others.is_empty(),
+        "the file takes the rights of its folder"
+    );
+    let inherited = OsFiles.rights(&file).unwrap();
+    let daemon = FakeDaemon::new();
+    let set_up = || {
+        let words = ["--config-dir", shared.to_str().unwrap(), "--http"];
+        let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    };
+    let undo = || {
+        let words = ["--config-dir", shared.to_str().unwrap(), "--undo"];
+        let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert!(!output.contains("not put back"), "{output}");
+        assert_eq!(read(&file), SETTINGS);
+    };
+    // What the folder hands down to a file made in it now.
+    let handed_down = || {
+        let fresh = shared.join("fresh.json");
+        std::fs::write(&fresh, b"{}").unwrap();
+        let rights = OsFiles.rights(&fresh).unwrap();
+        std::fs::remove_file(&fresh).unwrap();
+        entries_of(rights)
+    };
+    set_up();
+    let written = acl::dacl_of(&file);
+    assert!(
+        written.protected
+            && written.owned_by_the_user
+            && written.names_the_owner
+            && written.names_system
+            && written.others.is_empty(),
+        "the file that holds the key admits its owner and SYSTEM alone: look at create_own in crates/hive/src/setup/claude/files.rs: {written:?}"
+    );
+    undo();
+    assert_eq!(
+        entries_of(OsFiles.rights(&file).unwrap()),
+        entries_of(inherited),
+        "undo gives back the rights that the folder handed down"
+    );
+
+    // The folder hands down another entry after setup: the file takes it at the undo, as it
+    // takes what its folder hands down.
+    set_up();
+    acl::set_dacl(
+        &shared,
+        &format!(
+            "D:(A;OICI;FA;;;{})(A;OICI;GRGX;;;BU)(A;OICI;FR;;;AU)",
+            acl::user_text()
+        ),
+    );
+    undo();
+    let now = entries_of(OsFiles.rights(&file).unwrap());
+    assert!(
+        now.2.iter().any(|entry| entry.ends_with(";;;AU)")),
+        "the entry that the folder hands down since setup reaches the file: look at descriptor::put in crates/hive/src/setup/claude/files.rs: {now:?}"
+    );
+    assert_eq!(now, handed_down());
+
+    // A file with an entry of its own, which its folder does not hand down, beside those that it
+    // does. `SetFileSecurityW` protects a DACL that it sets, so the file takes it through the
+    // calls of undo.
+    let user = acl::user_text();
+    OsFiles
+        .put_rights(
+            &file,
+            &Rights::Descriptor(format!("O:{user}D:(A;;FA;;;{user})")),
+        )
+        .unwrap();
+    // The entry as the system writes it: an account that has an alias of SDDL, such as the
+    // built-in Administrator (`LA`), is named by the alias and not by its SID. The file belongs
+    // to the account that runs the test, so its owner names that account the same way.
+    let owner = entries_of(OsFiles.rights(&file).unwrap()).0;
+    let mut expected = handed_down();
+    expected.2.push(format!("(A;;FA;;;{owner})"));
+    expected.2.sort();
+    assert_eq!(entries_of(OsFiles.rights(&file).unwrap()), expected);
+    set_up();
+    undo();
+    assert_eq!(
+        entries_of(OsFiles.rights(&file).unwrap()),
+        expected,
+        "undo gives back the entry of the file's own and those that its folder hands down: look at undo in crates/hive/src/setup/claude/mod.rs"
+    );
+
+    // A file whose DACL is protected keeps it as it was, and takes nothing from its folder.
+    acl::set_dacl(
+        &file,
+        &format!("D:P(A;;FA;;;{})(A;;FR;;;BU)", acl::user_text()),
+    );
+    let found = OsFiles.rights(&file).unwrap();
+    set_up();
+    assert_ne!(OsFiles.rights(&file).unwrap(), found);
+    undo();
+    assert_eq!(
+        entries_of(OsFiles.rights(&file).unwrap()),
+        entries_of(found),
+        "undo gives back the protected DACL found"
+    );
+}
+
+/// On Windows, where the owner that the record holds is one that the account may not give, undo
+/// puts the DACL back all the same and says that the owner is not.
+#[cfg(windows)]
+#[test]
+fn on_windows_undo_says_where_the_owner_is_not_put_back() {
+    let place = Place::new("setup-http-owner");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let found = OsFiles.rights(&place.settings()).unwrap();
+    let daemon = FakeDaemon::new();
+    let (code, _, errors) = place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    // The record names SYSTEM as the owner before setup, as a file of another account would.
+    let http = record_folder(&place.home, &place.key()).join("http.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&http).unwrap()).unwrap();
+    let text = value["descriptor"].as_str().unwrap().to_owned();
+    let dacl = &text[text.find("D:").unwrap()..];
+    value["descriptor"] = serde_json::json!(format!("O:SY{dacl}"));
+    std::fs::write(&http, serde_json::to_vec(&value).unwrap()).unwrap();
+    let (code, output, errors) =
+        place.run_with(&named_words(&place, &["--undo"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(read(&place.settings()), SETTINGS);
+    let now = entries_of(OsFiles.rights(&place.settings()).unwrap());
+    let found = entries_of(found);
+    assert_eq!((now.1, &now.2), (found.1, &found.2), "the DACL is put back");
+    if now.0 == "SY" {
+        // An account that holds the right to give any owner, as a runner of CI may.
+        assert!(!output.contains("not put back"), "{output}");
+    } else {
+        assert!(
+            output.contains("the DACL is put back, and the owner is not"),
+            "undo says that the owner is not put back: look at descriptor::put in crates/hive/src/setup/claude/files.rs: {output}"
+        );
+        assert!(
+            !output.contains("keeps"),
+            "undo says nothing of the DACL that is put back: {output}"
+        );
+        assert_eq!(now.0, found.0, "the file keeps the owner that undo gave it");
+    }
 }

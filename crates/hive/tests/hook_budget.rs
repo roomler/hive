@@ -1,7 +1,8 @@
 //! The shim and the status line command through the binary, as the harness runs them: a session
 //! that the fake harness of the test kit plays through the settings that setup writes, into a
 //! daemon of the test, whole and with the daemon stopped halfway; the budget of a hook; the form
-//! of the command; the stamp; and the end of a status line that the harness cancels.
+//! of the command; the stamp; and the end of a status line that the harness cancels. The hooks of
+//! the form `http`, which the harness posts itself, are played and measured alike.
 //!
 //! The fake harness plays the cases of Claude Code of the test kit (`hive_testkit::fake::claude`)
 //! from a profile that a test makes as a person makes one: its settings file names the home of
@@ -14,7 +15,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
@@ -419,6 +420,60 @@ fn set_up(binary: &Path, profile: PathBuf, home: &Path) -> PathBuf {
     profile
 }
 
+/// A profile of Claude Code in the folder `profile` whose hooks are in the form `http`, for the
+/// daemon of the home `home`: its settings name `home` under `env`, and hold the entries that
+/// `hive setup claude --http` writes, with the key that the daemon gives on
+/// `POST /daemon/hook-key`. The command refuses the form where the daemon does not start at logon,
+/// which no daemon of a test does, so the test writes what setup plans itself.
+fn set_up_http(profile: PathBuf, home: &Path) -> PathBuf {
+    use hive::cli::client::Client;
+    use hive::setup::claude::{OsFiles, shell};
+    use hive_claude::setup::{Entries, Form, hook_url, plan, status_line_command};
+    use hive_core::id::ProfileKey;
+    use hive_core::place::System;
+    let profile = made(profile);
+    let client = Client::find(home).unwrap_or_else(|why| panic!("no daemon in the home: {why}"));
+    let answered = client
+        .ask("POST", "/daemon/hook-key", b"{}", WAIT)
+        .unwrap_or_else(|why| panic!("the daemon gives no key: {why}"));
+    assert_eq!(
+        answered.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answered.body)
+    );
+    let given: Value = serde_json::from_slice(&answered.body).expect("the key reads");
+    let port = given["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .expect("a port");
+    let mut env = serde_json::Map::new();
+    env.insert(HOME_VAR.to_owned(), Value::from(home.display().to_string()));
+    let before = format!("{:#}\n", serde_json::json!({ "env": env }));
+    let key = ProfileKey::try_from("0123456789abcdef".to_owned()).expect("a key of a profile");
+    let home_text = home.display().to_string();
+    let env = |name: &str| std::env::var_os(name);
+    let entries = Entries {
+        binary: HIVE.to_owned(),
+        status_line: status_line_command(
+            HIVE,
+            &key,
+            Some(&home_text),
+            System::here(),
+            shell(&OsFiles, &env, System::here()),
+        ),
+        home: Some(home_text.clone()),
+        form: Form::Http {
+            url: hook_url(port),
+            key: given["key"].as_str().expect("a key").to_owned(),
+        },
+    };
+    let planned = plan(Some(before.as_bytes()), &entries).expect("setup plans");
+    std::fs::write(profile.join("settings.json"), &planned.after)
+        .expect("the settings of the profile are written");
+    profile
+}
+
 /// The key of the profile that setup wrote into the command of its status line, after
 /// `--profile` and before the home that follows it.
 fn profile_key(profile: &Path) -> String {
@@ -441,6 +496,26 @@ fn profile_key(profile: &Path) -> String {
 /// session says. The play ends with the code 0, and each hook and each run of the status line
 /// ends with the code 0 and says nothing on its standard error, or the test fails with that file.
 fn play(profile: &Path, work: &Path, case: Case, order: &str, flags: &[&str]) -> String {
+    let debug = play_to_its_end(profile, work, case, order, flags);
+    for line in debug.lines() {
+        let fine = if line.starts_with("Hooks: ") {
+            line.ends_with(" moved to the background")
+                || (line.contains(" finished with status 0; ") && line.ends_with("stderr: \"\""))
+                || line.contains(" answered with status 200; body: ")
+        } else {
+            line.starts_with("Status line: ") && line.ends_with(" finished with status 0")
+        };
+        assert!(
+            fine,
+            "each hook and each run of the status line ends with the code 0 and says nothing: {line}\n{debug}"
+        );
+    }
+    debug
+}
+
+/// Plays `case` as [`play`] does, and gives what the debug file of the session says, whatever
+/// each hook did: the play alone ends with the code 0.
+fn play_to_its_end(profile: &Path, work: &Path, case: Case, order: &str, flags: &[&str]) -> String {
     let program =
         program().unwrap_or_else(|NotBuilt(why)| panic!("the fake harness is not there: {why}"));
     let mut command = Command::new(program);
@@ -469,18 +544,6 @@ fn play(profile: &Path, work: &Path, case: Case, order: &str, flags: &[&str]) ->
         case.name(),
         String::from_utf8_lossy(&played.stderr)
     );
-    for line in debug.lines() {
-        let fine = if line.starts_with("Hooks: ") {
-            line.ends_with(" moved to the background")
-                || (line.contains(" finished with status 0; ") && line.ends_with("stderr: \"\""))
-        } else {
-            line.starts_with("Status line: ") && line.ends_with(" finished with status 0")
-        };
-        assert!(
-            fine,
-            "each hook and each run of the status line ends with the code 0 and says nothing: {line}\n{debug}"
-        );
-    }
     debug
 }
 
@@ -685,6 +748,122 @@ fn a_session_played_through_the_settings_of_setup_reaches_the_log_as_the_adapter
         .stop(WAIT)
         .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
     assert!(!stopped.api_file_left, "{stopped:?}");
+}
+
+/// Sessions with a sub-agent and with a call that the person allows, played in the form `http`
+/// into a daemon, the key of the daemon in the header of each hook, reach the log as the adapter
+/// reads them, every hook but the start posted by the harness itself.
+#[test]
+fn a_session_played_in_the_form_http_reaches_the_log_as_the_adapter_reads_it() {
+    let _turn = turn();
+    let mut daemon = Daemon::start(Path::new(HIVE), WAIT)
+        .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
+    let place = Home::new("played-http").expect("a folder of the test");
+    let work = made(place.folder().join("shop"));
+    let profile = set_up_http(place.folder().join("profile"), daemon.home());
+    // The events of the hooks of the whole log: those of a sub-agent are of its own session.
+    let of_hooks = |log: &[Value]| {
+        let mut read: Vec<_> = log
+            .iter()
+            .filter(|event| event["source"] == "hook")
+            .map(keyed)
+            .collect();
+        read.sort();
+        read
+    };
+    let mut expected = Vec::new();
+    for (at, case) in [Case::WorkerWaited, Case::Allowed].into_iter().enumerate() {
+        let session = format!("{PLAYED}-{}", at + 1);
+        let debug = play(
+            &profile,
+            &work,
+            case,
+            "harness",
+            &["--session-id", &session],
+        );
+        assert!(
+            debug.contains(" answered with status 200; body: "),
+            "the hooks are posted in the form http: {debug}"
+        );
+        let run = run_of(&session, Start::New, &work, &profile, Order::Harness);
+        expected.extend(read_in_process(case, &run));
+        expected.sort();
+        until(|| (of_hooks(&logged(daemon.home())) == expected).then_some(()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "within {WAIT:?} the log holds of the hooks after the case `{}` {:#?}, and the adapter reads {expected:#?}",
+                    case.name(),
+                    of_hooks(&logged(daemon.home()))
+                )
+            });
+    }
+    let stopped = daemon
+        .stop(WAIT)
+        .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
+    assert!(!stopped.api_file_left, "{stopped:?}");
+}
+
+/// With the daemon stopped between two sessions of a profile in the form `http`, the second plays
+/// to its end: each hook of that form finds no daemon and fails as an error that does not block,
+/// which the debug file of the fake harness counts, and the start, which stays a command, keeps its
+/// input in the spool of the home. What the lost hooks said comes back with the import of the
+/// transcript (block B13).
+#[test]
+fn with_the_daemon_stopped_a_session_in_the_form_http_finishes_and_its_hooks_are_lost() {
+    let _turn = turn();
+    let mut daemon = Daemon::start(Path::new(HIVE), WAIT)
+        .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
+    let place = Home::new("http-down").expect("a folder of the test");
+    let work = made(place.folder().join("shop"));
+    let profile = set_up_http(place.folder().join("profile"), daemon.home());
+    let first = format!("{PLAYED}-1");
+    let _ = play(
+        &profile,
+        &work,
+        Case::Prompt,
+        "harness",
+        &["--session-id", &first],
+    );
+    let stopped = daemon
+        .stop(WAIT)
+        .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
+    assert!(!stopped.api_file_left, "{stopped:?}");
+    let second = format!("{PLAYED}-2");
+    let debug = play_to_its_end(
+        &profile,
+        &work,
+        Case::Prompt,
+        "harness",
+        &["--session-id", &second],
+    );
+    let settings = Settings::of(&profile).expect("the settings of the profile read");
+    let run = run_of(&second, Start::New, &work, &profile, Order::Harness);
+    let (mut of_http, mut of_command) = (0, 0);
+    for fired in Case::Prompt.points(&run) {
+        for handler in settings.handlers(fired.point, fired.matched.as_deref()) {
+            if handler.http.is_some() {
+                of_http += 1;
+            } else {
+                of_command += 1;
+            }
+        }
+    }
+    let lost = debug
+        .lines()
+        .filter(|line| line.contains(" failed with a non-blocking error: "))
+        .count();
+    assert!(of_http > 0, "the case fires hooks of the form http");
+    assert_eq!(
+        lost, of_http,
+        "each hook of the form http is lost and counted, and no other: {debug}"
+    );
+    assert_eq!(
+        spool::waiting(daemon.home())
+            .map(|spooled| spooled.len())
+            .ok(),
+        Some(of_command),
+        "the start of the session waits in the spool: {debug}"
+    );
 }
 
 /// A call that the person refused reaches the log alike whatever the order in which the daemon
@@ -1123,6 +1302,10 @@ fn the_share_is_held_everywhere_but_on_a_runner_of_windows_hosted_by_github() {
 /// runner that a person hosts. The test knows such a runner by the variable
 /// `RUNNER_ENVIRONMENT`, which GitHub sets to `github-hosted` on a runner that it hosts, as the
 /// load test of the daemon does.
+///
+/// The round trip of a hook of the form `http` is not held there either: its test prints the 99th
+/// percentile and holds each round trip within [`HANG`] alone, since the same syncs of the daemon
+/// lie beneath it.
 mod load {
     use super::*;
 
@@ -1332,6 +1515,156 @@ mod load {
             "a hook that Hive makes slow fails its share: {}",
             share.said(&case, SLOW_CALLS)
         );
+    }
+
+    /// The request of the hook of the form `http` that the settings register at the point of
+    /// `fired`: the address of its URL, and the head that the harness sends before the input, with
+    /// the headers of the handler. `None` where the point has no such hook.
+    fn http_of(settings: &Settings, fired: &Fired) -> Option<(SocketAddr, String)> {
+        let handler = settings
+            .handlers(fired.point, fired.matched.as_deref())
+            .into_iter()
+            .next()?;
+        let http = handler.http.as_ref()?;
+        let (authority, path) = http.url.strip_prefix("http://")?.split_once('/')?;
+        let address: SocketAddr = authority.parse().ok()?;
+        let mut head = format!(
+            "POST /{path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            fired.input.len()
+        );
+        for (name, value) in &http.headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        Some((address, head))
+    }
+
+    /// Posts the input of `fired` as the harness posts a hook of the form `http`, on a connection
+    /// of its own, and gives how long the round trip took on the real clock that the budget is
+    /// about: from the connect to the whole answer, which is `200`.
+    fn posted(settings: &Settings, fired: &Fired) -> Duration {
+        let (address, head) = http_of(settings, fired).expect("a hook of the form http");
+        let deadline = Deadline::after(WAIT);
+        let mut stream = TcpStream::connect(address)
+            .unwrap_or_else(|why| panic!("no connection to the daemon: {why}"));
+        stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+        stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(fired.input.as_bytes()))
+            .unwrap_or_else(|why| panic!("the hook is not sent: {why}"));
+        let mut answer = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !answer.ends_with(b"\r\n\r\n") {
+            stream
+                .read_exact(&mut byte)
+                .unwrap_or_else(|why| panic!("the head of the answer does not come: {why}"));
+            answer.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&answer).into_owned();
+        let length = head
+            .split("\r\n")
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; length];
+        stream
+            .read_exact(&mut body)
+            .unwrap_or_else(|why| panic!("the body of the answer does not come: {why}"));
+        let took = WAIT.saturating_sub(deadline.left());
+        assert!(
+            head.starts_with("HTTP/1.1 200"),
+            "the daemon takes the hook at {}: {head}{}",
+            fired.point,
+            String::from_utf8_lossy(&body)
+        );
+        took
+    }
+
+    /// How long the points of `beat`, fired together, took until the daemon answered each: the
+    /// harness waits for every hook of the form `http`.
+    fn together(settings: &Settings, beat: &[Fired]) -> Duration {
+        thread::scope(|scope| {
+            let posts: Vec<_> = beat
+                .iter()
+                .map(|fired| scope.spawn(move || posted(settings, fired)))
+                .collect();
+            posts
+                .into_iter()
+                .map(|post| post.join().expect("a post ends"))
+                .max()
+                .unwrap_or_default()
+        })
+    }
+
+    /// The round trip of a hook of the form `http`, which the harness posts itself with no process
+    /// and so with no start of a process beneath it: within [`BUDGET`] at the 99th percentile over
+    /// a hundred calls with the daemon up, and at the ends of a turn and of a call with the hooks
+    /// of the points beside them, each round trip within [`HANG`]. On a runner of Windows that
+    /// GitHub hosts the 99th percentile is printed and not held, as the share of the form
+    /// `command` is (the doc of the module). Each call posts the input of a point of a case of
+    /// the fake harness to the URL that the settings name, with the headers of its handler and so
+    /// the key of the daemon, as the fake harness posts it.
+    #[test]
+    fn the_round_trip_of_a_hook_of_the_form_http_stays_within_fifty_ms_at_p99_over_100_calls() {
+        let _turn = turn();
+        let mut daemon = Daemon::start(Path::new(HIVE), WAIT)
+            .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
+        let place = Home::new("budget-http").expect("a folder of the test");
+        let work = made(place.folder().join("shop"));
+        let profile = set_up_http(place.folder().join("profile"), daemon.home());
+        let settings = Settings::of(&profile).expect("the settings of the profile read");
+        let run = run_of(PLAYED, Start::New, &work, &profile, Order::Harness);
+        let points: Vec<Fired> = Case::Allowed
+            .points(&run)
+            .into_iter()
+            .filter(|fired| http_of(&settings, fired).is_some())
+            .collect();
+        assert!(!points.is_empty(), "the case holds hooks of the form http");
+        let up: Vec<Duration> = (0..CALLS)
+            .map(|n| posted(&settings, &points[n % points.len()]))
+            .collect();
+        let ends: Vec<Vec<Fired>> = Case::all()
+            .flat_map(|case| case.beats(&run))
+            .filter_map(|beat| match beat {
+                Beat::Together { fired, .. } => Some(fired),
+                _ => None,
+            })
+            .map(|fired| {
+                fired
+                    .into_iter()
+                    .filter(|one| http_of(&settings, one).is_some())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|fired| fired.len() > 1 && fired.iter().any(|one| waits(one.point)))
+            .collect();
+        assert!(
+            ends.iter()
+                .any(|beat| beat.iter().any(|one| one.point == "Stop")),
+            "an end of a turn with hooks beside it: {ends:#?}"
+        );
+        let at_ends: Vec<Duration> = (0..CALLS)
+            .map(|n| together(&settings, &ends[n % ends.len()]))
+            .collect();
+        let stopped = daemon
+            .stop(WAIT)
+            .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
+        assert!(!stopped.api_file_left, "{stopped:?}");
+        let holds = Holds::here();
+        for (case, took) in [
+            ("with the daemon up", up),
+            ("at an end with hooks beside it", at_ends),
+        ] {
+            let [p50, p90, p99, most] = percentiles(took);
+            let said = format!(
+                "the form http, {case}, over {CALLS} calls: p50 {p50:?}, p90 {p90:?}, p99 {p99:?}, the most {most:?}"
+            );
+            println!("{said}");
+            assert!(most <= HANG, "a round trip past {HANG:?}: {said}");
+            if holds == Holds::Share {
+                assert!(p99 <= BUDGET, "over the budget of {BUDGET:?}: {said}");
+            }
+        }
     }
 }
 
