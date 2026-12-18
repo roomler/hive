@@ -52,6 +52,14 @@
 //! files again at its next start, and the record of the hooks taken keeps each from being taken
 //! twice (`taken.rs`).
 //!
+//! # Before a read
+//!
+//! A hook that its shim kept here was fired before any read of the API that comes after the keep,
+//! and the views that answer the read hold it. So before the hub serves a read, the daemon hands
+//! every hook of the spool, of every harness and session, to the keeper ahead of it through
+//! [`hand_until`], as before a hook that ends a turn, and the read waits for their jobs (the
+//! handler of `listen.rs`, The serving).
+//!
 //! # The bound
 //!
 //! The spool of one harness holds at most the files and the bytes of a [`Bound`]; the shim passes
@@ -480,7 +488,8 @@ pub fn drain_holding<G>(
 }
 
 /// What [`hand_until`] asks of the one that hands the hooks of the spool ahead of a hook that ends
-/// a turn or a session (the module doc, Before a hook that ends a turn or a session).
+/// a turn or a session, or ahead of a read (the module doc, Before a hook that ends a turn or a
+/// session, and Before a read).
 pub trait Handing<W> {
     /// Whether to read the file of `hook` and hand its hook, asked before each read of it: a hook
     /// that it leaves as it is, as one that it knows to be of another session, is not read. After
