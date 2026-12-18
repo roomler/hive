@@ -1,7 +1,7 @@
 # The price list of the test kit, `MODELS` of `crates/hive-testkit/src/runner/bench.rs`, written as a
 # price table. Amounts are US dollars per million tokens. The kit's cache writes live five minutes.
-# The test `the_samples_cost_what_their_views_say` holds this file to the kit: a price that differs
-# makes the money of a sample differ.
+# The test `the_kit_prices_are_the_kit_s_models` of `samples.test.mjs` holds this file to that list, and
+# the tests of the samples beside it hold its prices to the money of the views of every sample log.
 
 as_of = 2000-01-01
 
