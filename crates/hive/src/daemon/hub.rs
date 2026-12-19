@@ -185,7 +185,7 @@ use super::ends::{Ends, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::keep::{Busy, Keeper};
-use super::live::{Growth, OwnReader, Place, Places, Watch};
+use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
@@ -1584,9 +1584,10 @@ where
         self.growth.waits()
     }
 
-    /// Ends every live stream after the frame under way: the stop of the daemon.
-    pub fn end_streams(&self) {
-        self.growth.end();
+    /// The end of every live stream after the frame under way, which the stop of the daemon takes
+    /// at the start of the serving and sends without the lock of the hub (`listen.rs`, The stop).
+    pub fn ending(&self) -> Ending {
+        self.growth.ending()
     }
 
     /// The frames of a stream up to its `caught_up`, as a test without a socket reads them: the

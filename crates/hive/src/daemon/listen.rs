@@ -331,6 +331,13 @@
 //! watches it, and the stop does not wait for that thread. A daemon that the system ends at once,
 //! as a crash, `kill -9` or a loss of power does, leaves the file, and a client that finds its port
 //! closed finds no daemon.
+//!
+//! The stop takes no lock of the hub before its grace begins. It ends the live streams through a
+//! handle that it took from the hub at the start of the serving (`live::Ending`), and not under the
+//! lock of the hub, which a call under way holds as long as it runs, as a read of the API over a
+//! large log may. Such a call runs on to its end on a blocking thread that the stop does not wait
+//! for. The drain is the one part of the stop that waits for the lock of the hub: a pass hands each
+//! hook under that lock, and the stop joins the drain.
 
 use core::fmt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1065,8 +1072,12 @@ pub fn serve_within(
         token,
         watching,
     } = started;
-    // The record of the hooks taken, which the stop closes before it lets go of the lock.
-    let takes = hub.lock().unwrap_or_else(PoisonError::into_inner).takes();
+    // The record of the hooks taken, which the stop closes before it lets go of the lock, and the
+    // end of the live streams, which the stop sends without the lock of the hub.
+    let (takes, ending) = {
+        let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        (hub.takes(), hub.ending())
+    };
     let mut parts = match started_parts(&home, &diagnostics, port, &hub) {
         Ok(parts) => parts,
         Err(error) => {
@@ -1079,15 +1090,16 @@ pub fn serve_within(
     let asked = Arc::new(Notify::new());
     let first = home.clone();
     let heard = Arc::clone(&asked);
-    let ending = Arc::clone(&hub);
     let stopped = async move {
         tokio::select! {
             () = stopped => {}
             () = heard.notified() => {}
         }
         let _ = remove_api_file(&first);
-        // Each live stream ends after the frame under way, so that the grace waits on none.
-        let _ = on_the_hub(&ending, |hub| hub.end_streams()).await;
+        // Each live stream ends after the frame under way, so that the grace waits on none. The
+        // end takes no lock of the hub, which a call under way may hold for minutes, so that the
+        // grace begins here (the module doc, The stop).
+        ending.end();
     };
     let stopping = Arc::new(Stopping::default());
     let drain = Arc::new(Drain {
@@ -8065,6 +8077,35 @@ mod tests {
         assert!(
             matches!(&rest, Ok(rest) if rest.is_empty()),
             "the connection that held the stop is closed unanswered at the end of the grace: {rest:?}"
+        );
+    }
+
+    #[test]
+    fn a_call_that_holds_the_hub_holds_the_stop_no_longer_than_the_grace() {
+        let home = TestHome::new("held").expect("a home of the test");
+        let started = started(&home);
+        let hub = Arc::clone(&started.hub);
+        let (stop, served) = serving_within(
+            started,
+            Bounds {
+                grace: SHORT,
+                ..Bounds::DAEMON
+            },
+        );
+        taken(&home);
+        // The test holds the lock of the hub through the stop, as a call on the hub that runs
+        // long holds it, a read of the API over the log of a busy week among them.
+        let held = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = stop.send(());
+        let ended = served.recv_timeout(WAIT);
+        drop(held);
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "the serving still runs {WAIT:?} after the stop, held by a call that holds the lock of the hub, where the stop ends once its grace of {SHORT:?} has passed (the module doc, The stop): {ended:?}"
+        );
+        assert!(
+            !home.folder().join(API_FILE).exists(),
+            "api.json is removed at the stop"
         );
     }
 

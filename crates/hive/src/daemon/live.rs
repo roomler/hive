@@ -33,7 +33,9 @@
 //!   no lock held, and takes the lock of the hub only for what the views say of the events that it
 //!   read.
 //! - **The stop.** At the stop of the daemon each stream ends its body after the frame under way
-//!   ([`Growth::end`]), so its client reads a clean end and connects again after `retry`.
+//!   ([`Ending`]), so its client reads a clean end and connects again after `retry`. The stop
+//!   holds the end apart from the hub, and sends it without the lock of the hub, which a long call
+//!   may hold (`listen.rs`, The stop).
 //!
 //! The body is `axum::body::Body::from_stream` over [`Body`], which implements
 //! `futures_core::Stream`: hyper polls it for its next bytes, and it asks [`Live::next_frame`] for
@@ -94,10 +96,23 @@ impl Default for Places {
 #[derive(Debug)]
 pub struct Growth {
     newest: watch::Sender<Option<Position>>,
-    ending: watch::Sender<bool>,
+    ending: Arc<watch::Sender<bool>>,
     /// Where each open stream is, which a test that grows the log by hand waits on.
     #[cfg(test)]
     waits: Arc<Waits>,
+}
+
+/// The end of every stream of a daemon, which its stop takes from the hub at the start of the
+/// serving and sends without the lock of the hub, so that a call on the hub under way, however
+/// long, does not hold back the grace of the stop (`listen.rs`, The stop).
+#[derive(Clone, Debug)]
+pub struct Ending(Arc<watch::Sender<bool>>);
+
+impl Ending {
+    /// The daemon stops: each stream ends after the frame under way.
+    pub fn end(&self) {
+        self.0.send_replace(true);
+    }
 }
 
 /// What one stream watches: the newest position of the log, and the end of the streams.
@@ -114,7 +129,7 @@ impl Growth {
     pub fn new(newest: Option<Position>) -> Self {
         Self {
             newest: watch::Sender::new(newest),
-            ending: watch::Sender::new(false),
+            ending: Arc::new(watch::Sender::new(false)),
             #[cfg(test)]
             waits: Arc::default(),
         }
@@ -129,9 +144,9 @@ impl Growth {
         });
     }
 
-    /// The daemon stops: each stream ends after the frame under way.
-    pub fn end(&self) {
-        self.ending.send_replace(true);
+    /// The end of every stream, which the stop of the daemon holds apart from the hub ([`Ending`]).
+    pub fn ending(&self) -> Ending {
+        Ending(Arc::clone(&self.ending))
     }
 
     /// A watch of the newest position and of the end, for one stream.
@@ -717,7 +732,7 @@ mod tests {
             );
             let frame = live.next_frame().await.expect("an item");
             assert!(frame.contains("040506070803"), "{frame}");
-            growth.end();
+            growth.ending().end();
             assert_eq!(
                 live.next_frame().await,
                 None,
