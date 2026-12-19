@@ -227,7 +227,7 @@ Hive is installed for one user, with no rights of an administrator, by the binar
 
 | Part | Setup | Undo |
 |---|---|---|
-| The guard | a home whose database a newer Hive wrote stops setup before it changes anything, with the store's message | |
+| The guard | a home whose database a newer Hive wrote stops setup before it changes anything, with the store's message, and so does a database whose version of the schema cannot be read, with words that name the file and say why | |
 | The binary | the program writes its own bytes into `~/.local/bin` on macOS and Linux, or `%LOCALAPPDATA%\Programs\Hive\bin` on Windows, so a download's marks stay on the download. An upgrade stops the daemon through the installed binary first | removed, with the folders that setup made; on Windows, by a copy of the program once undo has ended |
 | The path | the value `Path` of `HKCU\Environment`, with its type kept, or one marked block in each start file of a shell that the user has | the value as it was, or the blocks taken out |
 | The start at logon | `hive daemon install`, or `hive daemon start` with `--no-logon` or in a session that reaches no start at logon | `hive daemon uninstall`, or `hive daemon stop` |

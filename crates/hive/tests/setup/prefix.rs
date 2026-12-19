@@ -371,6 +371,31 @@ fn a_newer_database_stops_setup_before_it_changes_anything() {
 }
 
 #[test]
+fn a_database_whose_version_cannot_be_read_stops_setup_before_it_changes_anything() {
+    let folders = Folders::new("setup-prefix-unread");
+    let home = folders.prefix_home();
+    fs::create_dir_all(&home).expect("the home is made");
+    let file = home.join(FILE);
+    fs::write(&file, b"no database").expect("the file is written");
+    let before = listed(folders.test.folder());
+    let mut words = vec!["--no-logon"];
+    words.extend(folders.config_dir());
+    let refused = folders.setup(this_build(), &words);
+    let outcome = outcome(&refused, 1);
+    assert_eq!(states(&outcome), [("guard".to_owned(), State::Failed)]);
+    let says = &outcome.steps[0].says;
+    assert!(
+        says.contains(&file.display().to_string()) && says.contains("cannot be read"),
+        "the guard names the file and says why: {says}"
+    );
+    assert_eq!(
+        listed(folders.test.folder()),
+        before,
+        "setup changes nothing over a database that it cannot read"
+    );
+}
+
+#[test]
 #[cfg(windows)]
 fn undo_from_the_installed_binary_removes_it_after_it_ends() {
     let folders = Folders::new("setup-prefix-self");
