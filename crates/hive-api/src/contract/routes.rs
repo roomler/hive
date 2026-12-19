@@ -1,4 +1,6 @@
-//! The table of routes: every route of phase 1, once, with what it takes and what it gives. The
+//! The table of routes: every route that this build holds, once, with what it takes and what it
+//! gives: those of phase 1, and those of a resource of a later phase that is built behind the switch
+//! of its phase ([`Resource::built`]). The
 //! document is generated from it, the mock server dispatches by it, and the daemon builds its
 //! router from it. A path is written as the document and the router write it, `{run}` for a
 //! parameter.
@@ -26,7 +28,8 @@
 //!
 //! A method other than `GET` and `POST`, `HEAD` and `OPTIONS` among them, never reaches this
 //! order: the door refuses it after the credential, on any path, with `405` and `Allow: GET, POST`
-//! ([`admit`]). Only the two routes of the door take a `POST`. A `405` always names in `Allow` the
+//! ([`admit`]). Only the two routes of the door and the commands ([`Answer::Accepted`]) take a
+//! `POST`. A `405` always names in `Allow` the
 //! methods that its path takes, and only the path of a route is answered `405` by this order.
 //!
 //! [`admit`]: super::door::admit
@@ -50,6 +53,7 @@ use super::query::{
 };
 use super::resource::Resource;
 use super::router::RouterSessionPage;
+use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, UseBody};
 use super::tasks::TaskPage;
 use super::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
@@ -255,6 +259,30 @@ const EVENT: PathParam = PathParam {
     example: "019af463-8f9b-7007-8203-040506070809",
 };
 
+const HANDLE: PathParam = PathParam {
+    name: "handle",
+    what: "a handle of the vault, percent-encoded as one segment",
+    example: "vault%3Aclient%2Freports-db",
+};
+/// What a command can be refused with, beside the refusals of the door: the body, and the rules of
+/// [`super::command`].
+const COMMAND: &[ErrorCode] = &[
+    ErrorCode::BadParameter,
+    ErrorCode::BadBody,
+    ErrorCode::BodyTooLarge,
+    ErrorCode::CommandConflict,
+    ErrorCode::CommandRefused,
+];
+/// What a command on one handle can be refused with: those of every command, and a handle that
+/// names nothing.
+const COMMAND_ON_ONE: &[ErrorCode] = &[
+    ErrorCode::BadParameter,
+    ErrorCode::NotFound,
+    ErrorCode::BadBody,
+    ErrorCode::BodyTooLarge,
+    ErrorCode::CommandConflict,
+    ErrorCode::CommandRefused,
+];
 const LIST: &[ErrorCode] = &[ErrorCode::BadParameter];
 const ONE: &[ErrorCode] = &[ErrorCode::BadParameter, ErrorCode::NotFound];
 
@@ -542,6 +570,97 @@ pub const ROUTES: &[Route] = &[
         summary: "The tasks of the runs, those that Hive keeps and those mirrored from a harness's own list, each with the session whose list holds it, in the order in which they were made. The counts of tasks on a card also take, and this list does not list, a task whose changes the log holds and not its creation, a task whose creation names no run or a run that the views do not hold, and a task whose record the core refuses, such as one whose checklist names an item twice.",
     },
     Route {
+        id: "secrets.list",
+        method: Method::Get,
+        path: "/v1/secrets",
+        resource: Resource::Secrets,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<SecretPage>),
+        errors: LIST,
+        summary: "The handles of the vault, each with where its value is kept, who may use it and whether the sanitizer guards it, and never a value.",
+    },
+    Route {
+        id: "secrets.get",
+        method: Method::Get,
+        path: "/v1/secrets/{handle}",
+        resource: Resource::Secrets,
+        takes: Takes::Credential,
+        path_params: &[HANDLE],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<SecretOne>),
+        errors: ONE,
+        summary: "One handle of the vault, and never its value.",
+    },
+    Route {
+        id: "secrets.store",
+        method: Method::Post,
+        path: "/v1/secrets",
+        resource: Resource::Secrets,
+        takes: Takes::Installation,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<StoreBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND,
+        summary: "Records a value that hive secrets stored under a handle on the node of the daemon, as secret.stored. The value never comes.",
+    },
+    Route {
+        id: "secrets.rotated",
+        method: Method::Post,
+        path: "/v1/secrets/{handle}/rotated",
+        resource: Resource::Secrets,
+        takes: Takes::Installation,
+        path_params: &[HANDLE],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<RotatedBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Records that the value of a handle was replaced, as secret.rotated. The value never comes.",
+    },
+    Route {
+        id: "secrets.scope",
+        method: Method::Post,
+        path: "/v1/secrets/{handle}/scope",
+        resource: Resource::Secrets,
+        takes: Takes::Installation,
+        path_params: &[HANDLE],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<ScopeBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Records who may use a handle from now, as secret.scoped.",
+    },
+    Route {
+        id: "secrets.remove",
+        method: Method::Post,
+        path: "/v1/secrets/{handle}/remove",
+        resource: Resource::Secrets,
+        takes: Takes::Installation,
+        path_params: &[HANDLE],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Records that the value of a handle was removed from its backend, as secret.removed.",
+    },
+    Route {
+        id: "secrets.use",
+        method: Method::Post,
+        path: "/v1/secrets/{handle}/use",
+        resource: Resource::Secrets,
+        takes: Takes::Installation,
+        path_params: &[HANDLE],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<UseBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Admits one use of the value of a handle by the session of a grant before the helper of the vault reads it, and records it as secret.used with the tree of the grant and no actor: the one command whose event does not carry the actor of its credential. A use that the scope does not allow is refused, 422 command_refused, and recorded as secret.denied.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -732,12 +851,31 @@ mod tests {
         ("router.sessions", "GET", "/v1/router/sessions"),
         ("findings.list", "GET", "/v1/findings"),
         ("tasks.list", "GET", "/v1/tasks"),
+        ("secrets.list", "GET", "/v1/secrets"),
+        ("secrets.get", "GET", "/v1/secrets/{handle}"),
+        ("secrets.store", "POST", "/v1/secrets"),
+        ("secrets.rotated", "POST", "/v1/secrets/{handle}/rotated"),
+        ("secrets.scope", "POST", "/v1/secrets/{handle}/scope"),
+        ("secrets.remove", "POST", "/v1/secrets/{handle}/remove"),
+        ("secrets.use", "POST", "/v1/secrets/{handle}/use"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
 
-    /// The routes of phase 1 that take a `POST`: the two of the door.
-    const POSTS: &[&str] = &["codes.make", "open.redeem"];
+    /// The routes that take a `POST`: the commands of the vault, behind the switch of phase 2, and
+    /// the two of the door.
+    const POSTS: &[&str] = &[
+        "secrets.store",
+        "secrets.rotated",
+        "secrets.scope",
+        "secrets.remove",
+        "secrets.use",
+        "codes.make",
+        "open.redeem",
+    ];
+
+    /// The routes of the door, which take a `POST` and are no command.
+    const DOOR: &[&str] = &["codes.make", "open.redeem"];
 
     #[test]
     fn the_table_is_the_surface_of_phase_one() {
@@ -909,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn a_post_is_refused_in_phase_one() {
+    fn a_post_reaches_only_the_door_and_the_commands() {
         let posts: Vec<&str> = ROUTES
             .iter()
             .filter(|r| r.method == Method::Post)
@@ -917,7 +1055,7 @@ mod tests {
             .collect();
         assert_eq!(
             posts, POSTS,
-            "in phase 1 only the routes of POSTS in routes.rs take a POST"
+            "only the routes of POSTS in routes.rs take a POST"
         );
         for route in ROUTES {
             if let Found::Route(reached, _) = find(Method::Post, &route.example_path()) {
@@ -1054,6 +1192,25 @@ mod tests {
     }
 
     #[test]
+    fn the_handle_of_a_secret_is_read_from_its_one_segment() {
+        let path = route("secrets.rotated")
+            .expect("the route is in the table of routes")
+            .example_path();
+        let Found::Route(found, params) = find(Method::Post, &path) else {
+            panic!("POST {path} reaches no route");
+        };
+        assert_eq!(found.id, "secrets.rotated");
+        let handle = super::super::secrets::path_handle(&params, "handle")
+            .expect("the example of the path holds a handle");
+        assert_eq!(handle.as_str(), "vault:client/reports-db");
+        assert_eq!(
+            find(Method::Post, "/v1/secrets/vault:client/reports-db/rotated"),
+            Found::Nothing,
+            "a handle whose / is not encoded is two segments, and no route"
+        );
+    }
+
+    #[test]
     fn every_answer_is_a_success() {
         for route in ROUTES {
             assert!(
@@ -1062,6 +1219,22 @@ mod tests {
                 route.id,
                 route.answer.status()
             );
+            let command = matches!(route.answer, Answer::Accepted);
+            assert_eq!(
+                command,
+                route.method == Method::Post && !DOOR.contains(&route.id),
+                "{}: a POST that is not of the door is a command, answered 202 Accepted, and only a command is",
+                route.id
+            );
+            if command {
+                for code in [ErrorCode::CommandConflict, ErrorCode::CommandRefused] {
+                    assert!(
+                        route.errors.contains(&code),
+                        "the command {} does not list {code} in its errors in routes.rs",
+                        route.id
+                    );
+                }
+            }
             assert!(
                 route.method == Method::Post || route.request.is_none(),
                 "{} takes a body with a GET: a GET takes none",
