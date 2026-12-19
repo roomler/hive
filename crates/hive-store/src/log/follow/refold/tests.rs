@@ -13,12 +13,12 @@ use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::contract::{MemoryStore, StoreId, Writer};
-use crate::log::fold::MemoryFolds;
 use crate::log::fold::play::{
     self, Bench, Sessions, again, answers, event, fold_at, folding, followers, golden_logs, latest,
     play, session_answers, short_hold,
 };
 use crate::log::fold::tests::{at, id, mark, run, session};
+use crate::log::fold::{Folded, KEYS, MemoryFolds, RECORDS, durable, record_key};
 use crate::log::follow::Unequal;
 use crate::sqlite::SqliteStore;
 use crate::sqlite::local::Roots;
@@ -117,7 +117,7 @@ struct Checked {
     followers: Followers,
     written: usize,
     kept: usize,
-    /// The most events that the stand-in held after the fold of a page.
+    /// The most events that the stand-in held after the net of a page and after its fold.
     peak: usize,
 }
 
@@ -1015,5 +1015,152 @@ fn a_rebuild_brings_back_the_group_that_a_late_start_names_once_its_own_group_is
         expected,
         &play::lineage_answers,
         "after the rebuild",
+    );
+}
+
+/// The memory of a rebuild stays flat in the days of the log of a durable agent, a chain of
+/// sessions of one agent in one run that never ends: its sessions fold as parts of their own while
+/// the run stands, counted as what the stand-in holds after the net of each page and after its
+/// fold, so that a net that walks the lineage of the chain shows. A page of eight events meets each
+/// of its places in a day of five events within eight days, so the peak of seven days may be lower
+/// than that of fourteen, which every longer log keeps. Without the parts its run would hold every
+/// session of the chain.
+#[test]
+fn the_memory_of_a_rebuild_stays_flat_in_the_days_of_a_durable_agent() {
+    let mut peaks = Vec::new();
+    for n in [7, 14, 28, 56] {
+        let mut log = store(80 + n);
+        log.append(durable::durable_log(n, 1).concat())
+            .expect("the store in memory appends");
+        let reader = log.reader();
+        let (mark, mut rows) = (mark("build-1"), MemoryFolds::default());
+        let end = at(i64::try_from(n).expect("a day"), 0);
+        let mut pass = Pass::new(&mark, day_hold().before_at(end), &mut rows);
+        let mut followers =
+            durable::followers(true).in_pages(NonZeroUsize::new(8).expect("a page"));
+        let mut peak = 0;
+        let observe = &mut |folded: &Followers, _: &dyn FoldedRead| {
+            let durable = folded.get::<durable::Durable>().expect("the stand-in");
+            peak = peak.max(durable.held());
+        };
+        followers
+            .refold(&reader, &mut pass, &mut durable::answers, observe)
+            .expect("the rebuild folds");
+        let mut never = durable::followers(false);
+        never.rebuild(&reader).expect("the store in memory reads");
+        let durable = never.get::<durable::Durable>().expect("the stand-in");
+        assert_eq!(
+            durable::answered(&followers, &rows),
+            durable.answers(),
+            "{n} days: the rebuild that folds answers as one that does not"
+        );
+        peaks.push((n, peak, durable.held()));
+    }
+    let ((_, _, plain), (_, second, _)) = (peaks[0], peaks[1]);
+    for (n, peak, without) in &peaks {
+        assert!(
+            *peak == second || (*n == 7 && *peak <= second),
+            "{n} days: the peak is that of fourteen days: {peaks:?}"
+        );
+        assert!(
+            *n == 7 || *without > plain,
+            "{n} days: without the fold it grows: {peaks:?}"
+        );
+    }
+}
+
+/// A restart keeps the rows of a group with a record only where the record that they hold is the
+/// one that the projection keeps now: a record that differs is written again.
+#[test]
+fn a_restart_writes_again_a_group_whose_record_differs() {
+    let mut pair = durable::Pair::new();
+    for (day, texts) in durable::durable_log(4, 1).iter().enumerate() {
+        pair.take(texts);
+        pair.fold(at(i64::try_from(day).expect("a day") + 1, 0));
+    }
+    pair.fold(at(6, 0));
+    let mark = mark("build-1");
+    let reader = pair.store.reader();
+    let group = (pair.rows.group_under(&mark, run(1)))
+        .expect("the rows read")
+        .expect("the run folded");
+    let found = (pair.rows.found(&Key::Run(run(1))))
+        .expect("the rows read")
+        .into_iter()
+        .find(|found| found.group == run(1))
+        .expect("the run is found");
+    let key = record_key("durable", run(1));
+    let held = (pair.rows.row(&mark, RECORDS, &key))
+        .expect("the rows read")
+        .and_then(|row| row.data)
+        .expect("the run keeps a record");
+    let all = NonZeroUsize::new(usize::MAX).expect("not zero");
+    let mut kept: Vec<Row> = Vec::new();
+    for family in ["spans", "lives"] {
+        kept.extend(
+            (pair.rows.page(
+                &mark,
+                family,
+                Order::OldestFirst,
+                None,
+                &Narrow::default(),
+                all,
+            ))
+            .expect("the rows read")
+            .into_iter()
+            .filter(|row| {
+                [
+                    Key::Run(run(1)).text(),
+                    Key::Agent(durable::agent(1)).text(),
+                ]
+                .contains(&row.key)
+            }),
+        );
+    }
+    let first_line = held.lines().next().expect("a line").to_owned();
+    let wrong = held.replacen(&first_line, &format!("{first_line}0"), 1);
+    kept.push(Row::record("durable", run(1), wrong.clone()));
+    kept.extend(
+        (pair.rows.page(
+            &mark,
+            KEYS,
+            Order::OldestFirst,
+            None,
+            &Narrow::default(),
+            all,
+        ))
+        .expect("the rows read")
+        .into_iter()
+        .filter(|row| row.key.starts_with("event/"))
+        .filter(|row| {
+            let key = Key::parse(&row.key).expect("a key");
+            pair.rows
+                .found(&key)
+                .expect("the rows read")
+                .iter()
+                .any(|f| f.group == run(1))
+        }),
+    );
+    let at_fold = Position::new(reader.store(), found.change, found.check);
+    pair.rows
+        .fold(&[Folded {
+            group,
+            mark,
+            at: at_fold,
+            rows: kept,
+        }])
+        .expect("the rows in memory are written");
+    let mut followers = durable::followers(true);
+    let mut pass = Pass::new(&mark, day_hold().before_at(at(6, 0)), &mut pair.rows);
+    followers
+        .refold(&reader, &mut pass, &mut durable::answers, &mut |_, _| {})
+        .expect("the rebuild folds");
+    let now = (pair.rows.row(&mark, RECORDS, &key))
+        .expect("the rows read")
+        .and_then(|row| row.data);
+    assert_eq!(
+        now,
+        Some(held),
+        "a record that differs from the projection's is written again"
     );
 }
