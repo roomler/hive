@@ -12,13 +12,21 @@
 //! |---|---|
 //! | [`install`] | `binary`, `marks`, `logon` |
 //! | [`store`] | `home`, `database`, `bodies` |
+//! | [`daemon`] | `daemon`, `web`, `harness.claude-code.roundtrip` |
+//! | [`harness`] | `harness.claude-code.version`, `harness.claude-code.hooks` |
+//! | [`system`] | `clock`, `long_paths`, `proxy`, `trust` |
 //!
 //! | Check | Needs |
 //! |---|---|
 //! | `database`, `bodies` | `home` |
+//! | `web` | `daemon` |
+//! | `harness.claude-code.roundtrip` | `daemon`, `database` |
 
+pub mod daemon;
+pub mod harness;
 pub mod install;
 pub mod store;
+pub mod system;
 
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
@@ -70,13 +78,22 @@ impl Given<'_> {
 pub type Run = fn(&Given<'_>, &[Check]) -> Check;
 
 /// The table, in order.
-pub const TABLE: [(Id, Run); 6] = [
+pub const TABLE: [(Id, Run); 15] = [
     (Id::Binary, install::binary),
     (Id::Marks, install::marks),
     (Id::Home, store::home),
     (Id::Database, store::database),
     (Id::Bodies, store::bodies),
+    (Id::Daemon, daemon::daemon),
     (Id::Logon, install::logon),
+    (Id::Web, daemon::web),
+    (Id::Harness, harness::harness),
+    (Id::Hooks, harness::hooks),
+    (Id::Roundtrip, daemon::roundtrip),
+    (Id::Clock, system::clock),
+    (Id::LongPaths, system::long_paths),
+    (Id::Proxy, system::proxy),
+    (Id::Trust, system::trust),
 ];
 
 /// Runs the checks of the table, or those of `only` where it names any, and makes the report.
@@ -246,7 +263,10 @@ mod tests {
     #[test]
     fn the_table_holds_each_check_once_in_the_order_of_the_ids() {
         let ids: Vec<Id> = TABLE.iter().map(|(id, _)| *id).collect();
-        let in_order: Vec<Id> = Id::ALL.into_iter().filter(|id| ids.contains(id)).collect();
-        assert_eq!(ids, in_order, "each check once, in the order of the ids");
+        assert_eq!(
+            ids,
+            Id::ALL.to_vec(),
+            "every check has its line in the table, once, in the order of the ids"
+        );
     }
 }
