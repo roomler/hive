@@ -192,6 +192,31 @@ export const judgedLine = ({ pull, block, ticket, author, into, base, head, even
 // change, and otherwise 2 where one could not run or ended in any other way, and 0 where all passed.
 export const statusOf = (...statuses) => (statuses.includes(1) ? 1 : statuses.every((s) => s === 0) ? 0 : 2);
 
+// How often a fetch of the commits of the change is tried in all, and the words by which git says
+// that it failed on the network: the forge did not answer, the connection timed out or was reset.
+// "unable to access" is not among them: git writes it before every failure of HTTP, a refused
+// token or a missing repository too.
+// They are held in any case, as git writes "the remote end hung up" in small letters.
+export const FETCH_TRIES = 3;
+export const NETWORK = ["Could not resolve host", "Failed to connect", "SSL connection timeout", "Connection timed out", "Connection reset", "Connection was reset", "early EOF", "The remote end hung up"];
+export const onNetwork = (e) => NETWORK.some((words) => String(e?.stderr || e?.message || "").toLowerCase().includes(words.toLowerCase()));
+
+// Runs a fetch, and runs it again at once where it failed on the network, at most FETCH_TRIES times
+// in all. No try waits for the one before it: no code waits for real time. A fetch that fails for
+// another reason, such as a ref that is not there, is not tried again. The last failure is thrown.
+export function fetchTried(fetch, tries = FETCH_TRIES) {
+  for (let tried = 1; ; tried++) {
+    try {
+      return fetch();
+    } catch (e) {
+      if (tried >= tries || !onNetwork(e)) throw e;
+    }
+  }
+}
+
+// What the gate says where the commits of the change could not be fetched: the first line of the error.
+export const unfetched = (e) => `The commits of the change could not be fetched: ${String(e.stderr || e.message).trim().split(/\r?\n/)[0]}`;
+
 if (isMain(import.meta.url)) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
   const { GITHUB_EVENT_NAME: event, GITHUB_EVENT_PATH: eventPath, GITHUB_REPOSITORY: repo, GITHUB_TOKEN: token } = process.env;
@@ -240,7 +265,7 @@ if (isMain(import.meta.url)) {
   // The commits arrive as data. The token goes to git through its environment, for these fetches only.
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.${server}/.extraheader`, GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` };
   const git = (...argv) => execFileSync("git", argv, { cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  const fetchAs = (what, ref) => git("fetch", "--quiet", "--no-tags", "--force", `${server}/${repo}.git`, `${what}:${ref}`);
+  const fetchAs = (what, ref) => fetchTried(() => git("fetch", "--quiet", "--no-tags", "--force", `${server}/${repo}.git`, `${what}:${ref}`));
   let base = null;
   try {
     if (queue) {
@@ -254,7 +279,7 @@ if (isMain(import.meta.url)) {
     }
     git("cat-file", "-e", `${run.head}^{commit}`);
   } catch (e) {
-    stop(`The commits of the change could not be fetched: ${String(e.stderr || e.message).trim().split(/\r?\n/)[0]}`);
+    stop(unfetched(e));
   }
 
   say(judgedLine({ pull: run.number, block: names.block, ticket: names.ticket, author: pull.user?.login ?? null, into: pull.base.ref, base, head: run.head, event }));

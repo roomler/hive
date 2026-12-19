@@ -14,7 +14,7 @@ import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS } from "./crates.mjs";
 import { commands, nothingToMeasure, warnings, cover, told, annotation } from "./cover.mjs";
 import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
-import { APPROVED, MOVED, GONE, WRITERS, PERSON, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf } from "./gate.mjs";
+import { APPROVED, MOVED, GONE, WRITERS, PERSON, FETCH_TRIES, NETWORK, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf, onNetwork, fetchTried, unfetched } from "./gate.mjs";
 import { LEDGER, GOLDEN, SCHEMA, DOCUMENT, FORMATS } from "./frozen.mjs";
 import { CHECK, WORKFLOW, EVENT, ESCAPES, ENQUEUE, QUEUE, USAGE, newest, judgedIn, verdict, genuine, askers, main as genuineMain } from "./genuine.mjs";
 import { REQUIRED, LABEL, PAGE, HISTORY, RELEASE, TAGGERS, wanted, holds, requiredIn, stageOf, settle } from "./settings.mjs";
@@ -1935,6 +1935,51 @@ test("the gate answers only for a pull request whose branch is in this repositor
   for (const [head, base] of [[{}, {}], [{ id: null }, { id: null }], [{ id: "1" }, { id: "1" }], [{ id: 1 }, {}], [{}, { id: 1 }], [{ id: 1.5 }, { id: 1.5 }], [{ id: 1 }, null]]) {
     assert.match(fromHere(pr(head, base)) ?? "", /^The forge does not name both repositories of pull request #7 by an id, so it cannot be said that its branch is in this repository\./, `${JSON.stringify(head)} ${JSON.stringify(base)}`);
   }
+});
+
+// A fetch as git fails it: an error whose stderr holds the words of git. `fetches` answers with the
+// failures in turn and then with the answer, and counts its tries.
+const failure = (stderr) => Object.assign(new Error("Command failed: git fetch"), { stderr });
+const fetches = (...failures) => {
+  const f = () => {
+    f.tries++;
+    if (f.tries <= failures.length) throw failures[f.tries - 1];
+    return "fetched";
+  };
+  f.tries = 0;
+  return f;
+};
+const timeout = failure("fatal: unable to access 'https://forge.example/o/r.git/': SSL connection timeout\n");
+
+test("the gate fetches the commits of a change again at once where the network failed, three times in all", () => {
+  assert.equal(FETCH_TRIES, 3);
+  const twice = fetches(timeout, failure("fatal: the remote end hung up unexpectedly\nerror: RPC failed; curl 56 Recv failure: Connection reset by peer\n"));
+  assert.equal(fetchTried(twice), "fetched");
+  assert.equal(twice.tries, 3);
+  const thrice = fetches(timeout, timeout, timeout, timeout);
+  assert.throws(() => fetchTried(thrice), (e) => e === timeout);
+  assert.equal(thrice.tries, 3);
+  assert.equal(`The check could not run. ${unfetched(timeout)}`, "The check could not run. The commits of the change could not be fetched: fatal: unable to access 'https://forge.example/o/r.git/': SSL connection timeout");
+  const answered = fetches();
+  assert.equal(fetchTried(answered), "fetched");
+  assert.equal(answered.tries, 1);
+});
+
+test("the gate does not fetch again where the fetch failed for another reason than the network", () => {
+  const missing = failure("fatal: couldn't find remote ref refs/pull/7/head\n");
+  const once = fetches(missing, missing);
+  assert.throws(() => fetchTried(once), (e) => e === missing);
+  assert.equal(once.tries, 1);
+  assert.equal(unfetched(missing), "The commits of the change could not be fetched: fatal: couldn't find remote ref refs/pull/7/head");
+  // Each of the words is the network, and so is git's own error where it has no stderr.
+  for (const words of NETWORK) assert.ok(onNetwork(failure(`fatal: ${words}\n`)), words);
+  assert.ok(onNetwork(failure("fatal: the remote end hung up unexpectedly\n")));
+  assert.ok(onNetwork(new Error("fatal: unable to access 'https://forge.example/o/r.git/': Could not resolve host: forge.example")));
+  assert.ok(onNetwork(failure("fatal: unable to access 'https://forge.example/o/r.git/': Failed to connect to forge.example port 443 after 21000 ms: Couldn't connect to server\n")));
+  assert.ok(onNetwork(failure("fatal: unable to access 'https://forge.example/o/r.git/': OpenSSL SSL_read: Connection was reset, errno 10054\n")));
+  // git writes "unable to access" before every failure of HTTP: a status that the forge answered is no failure of the network.
+  for (const status of [401, 403, 502]) assert.ok(!onNetwork(failure(`fatal: unable to access 'https://forge.example/o/r.git/': The requested URL returned error: ${status}\n`)), String(status));
+  for (const e of [failure("fatal: couldn't find remote ref main\n"), failure("fatal: Authentication failed\n"), new Error("spawn git ENOENT"), null]) assert.ok(!onNetwork(e), String(e?.stderr ?? e));
 });
 
 test("a run names its pull request: by the event, and in the merge queue by the branch of the queue", () => {
