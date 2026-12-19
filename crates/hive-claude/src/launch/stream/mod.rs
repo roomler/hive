@@ -1,0 +1,436 @@
+//! The stream of a launched session: what a session that Hive launched writes on its standard
+//! output, one JSON object a line, turned into events with the same keys as the hooks give.
+//!
+//! The hooks of the profile run in a launched session as in one started by hand (B12's setup), so
+//! the stream writes what they do not say, and what both say it writes under the one id that the
+//! harness's own id derives, so that the store keeps the first and writes nothing new:
+//!
+//! | Line | Events | Their ids |
+//! |---|---|---|
+//! | `system` `init` | `session.started` where Hive holds no start of the session, as `SessionStart` writes it; `session.reported` on the start with the model and the account of the session; `session.given` on the start with its tools, servers, skills and mode of permissions | the start derived from the session's id, as the hook derives it; each report on the start, from the stream |
+//! | `control_request` `can_use_tool` | `permission.requested` of the call that waits, at the agent and the turn of that call | derived from the `tool_use_id` |
+//! | `system` `permission_denied` | `permission.decided` as `deny` and `tool.finished` as `refused`, as `PermissionDenied` writes them | derived from the `tool_use_id` |
+//!
+//! Every other line gives nothing, and no skip: the calls and their ends, the turns and their
+//! ends are the hooks'. A model request is not written yet: no line of the stream names the
+//! prompt of its turn as the hooks name it, which the live sitting confirms. Nor is a reading of
+//! the limits, a kind without a key whose one writer the declaration names.
+//!
+//! A request names no session and no turn. The session is the launch's, which the reader of the
+//! launch gives; the agent and the turn are those of the call that waits, which the hook
+//! `PreToolUse` gave before the harness asked, from what Hive holds open in the session
+//! ([`hive_adapter::Known::standing`]). A request of a call that Hive does not hold open, and a
+//! denial of one, gives nothing, and the skip says why.
+//!
+//! Only `init` names the version of the harness. Every other line has the version that the reader
+//! states beside it ([`hive_adapter::Input::stated`]): the version that the session's own `init`
+//! named ([`init_version`]), and before that `init` the version that the launch read from the
+//! program before it started the session. A version that is tested gives the token of the session
+//! ([`Observed::tested`]); another, or none, is observed with a warning and gives no token.
+//!
+//! The harness states no time on these lines, so the time of an event is the clock's.
+
+use hive_adapter::{
+    Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
+};
+use hive_core::event::workspace::Folder;
+use hive_core::event::{
+    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, permission,
+    session, tool,
+};
+use hive_core::id::{AgentId, ExternalId, TurnId};
+use hive_core::placement::DialSetting;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::hooks::class;
+
+#[cfg(test)]
+mod tests;
+
+/// The skip of a line that does not read as a line of the stream.
+pub const NOT_A_LINE: Skipped = Skipped::Unreadable {
+    what: "a line that does not read as a line of the stream of Claude Code",
+};
+
+/// The skip of a line that names another session than the launch's.
+pub const ANOTHER_SESSION: Skipped = Skipped::Unreadable {
+    what: "a line of the stream that names another session than the launch's",
+};
+
+/// The skip of a start that names no folder.
+pub const NO_FOLDER: Skipped = Skipped::Unreadable {
+    what: "a start of a session in the stream that names no folder",
+};
+
+/// The skip of a request or a denial that names no tool or no call.
+pub const NO_CALL: Skipped = Skipped::Unreadable {
+    what: "a request or a denial in the stream that names no tool or no id of its call",
+};
+
+/// The skip of a request or a denial of a call that Hive does not hold open.
+pub const NOT_OPEN: Skipped = Skipped::Unreadable {
+    what: "a request or a denial in the stream of a call that Hive does not hold open",
+};
+
+/// One line of the stream, by its `type`, with what the reader takes of it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Line {
+    /// A line of the system, by its `subtype`.
+    System(System),
+    /// A request of the harness that waits for Hive's answer.
+    ControlRequest(ControlRequest),
+    /// A line of a type that the reader takes nothing of.
+    #[serde(other)]
+    Other,
+}
+
+/// A line of the system: `init` and `permission_denied` are read, and every other passes.
+#[derive(Clone, Debug, Deserialize)]
+struct System {
+    subtype: String,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    model: Option<String>,
+    #[serde(rename = "permissionMode")]
+    permission_mode: Option<String>,
+    claude_code_version: Option<String>,
+    tools: Option<Vec<Value>>,
+    mcp_servers: Option<Vec<Value>>,
+    skills: Option<Vec<Value>>,
+    tool_name: Option<String>,
+    tool_use_id: Option<String>,
+}
+
+/// A request of the harness that waits for an answer.
+#[derive(Clone, Debug, Deserialize)]
+struct ControlRequest {
+    request: Request,
+}
+
+/// What a request asks, by its `subtype`: `can_use_tool` is read, and every other passes.
+#[derive(Clone, Debug, Deserialize)]
+struct Request {
+    subtype: String,
+    tool_name: Option<String>,
+    tool_use_id: Option<String>,
+}
+
+/// The session of a line, in its tree, with what the reading needs of the context.
+struct Place<'a> {
+    declaration: &'a Declaration,
+    tree: Tree,
+    session: &'a ExternalId,
+    cx: &'a Cx<'a>,
+}
+
+/// The version that a line names where it is the `init` of the session `session`, or of no session
+/// named: `None` where the line is no such `init`, and `Some(None)` where it is one that names no
+/// version that reads.
+pub fn init_version(bytes: &[u8], session: &ExternalId) -> Option<Option<HarnessVersion>> {
+    let Ok(Line::System(system)) = serde_json::from_slice::<Line>(bytes) else {
+        return None;
+    };
+    let another = system
+        .session_id
+        .as_deref()
+        .is_some_and(|named| named != session.as_str());
+    if system.subtype != "init" || another {
+        return None;
+    }
+    Some(
+        system
+            .claude_code_version
+            .as_deref()
+            .and_then(|text| HarnessVersion::from_reported(text).ok()),
+    )
+}
+
+/// Turns one line of the stream of the launched session `session` into events.
+pub fn observe(
+    declaration: &Declaration,
+    input: Input<'_>,
+    session: &ExternalId,
+    cx: &Cx<'_>,
+) -> Observed {
+    let mut observed = Observed::default();
+    let Ok(line) = serde_json::from_slice::<Line>(input.bytes) else {
+        token(declaration, input.stated.cloned(), &mut observed);
+        observed.skipped.push(NOT_A_LINE);
+        return observed;
+    };
+    let stated = match &line {
+        Line::System(System {
+            subtype,
+            claude_code_version,
+            ..
+        }) if subtype == "init" => claude_code_version
+            .as_deref()
+            .and_then(|text| HarnessVersion::from_reported(text).ok()),
+        _ => input.stated.cloned(),
+    };
+    token(declaration, stated, &mut observed);
+    let named = match &line {
+        Line::System(System { session_id, .. }) => session_id.as_deref(),
+        _ => None,
+    };
+    if named.is_some_and(|named| named != session.as_str()) {
+        observed.skipped.push(ANOTHER_SESSION);
+        return observed;
+    }
+    let tree = cx.known.session(session).unwrap_or_else(|| {
+        Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            cx.node,
+            session,
+        )
+    });
+    let place = Place {
+        declaration,
+        tree,
+        session,
+        cx,
+    };
+    let folder = match line {
+        Line::System(system) if system.subtype == "init" => place.init(system, &mut observed),
+        Line::System(system) if system.subtype == "permission_denied" => {
+            place.denied(system.tool_name, system.tool_use_id, &mut observed);
+            None
+        }
+        Line::ControlRequest(ControlRequest { request }) if request.subtype == "can_use_tool" => {
+            place.asked(request.tool_name, request.tool_use_id, &mut observed);
+            None
+        }
+        _ => None,
+    };
+    let seen = Seen::new(
+        place.tree.session,
+        session.clone(),
+        folder.map(|folder| {
+            let workspace = folder.workspace(cx.node);
+            (folder, workspace)
+        }),
+    );
+    observed.with_seen(vec![seen])
+}
+
+/// The token of a tested version, or the warning of an untested one or of none.
+fn token(declaration: &Declaration, version: Option<HarnessVersion>, observed: &mut Observed) {
+    match version {
+        Some(version) => match declaration.tested(&version) {
+            Ok(tested) => observed.tested = Some(tested),
+            Err(untested) => observed.warnings.push(Warning::Untested(untested.version)),
+        },
+        None => observed.warnings.push(Warning::NoVersion),
+    }
+}
+
+impl Place<'_> {
+    /// The start of the session, where Hive holds none, and the stream's reports on it. Gives the
+    /// folder that the line names.
+    fn init(&self, system: System, observed: &mut Observed) -> Option<Folder> {
+        let folder = system.cwd.as_deref().and_then(|cwd| Folder::new(cwd).ok());
+        let start = self.keyed::<session::Started>(self.session);
+        if !self.cx.known.started(self.tree.session) {
+            let Some(folder) = &folder else {
+                observed.skipped.push(NO_FOLDER);
+                return None;
+            };
+            let started = session::Started {
+                harness: self.declaration.harness.clone(),
+                workspace: folder.workspace(self.cx.node),
+                harness_id: Some(self.session.clone()),
+            };
+            if !write(observed, self.of_session(start, started.into())) {
+                return Some(folder.clone());
+            }
+        }
+        let reported = session::Reported {
+            about: start,
+            on: session::ReportOn::Started {
+                model: system
+                    .model
+                    .as_deref()
+                    .and_then(|model| DialSetting::from_reported(model).ok()),
+                effort: None,
+                account: self.cx.known.account(self.tree.session),
+                derived_from: None,
+            },
+        };
+        let report = Self::report::<session::Reported>(start);
+        write(observed, self.of_session(report, reported.into()));
+        let given = session::Given {
+            about: start,
+            on: session::GivenOn::Started {
+                tools: names(system.tools.as_deref()),
+                servers: names(system.mcp_servers.as_deref()),
+                skills: names(system.skills.as_deref()),
+                permission_mode: system
+                    .permission_mode
+                    .as_deref()
+                    .and_then(|mode| ExternalId::from_reported(mode).ok()),
+            },
+        };
+        let report = Self::report::<session::Given>(start);
+        write(observed, self.of_session(report, given.into()));
+        folder
+    }
+
+    /// The request of the permission of a call that waits for Hive's answer.
+    fn asked(&self, tool_name: Option<String>, id: Option<String>, observed: &mut Observed) {
+        let Some((name, open)) = self.open(tool_name, id, observed) else {
+            return;
+        };
+        let Some(harness_id) = open.harness_id.as_ref() else {
+            return;
+        };
+        let requested = permission::Requested {
+            harness_id: Some(harness_id.clone()),
+            class: class::class_of(&name, None),
+            tool: open.tool.clone(),
+        };
+        let id = self.keyed::<permission::Requested>(harness_id);
+        write(observed, self.of_call(&open, id, requested.into()));
+    }
+
+    /// A call that the harness refused: the decision `deny`, and its end as `refused`.
+    fn denied(&self, tool_name: Option<String>, id: Option<String>, observed: &mut Observed) {
+        let Some((_, open)) = self.open(tool_name, id, observed) else {
+            return;
+        };
+        let Some(harness_id) = open.harness_id.as_ref() else {
+            return;
+        };
+        let decided = permission::Decided {
+            harness_id: Some(harness_id.clone()),
+            tool: open.tool.clone(),
+            verdict: permission::PermissionVerdict::Deny,
+        };
+        let id = self.keyed::<permission::Decided>(harness_id);
+        write(observed, self.of_call(&open, id, decided.into()));
+        let finished = tool::Finished {
+            harness_id: Some(harness_id.clone()),
+            tool: open.tool.clone(),
+            outcome: tool::ToolOutcome::Refused,
+        };
+        let id = self.keyed::<tool::Finished>(harness_id);
+        write(observed, self.of_call(&open, id, finished.into()));
+    }
+
+    /// The call that Hive holds open in the session under the harness's id that a line names, with
+    /// the name of its tool as the line gives it.
+    fn open(
+        &self,
+        tool_name: Option<String>,
+        id: Option<String>,
+        observed: &mut Observed,
+    ) -> Option<(String, OpenCall)> {
+        let (Some(name), Some(id)) = (tool_name, id) else {
+            observed.skipped.push(NO_CALL);
+            return None;
+        };
+        let (Ok(tool), Ok(id)) = (
+            ExternalId::from_reported(&name),
+            ExternalId::from_reported(&id),
+        ) else {
+            observed.skipped.push(Skipped::BadId {
+                what: "the harness's id of a call of a tool, or its tool",
+            });
+            return None;
+        };
+        let open = self
+            .cx
+            .known
+            .standing(self.tree.session)
+            .calls
+            .into_iter()
+            .find(|call| call.harness_id.as_ref() == Some(&id) && call.tool == tool);
+        if open.is_none() {
+            observed.skipped.push(NOT_OPEN);
+        }
+        open.map(|open| (name, open))
+    }
+
+    /// The fields of an event of this session, now, from the stream.
+    fn fields(&self, id: EventId, data: Data, agent: AgentId, turn: Option<TurnId>) -> EventFields {
+        EventFields {
+            id,
+            at: self.cx.clock.now(),
+            node: self.cx.node,
+            source: Source::LaunchStream,
+            run: Some(self.tree.run),
+            agent: Some(agent),
+            session: Some(self.tree.session),
+            turn,
+            actor: None,
+            data,
+        }
+    }
+
+    /// The fields of an event of the session itself, by its own agent and at no turn.
+    fn of_session(&self, id: EventId, data: Data) -> EventFields {
+        self.fields(id, data, self.tree.agent, None)
+    }
+
+    /// The fields of an event of a call, by its agent and at its turn.
+    fn of_call(&self, open: &OpenCall, id: EventId, data: Data) -> EventFields {
+        self.fields(id, data, open.agent, Some(open.turn))
+    }
+
+    /// The id of an event of a kind keyed by its occurrence, from the harness's own id of it, under
+    /// the session of the line: the id that the hooks derive.
+    fn keyed<K: Kind>(&self, harness_id: &ExternalId) -> EventId {
+        EventId::derived(&EventKey {
+            session: self.tree.session,
+            kind: KindName::of::<K>(),
+            harness_id: harness_id.clone(),
+        })
+    }
+
+    /// The id of the stream's report of the kind `K` on the event `about`.
+    fn report<K: Kind>(about: EventId) -> EventId {
+        EventId::reported(&ReportKey {
+            about,
+            kind: KindName::of::<K>(),
+            source: Source::LaunchStream,
+        })
+    }
+}
+
+/// The names of a list of the `init` line, each once, in the order they came: a name as a text,
+/// or an object's `name`. `None` where the line has no such list; a name that is no external id is
+/// left out.
+fn names(list: Option<&[Value]>) -> Option<Vec<ExternalId>> {
+    let mut names: Vec<ExternalId> = Vec::new();
+    for item in list? {
+        let name = match item {
+            Value::String(name) => Some(name.as_str()),
+            Value::Object(fields) => fields.get("name").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(name) = name.and_then(|name| ExternalId::from_reported(name).ok())
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    }
+    Some(names)
+}
+
+/// Writes an event, or skips it where it breaks a rule of its kind. Says whether it was written.
+fn write(observed: &mut Observed, fields: EventFields) -> bool {
+    match Event::new(fields) {
+        Ok(event) => {
+            observed.events.push(event);
+            true
+        }
+        Err(_) => {
+            observed.skipped.push(Skipped::Unreadable {
+                what: "a line of the stream whose event breaks a rule of its kind",
+            });
+            false
+        }
+    }
+}
