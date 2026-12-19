@@ -5,15 +5,17 @@
 //! was stopped: the follower runs in this process, with a wait between two connections that the
 //! test holds, and goes on when the test has started the daemon again, so no test waits for real
 //! time. The second runs the binary with its standard output in a pipe against the mock server of
-//! the test kit, which gives out the events of its log one by one while it runs: the daemon takes
-//! its events from the harnesses of its node, which no test drives here. Every wait of the tests is
-//! the timeout of a channel or the bound of the end of a program, and a failure names what did not
-//! come.
+//! the test kit, from a process of its own that holds the reader of the pipe (this test executable,
+//! started again to run one helper test alone), so that no program that another test of this
+//! process starts keeps the pipe open. The mock server gives out the events of its log one by one
+//! while it runs: the daemon takes its events from the harnesses of its node, which no test drives
+//! here. Every wait of the tests is the timeout of a channel or the bound of the end of a program,
+//! and a failure names what did not come.
 
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -256,52 +258,146 @@ fn follow_goes_on_through_a_restart_of_the_daemon_and_misses_nothing() {
     last.stop();
 }
 
+/// The variable that names the home of the mock server to [`follower_of_a_pipe`]: without it, the
+/// helper does nothing.
+const PIPE_HOME: &str = "HIVE_FOLLOW_PIPE_HOME";
+
+/// The variable that names to [`follower_of_a_pipe`] the cursor that the binary follows after.
+const PIPE_AFTER: &str = "HIVE_FOLLOW_PIPE_AFTER";
+
+/// The name of [`follower_of_a_pipe`] among the tests of this executable.
+const FOLLOWER: &str = "follow::follower_of_a_pipe";
+
+/// The file in the home that the binary of [`follower_of_a_pipe`] says its errors to.
+const ERRORS: &str = "errors.txt";
+
+/// The file in the home that [`follower_of_a_pipe`] says its own errors to.
+const HELPER_ERRORS: &str = "helper.txt";
+
+/// The binary follows the mock server into a pipe, and ends with 0 and says nothing at its next
+/// write after the one reader of the pipe went.
+///
+/// The reader of the pipe is a process of its own, [`follower_of_a_pipe`], and not a thread of
+/// this one. A program that another test of this process starts in the meantime holds a copy of
+/// each handle of the process from its fork until its exec, whether or not the handle is closed at
+/// the exec: a copy of the reader's end of the pipe, taken just before the reader dropped it, keeps
+/// the pipe open for a moment longer. A write of the binary in that moment succeeds, and the
+/// binary then waits for the next event, which nobody releases. The helper starts no program but
+/// the binary, and closes its end of the pipe before it says so, so the pipe has no reader once
+/// it said `closed`.
 #[test]
 fn follow_into_a_pipe_that_closes_ends_with_0() {
     let home = Home::new("cli").expect("a home of the test");
     let api = mock(home.folder());
     let start = page(home.folder(), "/v1/events?limit=1").cursor;
-    let said = home.folder().join("errors.txt");
+    let mut command = Command::new(std::env::current_exe().expect("the test knows its program"));
+    command
+        .args([FOLLOWER, "--exact", "--ignored", "--nocapture", "--quiet"])
+        .env(PIPE_HOME, home.folder())
+        .env(PIPE_AFTER, start.as_str());
+    let helper_errors = home.folder().join(HELPER_ERRORS);
+    let mut group = Group::new();
+    let place = group
+        .start_with(
+            "the follower of a pipe",
+            command,
+            Stdio::piped(),
+            Stdio::from(File::create(&helper_errors).expect("the file of the helper's errors")),
+        )
+        .expect("the helper starts");
+    let output = group
+        .at(place)
+        .and_then(|started| started.take_output())
+        .expect("the output of the helper is a pipe");
+    let (sent, says) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if sent.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    // What the helper says after `word`, within `wait`; its standard error where it says nothing.
+    let said = |word: &str, wait: Duration| -> String {
+        loop {
+            let Ok(line) = says.recv_timeout(wait) else {
+                let errors = std::fs::read_to_string(&helper_errors).unwrap_or_default();
+                panic!(
+                    "the helper said no {word:?} within {wait:?}; its standard error:\n{errors}"
+                );
+            };
+            if let Some(rest) = line.strip_prefix(word) {
+                return rest.to_owned();
+            }
+        }
+    };
+    api.release(1);
+    let first = said("line ", WITHIN);
+    assert!(first.contains("run.started"), "{first:?}");
+    said("closed", WITHIN);
+    api.release(2);
+    // The helper gives the binary WITHIN to end, and the system a moment more to end it.
+    let ended = said("ended ", WITHIN * 2);
+    assert_eq!(
+        ended,
+        format!("{:?}", Ended::Exit(0)),
+        "the binary ends with 0 at its next write after the pipe closed"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.folder().join(ERRORS)).expect("the file of the errors reads"),
+        "",
+        "and says nothing"
+    );
+    assert_eq!(
+        group.end(place, WITHIN).expect("the helper ends"),
+        Ended::Exit(0),
+        "the helper passes: {}",
+        std::fs::read_to_string(&helper_errors).unwrap_or_default()
+    );
+}
+
+/// The program that [`follow_into_a_pipe_that_closes_ends_with_0`] starts: this test executable,
+/// which runs this test alone. It runs the binary with its standard output in a pipe, says the
+/// first line that the binary prints, closes the pipe and says `closed`, and says how the binary
+/// ended within [`WITHIN`]. It starts no other program while it holds its end of the pipe, so no
+/// copy of that end outlives its close.
+#[test]
+#[ignore = "a helper program of block B15 that follow_into_a_pipe_that_closes_ends_with_0 starts; it does nothing without its variable"]
+fn follower_of_a_pipe() {
+    let (Some(home), Some(after)) = (std::env::var_os(PIPE_HOME), std::env::var_os(PIPE_AFTER))
+    else {
+        return;
+    };
+    let home = PathBuf::from(home);
     let mut command = hive();
     command
-        .args(["events", "--follow", "--after", start.as_str()])
-        .env("HIVE_HOME", home.folder());
+        .args(["events", "--follow", "--after"])
+        .arg(&after)
+        .env("HIVE_HOME", &home);
     let mut group = Group::new();
     let place = group
         .start_with(
             "hive",
             command,
             Stdio::piped(),
-            Stdio::from(File::create(&said).expect("the file of the errors")),
+            Stdio::from(File::create(home.join(ERRORS)).expect("the file of the errors")),
         )
         .expect("the binary starts");
-    let output = group
-        .at(place)
-        .and_then(|started| started.take_output())
-        .expect("the output of the binary is a pipe");
-    let (sent, lines) = mpsc::channel();
-    // The reader takes one line, and then closes the pipe.
-    let reader = std::thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(output).read_line(&mut line);
-        let _ = sent.send(line);
-    });
-    api.release(1);
-    let first = lines
-        .recv_timeout(WITHIN)
-        .expect("the binary prints the first event");
-    assert!(first.contains("run.started"), "{first:?}");
-    let _ = reader.join();
-    api.release(2);
+    let mut output = BufReader::new(
+        group
+            .at(place)
+            .and_then(|started| started.take_output())
+            .expect("the output of the binary is a pipe"),
+    );
+    let mut line = String::new();
+    let _ = output.read_line(&mut line);
+    // The one reader of the pipe goes, before the helper says so.
+    drop(output);
+    let mut out = io::stdout();
+    let _ = writeln!(out, "line {}", line.trim_end());
+    let _ = writeln!(out, "closed");
+    let _ = out.flush();
     let ended = group.end(place, WITHIN).expect("the binary ends");
-    assert_eq!(
-        ended,
-        Ended::Exit(0),
-        "the binary ends with 0 at its next write after the pipe closed"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&said).expect("the file of the errors reads"),
-        "",
-        "and says nothing"
-    );
+    let _ = writeln!(out, "ended {ended:?}");
+    let _ = out.flush();
 }
