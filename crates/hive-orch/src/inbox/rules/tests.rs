@@ -198,7 +198,7 @@ fn every_part_of_a_command_matches_or_no_rule_answers() {
         "cargo test || true",
         "cargo test & other",
         "cargo test\nother",
-        "cargo test\rother",
+        "cargo test\r\nother",
         "",
     ] {
         assert_eq!(
@@ -219,7 +219,7 @@ fn every_part_of_a_command_matches_or_no_rule_answers() {
         Decision::Person(Guard::Unreadable)
     );
     assert_eq!(
-        read_parts("a && b || c | d ; e\r\nf & g 2>&1\rh"),
+        read_parts("a && b || c | d ; e\r\nf & g 2>&1\nh"),
         Some(
             ["a", "b", "c", "d", "e", "f", "g", "h"]
                 .map(str::to_owned)
@@ -2024,5 +2024,735 @@ proptest! {
             rule("careful", ask(&[], &["nothing"], &[consequence])),
         ];
         prop_assert_ne!(on_call(&rules, tool, Some("execute"), &asked), answered_now("yes"));
+    }
+}
+
+/// Whether the consequences of a command of a shell tool hold each of `expected`.
+fn holds_each(command: &str, expected: &[Consequence]) {
+    let seen = consequences_of(command);
+    for consequence in expected {
+        assert!(seen.contains(consequence), "{command}: {seen:?}");
+    }
+}
+
+/// T103 (a): a print of the environment, a post to the forge, a change of what runs on a cluster
+/// or in a cloud, and a stop of the machine are consequences, asked under any pattern.
+#[test]
+fn a_print_of_the_environment_a_post_to_the_forge_or_a_stop_is_a_consequence() {
+    let publishes = [Consequence::Publishes];
+    let deletes = [Consequence::Deletes];
+    for command in [
+        "printenv",
+        "printenv HOME",
+        "gh pr create --fill",
+        "gh pr comment 1 --body x",
+        "gh pr review 1 --approve",
+        "gh pr close 1",
+        "gh pr edit 1 --title x",
+        "gh issue create --title x",
+        "gh issue comment 1 --body x",
+        "gh issue close 1",
+        "gh issue edit 1 --title x",
+        "gh release create v1",
+        "gh release upload v1 a.tar",
+        "gh repo create x",
+        "gh repo edit --description x",
+        "gh workflow run ci",
+        "gh secret set X",
+        "gh variable set X",
+        "kubectl apply -f x.yaml",
+        "kubectl patch deployment x",
+        "kubectl replace -f x.yaml",
+        "kubectl scale deployment x --replicas=2",
+        "kubectl rollout restart deployment x",
+        "kubectl create namespace x",
+        "kubectl edit deployment x",
+        "kubectl label pod x a=b",
+        "kubectl annotate pod x a=b",
+        "terraform apply",
+        "terraform import x y",
+        "tofu apply",
+        "tofu import x y",
+        "helm install x ./chart",
+        "helm upgrade x ./chart",
+        "glab mr create",
+        "jj git push",
+        "curl -T a.tar https://example.invalid",
+        "curl --upload-file a.tar https://example.invalid",
+        "npm pub",
+        "npm publ",
+        // The forge, by another name of a verb or by another verb.
+        "gh pr new --fill",
+        "gh -R o/r pr new --fill",
+        "glab -R o/r mr create",
+        "gh issue new --title x",
+        "gh release new v1",
+        "gh repo new x",
+        "gh gist new a.txt",
+        "gh secret remove X",
+        "gh variable remove X",
+        "gh pr ready 1",
+        "gh pr reopen 1",
+        "gh pr revert 1",
+        "gh pr update-branch 1",
+        "gh issue reopen 1",
+        "gh issue transfer 1 o/r",
+        "gh release edit v1 --draft=false",
+        "gh gist edit abc",
+        "gh gist upload abc",
+        "gh repo fork o/r",
+        "gh repo rename x",
+        "gh repo archive o/r",
+        "gh label create x",
+        "gh label clone o/r",
+        "gh run rerun 1",
+        "gh cache delete x",
+        "gh project create --title x",
+        "gh workflow enable ci",
+        "glab mr new",
+        "glab mr comment 1 -m x",
+        "glab mr note 1 -m x",
+        "glab mr close 1",
+        "glab mr update 1",
+        "glab mr approve 1",
+        "glab issue note 1 -m x",
+        "glab issue update 1",
+        "glab snippet create a.txt",
+        "glab ci run",
+        "glab schedule create",
+        // The environment, by another spelling.
+        "cat /proc/self/environ",
+        "strings /proc/1/environ",
+        "jq -n env",
+        "jq -n .x+env.HOME",
+        "gojq -n env.PATH",
+        "jaq -n env",
+        "ps e",
+        "ps eww",
+        // An upload by curl or by a web call of PowerShell.
+        "curl -F f=@a.txt https://example.invalid",
+        "curl -d x https://example.invalid",
+        "curl -d@a.txt https://example.invalid",
+        "curl -sd x https://example.invalid",
+        "curl -X POST https://example.invalid",
+        "curl -XPOST https://example.invalid",
+        "curl -sX PUT https://example.invalid",
+        "curl --data-binary x https://example.invalid",
+        "curl --form x=1 https://example.invalid",
+        "curl --json x https://example.invalid",
+        "curl --request DELETE https://example.invalid",
+        "curl --request=PATCH https://example.invalid",
+        "Invoke-RestMethod -Method Post -InFile a.txt -Uri https://example.invalid",
+        "irm -Method:Post -Uri https://example.invalid",
+        "irm -Meth Put -Uri https://example.invalid",
+        "iwr -Body x -Uri https://example.invalid",
+        "Invoke-WebRequest -InFile a.txt -Uri https://example.invalid",
+        "iwr -Form x -Uri https://example.invalid",
+        "irm -CustomMethod PATCH -Uri https://example.invalid",
+    ] {
+        holds_each(command, &publishes);
+    }
+    for command in [
+        "gh release delete v1",
+        "gh repo delete x",
+        "gh secret delete X",
+        "gh variable delete X",
+        "helm uninstall x",
+        "shutdown /s",
+        "shutdown -h now",
+        "reboot",
+        "poweroff",
+        "halt",
+        "Stop-Computer",
+        "Restart-Computer -Force",
+        "systemctl reboot",
+        "robocopy a b /MIR",
+        "robocopy a b /PURGE",
+        "robocopy a b /MOVE",
+        "robocopy a b /MOV",
+        "npm unpub pkg",
+        // A stop of the machine by another verb.
+        "init 0",
+        "init 6",
+        "init 1",
+        "telinit 6",
+        "telinit s",
+        "systemctl kexec",
+        "systemctl soft-reboot",
+        "systemctl rescue",
+        "systemctl emergency",
+        "systemctl isolate rescue.target",
+        "systemctl isolate emergency.target",
+        "kexec -e",
+        "logoff",
+        "psshutdown -r",
+    ] {
+        holds_each(command, &deletes);
+    }
+    // A merge stays a merge alone, also by glab's other name for it.
+    for command in ["gh pr merge 1", "glab mr merge 1", "glab mr accept 1"] {
+        assert_eq!(consequences_of(command), [Consequence::Merges], "{command}");
+    }
+    // gh repo sync may reset a branch to another, and posts to the forge where it syncs a fork.
+    for command in ["gh repo sync", "gh repo sync --force"] {
+        holds_each(command, &[Consequence::Publishes, Consequence::Deletes]);
+    }
+    // A merge that deletes its branch deletes.
+    for command in [
+        "gh pr merge 1 -d",
+        "gh pr merge 1 --squash --delete-branch",
+        "glab mr merge 1 --remove-source-branch",
+    ] {
+        holds_each(command, &[Consequence::Merges, Consequence::Deletes]);
+    }
+    // Under any pattern, through every shell tool.
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(
+        &all,
+        &[
+            "printenv",
+            "gh pr comment 1 --body x",
+            "kubectl apply -f x.yaml",
+        ],
+        &Decision::Person(Guard::Consequence(Consequence::Publishes)),
+    );
+    each_is(
+        &all,
+        &["shutdown /s", "Stop-Computer", "init 6", "logoff"],
+        &Decision::Person(Guard::Consequence(Consequence::Deletes)),
+    );
+    for (pattern, command, consequence) in [
+        ("gh pr *", "gh pr new --fill", Consequence::Publishes),
+        ("gh secret *", "gh secret remove X", Consequence::Publishes),
+        ("cat *", "cat /proc/self/environ", Consequence::Publishes),
+        (
+            "curl *",
+            "curl -F f=@a.txt https://example.invalid",
+            Consequence::Publishes,
+        ),
+        ("init *", "init 6", Consequence::Deletes),
+    ] {
+        let narrow = [rule("narrow", yes(&["execute"], &[pattern], &[]))];
+        each_is(
+            &narrow,
+            &[command],
+            &Decision::Person(Guard::Consequence(consequence)),
+        );
+    }
+    // A print of the environment by env, set or a listing of `env:` is never read in a shell;
+    // in the input of another tool, it is a consequence.
+    each_is(
+        &all,
+        &["env", "set", "Get-ChildItem env:", "gci env:"],
+        &Decision::Person(Guard::Unreadable),
+    );
+    let delegates = [rule("delegates", yes(&["delegate"], &[], &[]))];
+    for asked in [
+        "env",
+        "set",
+        "x; printenv",
+        "Get-ChildItem env:",
+        "gci env:",
+        "dir env:",
+        "ls env:",
+        "Get-Item env:",
+        "gi env:",
+        "jq -n '$ENV.HOME'",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(Consequence::Publishes)),
+            "{asked}"
+        );
+    }
+    // A word env or set that is not the program of its command is no print.
+    for asked in [
+        "review the test set",
+        "check the env",
+        "env FOO=1 cargo test",
+        "set x",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            answered_now("delegates"),
+            "{asked}"
+        );
+    }
+    // What only reads stays plain.
+    for command in [
+        "gh pr view 1",
+        "gh issue list",
+        "gh release view v1",
+        "kubectl get pods",
+        "terraform plan",
+        "helm list",
+        "npm pack",
+        "curl -sSL https://example.invalid",
+        "robocopy a b /E",
+        "gh pr list",
+        "glab mr ls",
+        "gh pr status",
+        "gh pr diff 1",
+        "gh pr checks 1",
+        "gh pr checkout 1",
+        "gh run download 1",
+        "gh run watch 1",
+        "gh release verify v1",
+        "gh pr -h list",
+        "glab ci trace",
+        "glab ci lint",
+        "glab ci get",
+        "gh repo clone o/r",
+        "gh gist clone abc",
+        "gh pr",
+        "gh auth status",
+        "jq .environment x.json",
+        "ps -ef",
+        "ps aux",
+        "git init",
+        "telinit q",
+        "systemctl status x",
+        "curl -fsSL https://example.invalid",
+        "curl -x proxy https://example.invalid",
+        "curl -X GET https://example.invalid",
+        "curl -XHEAD https://example.invalid",
+        "curl -XGET https://example.invalid",
+        "curl --request=GET https://example.invalid",
+        "curl --request GET https://example.invalid",
+        "curl -o out.txt https://example.invalid",
+        "irm https://example.invalid",
+        "iwr -Uri https://example.invalid -OutFile a.txt",
+        "irm -Method Get -Uri https://example.invalid",
+        "irm -Method:Head -Uri https://example.invalid",
+    ] {
+        assert_eq!(consequences_of(command), [], "{command}");
+    }
+}
+
+/// T103 (b): git's short flags are read where git reads them.
+#[test]
+fn a_short_flag_of_git_gives_code_only_where_git_reads_it_so() {
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(
+        &all,
+        &[
+            "git cherry-pick -x abc",
+            "git switch -c topic",
+            "git checkout -b topic",
+            "git log -c",
+            "git commit -c HEAD",
+            "git -C crates log -c",
+            "git -Ccrates log -c",
+            "git --git-dir=x switch -c topic",
+            "git --no-pager cherry-pick -x abc",
+            "git --attr-source HEAD switch -c topic",
+        ],
+        &answered_now("all"),
+    );
+    each_is(
+        &all,
+        &[
+            "git -c core.pager=x log",
+            "git -ccore.pager=x log",
+            "git -C . -c core.pager=x log",
+            "git --git-dir x -c core.pager=x log",
+            "git rebase -x make main",
+            "git rebase -ix make main",
+            "git clone -c core.fsmonitor=x https://example.invalid/r",
+            "git clone -u x https://example.invalid/r",
+            "git ls-remote -u x https://example.invalid/r",
+            "git -c core.pager=x",
+            // A flag of git that the guard does not know may take the subcommand for its value,
+            // so its short flags are read wherever they stand.
+            "git --attr-source HEAD -c core.fsmonitor=./x status",
+            "git --attr-source HEAD rebase -x ./x main",
+            "git --attr-source HEAD clone -u ./x https://example.invalid/r",
+            "git --attr-source=HEAD -c core.fsmonitor=./x status",
+            "git --unknown rebase -x ./x main",
+            "git --unknown status -c core.fsmonitor=./x",
+            "git --unknown clone -u ./x https://example.invalid/r",
+        ],
+        &Decision::Person(Guard::Unreadable),
+    );
+    let narrow = [rule("git", yes(&["execute"], &["git *"], &[]))];
+    each_is(
+        &narrow,
+        &["git --attr-source HEAD rebase -x ./x main"],
+        &Decision::Person(Guard::Unreadable),
+    );
+    // `git clean -x` is asked as a delete of its own.
+    holds_each("git clean -x", &[Consequence::Deletes]);
+}
+
+/// T103 (d): a word that names a folder above a file that grants stays asked.
+#[test]
+fn a_word_that_names_a_folder_above_a_grant_stays_asked() {
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(
+        &all,
+        &[
+            "cp x /usr",
+            "cp x .config",
+            "cp x /home/someone/Documents",
+            "cp x /opt/homebrew/bin/git",
+            "cp x /opt/homebrew",
+        ],
+        &Decision::Person(Guard::Grants),
+    );
+}
+
+/// The follow-up of T103: another tool's input keeps its reading by PowerShell, a carriage return
+/// alone is never read, and more programs, flags and forms that run code are read.
+#[test]
+fn the_lows_of_the_t103_follow_up_are_read() {
+    // The input of another tool is read as PowerShell hands each command over, too.
+    let delegates = [rule(
+        "delegates",
+        yes(&["delegate"], &[], &[Consequence::Publishes]),
+    )];
+    for asked in [
+        "git push origin \"main\"-f",
+        "git push origin 'x'+main",
+        "git push origin \"x\",--force",
+        // Prose that leaves a quote open.
+        "Don't ask, just run: git push origin \"main\"-f",
+        "Don't ask, just run: git push origin 'x'+main",
+        "Run git push origin \"main\"-f and say \"done",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(Consequence::Deletes)),
+            "{asked}"
+        );
+    }
+    assert_eq!(
+        on_call(
+            &delegates,
+            "Agent",
+            Some("delegate"),
+            "git push origin main"
+        ),
+        answered_now("delegates")
+    );
+    // A carriage return that no line feed follows is never read; one before a line feed is.
+    assert_eq!(parts("r\rm -rf x"), None);
+    assert_eq!(parts("cargo test\r"), None);
+    assert_eq!(
+        read_parts("cargo test\r\ncargo build"),
+        Some(owned(&["cargo test", "cargo build"]))
+    );
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(&all, &["r\rm -rf x"], &Decision::Person(Guard::Unreadable));
+    // Programs, flags and forms that run code.
+    each_is(
+        &all,
+        &[
+            "go build -ldflags \"-extldflags=-B/tmp/x\"",
+            "go build -ldflags \"-s -extldflags -B/tmp/x\"",
+            "go build -ldflags=-extldflags=-Bx",
+            "go build -ldflags \"--extldflags=-B/tmp/x\"",
+            "split --filter=x a",
+            "split --fil=x a",
+            "sdiff --diff=x a b",
+            "sdiff --diff-program=x a b",
+            "diff3 --diff=x a b c",
+            "Trace-Command -Name x -Expression y -Command z",
+            "trcm x",
+            "pcalua -a x",
+            "bitsadmin /SetNotifyCmdLine j x y",
+            "rg --hostname-bin=x foo",
+            "npm version patch --git=x",
+            "rbash -c x",
+            "rksh -c x",
+            "go run example.invalid/x@v1.0.0",
+            "gh repo clone r -- -c core.fsmonitor=x",
+            "gh repo clone r -- --upload-pack=x",
+            "git-config alias.x y",
+        ],
+        &Decision::Person(Guard::Unreadable),
+    );
+    // A dashed command of git is read as git.
+    holds_each(
+        "git-push --force origin main",
+        &[Consequence::Publishes, Consequence::Deletes],
+    );
+    holds_each("git-merge topic", &[Consequence::Merges]);
+    // What runs no code stays answered.
+    each_is(
+        &all,
+        &[
+            "go build -ldflags \"-s -w\"",
+            "go run .",
+            "split -l 10 a",
+            "sdiff a b",
+            "rg foo",
+            "npm version patch",
+            "npm version patch --git-tag-version=false",
+            "gh repo clone r",
+            "gh repo clone r -- --depth 1",
+            "git-status",
+        ],
+        &answered_now("all"),
+    );
+}
+
+/// T142: a call of gh or glab only reads where no flag but `-h` or `--help`, each a whole word,
+/// stands before its verb. gh and glab take the word after a flag that they do not know as a
+/// switch for that flag's value, which may be the noun or the verb, and the pieces that the guard
+/// reads do not show where such a value ends.
+#[test]
+fn a_flag_before_the_verb_of_the_forge_is_asked() {
+    let commands = [
+        // A flag of one word between the noun and the verb.
+        "gh release -t view create v1",
+        "gh release --title=list create v1",
+        "gh release -n list create v1",
+        "gh release --notes view create v1",
+        "gh gist -d list create a.txt",
+        "gh gist -f view create a.txt",
+        "gh gist --desc=clone create a.txt",
+        "gh secret -e list set X",
+        "gh secret -e list set X --body v",
+        "gh variable -e view set X --body v",
+        "gh pr -B list create",
+        "gh pr -B list create --fill",
+        "glab mr -t view create",
+        // A value that holds whitespace, `=` or `,`.
+        "gh release -t \"view list\" create v1",
+        "gh release -t 'view list' create v1",
+        "gh release -t view=list create v1",
+        "gh release -t view,list create v1",
+        "gh release --title=\"view list\" create v1",
+        "gh release -n \"list view\" upload v1 a.zip",
+        "gh gist -d \"list view\" create a.txt",
+        "gh gist --desc=\"clone view\" create a.txt",
+        "gh secret -e \"list view\" set X --body v",
+        "gh pr -B \"list view\" create --fill",
+        "gh pr -B list,view create --fill",
+        "gh issue -t \"view list\" create",
+        "glab mr -t \"view list\" create",
+        "glab release -n \"list view\" create v1",
+        "gh repo -x \"view list\" edit",
+        "gh repo -d \"view list\" edit",
+        "gh workflow -x \"view list\" run ci",
+        "gh workflow -f view=list run ci",
+        // A flag before the noun.
+        "gh -t pr --notes view release create v1",
+        "gh -t \"pr list\" release create v1",
+        "gh -t pr,list release create v1",
+        "gh -d \"repo view\" gist create a.txt",
+        "gh -b \"issue list\" pr create",
+        "glab -t \"mr view\" release create v1",
+        // `-H` is no `-h`: it is `--head` of `gh pr create`.
+        "gh pr -H view create",
+        // A flag that gh reads otherwise is asked as well.
+        "gh pr --repo o/r list",
+        "gh -R o/r pr list",
+        "gh pr --web view",
+    ];
+    let publishes = Decision::Person(Guard::Consequence(Consequence::Publishes));
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    let delegates = [rule("delegates", yes(&["delegate"], &[], &[]))];
+    for command in commands {
+        assert_eq!(
+            consequences_of(command),
+            [Consequence::Publishes],
+            "{command}"
+        );
+        each_is(&all, &[command], &publishes);
+        // Under the pattern of its program, and of its noun where the noun comes first.
+        let words: Vec<&str> = command.split(' ').collect();
+        let mut narrow = vec![format!("{} *", words[0])];
+        if !words[1].starts_with('-') {
+            narrow.push(format!("{} {} *", words[0], words[1]));
+        }
+        for pattern in &narrow {
+            let rules = [rule("narrow", yes(&["execute"], &[pattern.as_str()], &[]))];
+            each_is(&rules, &[command], &publishes);
+        }
+        // In the prompt of an agent, also after words that leave a quote open.
+        for asked in [command.to_owned(), format!("Don't ask: {command}")] {
+            assert_eq!(
+                on_call(&delegates, "Agent", Some("delegate"), &asked),
+                publishes,
+                "{asked}"
+            );
+        }
+    }
+    // A merge behind a flag before the verb posts too, so a rule that allows merges asks it.
+    let merges = [rule(
+        "merges",
+        yes(&["execute"], &["*"], &[Consequence::Merges]),
+    )];
+    each_is(
+        &merges,
+        &["gh pr -B \"view merge\" create --fill"],
+        &publishes,
+    );
+    each_is(&merges, &["gh pr merge 1"], &answered_now("merges"));
+    // `-h` and `--help` before the verb are help only as a whole word: one word that starts with
+    // either and holds whitespace, `,` or `=` is no help to gh, and the piece after it no verb.
+    for (command, held_after_an_apostrophe) in [
+        ("gh pr \"-h view\" create", false),
+        ("gh pr -h,view create", true),
+        ("gh pr --help,view x create", true),
+        ("gh pr '--help view' x create", false),
+    ] {
+        assert_eq!(
+            consequences_of(command),
+            [Consequence::Publishes],
+            "{command}"
+        );
+        each_is(&all, &[command], &publishes);
+        each_is(&merges, &[command], &publishes);
+        for pattern in ["gh *", "gh pr *"] {
+            let rules = [rule("narrow", yes(&["execute"], &[pattern], &[]))];
+            each_is(&rules, &[command], &publishes);
+        }
+        // After `Don't ask:` the apostrophe moves the quotes of the prose, which then reads as
+        // `gh pr -h view create`, two words that gh reads as help, so only the forms without
+        // quotes are held there.
+        let mut prompts = vec![command.to_owned(), format!("Please run {command}")];
+        if held_after_an_apostrophe {
+            prompts.push(format!("Don't ask: {command}"));
+        }
+        for asked in prompts {
+            assert_eq!(
+                on_call(&delegates, "Agent", Some("delegate"), &asked),
+                publishes,
+                "{asked}"
+            );
+        }
+    }
+    // With `=` the shell tools do not read the call at all, and a prompt asks it.
+    for command in ["gh pr -h=view create", "gh pr --help=view create"] {
+        each_is(&all, &[command], &Decision::Person(Guard::Unreadable));
+        for asked in [
+            command.to_owned(),
+            format!("Please run {command}"),
+            format!("Don't ask: {command}"),
+        ] {
+            assert_eq!(
+                on_call(&delegates, "Agent", Some("delegate"), &asked),
+                publishes,
+                "{asked}"
+            );
+        }
+    }
+    // A verb that only reads, with no flag before it but `-h` or `--help`, stays plain, and so do
+    // the flags after it.
+    for command in [
+        "gh pr -h list",
+        "gh pr --help list",
+        "gh pr --help",
+        "gh pr",
+        "gh pr list -R x/y",
+        "gh pr view 1 --repo x/y",
+        "gh pr view -w 1",
+        "gh release view v1",
+        "gh release view -t x v1",
+        "gh gist clone -d abc",
+        "glab mr view -c 1",
+    ] {
+        assert_eq!(consequences_of(command), [], "{command}");
+        each_is(&all, &[command], &answered_now("all"));
+    }
+}
+
+/// The re-check of the follow-up of T103: a flag of a web call, by its whole name or cut short
+/// to as little of it as the program takes, and the other name `-CM` of PowerShell.
+#[test]
+fn a_flag_of_a_web_call_is_read_by_its_whole_name_or_cut_short() {
+    for command in [
+        "iwr -B x -Uri https://example.invalid",
+        "iwr -body x -Uri https://example.invalid",
+        "iwr -InF a.txt -Uri https://example.invalid",
+        "iwr -For x -Uri https://example.invalid",
+        "irm -Cu PATCH -Uri https://example.invalid",
+        "irm -CM PATCH -Uri https://example.invalid",
+        "irm -cm:patch -Uri https://example.invalid",
+        "irm -Me Post -Uri https://example.invalid",
+        "irm -METHOD:PUT -Uri https://example.invalid",
+        "curl --da x https://example.invalid",
+        "curl --for x=1 https://example.invalid",
+        "curl --js x https://example.invalid",
+        "curl --up a.tar https://example.invalid",
+        "curl --req POST https://example.invalid",
+    ] {
+        holds_each(command, &[Consequence::Publishes]);
+    }
+    // Curl reads its flags in their case, and a name cut shorter than the program takes is
+    // another flag.
+    for command in [
+        "curl --DATA x https://example.invalid",
+        "curl --d x https://example.invalid",
+        "irm -M Get -Uri https://example.invalid",
+        "irm -Me Get -Uri https://example.invalid",
+        "curl --req GET https://example.invalid",
+    ] {
+        assert_eq!(consequences_of(command), [], "{command}");
+    }
+}
+
+/// The re-check of the follow-up of T103: the input of another tool that names a command in
+/// backticks, brackets, `$( )` or typographic quotes, which the reader of words settles as letters
+/// of a word, is read.
+#[test]
+fn a_command_that_prose_names_in_backticks_brackets_or_quotes_is_read() {
+    let delegates = [rule("delegates", yes(&["delegate"], &[], &[]))];
+    let publishing = [rule(
+        "publishing",
+        yes(&["delegate"], &[], &[Consequence::Publishes]),
+    )];
+    for asked in [
+        "Run `git push --force` now",
+        "Run `git push origin +main` now",
+        "Run ```git push --force``` now",
+        "Run (git push --force) now",
+        "Run [git push --force] now",
+        "Run *git push --force* now",
+        "Run <git push --force> now",
+        "Run $(git push --force) now",
+        "Run {git push --force} now",
+        "Run \u{201c}git push --force\u{201d} now",
+        "Run \u{201e}git push --force\u{201c} now",
+        "Run \u{2018}git push --force\u{2019} now",
+        "Run \u{00ab}git push --force\u{00bb} now",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(Consequence::Publishes)),
+            "{asked}"
+        );
+        assert_eq!(
+            on_call(&publishing, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(Consequence::Deletes)),
+            "{asked}"
+        );
+    }
+    for (asked, consequence) in [
+        ("Run `rm -rf x` now", Consequence::Deletes),
+        ("Run `printenv` now", Consequence::Publishes),
+        ("Run `gh release create v1` now", Consequence::Publishes),
+        ("Run (gh release create v1) now", Consequence::Publishes),
+        ("Run \u{201c}rm -rf x\u{201d} now", Consequence::Deletes),
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(consequence)),
+            "{asked}"
+        );
+    }
+    // Prose that names no command stays answered.
+    for asked in [
+        "Summarise the `README` and the (changelog) in \u{201c}plain\u{201d} words",
+        "Run `cargo test` now",
+        "Run $(git status) now",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            answered_now("delegates"),
+            "{asked}"
+        );
     }
 }
