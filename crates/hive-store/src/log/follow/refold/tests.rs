@@ -15,8 +15,8 @@ use super::*;
 use crate::contract::{MemoryStore, StoreId, Writer};
 use crate::log::fold::MemoryFolds;
 use crate::log::fold::play::{
-    self, Bench, Sessions, again, answers, event, fold_at, folding, followers, golden_logs, latest,
-    play, session_answers, short_hold,
+    self, Bench, Ends, Sessions, again, answers, event, fold_at, folding, followers, golden_logs,
+    latest, play, session_answers, short_hold,
 };
 use crate::log::fold::tests::{at, id, mark, run, session};
 use crate::log::follow::Unequal;
@@ -543,6 +543,45 @@ fn a_failure_of_the_store_in_mid_rebuild_loses_nothing_and_leaves_no_group_half_
         fails += 1;
     }
     assert_eq!(writes, done.written, "each write refused stands alone");
+}
+
+/// T137: a rebuild that folds gives each parted projection the end of a fold once after each page,
+/// whether or not a group folded on it, as the fold of the daemon does.
+#[test]
+fn a_rebuild_that_folds_ends_a_fold_after_each_page() {
+    let mut bench = (store(9), MemoryFolds::default());
+    bench.push(play());
+    let reader = bench.log();
+    let (mut pages, mut after) = (0_u64, None::<Position>);
+    loop {
+        let page = reader
+            .read(&Scope::All, after.as_ref(), NonZeroUsize::MIN)
+            .expect("the log reads");
+        after = page.until.or(after);
+        pages += u64::from(after.is_some());
+        if !page.more {
+            break;
+        }
+    }
+    assert!(pages >= 6, "a page for each event of the play: {pages}");
+    let mut followers = followers(true).in_pages(NonZeroUsize::MIN);
+    followers.add_parted(Ends::default()).expect("one name");
+    let done = followers
+        .rebuild_folded(
+            reader.as_ref(),
+            &SimulatedClock::new(at(3, 0)),
+            &mut folding(),
+            &mark("build-1"),
+            bench.folds(),
+            answers,
+        )
+        .expect("the rebuild folds");
+    assert_eq!(done.written, 2, "two groups fold, on two pages of the pass");
+    assert_eq!(
+        followers.get::<Ends>().expect("the stand-in is followed").0,
+        pages,
+        "one end after each page"
+    );
 }
 
 /// A restart with the stand-ins of the play, at the third day, into `rows` under `mark`, held to
