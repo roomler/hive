@@ -1416,12 +1416,22 @@ test("the map is a file under the one spelling of its name", (t) => {
 
 const run = (...argv) => spawnSync(process.execPath, [cli, ...argv], { encoding: "utf8" });
 // `oldMap` is the text of the map as it was before the change, for a change that adds to the map.
-const withChanges = (block, lines, oldMap = null) => {
+// `files` holds the files of the change that the check reads, path to text, in a folder of the test's
+// own in place of this checkout, so that what a block writes in the tree cannot change the answer.
+const withChanges = (block, lines, oldMap = null, files = null) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hive-owners-"));
   fs.writeFileSync(path.join(dir, "changes.txt"), lines.join("\n") + "\n");
   if (oldMap !== null) fs.writeFileSync(path.join(dir, "owners.toml"), oldMap);
+  const tree = path.join(dir, "tree");
+  if (files !== null) {
+    fs.mkdirSync(tree);
+    for (const [file, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(tree, file)), { recursive: true });
+      fs.writeFileSync(path.join(tree, file), text);
+    }
+  }
   try {
-    return run("check", block, "--changes", path.join(dir, "changes.txt"), ...(oldMap !== null ? ["--base-map", path.join(dir, "owners.toml")] : []));
+    return run("check", block, "--changes", path.join(dir, "changes.txt"), ...(oldMap !== null ? ["--base-map", path.join(dir, "owners.toml")] : []), ...(files !== null ? ["--files", tree] : []));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1491,13 +1501,20 @@ test("the check lets a block plug its module in where the modules of a folder ar
 
 test("the check lets the skeleton block add an empty module, and no other file, under a path of another block", () => {
   // A contract change that gives a block a folder: the line in the map, the empty module, and its
-  // name in the file above, which is shared within the crate. The module of the tree is empty.
-  const ok = withChanges("B01", ["M\tplan/owners.toml", "A\tcrates/hive/src/cli/jobs/mod.rs", "M\tcrates/hive/src/cli/mod.rs", "M\tCargo.toml"]);
+  // name in the file above, which is shared within the crate. The test holds the module in a folder
+  // of its own, as the block that owns the path fills the module of the tree.
+  const lines = ["M\tplan/owners.toml", "A\tcrates/hive/src/cli/jobs/mod.rs", "M\tcrates/hive/src/cli/mod.rs", "M\tCargo.toml"];
+  const empty = { "crates/hive/src/cli/jobs/mod.rs": "// The command of the jobs.\n\npub mod list;\n" };
+  const ok = withChanges("B01", lines, null, empty);
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.match(ok.stdout, /4 paths\. 2 its own, 1 shared, 1 added for other blocks\./);
   assert.match(ok.stdout, /Added for other blocks: 1 files of empty crates and modules, under paths of 1 blocks\. B01 made the skeleton and may add such a file, and no other\./);
+  // A module that holds code is no empty module.
+  const full = withChanges("B01", lines, null, { "crates/hive/src/cli/jobs/mod.rs": "pub mod list;\n\npub fn run() {}\n" });
+  assert.equal(full.status, 1, full.stdout + full.stderr);
+  assert.match(full.stdout, /B01 made the skeleton and may add the file of an empty crate or module there\. This one is not empty, or it could not be read\./);
   // A file that is not there cannot be read, so nothing says that it is empty.
-  const unread = withChanges("B01", ["A\tcrates/hive-store/src/sqlite/deep/mod.rs"]);
+  const unread = withChanges("B01", ["A\tcrates/hive-store/src/sqlite/deep/mod.rs"], null, empty);
   assert.equal(unread.status, 1, unread.stdout + unread.stderr);
   assert.match(unread.stdout, /B01 made the skeleton and may add the file of an empty crate or module there\. This one is not empty, or it could not be read\./);
   assert.equal(withChanges("B01", ["A\tcrates/hive-store/src/sqlite/store.rs"]).status, 1);
