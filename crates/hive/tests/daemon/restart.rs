@@ -57,15 +57,23 @@ fn a_restart_keeps_the_port_and_takes_what_was_spooled_once_it_serves() {
         .expect("daemon.json is written");
     assert_eq!(second.port, first.port, "the restart keeps the port");
     assert_ne!(second.process, first.process, "another process serves");
+    // The test asks the daemon through its API, and reads the spool once the daemon stopped: on
+    // Windows a listing that a pass renames a file beside may name it under neither name (the
+    // module doc of the spool).
     assert!(
-        until(|| waiting(&home.folder).is_ok_and(|hooks| hooks.is_empty())),
-        "the daemon drains the spool once it serves"
+        until(|| {
+            let tree = run(&home.folder, &["tree"]);
+            tree.code() == Some(0) && tree.output.contains("explore")
+        }),
+        "the hooks of the spool are in the tree once the daemon serves: {:?}",
+        run(&home.folder, &["tree"])
     );
-    let tree = run(&home.folder, &["tree"]);
-    assert_eq!(tree.code(), Some(0), "{tree:?}");
-    assert!(
-        tree.output.contains("explore"),
-        "the hooks of the spool are in the tree: {tree:?}"
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    assert_eq!(
+        waiting(&home.folder).expect("the spool reads").len(),
+        0,
+        "the daemon drained the spool once it served"
     );
 }
 
@@ -159,8 +167,11 @@ fn worker_start(agent: &str) -> String {
 /// The hooks that the shim hands over before the restart, and again after it is done.
 const AROUND: u32 = 40;
 
-/// The most hooks that the shim hands over in the test: far past what the test waits for.
-const HOOKS_MOST: u32 = 5000;
+/// The most hooks that the shim hands over in the test, a bound of safety alone: the shim stops
+/// once the test saw its count grow by [`AROUND`] after the restart. The spool keeps a hook in
+/// tens of microseconds, so the shim spools some thousands while the daemon restarts, and a slow
+/// restart more; a run that reaches the bound fails and names it.
+const HOOKS_MOST: u32 = 50_000;
 
 /// Ends the shim of a test when it is dropped, also where the test fails.
 struct Ends(Arc<AtomicBool>);
@@ -209,7 +220,8 @@ fn a_restart_under_load_loses_nothing_and_ends_no_session() {
     let after = handed_count.load(Ordering::SeqCst);
     assert!(
         until(|| handed_count.load(Ordering::SeqCst) >= after + AROUND),
-        "the shim hands hooks over after the restart"
+        "the shim hands hooks over after the restart: {} of HOOKS_MOST, {HOOKS_MOST}, handed",
+        handed_count.load(Ordering::SeqCst)
     );
     drop(ends);
     let handed = shim.join().expect("the shim of the test ends");
@@ -219,15 +231,14 @@ fn a_restart_under_load_loses_nothing_and_ends_no_session() {
         "the start of the session is taken before the restart"
     );
     // A hook that the shim spooled after the drain of the restart read the spool waits for the
-    // next start.
-    if !waiting(&home.folder).expect("the spool reads").is_empty() {
-        let again = run(&home.folder, &["daemon", "restart"]);
-        assert_eq!(again.code(), Some(0), "{again:?}");
-    }
-    assert!(
-        until(|| waiting(&home.folder).is_ok_and(|hooks| hooks.is_empty())),
-        "the daemon drains the spool once it serves"
-    );
+    // next start. The test reads the spool once the daemon stopped, and asks the daemon through
+    // its API once it serves again: on Windows a listing that a pass renames a file beside may
+    // name it under neither name (the module doc of the spool).
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    let left = waiting(&home.folder).expect("the spool reads").len();
+    let again = run(&home.folder, &["daemon", "start"]);
+    assert_eq!(again.code(), Some(0), "{again:?}");
     let spooled = handed
         .iter()
         .filter(|(_, handed)| *handed == Handed::Spooled)
@@ -235,25 +246,30 @@ fn a_restart_under_load_loses_nothing_and_ends_no_session() {
     let daemon = OfTheHome {
         folder: home.folder.clone(),
     };
-    let events = every_event(&daemon);
-    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-    let mut workers: BTreeMap<String, usize> = BTreeMap::new();
-    for item in events.values() {
-        let kind = item["event"]["kind"].as_str().unwrap_or("").to_owned();
-        if let Some(worker) = item["event"]["data"]["worker"]["harness_id"].as_str() {
-            *workers.entry(worker.to_owned()).or_default() += 1;
-        }
-        *kinds.entry(kind).or_default() += 1;
-    }
     let sent: BTreeMap<String, usize> = handed
         .iter()
         .skip(1)
         .map(|(agent, _)| (agent.clone(), 1))
         .collect();
+    let read = || {
+        let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+        let mut workers: BTreeMap<String, usize> = BTreeMap::new();
+        for item in every_event(&daemon).values() {
+            let kind = item["event"]["kind"].as_str().unwrap_or("").to_owned();
+            if let Some(worker) = item["event"]["data"]["worker"]["harness_id"].as_str() {
+                *workers.entry(worker.to_owned()).or_default() += 1;
+            }
+            *kinds.entry(kind).or_default() += 1;
+        }
+        (kinds, workers)
+    };
+    // The daemon takes the hooks that the spool held at its stop once it serves.
+    until(|| read().1 == sent);
+    let (kinds, workers) = read();
     assert_eq!(
         workers,
         sent,
-        "the log holds the start of each worker that the shim handed over once, of {} hooks of which {spooled} were spooled",
+        "the log holds the start of each worker that the shim handed over once, of {} hooks of which {spooled} were spooled and {left} were in the spool at the stop",
         handed.len()
     );
     assert_eq!(
