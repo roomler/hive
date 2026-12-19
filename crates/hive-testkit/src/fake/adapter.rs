@@ -152,10 +152,11 @@ pub fn kit_harness() -> HarnessName {
 /// standard input. Its hooks wait for their answer, and the answer to a tool call about to run can
 /// refuse it, hold it, rewrite its input or add context. A prompt that nobody typed passes a point
 /// before it begins its turn, where an answer can refuse it, hold it or add context: the harness
-/// asks no hook before a prompt that the person typed. A permission asked for passes a point that lets an answer do
-/// nothing: the native harness reads no answer to one, and decides each permission by its script,
-/// which it says as a step of its own. It answers no permission and no question on its standard
-/// input, so it declares neither.
+/// asks no hook before a prompt that the person typed. A permission asked for passes a point that
+/// lets an answer do nothing: the native harness reads no answer to one at its hook. It decides a
+/// permission by its script, which it says as a step of its own, or, where its script waits for
+/// the answer, by the answer that comes on its standard input, so it declares the answer to a
+/// permission. It answers no question on its standard input, so it declares no answer to one.
 pub fn declaration(harness: HarnessName) -> Declaration {
     let exec = || BTreeSet::from([AdapterLevel::Exec]);
     let mut declaration = Declaration::new(harness, exec(), IdScope::Node);
@@ -171,6 +172,7 @@ pub fn declaration(harness: HarnessName) -> Declaration {
         Capability::EventStream,
         Capability::FollowUp,
         Capability::Interrupt,
+        Capability::AnswerPermission,
         Capability::BlockingHooks,
         Capability::ReportsLimits,
         Capability::Resume,
@@ -1424,6 +1426,13 @@ impl Control for NativeControl {
         let came = match steer {
             Steer::FollowUp(text) => Came::FollowUp(text),
             Steer::Interrupt => Came::Interrupt,
+            Steer::AnswerPermission { request, verdict } => Came::Answered {
+                id: request.reported().into_owned(),
+                verdict: match verdict {
+                    permission::PermissionVerdict::Allow => Decision::Allow,
+                    permission::PermissionVerdict::Deny => Decision::Deny,
+                },
+            },
             _ => return Err(ControlError::Cannot),
         };
         if !self.install.runs(&session) {
@@ -1526,13 +1535,15 @@ pub fn recording(take: &Take) -> Recording {
 }
 
 /// What a step that waits is given as it waits, in a play of the kit's own: a follow-up of a few
-/// words, an interrupt, the end of the workers, or a stop.
-fn came_for(awaited: Awaited) -> Came {
+/// words, an interrupt, the end of the workers, or a stop. A play of the kit's own answers no
+/// permission, so a wait for an answer is given nothing.
+fn came_for(awaited: Awaited) -> Option<Came> {
     match awaited {
-        Awaited::FollowUp => Came::FollowUp("Go on.".into()),
-        Awaited::Interrupt => Came::Interrupt,
-        Awaited::Workers => Came::WorkersEnded,
-        Awaited::Stop => Came::Stop,
+        Awaited::FollowUp => Some(Came::FollowUp("Go on.".into())),
+        Awaited::Interrupt => Some(Came::Interrupt),
+        Awaited::Workers => Some(Came::WorkersEnded),
+        Awaited::Stop => Some(Came::Stop),
+        Awaited::Answer => None,
     }
 }
 
@@ -1554,7 +1565,14 @@ fn played_out(script: Script, surfaces: &[Surface], carry: &mut dyn Carry) -> io
                     }
                 }
             }
-            Next::Wait(awaited) => engine.came(came_for(awaited)),
+            Next::Wait(awaited) => match came_for(awaited) {
+                Some(came) => engine.came(came),
+                None => {
+                    return Err(io::Error::other(format!(
+                        "the session waits for {awaited:?}, which a play of the kit's own gives no session"
+                    )));
+                }
+            },
             Next::Done(exit) => return Ok(exit),
         }
     }
@@ -2101,6 +2119,152 @@ mod tests {
             (3000, Step::Await(Awaited::Stop)),
             (3000, Step::End { exit: 0 }),
         ])
+    }
+
+    /// A script that asks for a permission, waits for its answer, makes the call, and waits for a
+    /// stop.
+    fn waits_for_an_answer() -> Script {
+        example::script(vec![
+            (0, Step::Start { resumed_from: None }),
+            (
+                0,
+                Step::Prompt {
+                    text: "Deliver the ticket.".into(),
+                    nobody: false,
+                },
+            ),
+            (
+                1000,
+                Step::Permission {
+                    id: "ask-1".into(),
+                    tool: "Bash".into(),
+                    input: "git push".into(),
+                },
+            ),
+            (2000, Step::Await(Awaited::Answer)),
+            (3000, example::tool("ask-1", "git push")),
+            (4000, Step::Await(Awaited::Stop)),
+            (4000, Step::End { exit: 0 }),
+        ])
+    }
+
+    /// The answer to a permission as a steer of control.
+    fn answer_of(request: &str, verdict: permission::PermissionVerdict) -> Steer {
+        Steer::AnswerPermission {
+            request: ExternalId::from_reported(request)
+                .unwrap_or_else(|error| panic!("{request} is an id: {error:?}")),
+            verdict,
+        }
+    }
+
+    /// A launched session whose script waits for the answer to its permission stays at its wait
+    /// until the answer to that permission comes through control, and then goes on to its next
+    /// wait. The answer reaches the harness as one line of the session, in memory and in a process
+    /// of the program alike.
+    #[test]
+    fn a_launched_session_goes_on_with_the_answer_to_its_permission() {
+        let memory = Arc::new(Memory::default());
+        let scratch = live::Scratch::new();
+        let folder = Arc::new(
+            Folder::new(scratch.path().join("installed"), live::the_program())
+                .unwrap_or_else(|error| panic!("the folder of the harness was not made: {error}")),
+        );
+        let installs: [(&str, Arc<dyn Install>); 2] = [
+            ("memory", Arc::clone(&memory) as Arc<dyn Install>),
+            ("folder", Arc::clone(&folder) as Arc<dyn Install>),
+        ];
+        let installed = folder.installed();
+        for (kind, install) in installs {
+            let said = |count: u64| {
+                let at = || match kind {
+                    "memory" => memory.said("coordinator"),
+                    _ => installed.said("coordinator"),
+                };
+                crate::runner::process::until(
+                    core::time::Duration::from_secs(60),
+                    core::time::Duration::from_millis(5),
+                    || (at() == count).then_some(()),
+                )
+                .is_some()
+            };
+            install.install(Some(version_of("1.0.0")));
+            install.script(waits_for_an_answer());
+            let adapter = NativeAdapter::controlling(kit_harness(), Arc::clone(&install));
+            let control = adapter
+                .control()
+                .unwrap_or_else(|| panic!("the adapter of {kind} controls none"));
+            let token = control
+                .installed()
+                .unwrap_or_else(|error| panic!("the harness in {kind} gave no token: {error}"));
+            let launched = control
+                .launch(launch_of_coordinator(), &token, Arc::new(Nowhere))
+                .unwrap_or_else(|error| panic!("the launch in {kind} failed: {error}"));
+            assert!(
+                said(3),
+                "the session in {kind} did not come to its wait for the answer"
+            );
+            if kind == "memory" {
+                assert!(
+                    said(3),
+                    "the session in memory went past its wait before the answer to its permission came: look at Engine::take"
+                );
+            }
+            control
+                .steer(
+                    &launched.reach,
+                    answer_of("ask-1", permission::PermissionVerdict::Deny),
+                    &token,
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "the answer to a permission was refused in {kind}: {error}. Next: declare Capability::AnswerPermission and send it in NativeControl::steer"
+                    )
+                });
+            assert!(
+                said(5),
+                "the session in {kind} did not go on to its wait for the stop after the answer to its permission"
+            );
+            control
+                .stop(&launched.reach, &token)
+                .unwrap_or_else(|error| panic!("the stop in {kind} failed: {error}"));
+            let answers: Vec<String> = install
+                .reached()
+                .into_iter()
+                .filter(|line| line.contains("answer"))
+                .collect();
+            let reached = |id: &str, verdict| {
+                Reached {
+                    session: "coordinator".into(),
+                    version: Some("1.0.0".into()),
+                    what: native::input_of(&Came::Answered {
+                        id: id.into(),
+                        verdict,
+                    }),
+                }
+                .text()
+            };
+            assert_eq!(
+                answers,
+                vec![reached("ask-1", Decision::Deny)],
+                "the answer did not reach the harness in {kind} as a line of the session"
+            );
+        }
+    }
+
+    /// A play of the kit's own gives no answer to a permission, so a script that waits for one is
+    /// refused with the reason, and not played on.
+    #[test]
+    fn a_play_of_the_kit_refuses_a_wait_for_an_answer_with_its_reason() {
+        let mut direct = Direct(|one: &Emitted| one.answered.then(|| Reply::GoOn.bytes()));
+        let error = played_out(waits_for_an_answer(), &[], &mut direct)
+            .err()
+            .unwrap_or_else(|| panic!("a play of the kit played a wait for an answer"));
+        assert!(
+            error
+                .to_string()
+                .contains("which a play of the kit's own gives no session"),
+            "the refusal does not say why: {error}. Look at played_out"
+        );
     }
 
     /// The same calls of control give the same journal and the same processes, kept in memory and

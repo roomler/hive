@@ -335,9 +335,9 @@ pub fn play_with(
     bench.play()
 }
 
-/// The inbox at the end of a log: each needs-you item that was raised and that is neither answered
-/// nor expired, in the order in which they were raised. It is what `expect: inbox:` of a scenario
-/// counts.
+/// The inbox at the end of a log: each needs-you item that was raised and that is neither answered,
+/// expired nor withdrawn, in the order in which they were raised. An item put aside stays in it. It
+/// is what `expect: inbox:` of a scenario counts.
 pub fn inbox(log: &GoldenLog) -> Vec<NeedsYouId> {
     let mut open = Vec::new();
     for text in &log.texts {
@@ -351,6 +351,7 @@ pub fn inbox(log: &GoldenLog) -> Vec<NeedsYouId> {
             Data::NeedsYouRaised(item) => open.push(item.id),
             Data::NeedsYouAnswered(data) => open.retain(|id| *id != data.item),
             Data::NeedsYouExpired(data) => open.retain(|id| *id != data.item),
+            Data::NeedsYouWithdrawn(data) => open.retain(|id| *id != data.item),
             _ => {}
         }
     }
@@ -481,6 +482,12 @@ impl Bench<'_> {
         if awaited == Awaited::Workers {
             return Ok(Came::WorkersEnded);
         }
+        if awaited == Awaited::Answer {
+            return Err(NotPlayed::Unplayable(format!(
+                "the session {} waits for the answer to a permission, and a scenario gives none",
+                self.plan.scripts[script].session
+            )));
+        }
         let drive = self
             .taken
             .get(&(script, step))
@@ -495,7 +502,7 @@ impl Bench<'_> {
         Ok(match awaited {
             Awaited::FollowUp => Came::FollowUp(drive.text.clone().unwrap_or_default()),
             Awaited::Interrupt => Came::Interrupt,
-            Awaited::Stop | Awaited::Workers => Came::Stop,
+            Awaited::Stop | Awaited::Workers | Awaited::Answer => Came::Stop,
         })
     }
 
@@ -1290,6 +1297,7 @@ impl<'p> Recorder<'p> {
         match &event.data {
             Data::NeedsYouAnswered(data) => self.answered(data.item),
             Data::NeedsYouExpired(data) => self.answered(data.item),
+            Data::NeedsYouWithdrawn(data) => self.answered(data.item),
             _ => {}
         }
     }
@@ -2343,6 +2351,63 @@ mod tests {
             ),
             other => panic!("an entry with data that does not read plays: {other:?}"),
         }
+    }
+
+    /// An item whose cause went away leaves the inbox, as an answered one does.
+    #[test]
+    fn a_withdrawn_item_leaves_the_inbox() {
+        let raised = format!(
+            "{HEAD}sessions:\n  - id: one\n    plays:\n      - prompt: \"Go.\"\n      - question: \"Which one?\"\n      - stop\nhive:\n  - when: \"+0s\"\n    kind: run.started\n  - when: one.question\n    kind: needs_you.raised\n    session: one\n"
+        );
+        let withdrawn = format!(
+            "{raised}  - when: one.stop\n    kind: needs_you.withdrawn\n    session: one\n    data: {{ item: \"${{item}}\", cause: \"${{made:end}}\" }}\n"
+        );
+        for (text, open, what) in [
+            (raised, 1, "an item raised and not withdrawn"),
+            (withdrawn, 0, "an item withdrawn"),
+        ] {
+            let log = plays(&text).unwrap_or_else(|why| panic!("the scenario plays: {why}"));
+            assert_eq!(
+                inbox(&log).len(),
+                open,
+                "{what} is not counted as it stands: look at bench::inbox"
+            );
+        }
+    }
+
+    /// An item that was withdrawn is no longer open, so an answer with no data, which answers the
+    /// item open at its place, is refused after it.
+    #[test]
+    fn an_answer_after_a_withdrawn_item_finds_no_item_open() {
+        let text = format!(
+            "{HEAD}sessions:\n  - id: one\n    plays:\n      - prompt: \"Go.\"\n      - question: \"Which one?\"\n      - stop\nhive:\n  - when: \"+0s\"\n    kind: run.started\n  - when: one.question\n    kind: needs_you.raised\n    session: one\n  - when: one.stop\n    kind: needs_you.withdrawn\n    session: one\n    data: {{ item: \"${{item}}\", cause: \"${{made:end}}\" }}\n  - when: one.stop\n    kind: needs_you.answered\n    session: one\n"
+        );
+        let why = plays(&text)
+            .err()
+            .unwrap_or_else(|| panic!("an answer after a withdrawn item was played"));
+        assert!(
+            format!("{why:?}").contains("no item is open"),
+            "the answer after a withdrawn item is refused for another reason: {why:?}. Look at Bench::hive_wrote"
+        );
+    }
+
+    /// A scenario gives no answer to a permission, so a session whose script waits for one is
+    /// refused with the reason.
+    #[test]
+    fn a_wait_for_an_answer_is_refused_with_its_reason() {
+        let text = format!(
+            "{HEAD}sessions:\n  - id: one\n    plays:\n      - prompt: \"Go.\"\n      - stop\nhive:\n  - when: \"+0s\"\n    kind: run.started\n"
+        );
+        let scenario = read(Path::new("test.yaml"), &text).unwrap_or_else(|why| panic!("{why}"));
+        let mut plan = expand(&scenario).unwrap_or_else(|why| panic!("{why}"));
+        plan.scripts[0].steps[1].step = Step::Await(Awaited::Answer);
+        let why = play(&plan)
+            .err()
+            .unwrap_or_else(|| panic!("a wait for an answer was played"));
+        assert!(
+            format!("{why:?}").contains("waits for the answer to a permission"),
+            "the refusal does not say why: {why:?}. Look at Bench::came"
+        );
     }
 
     #[test]

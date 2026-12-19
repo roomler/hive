@@ -155,9 +155,10 @@ pub const LINES: &[(Capability, Line)] = &[
     ),
     (
         Capability::AnswerPermission,
-        // A declared answer is held to reach the harness as a line of the session, which the
-        // native dialect does not read: how that line reads is held where the fake harness gets a
-        // dialect that takes one (B32).
+        // A declared answer is held to reach the harness as a line of the session. The native
+        // dialect takes that line as the answer to the permission of its id, which its tests
+        // hold; how the line of another dialect reads is held where the fake harness gets that
+        // dialect (B32).
         Line::Tests(&[
             "an_answer_reaches_the_harness_as_the_answer_it_expects",
             "a_steer_the_harness_cannot_do_sends_nothing",
@@ -1442,6 +1443,7 @@ fn spoken(dialect: Box<dyn Dialect>, script: Script, answer: &[u8]) -> Vec<(u64,
                 Awaited::Interrupt => Came::Interrupt,
                 Awaited::Workers => Came::WorkersEnded,
                 Awaited::Stop => Came::Stop,
+                Awaited::Answer => panic!("the scripts of the suite play no wait for an answer"),
             }),
             Next::Done(_) => return said,
         }

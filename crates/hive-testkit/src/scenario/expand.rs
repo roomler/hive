@@ -1496,6 +1496,7 @@ fn awaited_name(awaited: Awaited) -> &'static str {
         Awaited::Interrupt => "interrupt",
         Awaited::Workers => "workers",
         Awaited::Stop => "stop",
+        Awaited::Answer => "answer",
     }
 }
 

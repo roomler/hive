@@ -356,6 +356,12 @@ fn came_of(
     if awaited == Awaited::Workers {
         return Ok(Came::WorkersEnded);
     }
+    if awaited == Awaited::Answer {
+        return Err(format!(
+            "the session {} waits for the answer to a permission, and a scenario gives none",
+            plan.scripts[script].session
+        ));
+    }
     let (_, drive) = taken
         .get(&(script, step))
         .and_then(|at| plan.drives.get(*at))
@@ -368,7 +374,7 @@ fn came_of(
     Ok(match awaited {
         Awaited::FollowUp => Came::FollowUp(drive.text.clone().unwrap_or_default()),
         Awaited::Interrupt => Came::Interrupt,
-        Awaited::Stop | Awaited::Workers => Came::Stop,
+        Awaited::Stop | Awaited::Workers | Awaited::Answer => Came::Stop,
     })
 }
 
@@ -390,6 +396,7 @@ pub(crate) fn named(came: &Came) -> &'static str {
         Came::Interrupt => "an interrupt",
         Came::Stop => "a stop",
         Came::WorkersEnded => "the end of its workers",
+        Came::Answered { .. } => "the answer to a permission",
     }
 }
 
@@ -900,6 +907,22 @@ mod tests {
     /// what a connection to a listener of the loopback takes, and short, since the test waits it
     /// out on Windows, which tries a refused connection of the loopback again for a while.
     const REFUSED_WITHIN: Duration = Duration::from_millis(20);
+
+    /// A scenario gives no answer to a permission, so a wait for one takes nothing and is refused
+    /// with the reason.
+    #[test]
+    fn a_wait_for_an_answer_takes_nothing_and_says_why() {
+        let (plan, _) = scheduled(
+            "sessions:\n  - id: one\n    plays:\n      - prompt: \"Go.\"\n      - stop\nhive:\n  - when: \"+0s\"\n    kind: run.started\n",
+        );
+        let why = came_of(&plan, &BTreeMap::new(), 0, 1, Awaited::Answer)
+            .err()
+            .unwrap_or_else(|| panic!("a wait for an answer took something"));
+        assert!(
+            why.contains("waits for the answer to a permission"),
+            "the refusal does not say why: {why}. Look at came_of"
+        );
+    }
 
     /// Once `end` returned, the conductor takes no connection: its listener is closed, so a
     /// session that comes later finds no conductor. A hundred conductors in a row: an end that

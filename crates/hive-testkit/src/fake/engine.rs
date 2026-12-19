@@ -22,9 +22,13 @@
 //!   other answer lets it in, and it is said after as its script says. The answer to anything else
 //!   changes nothing.
 //! - A step that waits says nothing until what it waits for came. What came is said at the time
-//!   and the count of that step: a follow-up as the prompt of the turn that it begins, and an
-//!   interrupt as the wait itself, which ends its turn. The end of the workers and a stop are
-//!   said by nothing: the session goes on with the next step.
+//!   and the count of that step: a follow-up as the prompt of the turn that it begins, an
+//!   interrupt as the wait itself, which ends its turn, and the answer to the permission that the
+//!   session asked for last as the harness's decision of it. The end of the workers and a stop
+//!   are said by nothing: the session goes on with the next step.
+//! - An answer is taken only by the wait that follows the permission of its id. A tool call of
+//!   that id that the session makes after a no is said as a call that never ran, which took no
+//!   time, and its hooks are not asked.
 //! - What comes before the step that takes it is kept for that step, in the order it came. A stop
 //!   is kept only where the step that comes next waits for one: otherwise the session ends at once
 //!   and says nothing more.
@@ -39,12 +43,12 @@
 //! a place asks [`Engine::step`] until the place changes, and the plan that it plays puts what
 //! answers a wait before the wait.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use hive_core::event::Source;
 
 use super::dialect::{Dialect, Moment, Said, Verdict};
-use super::script::{Awaited, Script, Step, Timed, ToolEnd};
+use super::script::{Awaited, Decision, Script, Step, Timed, ToolEnd};
 
 /// Where a harness puts what it says.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -124,20 +128,32 @@ pub enum Came {
     Stop,
     /// Every worker of the session ended.
     WorkersEnded,
+    /// The answer to the permission that the session asked for under this id.
+    Answered {
+        /// The id of the permission, as the session asked for it.
+        id: String,
+        /// The answer.
+        verdict: Decision,
+    },
 }
 
 impl Came {
-    /// Whether this is what a step that waits for `awaited` takes.
-    fn answers(&self, awaited: Awaited) -> bool {
-        matches!(
-            (self, awaited),
+    /// Whether this is what a step that waits for `awaited` takes, where `asked` is the id of
+    /// the permission that the session asked for last, if it asked for one.
+    fn answers(&self, awaited: Awaited, asked: Option<&str>) -> bool {
+        match (self, awaited) {
+            (Self::Answered { id, .. }, Awaited::Answer) => asked == Some(id.as_str()),
             (Self::FollowUp(_), Awaited::FollowUp)
-                | (Self::Interrupt, Awaited::Interrupt)
-                | (Self::Stop, Awaited::Stop)
-                | (Self::WorkersEnded, Awaited::Workers)
-        )
+            | (Self::Interrupt, Awaited::Interrupt)
+            | (Self::Stop, Awaited::Stop)
+            | (Self::WorkersEnded, Awaited::Workers) => true,
+            _ => false,
+        }
     }
 }
+
+/// Why a tool call is said as a call that never ran, where the answer to its permission was a no.
+pub const DENIED: &str = "the permission was denied";
 
 /// The answers so far to a tool call or a prompt that was said before it happens.
 #[derive(Default)]
@@ -161,6 +177,13 @@ pub struct Engine {
     /// The tool call or the prompt at `at` was said before it happens, and these are its answers
     /// so far.
     asked: Option<Asked>,
+    /// The ids of the permissions that an answer from outside denied.
+    denied: BTreeSet<String>,
+    /// The ids of the permissions that an answer from outside answered, each once.
+    answered: BTreeSet<String>,
+    /// Whether an answer came to no open permission, so that the session ends with 1 where its
+    /// script ends it with 0.
+    faulted: bool,
     /// The exit code, once the session is done.
     ended: Option<i32>,
 }
@@ -176,6 +199,9 @@ impl Engine {
             turn: None,
             kept: VecDeque::new(),
             asked: None,
+            denied: BTreeSet::new(),
+            answered: BTreeSet::new(),
+            faulted: false,
             ended: None,
         }
     }
@@ -227,7 +253,7 @@ impl Engine {
     /// What the session does next.
     pub fn step(&mut self) -> Next {
         if let Some(exit) = self.ended {
-            return Next::Done(exit);
+            return Next::Done(self.exit_of(exit));
         }
         let Some(step) = self
             .script
@@ -248,8 +274,26 @@ impl Engine {
                     self.at += 1;
                     Next::Say(Vec::new())
                 }
+                Some(Came::Answered { id, verdict }) => {
+                    let tool = self.permission().map(|(_, tool)| tool).unwrap_or_default();
+                    if verdict == Decision::Deny {
+                        self.denied.insert(id.clone());
+                    }
+                    self.said(Step::Decided { id, tool, verdict })
+                }
                 None => Next::Wait(awaited),
             },
+            Step::Tool {
+                id, name, input, ..
+            } if self.denied.contains(&id) => self.said(Step::Tool {
+                id,
+                name,
+                input,
+                takes_ms: 0,
+                ends: ToolEnd::Refused {
+                    text: DENIED.to_owned(),
+                },
+            }),
             Step::Tool { .. } if self.asked.is_none() => {
                 let before = self.say(&step, Moment::Before);
                 if before.is_empty() {
@@ -299,19 +343,51 @@ impl Engine {
     }
 
     /// Something came from outside while the session waited, or before the step that waits for
-    /// it. A stop that the step that comes next does not wait for ends the session at once.
+    /// it. A stop that the step that comes next does not wait for ends the session at once. An
+    /// answer is taken only to a permission that the session has said and that has had no answer
+    /// yet. An answer to an id that it never asked, one that comes before its permission, and a
+    /// second answer are taken as nothing, and the session, which goes on, ends with 1 where its
+    /// script ends it with 0: the play that sent such an answer fails, and a steer sent after it
+    /// still reaches the session.
     pub fn came(&mut self, came: Came) {
         if came == Came::Stop && self.waits_for() != Some(Awaited::Stop) {
             self.ended.get_or_insert(0);
             return;
+        }
+        if let Came::Answered { id, .. } = &came {
+            let asked = self.script.steps.iter().take(self.at).any(
+                |timed| matches!(&timed.step, Step::Permission { id: asked, .. } if asked == id),
+            );
+            if !asked || !self.answered.insert(id.clone()) {
+                self.faulted = true;
+                return;
+            }
         }
         self.kept.push_back(came);
     }
 
     /// The first kept thing that a step waiting for `awaited` takes.
     fn take(&mut self, awaited: Awaited) -> Option<Came> {
-        let index = self.kept.iter().position(|came| came.answers(awaited))?;
+        let asked = self.permission().map(|(id, _)| id);
+        let index = self
+            .kept
+            .iter()
+            .position(|came| came.answers(awaited, asked.as_deref()))?;
         self.kept.remove(index)
+    }
+
+    /// The id and the tool of the permission that the session asked for last, before the step
+    /// that comes next.
+    fn permission(&self) -> Option<(String, String)> {
+        self.script
+            .steps
+            .iter()
+            .take(self.at)
+            .rev()
+            .find_map(|timed| match &timed.step {
+                Step::Permission { id, tool, .. } => Some((id.clone(), tool.clone())),
+                _ => None,
+            })
     }
 
     /// A tool call after its answers: refused, or run with the input that the answers left.
@@ -388,7 +464,12 @@ impl Engine {
     /// The session is done with this exit code.
     fn end(&mut self, exit: i32) -> Next {
         let exit = *self.ended.get_or_insert(exit);
-        Next::Done(exit)
+        Next::Done(self.exit_of(exit))
+    }
+
+    /// The exit code of the session: 1 in place of 0 where an answer came to no open permission.
+    fn exit_of(&self, exit: i32) -> i32 {
+        if exit == 0 && self.faulted { 1 } else { exit }
     }
 
     /// The count of the step at an index of the script.
@@ -457,6 +538,7 @@ mod tests {
                     Awaited::Interrupt => Came::Interrupt,
                     Awaited::Workers => Came::WorkersEnded,
                     Awaited::Stop => Came::Stop,
+                    Awaited::Answer => panic!("the scripts of these plays wait for no answer"),
                 }),
                 Next::Done(exit) => {
                     assert_eq!(
@@ -1032,6 +1114,190 @@ mod tests {
             (None, Next::Done(0)),
             "a stop that no step waits for did not end the session at once: look at Engine::came"
         );
+    }
+
+    /// A wait for an answer takes only the answer to the permission that the session asked for
+    /// last, and says it as the harness's decision at its own time and count. After a no, the call
+    /// of the same id is said once, as a call that never ran, without asking its hooks; after a
+    /// yes, it runs as its script says. An answer that comes after its permission and before its
+    /// wait is kept for the wait.
+    #[test]
+    fn a_permission_answered_from_outside_decides_its_call() {
+        let permission = |id: &str| Step::Permission {
+            id: id.into(),
+            tool: "Bash".into(),
+            input: "git push".into(),
+        };
+        let mut session = engine(
+            script(vec![
+                (0, Step::Start { resumed_from: None }),
+                (
+                    0,
+                    Step::Prompt {
+                        text: "Deliver the ticket.".into(),
+                        nobody: false,
+                    },
+                ),
+                (1000, permission("p1")),
+                (2000, Step::Await(Awaited::Answer)),
+                (3000, tool("p1", "git push")),
+                (4000, permission("p2")),
+                (5000, Step::Await(Awaited::Answer)),
+                (6000, tool("p2", "git push")),
+                (7000, Step::Stop),
+            ]),
+            Surfaces(vec![Surface::HookHttp]),
+        );
+        for _ in 0..3 {
+            assert!(matches!(session.step(), Next::Say(_)));
+        }
+        let answered = |id: &str, verdict: Decision| Came::Answered {
+            id: id.into(),
+            verdict,
+        };
+        assert_eq!(session.step(), Next::Wait(Awaited::Answer));
+        session.came(Came::FollowUp("Go on.".into()));
+        assert_eq!(
+            session.step(),
+            Next::Wait(Awaited::Answer),
+            "a wait for the answer to p1 took a follow-up: look at Came::answers"
+        );
+        session.came(answered("p1", Decision::Deny));
+        let said = |next: Next| -> Vec<(u64, i64, Moment, Step)> {
+            lines(next)
+                .into_iter()
+                .map(|line| (line.count, line.at_ms - START_MS, line.moment, line.step))
+                .collect()
+        };
+        let decided = |id: &str, verdict| Step::Decided {
+            id: id.into(),
+            tool: "Bash".into(),
+            verdict,
+        };
+        assert_eq!(
+            said(session.step()),
+            vec![(3, 2000, Moment::After, decided("p1", Decision::Deny))],
+            "the answer is not said as the decision of its permission at the time and the count of its wait"
+        );
+        assert_eq!(
+            said(session.step()),
+            vec![(
+                4,
+                3000,
+                Moment::After,
+                Step::Tool {
+                    id: "p1".into(),
+                    name: "Bash".into(),
+                    input: "git push".into(),
+                    takes_ms: 0,
+                    ends: ToolEnd::Refused {
+                        text: DENIED.into()
+                    },
+                }
+            )],
+            "a call whose permission was denied ran, or asked its hooks first: look at Engine::step"
+        );
+        assert!(matches!(session.step(), Next::Say(_)));
+        session.came(answered("p2", Decision::Allow));
+        assert_eq!(
+            said(session.step()),
+            vec![(6, 5000, Moment::After, decided("p2", Decision::Allow))],
+            "an answer that came before its wait was not kept for it"
+        );
+        let before = said(session.step());
+        assert_eq!(
+            before.iter().map(|one| one.2).collect::<Vec<_>>(),
+            vec![Moment::Before],
+            "a call whose permission was allowed did not ask its hooks before it ran"
+        );
+        session.answered(Surface::HookHttp, &Reply::GoOn.bytes());
+        assert_eq!(said(session.step())[0].3, tool("p2", "git push"));
+    }
+
+    /// An answer is taken only to a permission that the session has said and that has had no
+    /// answer yet. An answer to an id that it never asked, one that comes before its permission,
+    /// and a second answer are each taken as nothing, and the session goes on and ends with 1.
+    #[test]
+    fn an_answer_to_no_open_permission_ends_the_session_with_1() {
+        let permission = |id: &str| Step::Permission {
+            id: id.into(),
+            tool: "Bash".into(),
+            input: "git push".into(),
+        };
+        let answered = |id: &str| Came::Answered {
+            id: id.into(),
+            verdict: Decision::Allow,
+        };
+        let waiting = || {
+            let mut session = engine(
+                script(vec![
+                    (0, Step::Start { resumed_from: None }),
+                    (1000, permission("p1")),
+                    (2000, Step::Await(Awaited::Answer)),
+                    (3000, permission("p2")),
+                    (4000, Step::Await(Awaited::Answer)),
+                    (5000, Step::Stop),
+                ]),
+                Surfaces(vec![Surface::HookHttp]),
+            );
+            for _ in 0..2 {
+                assert!(matches!(session.step(), Next::Say(_)), "the script starts");
+            }
+            assert_eq!(session.step(), Next::Wait(Awaited::Answer), "p1 waits");
+            session
+        };
+        for (case, answers) in [
+            (
+                "an answer to an id that the session never asked",
+                vec!["zz"],
+            ),
+            ("an answer that comes before its permission", vec!["p2"]),
+            ("a second answer to one permission", vec!["p1", "p1"]),
+        ] {
+            let mut session = waiting();
+            for id in answers {
+                session.came(answered(id));
+            }
+            assert_eq!(
+                played_to_its_end(&mut session),
+                1,
+                "{case} did not make the session end with 1: look at Engine::came"
+            );
+        }
+        let mut session = waiting();
+        assert_eq!(
+            played_to_its_end(&mut session),
+            0,
+            "a session whose permissions were each answered once did not end with 0"
+        );
+        let mut session = waiting();
+        session.came(answered("zz"));
+        assert_eq!(
+            session.step(),
+            Next::Wait(Awaited::Answer),
+            "an answer to an id that the session never asked was taken for p1, or ended the session at once"
+        );
+    }
+
+    /// Plays a session to its end, answering each permission once at its wait, and gives its exit
+    /// code.
+    fn played_to_its_end(session: &mut Engine) -> i32 {
+        loop {
+            match session.step() {
+                Next::Say(_) => {}
+                Next::Wait(Awaited::Answer) => {
+                    let (id, _) = session
+                        .permission()
+                        .unwrap_or_else(|| panic!("a wait for an answer follows no permission"));
+                    session.came(Came::Answered {
+                        id,
+                        verdict: Decision::Allow,
+                    });
+                }
+                Next::Done(exit) => return exit,
+                other => panic!("the session waits for what the test gives none: {other:?}"),
+            }
+        }
     }
 
     /// A session taken up again at a count says what one play says from that count on, with the
