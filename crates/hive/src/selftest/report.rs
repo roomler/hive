@@ -116,6 +116,10 @@ pub struct Tree {
 }
 
 /// The timings of the hundred calls of one hook.
+///
+/// A hook of the form `command` starts a process for each call, so its budget is Hive's share
+/// (block B12): the round trip less the start of an empty process of the system timed in turn with
+/// it, at the 99th percentile, not over the budget.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Hooks {
     /// The point.
@@ -132,7 +136,14 @@ pub struct Hooks {
     pub p99_ms: u64,
     /// See [`Hooks::p50_ms`].
     pub max_ms: u64,
-    /// The budget at the 99th percentile, and whether the calls kept it.
+    /// The empty process at the 99th percentile, in milliseconds.
+    pub empty_p99_ms: u64,
+    /// Hive's share at the 99th percentile, in milliseconds: the round trip at the 99th percentile
+    /// less the empty process at the 99th percentile, as the test of the budget of block B12
+    /// reckons it.
+    pub share_p99_ms: u64,
+    /// The budget of Hive's share at the 99th percentile, and whether the calls kept it: whether
+    /// [`Hooks::share_p99_ms`] is not over it.
     pub budget_ms: u64,
     /// See [`Hooks::budget_ms`].
     pub within: bool,
@@ -404,7 +415,7 @@ impl Report {
         if let Some(hooks) = &bounded.hooks {
             let _ = writeln!(
                 table,
-                "hooks: {} of {} calls of {} ended; p50 {} ms, p90 {} ms, p99 {} ms, longest {} ms; budget {} ms at p99, {}; {} in the tree",
+                "hooks: {} of {} calls of {} ended; p50 {} ms, p90 {} ms, p99 {} ms, longest {} ms; an empty process p99 {} ms; Hive's share p99 {} ms, budget {} ms, {}; {} in the tree",
                 hooks.ended,
                 hooks.calls,
                 hooks.point,
@@ -412,6 +423,8 @@ impl Report {
                 hooks.p90_ms,
                 hooks.p99_ms,
                 hooks.max_ms,
+                hooks.empty_p99_ms,
+                hooks.share_p99_ms,
                 hooks.budget_ms,
                 if hooks.within { "kept" } else { "not kept" },
                 hooks.in_tree
@@ -825,6 +838,8 @@ mod tests {
             p90_ms: u64::MAX,
             p99_ms: u64::MAX,
             max_ms: u64::MAX,
+            empty_p99_ms: u64::MAX,
+            share_p99_ms: u64::MAX,
             budget_ms: 50,
             within: false,
             in_tree: 100,

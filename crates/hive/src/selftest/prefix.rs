@@ -41,12 +41,18 @@
 //! - its marker does not read and its folder is older than [`WITHIN_MOST`]: a run that has just
 //!   made its folder and not yet its marker is young.
 //!
-//! The daemon of a leftover is stopped, and its entry at logon removed where its marker names one,
-//! each by the leftover's own binary in its `bin` (`hive daemon stop` and `hive daemon uninstall`
-//! of block B14, with the leftover's home), which finds the daemon of that home through its lock
-//! and its `daemon.json`, so that no process is ended by an id that the system may have given
-//! again. Its folder is removed then. A `run-*` that is no leftover is another selftest, and is
-//! left. A folder that the system says is a link is never followed, and never swept.
+//! The daemon of a leftover is stopped, and its entry at logon removed where its marker names one
+//! or does not read, each by the leftover's own binary in its `bin` (`hive daemon stop` and
+//! `hive daemon uninstall` of block B14, with the leftover's home), which finds the daemon of that
+//! home through its lock and its `daemon.json`, so that no process is ended by an id that the
+//! system may have given again. A marker that does not read may have named an entry, as one cut
+//! while it was written does, so the sweep takes it as one that does. Its folder is removed then,
+//! but where its marker names an entry at logon, or does not read, and its binary could not remove
+//! the entry, or it has no binary to remove it: that leftover stays, and the sweep says why, so
+//! that the entry is never forgotten while it may still be registered. A leftover whose
+//! `hive daemon stop` did not end with 0 stays too, as its daemon may still run. A `run-*` that is
+//! no leftover is another selftest, and is left. A folder that the system says is a link is never
+//! followed, and never swept.
 
 use std::fs;
 use std::io;
@@ -100,8 +106,9 @@ pub const REMOVE_WAIT: Duration = REMOVE_PAUSE.saturating_mul(REMOVE_TRIES);
 /// How many times a prefix is drawn before the root is said to hold no new one.
 const DRAWS: u32 = 4;
 
-/// The bound of each command that the sweep gives the binary of a leftover.
-const SWEEP_BOUND: Duration = Duration::from_secs(30);
+/// The bound of each command that the sweep gives the binary of a leftover, and of each command
+/// that takes back an entry at logon, which is never taken from the time left of a check.
+pub const SWEEP_BOUND: Duration = Duration::from_secs(30);
 
 /// The root of this system, from the variables of `env`, or `None` where they name no folder that
 /// is a full path.
@@ -403,7 +410,8 @@ fn found(folder: &Path, clock: &dyn Clock) -> Found {
 }
 
 /// Stops the daemon of the leftover at `folder` and removes its entry at logon, each through its
-/// own binary where it has one, and removes its folder: the sentence of why where it stays.
+/// own binary where it has one, and removes its folder: the sentence of why where it stays. A
+/// marker that does not read, `None`, may have named an entry, and is taken as one that does.
 fn clear(
     folder: &Path,
     marker: Option<&Marker>,
@@ -412,25 +420,90 @@ fn clear(
 ) -> Result<(), String> {
     let leftover = Prefix::at(folder.to_path_buf());
     let program = process::in_prefix(&leftover, env.system);
+    let registered = marker.is_none_or(|marker| marker.logon.is_some());
+    let mut kept = None;
+    let mut running = Ok(());
     if program.is_file() {
         let children = Children::of(env, &leftover);
-        let mut asks: Vec<&[&str]> = Vec::new();
-        if marker.is_some_and(|marker| marker.logon.is_some()) {
-            asks.push(&["daemon", "uninstall"]);
+        if registered && let Err(why) = take_back_logon(&leftover, env, &children, clock) {
+            kept = Some(why);
         }
-        asks.push(&["daemon", "stop"]);
-        for words in asks {
-            let child = Child {
-                program: program.clone(),
-                args: process::words(words),
-                folder: leftover.folder().to_path_buf(),
-                input: Vec::new(),
-                bound: SWEEP_BOUND,
-            };
-            let _ = process::run(&child, &children, clock);
-        }
+        running = ended_with_0(&leftover, env, &children, clock, &["daemon", "stop"]);
+    } else if registered {
+        kept = Some("it has no binary to remove it".to_owned());
+    }
+    if let Some(why) = kept {
+        let named = if marker.is_some() {
+            "its marker names an entry at logon"
+        } else {
+            "its marker does not read and may name an entry at logon"
+        };
+        return Err(format!("{named}, which is kept with it: {why}"));
+    }
+    if let Err(why) = running {
+        return Err(format!("its daemon may still run, so it is kept: {why}"));
     }
     remove_folder(folder).map_err(|error| error.to_string())
+}
+
+/// Asks the binary in `bin` of `prefix` for `words`, with the home of `prefix`, bounded by
+/// [`SWEEP_BOUND`].
+fn ask_leftover(
+    prefix: &Prefix,
+    env: &Env,
+    children: &Children,
+    clock: &dyn Clock,
+    words: &[&str],
+) -> io::Result<process::Ran> {
+    let child = Child {
+        program: process::in_prefix(prefix, env.system),
+        args: process::words(words),
+        folder: prefix.folder().to_path_buf(),
+        input: Vec::new(),
+        bound: SWEEP_BOUND,
+    };
+    process::run(&child, children, clock)
+}
+
+/// `hive daemon uninstall` of block B14 by the binary of `prefix`, with its home, bounded by
+/// [`SWEEP_BOUND`] and never by the time left of a check: what removes the entry at logon that
+/// the marker of `prefix` names. The sentence of why where it did not end with 0 in its bound.
+///
+/// # Errors
+///
+/// Why the entry may still be registered.
+pub fn take_back_logon(
+    prefix: &Prefix,
+    env: &Env,
+    children: &Children,
+    clock: &dyn Clock,
+) -> Result<(), String> {
+    ended_with_0(prefix, env, children, clock, &["daemon", "uninstall"])
+}
+
+/// Asks the binary of `prefix` for `words`, as [`ask_leftover`] does: the sentence of why where
+/// it did not end with 0 in its bound.
+fn ended_with_0(
+    prefix: &Prefix,
+    env: &Env,
+    children: &Children,
+    clock: &dyn Clock,
+    words: &[&str],
+) -> Result<(), String> {
+    let asked = words.join(" ");
+    match ask_leftover(prefix, env, children, clock, words) {
+        Ok(ran) if ran.code == Some(0) && !ran.timed_out => Ok(()),
+        Ok(ran) if ran.timed_out => Err(format!(
+            "hive {asked} did not end within {} s",
+            SWEEP_BOUND.as_secs()
+        )),
+        Ok(ran) => Err(format!(
+            "hive {asked} ended with {}",
+            ran.code
+                .map_or_else(|| "a signal".to_owned(), |code| code.to_string())
+        )),
+        Err(error) => Err(format!("hive {asked} did not start: {error}")),
+    }
 }
 
 #[cfg(test)]
@@ -713,16 +786,25 @@ mod tests {
         )
         .expect("the running run started later");
         clock.set(later);
+        let kept = vec![
+            "run-00000000000e: its marker does not read and may name an entry at logon, which is \
+             kept with it: it has no binary to remove it"
+                .to_owned(),
+        ];
         assert_eq!(
             sweep(&root, &env, &clock),
             Swept {
-                removed: 1,
-                left: Vec::new(),
+                removed: 0,
+                left: kept.clone(),
                 running: 1,
             },
-            "a run without a marker older than the longest run is a leftover, and the running one stays"
+            "a run without a marker older than the longest run is a leftover, which may name an \
+             entry at logon and has no binary to remove it, so it stays; the running one stays"
         );
-        assert!(!unread.exists());
+        assert!(
+            unread.join("home").join("deep").join("hive.db").is_file(),
+            "a leftover whose marker does not read is never cleared blindly"
+        );
         assert!(running_run.is_dir());
 
         drop(other.stdin.take());
@@ -731,11 +813,12 @@ mod tests {
             sweep(&root, &env, &clock),
             Swept {
                 removed: 1,
-                left: Vec::new(),
+                left: kept,
                 running: 0,
             },
-            "the run whose process has ended since is swept"
+            "the run whose process has ended since is swept, and the unread one still stays"
         );
+        assert!(!running_run.exists() && unread.is_dir());
         assert!(stage.join("bin").is_dir() && not_a_folder.is_file());
         for folder in &foreign {
             assert!(
@@ -858,6 +941,149 @@ mod tests {
                 home = leftover_home.display()
             ),
             "the entry at logon is removed, then the daemon stopped, each with the leftover's home"
+        );
+    }
+
+    /// A leftover whose binary cannot remove the entry at logon that its marker names is kept,
+    /// with why, and its daemon is still asked to stop; one with no binary is kept too, and so is
+    /// one whose daemon did not stop.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_keeps_a_leftover_whose_entry_at_logon_was_not_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = Home::new("selftest-keep").expect("a folder of the test");
+        let root = home.folder().join(ROOT_NAME);
+        fs::create_dir_all(&root).expect("the root is made");
+        let clock = SimulatedClock::new(at(modified(&root).unix_millis() + 60_000));
+        let noted = home.folder().join("noted.txt");
+        let marker = Marker {
+            process: ended(),
+            started: at(modified(&root).unix_millis()),
+            checks: vec![Check::Logon.name().to_owned()],
+            logon: Some("an entry".to_owned()),
+        };
+        let failing = leftover(&root, "run-00000000002b", Some(&marker));
+        let bin = Prefix::at(failing.clone()).bin();
+        fs::create_dir_all(&bin).expect("the bin of the leftover is made");
+        let stand_in = bin.join("hive");
+        fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ \"$2\" = uninstall ] && exit 1\nexit 0\n",
+                noted.display()
+            ),
+        )
+        .expect("the stand-in is written");
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))
+            .expect("the stand-in runs");
+        let bare = leftover(&root, "run-00000000002c", Some(&marker));
+        let unstopped = leftover(
+            &root,
+            "run-00000000002d",
+            Some(&Marker {
+                logon: None,
+                ..marker.clone()
+            }),
+        );
+        let bin = Prefix::at(unstopped.clone()).bin();
+        fs::create_dir_all(&bin).expect("the bin of the leftover is made");
+        fs::write(
+            bin.join("hive"),
+            "#!/bin/sh\n[ \"$2\" = stop ] && exit 1\nexit 0\n",
+        )
+        .expect("the stand-in is written");
+        fs::set_permissions(bin.join("hive"), fs::Permissions::from_mode(0o755))
+            .expect("the stand-in runs");
+        let swept = sweep(&root, &env_of(&[]), &clock);
+        assert_eq!((swept.removed, swept.running), (0, 0), "{swept:?}");
+        assert_eq!(swept.left.len(), 3, "{swept:?}");
+        assert!(
+            swept.left.iter().any(|left| left.contains("ended with 1")),
+            "{swept:?}"
+        );
+        assert!(
+            swept.left.iter().any(|left| left.contains("no binary")),
+            "{swept:?}"
+        );
+        assert!(
+            swept.left.contains(
+                &"run-00000000002d: its daemon may still run, so it is kept: hive daemon stop \
+                  ended with 1"
+                    .to_owned()
+            ),
+            "{swept:?}"
+        );
+        assert!(
+            failing.is_dir() && bare.is_dir() && unstopped.is_dir(),
+            "the three leftovers are kept"
+        );
+        assert_eq!(
+            fs::read_to_string(&noted).expect("the stand-in ran"),
+            "daemon uninstall\ndaemon stop\n",
+            "the daemon is stopped also where the entry stays"
+        );
+    }
+
+    /// A leftover whose marker does not read may have named an entry at logon: the sweep asks its
+    /// binary to remove one, removes the leftover only where that ended with 0, and keeps it with
+    /// why otherwise, its daemon stopped either way.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_asks_the_binary_of_a_leftover_whose_marker_does_not_read_to_uninstall() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = Home::new("selftest-unread").expect("a folder of the test");
+        let root = home.folder().join(ROOT_NAME);
+        fs::create_dir_all(&root).expect("the root is made");
+        let noted = home.folder().join("noted.txt");
+        let unread = |name: &str, uninstall: u8| {
+            let folder = leftover(&root, name, None);
+            let bin = Prefix::at(folder.clone()).bin();
+            fs::create_dir_all(&bin).expect("the bin of the leftover is made");
+            let stand_in = bin.join("hive");
+            fs::write(
+                &stand_in,
+                format!(
+                    "#!/bin/sh\nprintf '%s %s\\n' \"$*\" \"$HIVE_HOME\" >> '{}'\n\
+                     [ \"$2\" = uninstall ] && exit {uninstall}\nexit 0\n",
+                    noted.display()
+                ),
+            )
+            .expect("the stand-in is written");
+            fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))
+                .expect("the stand-in runs");
+            folder
+        };
+        let removing = unread("run-00000000003a", 0);
+        let failing = unread("run-00000000003b", 1);
+        let clock = SimulatedClock::new(at(modified(&failing).unix_millis() + 2 * 3_600_000));
+        let swept = sweep(&root, &env_of(&[]), &clock);
+        assert_eq!((swept.removed, swept.running), (1, 0), "{swept:?}");
+        assert_eq!(
+            swept.left,
+            [
+                "run-00000000003b: its marker does not read and may name an entry at logon, \
+                 which is kept with it: hive daemon uninstall ended with 1"
+            ],
+        );
+        assert!(
+            !removing.exists(),
+            "the entry is gone, and so is the leftover"
+        );
+        assert!(
+            failing.is_dir(),
+            "the entry may stay, and so does the leftover"
+        );
+        let home_of = |folder: &Path| folder.join("home").display().to_string();
+        assert_eq!(
+            fs::read_to_string(&noted).expect("the stand-ins ran"),
+            format!(
+                "daemon uninstall {a}\ndaemon stop {a}\ndaemon uninstall {b}\ndaemon stop {b}\n",
+                a = home_of(&removing),
+                b = home_of(&failing),
+            ),
+            "each binary is asked to remove the entry, then to stop the daemon"
         );
     }
 
