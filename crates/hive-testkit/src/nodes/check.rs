@@ -343,8 +343,17 @@ pub fn run_node(
             Step::Sum { file } if ran.code == 0 => release.hold(file, &ran.output),
             Step::Selftest { .. } => {
                 let read = ReportRead::read(&ran.output);
+                // The step passes only on a report that reads, that says passed, in which no
+                // check says failed, and on code 0: a report missing or in part is never a pass.
                 let judged = match &read {
-                    Ok(report) if report.outcome == ReportOutcome::Passed && ran.code == 0 => {
+                    Ok(report)
+                        if report.outcome == ReportOutcome::Passed
+                            && ran.code == 0
+                            && report
+                                .checks
+                                .iter()
+                                .all(|check| check.outcome != ReportOutcome::Failed) =>
+                    {
                         Ok(())
                     }
                     Ok(report) => Err(format!(
