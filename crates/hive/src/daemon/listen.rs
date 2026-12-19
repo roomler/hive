@@ -267,6 +267,15 @@
 //! acknowledgement, which a client may hold back for up to 200 ms on Windows. A connection on
 //! which the system refuses it is served all the same.
 //!
+//! The listener keeps the two ends of each connection that it takes, the daemon's and the
+//! client's, and the handler finds them by the request ([`connection`]), with a look at the
+//! daemon's own end: whether its socket is open and still connected to the client's end
+//! (`holder::stands`). The slot of the connection keeps the socket for that look while the
+//! connection is open, and the drop of the connection takes it away, under the lock that the look
+//! holds, before it closes the socket. They are what tells which processes hold the connection,
+//! and whether a session's process or a child of one is among them (`holder.rs`), which nothing of
+//! this build asks yet: the answers of the person ask it once they come (block B33).
+//!
 //! The daemon serves at most [`CONNECTIONS_MOST`] connections at once. A connection past them
 //! makes room by closing the connection that went idle first of those that idle between two
 //! requests, judged by the order in which they went idle, so that no clock is read; only where none
@@ -331,7 +340,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::Duration;
@@ -369,6 +378,7 @@ use tokio::sync::{Notify, oneshot, watch};
 use super::defined::{Defined, Watching};
 use super::diagnostics::Diagnostics;
 use super::ends::Ends;
+use super::holder::{self, Connection, OwnEnd};
 use super::home::{
     NotOwn, make_own_folder, read_api_file, remove_api_file, rights_line, write_api_file,
 };
@@ -2940,6 +2950,13 @@ impl Listener for Listening {
             let _ = stream.set_nodelay(true);
             // A connection for which no room is made is closed at once, unread.
             if let Some(slot) = self.connections.take() {
+                // Its two ends, which tell which process holds it (the module doc, The serving).
+                if let Ok(daemon) = stream.local_addr() {
+                    let _ = slot.connection.set(Connection {
+                        daemon,
+                        client: address,
+                    });
+                }
                 return (
                     Paced::new(stream, self.bounds, Arc::clone(&self.connections), slot),
                     address,
@@ -3002,6 +3019,30 @@ struct Slot {
     closed: AtomicBool,
     /// The waker of its last read, which a close and the beginning of the idle phase wake.
     waker: Mutex<Option<Waker>>,
+    /// Its two ends, which the listener sets as it takes it, and none where the system did not name
+    /// the daemon's.
+    connection: OnceLock<Connection>,
+    /// The socket of the daemon's end while the connection is open, which [`Accepted::stands`]
+    /// looks at under this lock, and which the drop of the connection takes away under it before
+    /// it closes the socket (the module doc, The serving).
+    socket: Mutex<Option<Raw>>,
+}
+
+/// The socket of a connection, as the system names it.
+#[cfg(unix)]
+type Raw = std::os::fd::RawFd;
+
+/// The socket of a connection, as the system names it.
+#[cfg(windows)]
+type Raw = std::os::windows::io::RawSocket;
+
+/// The socket of `stream`, as the system names it.
+fn raw(stream: &tokio::net::TcpStream) -> Raw {
+    #[cfg(unix)]
+    let raw = std::os::fd::AsRawFd::as_raw_fd(stream);
+    #[cfg(windows)]
+    let raw = std::os::windows::io::AsRawSocket::as_raw_socket(stream);
+    raw
 }
 
 impl Slot {
@@ -3112,6 +3153,71 @@ impl Pace {
     fn now(&self) -> u64 {
         self.0.pace.load(Ordering::SeqCst)
     }
+
+    /// The connection as the handler finds it, where the listener set its two ends.
+    fn accepted(&self) -> Option<Accepted> {
+        Some(Accepted {
+            connection: *self.0.connection.get()?,
+            slot: Arc::clone(&self.0),
+        })
+    }
+}
+
+/// A connection that the listener of the daemon took, as the handler of a request on it finds it
+/// ([`connection`]): its two ends, and a look at the daemon's own end (the module doc, The
+/// serving).
+#[derive(Clone, Debug)]
+pub struct Accepted {
+    connection: Connection,
+    slot: Arc<Slot>,
+}
+
+impl OwnEnd for Accepted {
+    fn connection(&self) -> Connection {
+        self.connection
+    }
+
+    /// Whether the socket of the daemon's end is open and stands, connected to the client's end
+    /// that the listener took (`holder::stands`).
+    #[allow(
+        unsafe_code,
+        reason = "the socket of the connection is looked at where the connection owns it, which the standard library does not give"
+    )]
+    fn stands(&self) -> bool {
+        let socket = self
+            .slot
+            .socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(raw) = *socket else {
+            return false;
+        };
+        // SAFETY: the socket is the connection's, and open while this lock is held: the drop of
+        // the connection takes it away under the lock before it closes it. The stream that names
+        // it here is never dropped, so it closes nothing, and its one call reads the other end.
+        #[cfg(unix)]
+        let stream = core::mem::ManuallyDrop::new(unsafe {
+            <std::net::TcpStream as std::os::fd::FromRawFd>::from_raw_fd(raw)
+        });
+        // SAFETY: as on the systems of the family of Unix.
+        #[cfg(windows)]
+        let stream = core::mem::ManuallyDrop::new(unsafe {
+            <std::net::TcpStream as std::os::windows::io::FromRawSocket>::from_raw_socket(raw)
+        });
+        let stands = holder::stands(&stream, self.connection.client);
+        drop(socket);
+        stands
+    }
+}
+
+/// The connection on which `request` came, where the listener of the daemon took it and the
+/// system named both of its ends: what `holder::whose` reads to tell whose the request is (the
+/// module doc, The serving).
+pub fn connection(request: &axum::extract::Request) -> Option<Accepted> {
+    request
+        .extensions()
+        .get::<ConnectInfo<Pace>>()
+        .and_then(|ConnectInfo(pace)| pace.accepted())
 }
 
 /// The phase of a value of [`Pace::now`].
@@ -3161,6 +3267,7 @@ impl Paced {
         connections: Arc<Connections>,
         slot: Arc<Slot>,
     ) -> Self {
+        *slot.socket.lock().unwrap_or_else(PoisonError::into_inner) = Some(raw(&stream));
         let pace = Pace(slot);
         Self {
             stream,
@@ -3255,6 +3362,19 @@ impl Paced {
             }
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for Paced {
+    /// Takes the socket away from the slot, under the lock of a look at it, before the socket
+    /// closes, so that no look outlives it (the module doc, The serving).
+    fn drop(&mut self) {
+        self.pace
+            .0
+            .socket
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
     }
 }
 
@@ -3485,7 +3605,7 @@ mod tests {
     use hive_api::server::stream::{Next, Stream};
     use hive_core::body::BodyRef;
     use hive_core::clock::{SeededEntropy, SimulatedClock};
-    use hive_core::id::{NodeId, PersonId, ProjectId, RunId};
+    use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
     use hive_core::name::RunName;
     use hive_core::time::Timestamp;
     use hive_rules::contract::{Answer as RuleAnswer, Point};
@@ -3499,6 +3619,7 @@ mod tests {
     use super::*;
     use crate::cli::client::{Client, read_answer};
     use crate::daemon::diagnostics::QUEUE;
+    use crate::daemon::holder::Holders;
     use crate::daemon::home::testing::let_others_write;
     use crate::daemon::hub::testing::{PORT, ReadsFail};
     use crate::daemon::keep::Keeper;
@@ -8951,6 +9072,170 @@ mod tests {
                 "a connection that the listener took sends with a delay, behind what its client has not acknowledged"
             );
             drop(client);
+        });
+    }
+
+    /// A connection that the listener takes keeps its two ends, which the handler finds by the
+    /// request, and which tell the process that holds the client's end (the module doc, The
+    /// serving).
+    #[test]
+    fn a_connection_that_the_listener_takes_keeps_its_two_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        runtime.block_on(async {
+            let mut listening = Listening {
+                listener: tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("a port that the system gives"),
+                bounds: Bounds::DAEMON,
+                connections: Arc::default(),
+            };
+            let address = listening.local_addr().expect("the address of the listener");
+            let ((taken, _), client) =
+                tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
+            let client = client.expect("a connection of the test");
+            let kept = Connection {
+                daemon: address,
+                client: client.local_addr().expect("the end of the client"),
+            };
+            let accepted = accepted(&taken);
+            assert_eq!(accepted.connection(), kept);
+            assert!(
+                accepted.stands(),
+                "the daemon's end stands while the client holds its end"
+            );
+            assert_eq!(
+                held_ids(kept),
+                Some(vec![std::process::id()]),
+                "this process holds the client's end"
+            );
+            assert!(
+                connection(&axum::extract::Request::new(Body::empty())).is_none(),
+                "a request that no listener took has no ends"
+            );
+            drop(taken);
+            assert!(
+                !accepted.stands(),
+                "the daemon's end of a connection that it closed stands no more"
+            );
+            drop(client);
+        });
+    }
+
+    /// The connection of a request on a connection that the listener took, as the handler finds
+    /// it.
+    fn accepted(taken: &Paced) -> Accepted {
+        let mut request = axum::extract::Request::new(Body::empty());
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(taken.pace.clone()));
+        connection(&request).expect("the connection of the request")
+    }
+
+    /// The ids of the processes that hold the client's end of `connection`, where the system names
+    /// them.
+    fn held_ids(connection: Connection) -> Option<Vec<u32>> {
+        match holder::holders(connection) {
+            Holders::Held(held) => Some(held.iter().map(|holder| holder.id).collect()),
+            _ => None,
+        }
+    }
+
+    /// A socket of a client bound to the port `port` of the loopback address, or to one that the
+    /// system gives where it is 0.
+    fn bound(port: u16) -> socket2::Socket {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("a socket of the test");
+        socket
+            .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into())
+            .expect("the port is free");
+        socket
+    }
+
+    /// A client that resets its end frees its port at once, and a later connection from that port
+    /// has the two ends of the first, so the system names the processes of the later one. The
+    /// daemon's own end of the first stands no more, so whose it is is untold (`holder.rs`, The
+    /// daemon's own end).
+    #[test]
+    fn a_later_connection_from_the_port_of_a_reset_one_is_not_taken_for_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        runtime.block_on(async {
+            let mut listening = Listening {
+                listener: tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .await
+                    .expect("a port that the system gives"),
+                bounds: Bounds::DAEMON,
+                connections: Arc::default(),
+            };
+            let address = listening.local_addr().expect("the address of the listener");
+            let first = bound(0);
+            let port = first
+                .local_addr()
+                .ok()
+                .and_then(|end| end.as_socket())
+                .expect("the end of the client")
+                .port();
+            first
+                .connect(&address.into())
+                .expect("a connection of the test");
+            let (mut taken, _) = listening.accept().await;
+            let accepted = accepted(&taken);
+            let kept = accepted.connection();
+            assert_eq!(kept.client.port(), port);
+            let session = SessionId::new(
+                Timestamp::from_unix_millis(1_893_484_800_000).expect("a time"),
+                [1; RANDOM_BYTES],
+            );
+            let mine = [(
+                session,
+                crate::daemon::watch::Held::Under(
+                    crate::daemon::sources::process(std::process::id()).expect("this process runs"),
+                ),
+            )];
+            assert_eq!(
+                holder::whose(&accepted, &mine),
+                holder::Whose::Session(session),
+                "the connection of this process, held as a harness"
+            );
+            first
+                .set_linger(Some(Duration::ZERO))
+                .expect("a linger of no time");
+            drop(first);
+            let mut byte = [0_u8; 1];
+            let read = std::future::poll_fn(|cx| {
+                Pin::new(&mut taken).poll_read(cx, &mut ReadBuf::new(&mut byte))
+            })
+            .await;
+            assert_eq!(
+                read.map_err(|error| error.kind()),
+                Err(io::ErrorKind::ConnectionReset),
+                "the daemon's end reads the reset"
+            );
+            let later = bound(port);
+            later
+                .connect(&address.into())
+                .expect("a later connection from the port of the first");
+            assert_eq!(
+                held_ids(kept),
+                Some(vec![std::process::id()]),
+                "the system names the holder of the later connection, which has the two ends of the first"
+            );
+            assert!(
+                !accepted.stands(),
+                "the daemon's end of the first stands no more"
+            );
+            assert_eq!(
+                holder::whose(&accepted, &mine),
+                holder::Whose::Untold(holder::Untold::Gone),
+                "the holder of the later connection is not taken for that of the first"
+            );
+            drop(later);
+            drop(taken);
         });
     }
 }
