@@ -956,9 +956,14 @@ mod tests {
         for shell in words::complete::Shell::ALL {
             let script = words::complete::script(COMMANDS, shell);
             assert!(script.contains("runs"), "{}: {script}", shell.name());
+            // A word of the script is what a shell may offer: a value such as
+            // harness.claude-code.hooks holds the name of a shim and is no offer of it.
+            let words: Vec<&str> = script
+                .split(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
+                .collect();
             for shim in &shims {
                 assert!(
-                    !script.contains(shim),
+                    !words.contains(shim),
                     "the completions of {} offer the shim {shim}, which the help does not list",
                     shell.name()
                 );
