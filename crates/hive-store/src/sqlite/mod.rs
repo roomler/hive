@@ -87,6 +87,7 @@ pub mod syncer;
 mod append;
 mod bodies;
 mod checkpoint;
+mod folded;
 #[cfg(test)]
 mod kill;
 #[cfg(test)]
@@ -1804,6 +1805,8 @@ mod tests {
                 "changes",
                 "differences",
                 "events",
+                "folded_groups",
+                "folded_rows",
                 "latest",
                 "moved",
                 "names",

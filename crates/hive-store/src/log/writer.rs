@@ -24,7 +24,7 @@
 //! an answer that decides never rests on what a loss of power may still take. A group that changed
 //! no row writes no frame, and its commit syncs nothing, under `FULL` too: where the commit before
 //! it is not synced yet, the thread wakes the syncer at once, goes on with the next group, and the
-//! syncer answers the jobs of the group once its pass covered the commit ([`Syncs::once_covered`]).
+//! syncer answers the jobs of the group once its pass covered the commit (`Syncs::once_covered`).
 //! Where that sync fails, or the syncer ends without it, they are answered with an error. Where a
 //! sync failed before, every group commits under `FULL`, and a group that changed no row is
 //! answered where the commit before it synced the journal, and otherwise with an error: no pass of

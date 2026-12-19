@@ -35,11 +35,18 @@ pub struct Migration {
 }
 
 /// Every migration, in order. A later block adds one at the end and changes none.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "events",
-    sql: include_str!("../../migrations/0001-events.sql"),
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "events",
+        sql: include_str!("../../migrations/0001-events.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "folded",
+        sql: include_str!("../../migrations/0002-folded.sql"),
+    },
+];
 
 /// The version of the last migration of this build.
 pub fn known() -> u32 {
