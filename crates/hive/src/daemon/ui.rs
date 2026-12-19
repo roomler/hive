@@ -18,7 +18,8 @@
 //! `405` with `Allow: GET`. Every page carries [`PAGE_HEADERS`]: a policy of content
 //! ([`CONTENT_SECURITY_POLICY`]) that lets a page load nothing and call nothing but its own origin,
 //! and frame nothing nor be framed, no sniffing of types, no referrer, the opener policy of its own
-//! origin, and `no-cache` on `index.html` with `immutable` on the hashed files. The policy has one
+//! origin, and `no-cache` on `index.html` with `immutable` on the hashed files, each with
+//! `Vary: Hive-Nonce`, as the answer to a request with a nonce carries its proof. The policy has one
 //! home, the constant: the page of the web UI carries the same text in a tag of its head but for
 //! `frame-ancestors`, which a tag cannot carry (block B17).
 //!
@@ -104,9 +105,14 @@ pub fn page_of<'a>(assets: &'static [Asset], path: &str, dev: Option<&'a str>) -
         .map_or(Served::Nothing, Served::Asset)
 }
 
-/// The headers of a file of the web UI: the headers of a page, its type, and how long a browser
-/// keeps it. The page itself is asked again at each load, so that a new build is seen at once, and
-/// a file under `assets/`, whose name holds a hash of its content, is kept for a year.
+/// The headers of a file of the web UI: the headers of a page, its type, how long a browser keeps
+/// it, and `Vary: Hive-Nonce`. The page itself is asked again at each load, so that a new build is
+/// seen at once, and a file under `assets/`, whose name holds a hash of its content, is kept for a
+/// year. The answer to a request with a nonce carries the proof of that nonce, so a cache keeps a
+/// file apart for each nonce and never hands a kept proof to a request with another nonce, or a
+/// copy without a proof to a request with one. The page carries it as well: `no-cache` with no
+/// validator already sends each load to the daemon, and the `Vary` holds where a cache keeps a
+/// page longer than `no-cache` lets it.
 pub fn headers_of(asset: &Asset) -> Vec<(&'static str, String)> {
     let mut headers: Vec<(&'static str, String)> = PAGE_HEADERS
         .iter()
@@ -119,6 +125,7 @@ pub fn headers_of(asset: &Asset) -> Vec<(&'static str, String)> {
         "no-cache"
     };
     headers.push(("Cache-Control", kept.to_owned()));
+    headers.push(("Vary", hive_api::contract::proof::NONCE.to_owned()));
     headers
 }
 
@@ -286,6 +293,8 @@ mod tests {
                 "public, max-age=31536000, immutable"
             };
             assert_eq!(header("Cache-Control"), Some(kept), "{path}");
+            // A cache keeps a file apart for each nonce, as its proof is of that nonce.
+            assert_eq!(header("Vary"), Some("Hive-Nonce"), "{path}");
         }
         for path in ["/", "/ui/runs", "/ui/runs/one?tab=tree"] {
             assert!(

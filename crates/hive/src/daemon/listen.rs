@@ -86,8 +86,10 @@
 //! time ran out, or as the job is handed over, ends the request and not the task, so the views
 //! catch up with every kept job and the live streams wake to it whether or not anyone reads the
 //! answer. The drain of the spool waits for the job of each hook outside the lock alike. Every
-//! answer to a request with a nonce carries the proof of it under the proof key of `api.json`
-//! (`hive_api::contract::proof`), whatever the hub answered.
+//! answer to a request with one well-formed nonce carries the proof of it under the proof key of
+//! `api.json` (`hive_api::contract::proof`), whatever the hub answered: the handler adds it in one
+//! place, through which every answer passes, a file of the web UI and the first answer of a
+//! stream as much as a refusal.
 //!
 //! A hook of Claude Code at a point that ends a turn or a session, `Stop`, `StopFailure`,
 //! `Interrupt` or `SessionEnd`, comes after the hooks of the spool of its session from before it
@@ -337,8 +339,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::extract::connect_info::Connected;
-use axum::http::StatusCode;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
 use hive_api::contract::MAJOR;
@@ -2672,13 +2674,48 @@ where
     }
 }
 
-/// The answer to one request, with the proof of its nonce: the refusal of the door, or the answer
-/// of the hub to the request with its body, once the jobs of the hooks of the spool that `before`
-/// hands ahead of it ended where the request is a hook that ends a turn or a session (the module
-/// doc, The serving).
+/// The answer to one request ([`unproven`]), with the proof of its nonce under `proof` where the
+/// request had one well-formed nonce (`hive_api::contract::proof`). Every answer of the handler
+/// passes here, whatever it is: the refusal of the door, a whole answer, a file of the web UI, a
+/// page of a list, the first answer of a stream, the answer to a stop, and the `500` that stands
+/// for an answer that the transport cannot write. So no answer goes without its proof, and none
+/// carries two.
 async fn answer<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     proof: &ProofKey,
+    stopping: &Notify,
+    before: &Before,
+    request: axum::extract::Request,
+) -> Response
+where
+    S: OwnReader + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    // The headers as the door and the hub read them (`Owned`): one that is no text is none.
+    let headers: Vec<(&str, &str)> = request
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
+        .collect();
+    let proven = proof_header(proof, &headers);
+    let mut answered = unproven(hub, stopping, before, request).await;
+    if let Some((name, value)) = proven
+        && let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(&value),
+        )
+    {
+        answered.headers_mut().insert(name, value);
+    }
+    answered
+}
+
+/// The answer to one request without its proof, which [`answer`] adds: the refusal of the door, or
+/// the answer of the hub to the request with its body, once the jobs of the hooks of the spool that
+/// `before` hands ahead of it ended where the request is a hook that ends a turn or a session (the
+/// module doc, The serving).
+async fn unproven<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
     stopping: &Notify,
     before: &Before,
     request: axum::extract::Request,
@@ -2704,7 +2741,6 @@ where
             })
             .collect(),
     });
-    let proven = proof_header(proof, &owned.headers());
     let own = Own::of(&owned.path);
     // A page passes on to the hub where the door refused it only for the credential that a page
     // does not carry (the module doc of `paths.rs`).
@@ -2739,11 +2775,11 @@ where
         Some(Err(ErrorCode::TokenMissing)) if page => false,
         Some(Err(code)) => {
             pace.begin(Phase::Answer);
-            return response(server::refuse(code), proven, true);
+            return response(server::refuse(code), true);
         }
         None => {
             pace.begin(Phase::Answer);
-            return response(server::refuse(ErrorCode::Internal), proven, true);
+            return response(server::refuse(ErrorCode::Internal), true);
         }
     };
     pace.begin(Phase::Body);
@@ -2795,23 +2831,23 @@ where
     };
     let answered = match handed {
         Some(Handed::Answering(task)) => match task.await {
-            Ok(Some(answer)) => response(answer, proven, closes),
-            Ok(None) | Err(_) => response(server::refuse(ErrorCode::Internal), proven, true),
+            Ok(Some(answer)) => response(answer, closes),
+            Ok(None) | Err(_) => response(server::refuse(ErrorCode::Internal), true),
         },
         Some(Handed::Served(served)) => match *served {
-            Served::Whole(answer) => response(answer, proven, closes),
+            Served::Whole(answer) => response(answer, closes),
             Served::Stop(answer) => {
                 // The stop begins once the answer is handed on: the grace of the stop lets it be
                 // written (the module doc, The stop).
                 if (200..300).contains(&answer.status) {
                     stopping.notify_one();
                 }
-                response(answer, proven, true)
+                response(answer, true)
             }
             Served::Asset(asset) => from_binary(asset),
             Served::List(listing) => match listed(hub, listing).await {
-                Some(answer) => response(answer, proven, closes),
-                None => response(server::refuse(ErrorCode::Internal), proven, true),
+                Some(answer) => response(answer, closes),
+                None => response(server::refuse(ErrorCode::Internal), true),
             },
             Served::Stream(stream) => {
                 // A stream takes a place of its own, or is busy, and then a reader of its own
@@ -2837,7 +2873,7 @@ where
                 return match taken {
                     Some(Some((place, watch, Ok(reader)))) => {
                         let feed = Arc::new(Feeding::new(Arc::clone(hub), reader));
-                        live::response(Live::new(stream, feed, watch, place), proven)
+                        live::response(Live::new(stream, feed, watch, place))
                     }
                     Some(Some((place, _, Err(not)))) => {
                         // A reader that does not open gives its place back before the answer.
@@ -2846,18 +2882,18 @@ where
                             NotWritten::Busy(_) => ErrorCode::Busy,
                             NotWritten::Store(_) | NotWritten::Lost => ErrorCode::Internal,
                         };
-                        response(server::refuse(code), proven, closes)
+                        response(server::refuse(code), closes)
                     }
-                    Some(None) => response(server::refuse(ErrorCode::Busy), proven, closes),
-                    None => response(server::refuse(ErrorCode::Internal), proven, true),
+                    Some(None) => response(server::refuse(ErrorCode::Busy), closes),
+                    None => response(server::refuse(ErrorCode::Internal), true),
                 };
             }
             // The call on the hub turns every job that it hands over into the task that waits for
             // it, so none comes back here.
-            Served::Waits(_) => response(server::refuse(ErrorCode::Internal), proven, true),
+            Served::Waits(_) => response(server::refuse(ErrorCode::Internal), true),
         },
         // A call on the hub that panicked gave nothing.
-        None => response(server::refuse(ErrorCode::Internal), proven, true),
+        None => response(server::refuse(ErrorCode::Internal), true),
     };
     // A whole answer leaves its connection idle, under the bound of an idle connection (the module
     // doc, The serving).
@@ -2866,6 +2902,7 @@ where
 }
 
 /// The answer that sends a file of the web UI from the binary, without a copy of its bytes.
+/// [`answer`] adds the proof.
 fn from_binary(asset: &'static ui::Asset) -> Response {
     let mut built = Response::builder().status(StatusCode::OK);
     for (name, value) in ui::headers_of(asset) {
@@ -3302,14 +3339,13 @@ impl AsyncWrite for Paced {
     }
 }
 
-/// An answer of the hub as a response of the transport, with the header of its proof where the
-/// request had a nonce, and `Connection: close` where it `closes` its connection, which the
-/// transport then closes after it in stages. One that the transport cannot write is a `500` with no
-/// body.
-fn response(answer: Answer, proof: Option<(&str, String)>, closes: bool) -> Response {
+/// An answer of the hub as a response of the transport, with `Connection: close` where it
+/// `closes` its connection, which the transport then closes after it in stages. One that the
+/// transport cannot write is a `500` with no body. [`answer`] adds the proof.
+fn response(answer: Answer, closes: bool) -> Response {
     let mut built = Response::builder().status(answer.status);
     let close = closes.then(|| (CONNECTION.as_str(), "close".to_owned()));
-    for (name, value) in answer.headers.iter().chain(&proof).chain(&close) {
+    for (name, value) in answer.headers.iter().chain(&close) {
         built = built.header(*name, value);
     }
     built.body(Body::from(answer.body)).unwrap_or_else(|_| {
@@ -4380,18 +4416,7 @@ mod tests {
             let status = read_answer(&answer)
                 .unwrap_or_else(|| panic!("the answer does not read: {text}"))
                 .status;
-            let proofs: Vec<String> = text
-                .split("\r\n\r\n")
-                .next()
-                .unwrap_or_default()
-                .split("\r\n")
-                .filter_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case(PROOF)
-                        .then(|| value.trim().to_owned())
-                })
-                .collect();
-            (status, proofs)
+            (status, proofs_in(&answer))
         };
         let well_formed = format!("{NONCE}: {}\r\n", nonce.text());
         for (case, target, more, status) in [
@@ -4444,6 +4469,235 @@ mod tests {
                 "{case}: no proof, and no refusal either"
             );
         }
+        stop_serving(stop, &served);
+    }
+
+    /// The values of the headers of the proof in the head of an answer as it came.
+    fn proofs_in(answer: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(answer)
+            .split("\r\n\r\n")
+            .next()
+            .unwrap_or_default()
+            .split("\r\n")
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(PROOF)
+                    .then(|| value.trim().to_owned())
+            })
+            .collect()
+    }
+
+    /// A request written as it stands, and its connection with the head of its answer, read up to
+    /// the empty line that ends it: a stream sends no end of its body.
+    fn head_answer(port: u16, request: &[u8]) -> (TcpStream, Vec<u8>) {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .unwrap_or_else(|why| panic!("no connection to the daemon of the test: {why}"));
+        stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+        stream.set_write_timeout(Some(WAIT)).expect("a timeout");
+        stream
+            .write_all(request)
+            .unwrap_or_else(|why| panic!("the request is not written: {why}"));
+        let mut head = Vec::new();
+        let mut byte = [0; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                ended => panic!(
+                    "the head of the answer ended early ({ended:?}): {}",
+                    String::from_utf8_lossy(&head)
+                ),
+            }
+        }
+        (stream, head)
+    }
+
+    /// The status in the head of an answer.
+    fn status_in(head: &[u8]) -> u16 {
+        String::from_utf8_lossy(head)
+            .split(' ')
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .unwrap_or_else(|| panic!("no status: {}", String::from_utf8_lossy(head)))
+    }
+
+    /// Every kind of answer that the daemon gives carries the proof of a request with one
+    /// well-formed nonce, and no answer carries it to a request with none, with one that is not
+    /// well formed, or with two: a whole answer, a refusal of the door, a refusal of the origin, a
+    /// path of no route, a file of the web UI, a page that the build does not hold, a page asked
+    /// with another method than `GET`, a page of a list, the first answer of a stream, a stream past
+    /// the places, a hook, a body over its bound, and the stop.
+    #[test]
+    fn every_kind_of_answer_carries_the_proof_of_one_well_formed_nonce_and_no_other_does() {
+        static ASSETS: &[ui::Asset] = &[
+            ui::Asset {
+                path: "assets/index-1a2b3c.js",
+                bytes: b"export const one = 1;\n",
+                content_type: "text/javascript; charset=utf-8",
+            },
+            ui::Asset {
+                path: "index.html",
+                bytes: b"<!doctype html><title>Hive</title>\n",
+                content_type: "text/html; charset=utf-8",
+            },
+        ];
+        let home = TestHome::new("proof-kinds").expect("a home of the test");
+        let started = started(&home);
+        started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serving(ASSETS);
+        let file = read_api_file(home.folder()).expect("api.json is written at the start");
+        let port = started.port;
+        let (stop, served) = serving(started);
+        let nonce = Nonce::from_bytes([9; 16]);
+        let proof = file.proof.prove(&nonce);
+        let token = format!("Authorization: Bearer {}\r\n", file.token.as_str());
+        let well_formed = format!("{NONCE}: {}\r\n", nonce.text());
+        // The nonces of a request, and whether its answer carries the proof.
+        let nonces = [
+            ("one well-formed nonce", well_formed.clone(), true),
+            ("no nonce", String::new(), false),
+            (
+                "a nonce of 31 digits",
+                format!("{NONCE}: {}\r\n", &nonce.text()[..31]),
+                false,
+            ),
+            (
+                "a nonce that is no number",
+                format!("{NONCE}: nonce\r\n"),
+                false,
+            ),
+            ("two nonces", format!("{well_formed}{well_formed}"), false),
+        ];
+        let input = r#"{"hook_event_name":"SessionStart","session_id":"proven","cwd":"/work/shop","source":"startup"}"#;
+        let request = |method: &str, target: &str, more: &str, body: &str| {
+            format!(
+                "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes()
+        };
+        let over = |more: &str| {
+            format!(
+                "POST /hooks/claude-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{more}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                HOOK_MOST + 1
+            )
+            .into_bytes()
+        };
+        let mut asked = 0;
+        let mut ask = |kind: &str, status: u16, made: &dyn Fn(&str) -> Vec<u8>| {
+            let mut held = Vec::new();
+            for (case, more, proven) in &nonces {
+                let (stream, head) = head_answer(port, &made(more));
+                let text = String::from_utf8_lossy(&head).into_owned();
+                assert_eq!(status_in(&head), status, "{kind}, {case}: {text}");
+                let expected = if *proven {
+                    vec![proof.clone()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    proofs_in(&head),
+                    expected,
+                    "{kind}, {case}: the proof of the nonce, where it is one and well formed: {text}"
+                );
+                asked += 1;
+                held.push(stream);
+            }
+            held
+        };
+        let get = |target: &'static str, credential: bool| {
+            let token = token.clone();
+            move |more: &str| {
+                let credential = if credential { token.as_str() } else { "" };
+                request("GET", target, &format!("{credential}{more}"), "")
+            }
+        };
+        ask("a whole answer", 200, &get("/v1/installation", true));
+        ask(
+            "a refusal of the door",
+            401,
+            &get("/v1/installation", false),
+        );
+        ask("a refusal of the origin", 403, &|more: &str| {
+            request(
+                "GET",
+                "/v1/installation",
+                &format!("{token}Origin: http://127.0.0.1:1\r\n{more}"),
+                "",
+            )
+        });
+        ask("a path of no route", 404, &get("/v1/nothing", true));
+        ask("the page at its root", 200, &get("/", false));
+        ask("a page asked with POST", 405, &|more: &str| {
+            request("POST", "/", more, "")
+        });
+        ask("the page under /ui/", 200, &get("/ui/runs", false));
+        ask(
+            "a file under /assets/",
+            200,
+            &get("/assets/index-1a2b3c.js", false),
+        );
+        ask(
+            "a file that the build does not hold",
+            404,
+            &get("/assets/missing.js", false),
+        );
+        ask("a page of a list", 200, &get("/v1/events?limit=10", true));
+        ask("a hook", 200, &|more: &str| {
+            request(
+                "POST",
+                "/hooks/claude-code",
+                &format!("{token}{more}Content-Type: application/json\r\n"),
+                input,
+            )
+        });
+        ask("a hook over its bound", 413, &|more: &str| {
+            over(&format!("{token}{more}"))
+        });
+        // The streams are held open, and as many more as fill the places, so that the next is
+        // busy.
+        let mut streams = ask(
+            "the first answer of a stream",
+            200,
+            &get("/v1/events/live", true),
+        );
+        while streams.len() < STREAMS_MOST {
+            let (stream, head) = head_answer(port, &get("/v1/events/live", true)(""));
+            assert_eq!(
+                status_in(&head),
+                200,
+                "a stream within the places is served"
+            );
+            streams.push(stream);
+        }
+        ask(
+            "a stream past the places",
+            503,
+            &get("/v1/events/live", true),
+        );
+        drop(streams);
+        // The stop ends the daemon, and is asked once, with the nonce.
+        let (_, head) = head_answer(
+            port,
+            &request("POST", "/daemon/stop", &format!("{token}{well_formed}"), ""),
+        );
+        let text = String::from_utf8_lossy(&head).into_owned();
+        assert!(
+            (200..300).contains(&status_in(&head)),
+            "the stop is taken: {text}"
+        );
+        assert_eq!(
+            proofs_in(&head),
+            vec![proof.clone()],
+            "the stop carries the proof of its nonce: {text}"
+        );
+        assert_eq!(
+            asked,
+            14 * nonces.len(),
+            "every kind was asked with every nonce"
+        );
         stop_serving(stop, &served);
     }
 
@@ -8506,7 +8760,8 @@ mod tests {
     }
 
     /// A file of the web UI goes out over the socket as it lies in the binary, with its type and
-    /// the headers of a page, to a request without a credential.
+    /// the headers of a page, to a request without a credential, and with the proof of the nonce of
+    /// the request where it had one, as every answer carries it.
     #[test]
     fn a_file_of_the_web_ui_is_sent_with_its_headers_over_the_socket() {
         static ASSETS: &[ui::Asset] = &[
@@ -8528,19 +8783,44 @@ mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .serving(ASSETS);
+        let file = read_api_file(home.folder()).expect("api.json is written at the start");
+        let nonce = Nonce::from_bytes([7; 16]);
+        let proof = file.proof.prove(&nonce);
         let port = started.port;
         let (stop, served) = serving(started);
-        for asset in ASSETS {
-            let path = if asset.path == "index.html" {
-                "/ui/runs".to_owned()
+        // The page is at `/` and under `/ui/`, and every other file at its path.
+        let paths = ASSETS.iter().flat_map(|asset| {
+            let paths = if asset.path == "index.html" {
+                vec!["/".to_owned(), "/ui/runs".to_owned()]
             } else {
-                format!("/{}", asset.path)
+                vec![format!("/{}", asset.path)]
+            };
+            paths.into_iter().map(move |path| (path, asset))
+        });
+        let mut sent = 0;
+        for ((path, asset), nonced) in paths.flat_map(|each| [(each.clone(), true), (each, false)])
+        {
+            sent += 1;
+            let more = if nonced {
+                format!("{NONCE}: {}\r\n", nonce.text())
+            } else {
+                String::new()
             };
             let answer = raw_answer(
                 port,
                 &format!(
-                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                    "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{more}Connection: close\r\n\r\n"
                 ),
+            );
+            let proven = if nonced {
+                vec![proof.clone()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(
+                proofs_in(&answer),
+                proven,
+                "{path}, with a nonce: {nonced}, carries the proof of its nonce, and only then"
             );
             let text = String::from_utf8_lossy(&answer).into_owned();
             let answered =
@@ -8566,6 +8846,70 @@ mod tests {
                     "{path} carries {name}: {value}: {text}"
                 );
             }
+            // A cache keeps a file apart for each nonce, as its proof is of that nonce.
+            assert!(
+                head.split("\r\n").any(|line| line == "vary: hive-nonce"),
+                "{path} varies by the nonce: {text}"
+            );
+        }
+        assert_eq!(
+            sent, 6,
+            "the page at two paths and the script, each with a nonce and without"
+        );
+        stop_serving(stop, &served);
+    }
+
+    /// In the mode of development a page is `307` to the dev server, and that answer too carries
+    /// the proof of the nonce of the request where it had one, as every answer carries it.
+    #[test]
+    fn the_answer_that_sends_a_page_to_the_dev_server_carries_the_proof_of_its_nonce() {
+        let home = TestHome::new("ui-dev-proof").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        kept::keep_a_port_of_the_system(home.folder(), at).expect("a port is kept");
+        let started = start(
+            &Config {
+                home: home.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: Some("http://localhost:5173".to_owned()),
+            },
+            Arc::new(SimulatedClock::new(at)),
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
+        let file = read_api_file(home.folder()).expect("api.json is written at the start");
+        let nonce = Nonce::from_bytes([3; 16]);
+        let proof = file.proof.prove(&nonce);
+        let port = started.port;
+        let (stop, served) = serving(started);
+        for (more, proven) in [
+            (format!("{NONCE}: {}\r\n", nonce.text()), vec![proof]),
+            (String::new(), Vec::new()),
+        ] {
+            let answer = raw_answer(
+                port,
+                &format!(
+                    "GET /ui/runs?tab=tree HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{more}Connection: close\r\n\r\n"
+                ),
+            );
+            let text = String::from_utf8_lossy(&answer).into_owned();
+            let answered =
+                read_answer(&answer).unwrap_or_else(|| panic!("the answer reads: {text}"));
+            assert_eq!(
+                answered.status, 307,
+                "the page goes to the dev server: {text}"
+            );
+            assert!(
+                text.to_ascii_lowercase()
+                    .contains("\r\nlocation: http://localhost:5173/ui/runs?tab=tree\r\n"),
+                "to the same path and query there: {text}"
+            );
+            assert_eq!(
+                proofs_in(&answer),
+                proven,
+                "the proof of the nonce, where the request had one, and only then: {text}"
+            );
         }
         stop_serving(stop, &served);
     }
