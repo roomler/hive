@@ -20,10 +20,17 @@
 //   the state of the most urgent of them: one that waits for the person, then one that runs.
 // - **The strip** of an agent of more than one session says its last generation, how many
 //   sessions it had and how many of them began by a rotation: `g10 of 10, 9 rotations`.
+// - **Find** reads every agent card of the tree, those in a folded subtree too, in the order of the
+//   tree, by the words of the card that a person reads beside its name and its figures, the words
+//   of its strip among them: never the split of its time or what its subtree adds up to. A card matches where each word of
+//   the text is a part of one of its words, whatever the case.
+// - **The timeline** of an open card holds a row for each session of the agent by its generation,
+//   with its start and its end as times of day in the zone of the installation, its day before
+//   them where that is not the day of the answer, why it began and why it ended, and its figures.
 // - **Every figure** is made at the `at` of the answer of the tree, the time of the checkpoint.
 
 import type { AccountView, AgentView, CostSum, NodeView, RunTreeOne, RunView, SessionView } from "../../../src/api/generated.ts";
-import { accountName, agentState, cacheWords, money, percent, runState, span, waitsForPerson } from "../../../src/shell/words.ts";
+import { accountName, agentState, cacheWords, dayOf, head, money, percent, runState, span, timeOfDay, waitsForPerson } from "../../../src/shell/words.ts";
 import type { Row, Shown, Table } from "../../kit/ends/driver.ts";
 import type { Server } from "../../kit/ends/servers.ts";
 
@@ -52,6 +59,8 @@ export interface Card {
   /** What a reader hears of it. */
   label: string;
   words: string[];
+  /** The words that find reads of it, none for the run card. */
+  find: string[];
 }
 
 /** What the graph has to show of a run at one checkpoint. */
@@ -184,6 +193,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
         ...tasks(view.tasks),
         money(view.cost),
       ],
+      find: [],
     },
   ];
   for (const { agent, depth } of drawn) {
@@ -207,6 +217,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
     const cache = own && session?.cache != null ? [cacheWords(session.cache, now, "warm ")] : [];
     const share = own ? (session?.context?.share ?? null) : null;
     const context = share === null ? [] : [`ctx ${percent(share)}`];
+    const generation = own && agent.generations > 0 ? [`g${agent.generations}`] : [];
     cards.push({
       id,
       parent: parent ?? view.run.id,
@@ -222,7 +233,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
         ...(agent.agent.parent != null && parent === null ? ["started by an agent that is not in this answer"] : []),
         own ? "own session" : "in-session",
         ...place,
-        ...(own && agent.generations > 0 ? [`g${agent.generations}`] : []),
+        ...generation,
         ...cache,
         ...context,
         ...strip(id),
@@ -235,6 +246,21 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
         `${agent.requests} req`,
         money(agent.cost),
         ...(hasChildren ? [`${count(sum.agents, "agent")} below`, money(sum.cost), SUBTREE_WORDS[sum.urgency]] : []),
+      ],
+      find: [
+        name,
+        ...(role === null ? [] : [role.kind === "role" ? role.role : role.name]),
+        own ? "own session" : "in-session",
+        ...place,
+        ...generation,
+        ...cache,
+        ...context,
+        ...strip(id),
+        said.words,
+        ...(agent.tasks == null ? [] : [`${agent.tasks.done}/${agent.tasks.of}`]),
+        span(agent.time.total),
+        `${agent.requests} req`,
+        money(agent.cost),
       ],
     });
   }
@@ -271,12 +297,117 @@ export function heard(expected: Expected): Heard[] {
 /** The runs of the list, each by its id, its name, its project and its state. */
 export const RUNS: Table = { name: "runs", rows: ".picker li", cells: "a, span", id: "data-id" };
 
-/** The list of runs that the graph shows with every project: the live runs, then the ended runs
- * of the first page of fifty, newest first, as the API gives each. */
-export async function runs(server: Pick<Server, "ask">): Promise<Shown[]> {
+/** The list of runs that the graph shows with every project, or with `project` chosen: the live
+ * runs, then the ended runs of the first page of fifty, newest first, as the API gives each, which
+ * narrows them to the chosen project and its subtree. */
+export async function runs(server: Pick<Server, "ask">, project: string | null = null): Promise<Shown[]> {
   const rowsOf = (page: { items: RunView[] }): Row[] =>
     page.items.map((view) => ({ id: view.run.id, cells: [view.run.name, view.project_path, runState(view).words] }));
-  const live = (await server.ask("/v1/runs?ended=false")) as { items: RunView[] };
-  const ended = (await server.ask("/v1/runs?ended=true&limit=50")) as { items: RunView[] };
+  const narrowed = project === null ? "" : `&project=${encodeURIComponent(project)}`;
+  const live = (await server.ask(`/v1/runs?ended=false${narrowed}`)) as { items: RunView[] };
+  const ended = (await server.ask(`/v1/runs?ended=true&limit=50${narrowed}`)) as { items: RunView[] };
   return [{ table: RUNS, rows: [...rowsOf(live), ...rowsOf(ended)] }];
+}
+
+/** What find matched of the text: the cards in the order of the tree, and the count in words. */
+export interface Found {
+  cards: string[];
+  said: string;
+}
+
+/** What find matches of `text` in `every`, the cards of a run drawn with no fold. */
+export function finds(every: Expected, text: string): Found {
+  const wordsIn = (words: readonly string[]): string[] => words.flatMap((word) => word.toLowerCase().split(/\s+/)).filter((word) => word !== "");
+  const asked = wordsIn([text]);
+  const agents = every.cards.slice(1);
+  if (asked.length === 0) return { cards: [], said: "" };
+  const cards = agents.filter((card) => {
+    const own = wordsIn(card.find);
+    return asked.every((word) => own.some((one) => one.includes(word)));
+  });
+  return { cards: cards.map((card) => card.id), said: `${cards.length} of ${count(agents.length, "card")}` };
+}
+
+/** The table of the generations of the open card, a row for each session. */
+export const GENERATIONS: Table = { name: "generations", rows: ".inside-card .timeline tbody tr", cells: "th, td", id: "data-id" };
+
+/** One bar of the timeline, as the eye sees it. */
+export interface Bar {
+  generation: string;
+  rotated: boolean;
+  live: boolean;
+}
+
+/** The script that reads the bars of the timeline of the open card, in the order of the page. */
+export const BARS = `[...document.querySelectorAll(".inside-card .timeline .track .bar")].map((bar) => ({
+  generation: bar.textContent.trim(),
+  rotated: bar.classList.contains("rotated"),
+  live: bar.classList.contains("live"),
+}))`;
+
+/** What the open card of `agent` shows of its sessions. */
+export interface Timeline {
+  agent: string;
+  name: string;
+  /** The cost of the agent, as its card says it. */
+  cost: string;
+  /** How many of its sessions began by a rotation. */
+  rotations: number;
+  bars: Bar[];
+  shown: Shown[];
+}
+
+/** What the open card of `agent` in `run` shows of its sessions on the server now. */
+export async function timeline(server: Pick<Server, "ask">, run: string, agent: string): Promise<Timeline> {
+  const tree = (await server.ask(`/v1/runs/${encodeURIComponent(run)}/tree`)) as RunTreeOne;
+  const nodes = ((await server.ask("/v1/nodes")) as { items: NodeView[] }).items;
+  const accounts = ((await server.ask("/v1/accounts")) as { items: AccountView[] }).items;
+  const { zone } = (await server.ask("/v1/installation")) as { zone: string };
+  const now = Date.parse(tree.at);
+  const view = tree.item.agents.find((one) => one.agent.id === agent);
+  if (view === undefined) throw new Error(`no agent ${agent} in the run ${run}`);
+  const own = tree.item.sessions.filter((one) => one.session.agent === agent).sort((a, b) => a.session.generation - b.session.generation);
+  const when = (time: number): string => (dayOf(time, zone) === dayOf(now, zone) ? timeOfDay(time, zone) : head(time, zone).replace(/\s+/g, " "));
+  const rows: Row[] = own.map((one, index) => {
+    const start = Date.parse(one.session.started_at);
+    const end = one.session.end ?? null;
+    const placement = one.session.placement;
+    return {
+      id: one.session.id,
+      cells: [
+        `g${one.session.generation}`,
+        when(start),
+        end === null ? "live" : when(Date.parse(end.at)),
+        span((end === null ? now : Date.parse(end.at)) - start),
+        one.session.rotation ?? (index === 0 ? "first" : "continued"),
+        end === null ? "" : end.cause.kind,
+        placement.kind === "chosen" ? placement.tier : (placement.model ?? ""),
+        placement.account == null ? "" : accountName(accounts, placement.account),
+        nodes.find((node) => node.node === placement.node)?.name ?? "",
+        `${one.compactions}`,
+        one.context?.share == null ? "" : `ctx ${percent(one.context.share)}`,
+        `${one.requests} req`,
+        money(one.cost),
+      ],
+    };
+  });
+  return {
+    agent,
+    name: view.agent.name,
+    cost: money(view.cost),
+    rotations: own.filter((one) => one.session.rotation != null).length,
+    bars: own.map((one) => ({ generation: `g${one.session.generation}`, rotated: one.session.rotation != null, live: one.session.end == null })),
+    shown: [{ table: GENERATIONS, rows }],
+  };
+}
+
+/** Whether `run` lies outside the project `chosen` and its subtree, by the paths of the tree of
+ * projects. */
+export async function outside(server: Pick<Server, "ask">, run: string, chosen: string): Promise<boolean> {
+  const tree = (await server.ask(`/v1/runs/${encodeURIComponent(run)}/tree`)) as RunTreeOne;
+  const projects = ((await server.ask("/v1/projects")) as { items: { path: string; project: { id: string } }[] }).items;
+  const path = projects.find((one) => one.project.id === chosen)?.path;
+  if (path === undefined) throw new Error(`no project ${chosen}`);
+  const own = tree.item.run.project_path;
+  return own !== path && !own.startsWith(`${path}/`);
 }

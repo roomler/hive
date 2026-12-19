@@ -28,7 +28,7 @@ import { type Browser, engineOf, type Tab } from "../../kit/ends/driver.ts";
 import { launch } from "../../kit/ends/playwright.ts";
 import { opening, type Server, server } from "../../kit/ends/servers.ts";
 import { differing, timed } from "../record.ts";
-import { type Expected, graph, heard, type Heard, READER, runs } from "./oracle.ts";
+import { type Bar, BARS, type Expected, finds, graph, heard, type Heard, outside, READER, runs, timeline } from "./oracle.ts";
 
 /** The engine of this run. */
 const ENGINE = engineOf(process.env.HIVE_ENGINE);
@@ -40,6 +40,14 @@ const ROOT = fileURLToPath(new URL("../../../..", import.meta.url));
 const EP7 = { log: "ep-7", run: "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc" };
 const FORTY = { log: "forty", run: "01b905e6-f680-751e-a78c-d0d1c4aaa9a0" };
 const SAMPLES = [EP7, FORTY];
+
+/** The golden log with a tree of projects: `clients` and `internal`, each with a project below it
+ * that holds one run. */
+const TREE = "project-moved";
+
+/** The button of the project filter of the shell, and the box of a project in its list. */
+const FILTER = ".head .filter > button.named";
+const box = (project: string): string => `#filter-list label[data-id="${project}"] input`;
 
 /** The checkpoints of a log that hold its run. */
 function checkpoints(log: string): number[] {
@@ -177,6 +185,79 @@ test("every card of the sample runs at every checkpoint says what the API gives"
       }
     });
   }
+});
+
+/** Types `text` into the element in focus, a key at a time, as a person does. */
+async function type(tab: Tab, text: string): Promise<void> {
+  for (const key of text) await tab.press(key === " " ? "Space" : key);
+}
+
+test("the run of twelve hours: find the worker that rotated nine times, open its timeline, read its cost", async () => {
+  await within(EP7.log, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(EP7.log).at(-1)!);
+    const { item } = (await running.ask(`/v1/runs/${EP7.run}/tree`)) as { item: { run: { duration: number } } };
+    assert.ok(item.run.duration >= 12 * 3_600_000, `ep-7 has run for ${item.run.duration} ms`);
+    await open(running, tab, EP7.run);
+    const expected = await shows(tab, running, EP7.run);
+    // The worker of nine rotations, by the API: every card of the run with no fold, and the
+    // sessions of each.
+    const every = await graph(running, EP7.run, new Set());
+    const timelines = await Promise.all(every.cards.slice(1).map((card) => timeline(running, EP7.run, card.id)));
+    const nine = timelines.filter((one) => one.rotations === 9);
+    assert.equal(nine.length, 1, "one worker of ep-7 rotated nine times");
+    const worker = nine[0]!;
+
+    // The person folds the tree above it, and finds it by its name and its last generation, as its
+    // card says them. Find goes to it, unfolds the cards above it, and makes it the stop of the tree
+    // for the Tab key, while the focus stays in the form.
+    const parents = new Map(every.cards.map((card) => [card.id, card.parent]));
+    const above = parents.get(worker.agent)!;
+    assert.notEqual(above, EP7.run, "the worker stands under an agent");
+    await tab.click(`.canvas [data-card="${above}"] > .fold`);
+    await shows(tab, running, EP7.run, new Set([...expected.folded, above]));
+    // A word that only the strip of its generations holds finds it as well, and is taken back.
+    const byStrip = `${worker.name} rotations`;
+    const stripFound = finds(every, byStrip);
+    assert.deepEqual(stripFound.cards, [worker.agent], `"${byStrip}" finds the worker alone, by the words of its strip`);
+    await tab.click(".find input");
+    await type(tab, byStrip);
+    await tab.waitFor((said) => document.querySelector(".find .said")?.textContent === said, stripFound.said);
+    for (let left = byStrip.length; left > 0; left -= 1) await tab.press("Backspace");
+    await tab.waitFor(() => document.querySelector<HTMLInputElement>(".find input")?.value === "", null);
+    const text = `${worker.name} ${worker.bars.at(-1)!.generation}`;
+    const found = finds(every, text);
+    assert.deepEqual(found.cards, [worker.agent], `"${text}" finds the worker alone`);
+    await tab.click(".find input");
+    await type(tab, text);
+    await tab.waitFor((said) => document.querySelector(".find .said")?.textContent === said, found.said);
+    await tab.press("Enter");
+    const folds = new Set(expected.folded);
+    for (let up = parents.get(worker.agent) ?? null; up !== null; up = parents.get(up) ?? null) folds.delete(up);
+    await shows(tab, running, EP7.run, folds);
+    assert.deepEqual(await tab.run<string[]>(`[...document.querySelectorAll(".canvas .card.matched")].map((card) => card.dataset.card)`), found.cards, "the card that find matched is marked");
+    let focus = await tab.focused();
+    for (let i = 0; i < 10 && focus.role !== "treeitem"; i += 1) {
+      await tab.press("Tab");
+      focus = await tab.focused();
+    }
+    await focusOn(tab, worker.agent);
+
+    // Enter opens its card, with the timeline of its sessions: a bar for each generation, each
+    // after the first begun by a rotation, and the table that says the same with the figures.
+    await tab.press("Enter");
+    await tab.waitAddress(address(EP7.run, worker.agent));
+    await shows(tab, running, EP7.run, folds, worker.agent);
+    await tab.until(worker.shown);
+    assert.deepEqual(await tab.texts(".inside-card h3"), [worker.name]);
+    const bars = await tab.run<Bar[]>(BARS);
+    assert.deepEqual(bars, worker.bars, "a bar for each generation");
+    assert.equal(bars.filter((bar) => bar.rotated).length, 9, "nine bars begun by a rotation");
+
+    // Its cost, on its card, is the API's.
+    const words = await tab.texts(`.canvas [data-card="${worker.agent}"] p > :not([aria-hidden=true])`);
+    assert.ok(words.includes(worker.cost), `the card of ${worker.name} says its cost ${worker.cost}: ${words.join(" | ")}`);
+  });
 });
 
 test("a run released while the page is open adds and updates its cards and moves no card above the first change", async () => {
@@ -392,6 +473,60 @@ test("the list of runs shows the live and the ended runs that the API gives", as
       await tab.until(await runs(running));
     });
   }
+});
+
+test("a change of projects narrows the list of runs, and a run outside them is not drawn but offered with every project", async () => {
+  await within(TREE, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(TREE).at(-1)!);
+    const projects = ((await running.ask("/v1/projects")) as { items: { project: { id: string; parent?: string | null } }[] }).items;
+    const tops = projects.filter((view) => view.project.parent == null).map((view) => view.project.id);
+    assert.equal(tops.length, 2, "the log holds two projects at the top");
+    const [first, second] = tops as [string, string];
+    await tab.goto(opening("graph", await running.code()));
+    await tab.until(await runs(running));
+
+    // The filter set to the first project narrows the list to the runs of its subtree.
+    await tab.click(FILTER);
+    await tab.click(box(first));
+    await tab.waitAddress(`/ui/graph?project=${first}`);
+    const narrowed = await runs(running, first);
+    assert.equal(narrowed[0]!.rows.length, 1, "the first project holds one run of the two");
+    await tab.until(narrowed);
+    await tab.press("Escape");
+    const run = narrowed[0]!.rows[0]!.id!;
+    assert.equal(await tab.attribute(`.picker li[data-id="${run}"] a`, "href"), `${address(run)}?project=${first}`, "the link of a run keeps the projects chosen");
+    assert.equal(await outside(running, run, first), false);
+    assert.equal(await outside(running, run, second), true);
+    await tab.click(`.picker li[data-id="${run}"] a`);
+    await tab.waitAddress(`${address(run)}?project=${first}`);
+    await shows(tab, running, run);
+
+    // A change to the second project leaves the open run outside the projects chosen: the page
+    // says so, draws none of it, and offers it with every project.
+    await tab.click(FILTER);
+    await tab.click(box(second));
+    await tab.click(box(first));
+    await tab.press("Escape");
+    await tab.waitAddress(`${address(run)}?project=${second}`);
+    await tab.wait(".outside");
+    const [said] = await tab.texts(".outside");
+    assert.match(said!, /lies outside the chosen projects, and is not drawn/);
+    assert.equal(await tab.run<number>(`document.querySelectorAll(".canvas .card").length`), 0, "no card of the run is drawn");
+    await tab.click(".outside a");
+    await tab.waitAddress(address(run));
+    await shows(tab, running, run);
+    assert.deepEqual(await tab.texts(FILTER), ["projects: all"]);
+
+    // An address of the run with the second project chosen says the same, and the list of that
+    // project holds the other run alone.
+    await tab.goto(opening(`graph/${run}`, await running.code(), [second]));
+    await tab.wait(".outside");
+    await tab.goto(opening("graph", await running.code(), [second]));
+    const theirs = await runs(running, second);
+    assert.deepEqual(theirs[0]!.rows.map((row) => row.id), (await runs(running))[0]!.rows.map((row) => row.id).filter((id) => id !== run));
+    await tab.until(theirs);
+  });
 });
 
 test("no text of the graph is under its contrast in either scheme", async () => {
