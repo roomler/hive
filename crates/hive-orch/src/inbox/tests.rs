@@ -16,6 +16,8 @@ use super::item::{Number, Outcome, State};
 use super::record::Inbox;
 use super::source::{Id, Idle, Question, Waits, done, permissions};
 
+mod rank;
+
 /// The instant `minutes` after the start of every test.
 fn at(minutes: i64) -> Timestamp {
     Timestamp::from_unix_millis(1_765_000_000_000 + minutes * 60_000).unwrap()
